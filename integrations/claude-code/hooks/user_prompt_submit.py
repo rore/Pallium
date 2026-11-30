@@ -61,6 +61,9 @@ def main() -> None:
         has_session = isinstance(session_id, str) and bool(session_id)
         container_ref = resolve_container_ref(cwd, session_id if has_session else None, True, False)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
+        # Registration is intent-fenced, so a delayed one can never overwrite this turn's Stop.
+        # The turn below never asks the server for an unfenced busy stamp, even when this
+        # response is lost: the request may still have applied, and a late stamp could land after Stop.
         if has_session:
             register_claude_wake(session_id, container_ref, idle=False)
         pending_closes, close_generation = get_pending_relay_close_batch(
@@ -104,7 +107,7 @@ def main() -> None:
         ) if has_session else ""
         if relay_scope:
             work_refs_status = "unavailable"
-            relay_response = relay_turn("claude-code", session_id, container_ref, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=0.75, request=relay_request, claude_wake_frame_id=marked_wake.group(1) if marked_wake else None)
+            relay_response = relay_turn("claude-code", session_id, container_ref, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=0.75, request=relay_request, claude_turn_admission="none", claude_wake_frame_id=marked_wake.group(1) if marked_wake else None)
             relay_response = relay_response or {}
             confirmed_refs = confirmed_registry_work_refs(relay_response)
             candidate_status = relay_response.get("structural_work_refs_status")

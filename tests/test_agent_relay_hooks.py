@@ -634,6 +634,9 @@ def _exercise_short_prompt(hook, monkeypatch, *, codex: bool):
     if codex:
         expected_body["max_chars"] = hook.RELAY_BATCH_TURN_BUDGET
         expected_body["max_messages"] = hook.RELAY_BATCH_MAX_MESSAGES
+    if not codex:
+        # The prompt's own intent-fenced registration owns busy; never an unfenced server stamp.
+        expected_body["claude_turn_admission"] = "none"
     if codex:
         expected_body["wake_delivery_id"] = embedded_delivery_id
         expiry = turn_calls[0][2]["claim_expires_at_ms"]
@@ -5816,7 +5819,9 @@ def test_claude_failed_wake_recovers_by_ordinary_pickup_then_wakes_again(client,
     assert failed_view == expected_failed
     assert (emitted, pickup_acks) == (1, 1)
     # For uncertain, the exact fence is released by the ACK itself, before Stop runs.
-    assert after_ack_view == ("busy", None, ("delivered", 1))
+    # Busy now comes only from the prompt's own fenced registration, which this test stubs, so an
+    # unreachable row stays unreachable (never wake-eligible) until the next registration.
+    assert after_ack_view == ("unreachable" if failure == "unreachable" else "busy", None, ("delivered", 1))
     assert later_delivery != delivery_id
     assert later_view == ("wake_inflight", later_delivery, ("pending", 0))
     assert wakes == [(socket_path, token), (socket_path, token)]

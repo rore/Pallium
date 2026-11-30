@@ -3327,6 +3327,7 @@ def test_unflagged_claude_turn_still_marks_busy(client) -> None:
     assert _turn(http).status_code == 200
     assert registry._registrations[tuple(scope.values())].state == "busy"
     assert _turn(http, claude_wake_frame_id="a" * 32).status_code == 200
+    assert _turn(http, claude_turn_admission="none", claude_wake_frame_id="a" * 32).status_code == 200
     assert registry._registrations[tuple(scope.values())].state == "busy"
 
 
@@ -3338,7 +3339,6 @@ def test_unflagged_claude_turn_still_marks_busy(client) -> None:
         {"runtime": "claude-code", "claude_turn_admission": "wake"},
         {"runtime": "claude-code", "claude_wake_frame_id": "A" * 32},
         {"runtime": "claude-code", "claude_wake_frame_id": "a" * 31},
-        {"runtime": "claude-code", "claude_turn_admission": "none", "claude_wake_frame_id": "a" * 32},
         {"runtime": "claude-code", "claude_turn_admission": "busy"},
         {
             "runtime": "claude-code", "claude_turn_admission": "none",
@@ -3593,11 +3593,13 @@ def test_orphaned_stop_claim_after_accepted_wake_rewakes_once_after_lease_expiry
             **PAYLOAD, "session_ref": session, "container_ref": container, "idle": kwargs.get("idle", False),
         }).status_code == 204
 
-    orphan, acknowledged_ids, admissions = [False], [], []
+    orphan, acknowledged_ids, admissions, wake_fences = [False], [], [], []
 
     def relay_request(method, path, body, *, timeout=0.75):
         if path == "/relay/turn":
             admissions.append(body.get("claude_wake_frame_id"))
+            if body.get("claude_wake_frame_id"):
+                wake_fences.append(body.get("claude_turn_admission"))
         response = http.request(method, path, json=body)
         assert response.status_code == 200, response.text
         # The orphaned Stop claim commits server-side but its client times out.
@@ -3679,6 +3681,8 @@ def test_orphaned_stop_claim_after_accepted_wake_rewakes_once_after_lease_expiry
     assert acknowledged_ids == [delivery_id]
     assert relay.message_status(message_id=sent["message_id"], **scope)["deliveries"][0]["state"] == "delivered"
     assert [a for a in admissions if a] == frames  # each wake turn reported exactly its own frame
+    # Each wake prompt's own fenced busy registration was confirmed, so no unfenced server busy stamp.
+    assert wake_fences == ["none", "none"]
 
 
 def test_release_consumed_requires_exact_endpoint_and_durable_frame() -> None:
@@ -3690,6 +3694,9 @@ def test_release_consumed_requires_exact_endpoint_and_durable_frame() -> None:
     assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id=fa) is False  # idle stays idle
     assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="d1",
                             recipient_endpoint_id=endpoint, frame_id=fa).outcome == "accepted"
+    # No registration since the reservation: disposition unknown, so even the exact frame keeps the fence.
+    assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id=fa) is False
+    assert registry.register(**PAYLOAD, idle=False)  # the wake prompt's fenced busy registration
     for bad_endpoint, bad_frame in ((other, fa), (endpoint, fb), (endpoint, "F" * 32), ("not-an-endpoint", fa)):
         assert registry.release_consumed(recipient_endpoint_id=bad_endpoint, frame_id=bad_frame) is False
     assert registry.recovery_candidates()[0]["state"] == "wake_inflight"
@@ -3700,6 +3707,7 @@ def test_release_consumed_requires_exact_endpoint_and_durable_frame() -> None:
     assert registry.register(**PAYLOAD, idle=True)
     assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="d2",
                             recipient_endpoint_id=endpoint).outcome == "accepted"
+    assert registry.register(**PAYLOAD, idle=False)
     assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id=fa) is False
     assert registry.recovery_candidates()[0]["state"] == "wake_inflight"
 
@@ -3718,11 +3726,12 @@ def test_late_old_frame_cannot_release_newer_reservation(client) -> None:
     assert http.post("/internal/claude-wake/register", json={**PAYLOAD, "idle": True}).status_code == 204
     assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="dB",
                             recipient_endpoint_id=endpoint, frame_id=fb).outcome == "accepted"
-    # A's still-queued frame now runs its wake turn.
-    assert _turn(http, claude_wake_frame_id=fa).status_code == 200
+    # A's still-queued frame now runs its wake turn, after its fenced busy registration.
+    assert http.post("/internal/claude-wake/register", json={**PAYLOAD, "idle": False}).status_code == 204
+    assert _turn(http, claude_turn_admission="none", claude_wake_frame_id=fa).status_code == 200
     fence, = registry.recovery_candidates()
     assert (fence["state"], fence["delivery_id"]) == ("wake_inflight", "dB")
-    assert _turn(http, claude_wake_frame_id=fb).status_code == 200
+    assert _turn(http, claude_turn_admission="none", claude_wake_frame_id=fb).status_code == 200
     assert registry.recovery_candidates() == []
 
 
@@ -3753,3 +3762,67 @@ def test_real_wake_frame_uses_the_reserved_frame_id() -> None:
     finally:
         wake_frame_id.reset(token)
     assert frame["msg_id"] == "d" * 32 and frame["message"]["content"].endswith("[pallium-wake:v1:" + "d" * 32 + "]")
+
+
+
+
+@pytest.mark.parametrize("acked_first", [False, True], ids=["inflight", "acked"])
+@pytest.mark.parametrize("frame_turn", [True, False], ids=["wake-turn", "typed-turn"])
+def test_admission_after_stop_idle_keeps_session_recoverable(client, acked_first, frame_turn) -> None:
+    """#450 review: the prompt's admission callback lands after that turn's Stop registered idle.
+
+    Ordering comes from the registrations themselves, not from timing, so it also covers a hook
+    that lost its request early (reset) while the server was still running the callback.
+    """
+    registry = ClaudeWakeRegistry()
+    http, _storage = _real_turn_http(client, registry)
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    register = lambda idle: http.post("/internal/claude-wake/register", json={**PAYLOAD, "idle": idle}).status_code
+    endpoint = _turn(http).json()["session"]["endpoint_id"]
+    assert register(True) == 204
+    frame = "e" * 32
+    assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="dL",
+                            recipient_endpoint_id=endpoint, frame_id=frame).outcome == "accepted"
+    assert register(False) == 204  # the turn's UserPromptSubmit confirmed its fenced busy registration
+    if acked_first:
+        assert registry.release_delivery("dL") is True
+    assert register(True) == 204  # the turn ended: Stop registered idle before the callback ran
+    before = [c["state"] for c in registry.recovery_candidates()]
+    fields = {"claude_turn_admission": "none"}
+    if frame_turn:
+        fields["claude_wake_frame_id"] = frame
+    assert _turn(http, **fields).status_code == 200
+    assert [c["state"] for c in registry.recovery_candidates()] == (["idle"] if acked_first or frame_turn else before)
+    assert before == (["idle"] if acked_first else ["wake_inflight"])
+
+
+def test_on_time_fenced_wake_admission_releases_to_busy(client) -> None:
+    registry = ClaudeWakeRegistry()
+    http, _storage = _real_turn_http(client, registry)
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    endpoint = _turn(http).json()["session"]["endpoint_id"]
+    assert http.post("/internal/claude-wake/register", json={**PAYLOAD, "idle": True}).status_code == 204
+    frame = "f" * 32
+    assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="dT",
+                            recipient_endpoint_id=endpoint, frame_id=frame).outcome == "accepted"
+    assert http.post("/internal/claude-wake/register", json={**PAYLOAD, "idle": False}).status_code == 204
+    assert _turn(http, claude_turn_admission="none", claude_wake_frame_id=frame).status_code == 200
+    assert registry.recovery_candidates() == []  # busy for the running turn, reservation gone
+
+
+def test_release_follows_the_last_applied_registration_in_order() -> None:
+    """Stop idle then a new prompt's busy flips the disposition back; ACK and exact release both follow it."""
+    endpoint = "relay-session-" + "c" * 32
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    for release in ("ack", "frame"):
+        for order, expected in (((True,), "idle"), ((True, False), "busy"), ((False, True), "idle")):
+            registry = ClaudeWakeRegistry()
+            assert registry.register(**PAYLOAD, idle=True)
+            assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="dO",
+                                    recipient_endpoint_id=endpoint, frame_id="9" * 32).outcome == "accepted"
+            for idle in order:
+                assert registry.register(**PAYLOAD, idle=idle)
+            released = (registry.release_delivery("dO") if release == "ack"
+                        else registry.release_consumed(recipient_endpoint_id=endpoint, frame_id="9" * 32))
+            assert released is True
+            assert [c["state"] for c in registry.recovery_candidates()] == (["idle"] if expected == "idle" else []), (release, order)

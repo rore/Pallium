@@ -206,3 +206,40 @@ Findings applied:
 Optional nits not applied:
 - `attempt` stores None for an invalid id while the ContextVar keeps it. The worker always generates valid hex, so this fails closed.
 - No loader negative tests for the key on non-inflight rows or with bad hex. The loader code is reviewed.
+
+## v3 delta: late admission and rollback custody
+
+Findings:
+- CodeRabbit (core/claude_wake.py:495), confirmed by the manager. An admission callback that lands after the turn's Stop strands the session `busy` with no recovery candidate. It happens both with and without a prior ACK.
+- Manager. A `wake_frame_id` inside registration rows makes the base registry loader and the hook reader `_captured_wake_admission` refuse the whole snapshot while any reservation is in flight. Rollback then required moving the live registry aside.
+
+Rejected direction: a wall-clock admission deadline. The hook can lose its request early (connection reset), so its Stop can register before the deadline while the callback is still running. The manager's probe showed the deadline-only candidate still flips to busy.
+
+Delta:
+- Persistence. Rows are back to the base shape. Frame ids live in one optional top-level `wake_frames: {recipient_endpoint_id: {"frame_id": 32-hex, "idle"?: bool}}` in the same atomic snapshot. `idle` is the last applied in-flight registration, absent when unknown. The new reader is strict about shape and refuses a non-dict map, a bad endpoint, a bad frame, a non-bool `idle` or an extra key. An orphan entry is dropped with a warning, and its row keeps the fence. Base readers ignore the key, and the base writer drops it while keeping `wake_inflight`. After that, release fails closed and ACK or lease recovery applies.
+- Causal ordering. Registrations already apply in hook order through the intent compare-before-apply in `register()`. The UserPromptSubmit hook already registers busy through it. Changes:
+  - The hook now always sends `claude_turn_admission="none"`, so the server never applies an unfenced busy stamp for a prompt, even when the busy registration's response is lost.
+  - `claude_wake_frame_id` may ride with `"none"`.
+  - Admission releases the exact frame, then returns for `"none"`.
+- Release target. The registry keeps `inflight_idle`, persisted as the entry's `idle`: the last registration applied while in flight. It is None (unknown) on a new reservation. The owner asked that it survive a reload, because recovery skips `wake_inflight` and an unknown state would never release. Release goes to idle when Stop's idle came last (the turn ended), and to busy when the prompt's busy came last. An unknown disposition keeps the fence for ACK. Nothing invents a Stop. The ACK release (`release_delivery`) follows the same rule: idle only after a Stop idle came last; otherwise busy, as before.
+- Accepted residual. A prompt whose busy registration failed completely leaves the row idle or unreachable during its turn. A wake may then queue an extra turn. That is recoverable; stranding the session busy is not. Old hooks (no `"none"`) keep the existing unfenced path. Ceiling: an in-memory registry (no `state_dir`, tests only) has no intents, so registrations apply in arrival order.
+
+Plan review: Agent technical review: clean-context read-only subagent, GO with changes, on the deadline variant. Its persistence advice (lenient orphan drop, strict shape) is applied. The manager rejected the deadline part. The causal variant was then validated by the manager's independent probes: both confirmed-registration late orderings pass; the reload false-idle and lost-response fallback cases were found RED and are fixed in these bytes.
+
+Verification:
+- `test_admission_after_stop_idle_keeps_session_recoverable`: 4 cases (wake or typed turn × in-flight or ACKed). Red on 93fc662a.
+- `test_on_time_fenced_wake_admission_releases_to_busy`.
+- `test_reload_keeps_the_last_applied_disposition`: the prompt-busy and stop-idle reload arms.
+- `test_release_follows_the_last_applied_registration_in_order`: ACK and exact release × idle, idle-then-busy, busy-then-idle.
+- The M2 boundary through the real hooks asserts both wake prompts send `"none"`.
+- Durability: top-level persistence, malformed shapes refused, orphan dropped, base registry read and rewrite keep the fence, hook reader accepts the new shape.
+- Updated expectations: the short-prompt payload now carries `"none"`; the stubbed-registration failed-wake case stays `unreachable`.
+- Pre-existing local failure, unrelated (it also fails on 93fc662a): `test_capacity_limiter_reserves_released_token_for_waiting_borrower`.
+
+Rollback runbook (replaces the earlier one): no registry move is needed. An older service reads the snapshot, and its first write drops only `wake_frames`. In-flight fences survive, and they release by ACK or lease recovery.
+
+## Result review v3
+
+Agent technical review: clean-context read-only subagent on the working-tree delta over `93fc662a`, GO-with-changes, 216 passed and 4 skipped.
+Reviewed revision: working-tree delta over `93fc662a` before the persisted disposition and ACK rule. Its two changes were applied afterwards (ACK release follows the disposition; flip-back test), and the in-memory ceiling is documented.
+Verification adequacy: Good for the registry and persistence logic, and adequate for the hook and compatibility. Every registration that applies to a `wake_inflight` row goes through the one `replace` that sets the disposition, including intent replay. Close and remove leave in-flight rows. The base loader accepts the new row key set, and the hook reader ignores the top-level key. Accepted residual: a prompt whose busy registration fails outright stamps no busy.

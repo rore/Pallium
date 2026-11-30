@@ -942,7 +942,7 @@ class RelayTurnRequest(BaseModel):
             raise ValueError("previous_container_ref, previous_endpoint_id, and previous_scope_generation are required together")
         if self.claude_turn_admission is not None and self.runtime != "claude-code":
             raise ValueError("claude_turn_admission is supported only for Claude Code")
-        if self.claude_wake_frame_id is not None and (self.runtime != "claude-code" or self.claude_turn_admission is not None):
+        if self.claude_wake_frame_id is not None and self.runtime != "claude-code":
             raise ValueError("claude_wake_frame_id is supported only for Claude Code wake turns")
         if self.wake_delivery_id is not None:
             if self.runtime not in {"codex", "hermes"}:

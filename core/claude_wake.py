@@ -138,6 +138,9 @@ class _Registration:
     recipient_endpoint_id: str | None = None
     admission_id: str | None = None
     wake_frame_id: str | None = None
+    # What the last registration applied while in flight said, idle (Stop) or busy (prompt).
+    # None means unknown (no registration since the reservation); then no exact release applies.
+    inflight_idle: bool | None = None
 
 
 Transport = Callable[[str, str], object]
@@ -290,7 +293,7 @@ class ClaudeWakeRegistry:
             registration = (
                 replace(
                     existing, socket_path=socket_path, token=token,
-                    generation=self._generation, admission_id=None,
+                    generation=self._generation, admission_id=None, inflight_idle=idle,
                     expires_at=(float("inf") if self._state_dir else self._clock() + TTL_SECONDS),
                 )
                 if existing is not None and existing.state == "wake_inflight"
@@ -408,6 +411,7 @@ class ClaudeWakeRegistry:
                 attempted_at=self._wall_clock(),
                 recipient_endpoint_id=recipient_endpoint_id,
                 wake_frame_id=frame_id if isinstance(frame_id, str) and _FRAME_ID_RE.fullmatch(frame_id) else None,
+                inflight_idle=None,
             )
             key = (runtime, session_ref, container_ref)
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: consumed}):
@@ -463,9 +467,12 @@ class ClaudeWakeRegistry:
                 return False
             key, current = matches[0]
             self._generation += 1
+            # A late ACK after the turn's Stop must not strand the session busy; unknown keeps busy.
+            idle = current.inflight_idle is True
             released = replace(
-                current, generation=self._generation, idle=False, state="busy",
+                current, generation=self._generation, idle=idle, state="idle" if idle else "busy",
                 delivery_id=None, attempted_at=None, recipient_endpoint_id=None, wake_frame_id=None,
+                inflight_idle=None,
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: released}):
                 self._rehydration_refused = True
@@ -490,10 +497,17 @@ class ClaudeWakeRegistry:
             if len(matches) != 1:
                 return False
             key, current = matches[0]
+            # Registrations apply in hook order (intent compare-before-apply). If the last one was a
+            # Stop's idle, the consuming turn already ended: a late release must leave the session idle.
+            # Unknown disposition keeps the fence for ACK or lease recovery.
+            idle = current.inflight_idle
+            if idle is None:
+                return False
             self._generation += 1
             released = replace(
-                current, generation=self._generation, idle=False, state="busy",
+                current, generation=self._generation, idle=idle, state="idle" if idle else "busy",
                 delivery_id=None, attempted_at=None, recipient_endpoint_id=None, wake_frame_id=None,
+                inflight_idle=None,
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: released}):
                 self._rehydration_refused = True
@@ -773,6 +787,16 @@ class ClaudeWakeRegistry:
         ):
             self._rehydration_refused = True
             return
+        frames = raw.get("wake_frames", {})
+        if not isinstance(frames, dict) or not all(
+            isinstance(endpoint, str) and _ENDPOINT_RE.fullmatch(endpoint)
+            and isinstance(entry, dict) and set(entry) in ({"frame_id"}, {"frame_id", "idle"})
+            and isinstance(entry["frame_id"], str) and _FRAME_ID_RE.fullmatch(entry["frame_id"])
+            and type(entry.get("idle", False)) is bool
+            for endpoint, entry in frames.items()
+        ):
+            self._rehydration_refused = True
+            return
         loaded: dict[tuple[str, str, str], _Registration] = {}
         inflight_deliveries: set[str] = set()
         inflight_endpoints: set[str] = set()
@@ -811,6 +835,13 @@ class ClaudeWakeRegistry:
                 if registration.recipient_endpoint_id is not None:
                     inflight_endpoints.add(registration.recipient_endpoint_id)
             self._generation = max(self._generation, registration.generation)
+        for key, registration in loaded.items():
+            entry = frames.get(registration.recipient_endpoint_id) if registration.state == "wake_inflight" else None
+            if entry is not None:
+                loaded[key] = replace(registration, wake_frame_id=entry["frame_id"], inflight_idle=entry.get("idle"))
+        # An entry without its in-flight row only loses exact-release proof; the fence itself is the row.
+        if orphans := len(frames) - sum(1 for item in loaded.values() if item.wake_frame_id is not None):
+            logger.warning("claude_wake dropped %d wake frame entries without an in-flight row", orphans)
         self._registrations = loaded
 
     @staticmethod
@@ -821,7 +852,7 @@ class ClaudeWakeRegistry:
             "attempted_at",
         }
         if (not required <= set(item)
-            or set(item) - required - {"recipient_endpoint_id", "admission_id", "wake_frame_id"}
+            or set(item) - required - {"recipient_endpoint_id", "admission_id"}
             or ("admission_id" in item and not _valid(item["admission_id"], 128))):
             return False
         if (
@@ -838,11 +869,8 @@ class ClaudeWakeRegistry:
         endpoint_id = item.get("recipient_endpoint_id")
         if state not in {"idle", "busy", "wake_inflight", "unreachable"} or item["idle"] != (state == "idle"):
             return False
-        frame_id = item.get("wake_frame_id")
         if state != "wake_inflight":
-            return delivery_id is None and attempted_at is None and endpoint_id is None and "wake_frame_id" not in item
-        if "wake_frame_id" in item and not (isinstance(frame_id, str) and _FRAME_ID_RE.fullmatch(frame_id)):
-            return False
+            return delivery_id is None and attempted_at is None and endpoint_id is None
         return (
             _valid(delivery_id, 128)
             and type(attempted_at) in (int, float)
@@ -935,12 +963,21 @@ class ClaudeWakeRegistry:
         if self._canonical is None:
             return True
         rows = [asdict(item) for item in registrations.values()]
+        frames = {}
         for row in rows:
             if row["admission_id"] is None:
                 row.pop("admission_id")
-            if row["wake_frame_id"] is None:
-                row.pop("wake_frame_id")
+            disposition = row.pop("inflight_idle")
+            frame = row.pop("wake_frame_id")
+            if frame is not None and row["state"] == "wake_inflight" and row["recipient_endpoint_id"] is not None:
+                frames[row["recipient_endpoint_id"]] = {"frame_id": frame} if disposition is None else {
+                    "frame_id": frame, "idle": disposition,
+                }
         payload = {"version": 1, "registrations": rows}
+        if frames:
+            # Top level, not per row: readers that predate it ignore it, and their rewrite drops
+            # only exact-release proof (frame and disposition) while the wake_inflight fence survives.
+            payload["wake_frames"] = frames
         return self._atomic_write(self._canonical, payload)
 
     def _quarantine_or_mark_unusable_locked(self) -> bool:

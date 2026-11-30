@@ -2552,19 +2552,125 @@ def test_activation_warning_preserves_base_exception(tmp_path, monkeypatch, capl
     assert not [record for record in caplog.records if record.name == "app.claude_wake"]
 
 
-def test_wake_frame_id_is_durable_only_while_inflight(tmp_path: Path) -> None:
+
+def _inflight(tmp_path: Path, frame: str = "3" * 32):
     from unittest.mock import MagicMock
 
-    endpoint, frame = "relay-session-" + "a" * 32, "3" * 32
+    endpoint = "relay-session-" + "a" * 32
     key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
     assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-1")
+    assert _register(registry, tmp_path, {**PAYLOAD, "session_ref": "other-session", "idle": True}, "idle-2")
     assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="d1",
                             recipient_endpoint_id=endpoint, frame_id=frame).outcome == "accepted"
-    rows = lambda: json.loads(registry._canonical.read_text(encoding="utf-8"))["registrations"]
-    assert [row.get("wake_frame_id") for row in rows()] == [frame]
+    return registry, endpoint
+
+
+def test_wake_frame_persists_top_level_with_base_shaped_rows(tmp_path: Path) -> None:
+    registry, endpoint = _inflight(tmp_path)
+    frame = "3" * 32
+    raw = lambda: json.loads(registry._canonical.read_text(encoding="utf-8"))
+    assert raw()["wake_frames"] == {endpoint: {"frame_id": frame}}
+    assert all("wake_frame_id" not in row and "inflight_idle" not in row for row in raw()["registrations"])
     reloaded = ClaudeWakeRegistry(state_dir=tmp_path)
+    # No registration since the reservation: unknown disposition survives reload and keeps the fence.
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id=frame) is False
+    assert raw()["wake_frames"] == {endpoint: {"frame_id": frame}}
+    assert _register(reloaded, tmp_path, {**PAYLOAD, "idle": False}, "busy-1")  # the wake prompt after restart
+    assert raw()["wake_frames"] == {endpoint: {"frame_id": frame, "idle": False}}
     assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id="4" * 32) is False
     assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id=frame) is True
-    # Non-inflight rows omit the key, so an older loader still reads them.
-    assert all("wake_frame_id" not in row for row in rows())
+    assert "wake_frames" not in raw()
+
+
+@pytest.mark.parametrize("last_idle", [False, True], ids=["prompt-busy", "stop-idle"])
+def test_reload_keeps_the_last_applied_disposition(tmp_path: Path, last_idle: bool) -> None:
+    """A restart between the last registration and the admission callback keeps busy/idle exact."""
+    registry, endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": False}, "busy-1")
+    if last_idle:
+        assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")  # the turn ended first
+    reloaded = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is True
+    states = {c["session_ref"]: c["state"] for c in reloaded.recovery_candidates()}
+    assert states.get(PAYLOAD["session_ref"]) == ("idle" if last_idle else None)  # busy rows are not candidates
+
+
+@pytest.mark.parametrize("frames", [
+    [],
+    {"relay-session-bad": {"frame_id": "3" * 32}},
+    {"relay-session-" + "a" * 32: {"frame_id": "F" * 32}},
+    {"relay-session-" + "a" * 32: "3" * 32},
+    {"relay-session-" + "a" * 32: {"frame_id": "3" * 32, "idle": 1}},
+    {"relay-session-" + "a" * 32: {"frame_id": "3" * 32, "extra": True}},
+])
+def test_malformed_wake_frames_refuse_rehydration(tmp_path: Path, frames) -> None:
+    registry, _endpoint = _inflight(tmp_path)
+    raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
+    raw["wake_frames"] = frames
+    registry._canonical.write_text(json.dumps(raw), encoding="utf-8")
+    assert ClaudeWakeRegistry(state_dir=tmp_path)._rehydration_refused is True
+
+
+def test_orphan_wake_frame_is_dropped_and_fence_kept(tmp_path: Path) -> None:
+    registry, endpoint = _inflight(tmp_path)
+    raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
+    raw["wake_frames"]["relay-session-" + "b" * 32] = {"frame_id": "5" * 32, "idle": False}
+    registry._canonical.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert reloaded._rehydration_refused is False
+    assert _register(reloaded, tmp_path, {**PAYLOAD, "idle": False}, "busy-1")
+    assert reloaded.release_consumed(recipient_endpoint_id="relay-session-" + "b" * 32, frame_id="5" * 32) is False
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is True
+
+
+def test_base_reader_and_writer_keep_the_fence_with_top_level_frames(tmp_path: Path) -> None:
+    """Rollback: the merged-base registry reads the new snapshot, and its rewrite keeps wake_inflight."""
+    import importlib.util
+    import subprocess
+    import sys
+
+    registry, endpoint = _inflight(tmp_path)
+    root = Path(__file__).resolve().parents[1]
+    base_src = subprocess.run(["git", "-C", str(root), "show", "abff75b8:core/claude_wake.py"],
+                              capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    base_file = tmp_path / "base_claude_wake.py"
+    base_file.write_text(base_src, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("base_claude_wake", base_file)
+    base = importlib.util.module_from_spec(spec)
+    sys.modules["base_claude_wake"] = base
+    try:
+        spec.loader.exec_module(base)
+        old = base.ClaudeWakeRegistry(state_dir=tmp_path)
+        assert old._rehydration_refused is False
+        assert [c["state"] for c in old.recovery_candidates() if c["delivery_id"] == "d1"] == ["wake_inflight"]
+        assert _register(old, tmp_path, {**PAYLOAD, "session_ref": "other-session", "idle": False}, "busy-2")
+    finally:
+        sys.modules.pop("base_claude_wake", None)
+    raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
+    assert "wake_frames" not in raw
+    # Back on the candidate: the fence survived; without frame proof only ACK or lease recovery releases it.
+    again = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert again.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is False
+    assert again.release_delivery("d1") is True
+
+
+def test_hook_registry_reader_accepts_top_level_frames(tmp_path: Path, monkeypatch) -> None:
+    """Credential-loss close for an unrelated session must still read the snapshot while a frame is in flight."""
+    import importlib.util
+    import sys
+
+    _inflight(tmp_path)
+    hooks = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "hooks"
+    spec = importlib.util.spec_from_file_location("claude_hook_common_reader", hooks / "common.py")
+    common = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "claude_hook_common_reader", common)
+    sys.path.insert(0, str(hooks))
+    try:
+        spec.loader.exec_module(common)
+    finally:
+        sys.path.pop(0)
+    monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", tmp_path)
+    monkeypatch.setattr(common, "_wake_binding_matches_service", lambda: True)
+    assert common._captured_wake_admission("other-session", PAYLOAD["container_ref"])[0] is True
+    assert common._captured_wake_admission(PAYLOAD["session_ref"], PAYLOAD["container_ref"])[0] is True
