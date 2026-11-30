@@ -26,7 +26,7 @@
 - Real API-error turn ends with the registry idle → manual: isolated released-host qualification with a fixture provider returning an API error, before merge
 **Plan review:** Agent technical review: clean-context read-only subagent on diff `da84c040`, GO, 63 passed. It confirmed that `register()` preserves `wake_inflight`, the container arguments match Stop, the installer is idempotent, and uninstall removes StopFailure through its generic loop. Optional nit not applied: no test for the hook exiting 0 when register raises, because the whole body is in try/except and exits 0.
 **Approvals:** Owner, in session: "we must fix this in the local service ASAP". Owner chose "Apply now" for the live hook and settings entry. Owner: "a local fix should not stay local - we must align the main version with it and then align local to be on main".
-**State:** In progress
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Implementation
@@ -36,3 +36,15 @@ The hook, the installer row and the tests, as reviewed in `da84c040` on #451. Th
 ## Live hotfix (owner-approved)
 
 Applied before merge: the hook file was copied into the installed checkout (untracked), and a StopFailure entry was added to the Claude settings, with a backup. No service restart. The manager owns the rollout after merge.
+
+## Verification
+
+- `tests/test_claude_code_integration.py` and `tests/test_hook_deadline_safety.py`: 63 passed.
+- `tests/test_agent_relay_hooks.py -k "compact or stop"`: passed.
+- Real API-error qualification: pending; it blocks merge.
+
+## Result review
+
+Agent technical review: clean-context read-only subagent on #451 (`da84c040`), GO.
+Reviewed revision: `da84c040`. This branch carries the identical code diff.
+Verification adequacy: Adequate for the unit and installer scope. It found installer idempotence, the exact registration arguments, deadline coverage and uninstall coverage. The real API-error qualification is tracked as a merge blocker.
