@@ -1000,3 +1000,33 @@ def test_user_prompt_timeout_reconciles_exact_managed_hooks_without_duplication(
     assert unrelated["timeout"] == 99
     assert entries[0]["label"] == "keep"
     assert entries[2:] == [malformed_entry, "keep"]
+
+
+def test_stop_failure_hook_is_installed_and_restores_idle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A turn that ends on an API error gets no Stop; StopFailure must still mark the session idle."""
+    import importlib.util
+    import sys
+
+    monkeypatch.setattr(setup_claude_code, "_pallium_repo_root", lambda: tmp_path)
+    settings: dict = {}
+    setup_claude_code._register_hooks(settings)
+    setup_claude_code._register_hooks(settings)
+    commands = [h["command"] for e in settings["hooks"]["StopFailure"] for h in e["hooks"]]
+    assert len(commands) == 1 and commands[0].endswith("stop_failure.py")
+
+    path = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "hooks" / "stop_failure.py"
+    spec = importlib.util.spec_from_file_location("claude_stop_failure_hook", path)
+    hook = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(path.parent))
+    try:
+        spec.loader.exec_module(hook)
+    finally:
+        sys.path.pop(0)
+    calls = []
+    monkeypatch.setattr(hook, "read_hook_input", lambda: {"session_id": "s1", "cwd": str(tmp_path), "error": "invalid_request"})
+    monkeypatch.setattr(hook, "resolve_container_ref", lambda cwd, sid, *flags: ("container", cwd, sid, flags))
+    monkeypatch.setattr(hook, "register_claude_wake", lambda *a, **k: calls.append((a, k)))
+    with pytest.raises(SystemExit) as exited:
+        hook.main()
+    assert exited.value.code == 0
+    assert calls == [(("s1", ("container", str(tmp_path), "s1", (True, False))), {"idle": True})]

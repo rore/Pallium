@@ -21,6 +21,7 @@ HOOKS = (
     "integrations/claude-code/hooks/stop.py",
     "integrations/claude-code/hooks/session_end.py",
     "integrations/claude-code/hooks/pre_compact.py",
+    "integrations/claude-code/hooks/stop_failure.py",
     "integrations/claude-code/hooks/post_tool_use.py",
     "integrations/codex/hooks/user_prompt_submit.py",
     "integrations/codex/hooks/session_start.py",
