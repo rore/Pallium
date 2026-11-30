@@ -64,7 +64,7 @@ Both private OpenCode 2.4.2 baseline failures are retained. The broad fixture st
 - **Old server:** the exact `68a83fcd` application returned 422 before service dispatch with the new field. The anchor remained pending at attempt zero, then the unchanged request claimed it at attempt one.
 - **Governance:** import boundaries and `git diff --check` passed. Agent Workflow reported advisory PR checkpoints for API, architecture and persistence review. The selector requires the full non-slow lane; the pre-fix attempt is recorded below. No publication or installed operations.
 
-## Result review
+## Earlier review findings
 
 The independent reviewer accepted the prior focused and 2.4.2 results, and held the candidate on two findings: direct service callers could omit the wake generation and claim another delivery; an early timer could dispatch before the absolute `Retry-After` instant.
 
@@ -85,7 +85,7 @@ The follow-up checkout is based on `68a83fcd` and leaves the original full-run c
 - Tree `809a7695eb7242e7988d224c9ff180395962ab97` passed the serial package suite (**383 passed, 7 skipped**) and the dedicated released OpenCode 2.4.2 check. The Relay follow-up also requires that a finished lookup cannot reacquire the slot after spending eligibility. Verify that during an overlapping ordinary lookup, without weakening the original in-flight or no-rearm assertions.
 - The expanded ambiguous-response test reproduced the remaining problem: after the original lookup finished, the next ordinary lookup held the spent slot and rejected a competing call. The first lookup still owns the slot through backoff, retry and attachment/ACK. Once it exits, later calls cannot take the spent slot or send `require_unclaimed`. The new assertion, the live-slot exclusion test, and all three existing recovery tests passed together.
 
-## Final result review
+## Result review
 
 Agent technical review: independent architect GO on `c8d80326`, confirmed in the completed reviewer turn on 2026-11-30. The architect accepted the spent-slot correction and architecture checkpoint; the prior API and persistence verdicts stand for the unchanged files.
 
