@@ -46,7 +46,8 @@ requests durable delivery; finite expiry can range from 60 seconds through
 claims one delivery per call and keeps its compact JSON response within 2,000
 characters. Its claim lease lasts 60 seconds. After paging, reply or acknowledge with `pallium_relay_ack` before either the source message expiry or claim lease ends. After ACK, reply later with the same receipt.
 
-Claude Code, OpenCode V1 and Codex SessionStart claim within 2,360 characters,
+When their SessionStart claims (for Claude Code, see the source rule below),
+Claude Code, OpenCode V1 and Codex claim within 2,360 characters,
 reserving 40 characters for a compact backlog notice inside their 2,400-character
 Relay output budget. Codex UserPromptSubmit instead requests up to eight messages
 within 11,960 characters, reserving the same notice space inside a 12,000-character
@@ -54,6 +55,16 @@ Relay packet. Its scope block has its own existing bound. Optional memory does n
 expand that Relay packet. OpenCode V2 reserves scope and notice space within
 its 2,300-character context budget. Hermes uses its complete-context envelope
 and can include up to three whole payloads.
+
+Claude Code SessionStart claims only for sources other than `startup`, `clear`
+and `compact`. After an interactive `startup` or `clear` SessionStart, pending deliveries stay
+pending until the first eligible UserPromptSubmit hook of that session claims,
+emits and acknowledges a bounded batch of them; a later `resume` or other
+SessionStart, or a later prompt, can also claim what remains. If no eligible
+prompt follows (for example under `--init-only`), they can expire unclaimed.
+Their SessionStart still registers the session's Relay endpoint with a
+zero-claim turn (a one-character budget), so a new session id, for example after
+`/clear`, is addressable before its first prompt.
 
 Finite pageable turns reserve room for fitting delivery envelopes before
 expanding individual payloads. This lets a small sibling share a turn with a

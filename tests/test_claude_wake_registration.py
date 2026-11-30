@@ -1283,7 +1283,7 @@ def test_registration_idle_boundary_is_fail_closed(idle, expected) -> None:
         )
 
 
-def test_session_start_delivers_and_acks_relay_before_orientation(
+def test_session_start_resume_delivers_and_acks_relay_before_orientation(
     monkeypatch: pytest.MonkeyPatch, capsys, tmp_path: Path,
 ) -> None:
     from itertools import count
@@ -1304,7 +1304,7 @@ def test_session_start_delivers_and_acks_relay_before_orientation(
         "sender_runtime": "codex",
         "sender_session_ref": "sender",
         "recipient": "claude-code:session-1",
-        "payload": "startup work →",
+        "payload": "resume work →",
         "redacted": False,
         "in_reply_to": None,
         "created_at": "2026-09-02T10:00:00+00:00",
@@ -1314,7 +1314,7 @@ def test_session_start_delivers_and_acks_relay_before_orientation(
     relay_calls = []
     monkeypatch.setattr(
         start, "read_hook_input",
-        lambda: {"cwd": ".", "session_id": "session-1", "source": "startup"},
+        lambda: {"cwd": ".", "session_id": "session-1", "source": "resume"},
     )
     monkeypatch.setattr(start, "resolve_container_ref", lambda *_args: "git:example/repo")
     monkeypatch.setattr(start, "derive_actor_ref", lambda *_: "local")
@@ -1339,7 +1339,7 @@ def test_session_start_delivers_and_acks_relay_before_orientation(
 
     output = capsys.readouterr().out
     relay_text, scope_line = output.rstrip().rsplit("\n\n", 1)
-    assert "startup work →" in relay_text
+    assert "resume work →" in relay_text
     assert relay_text.endswith("[Relay: 2 more; Pallium continues.]")
     assert len(relay_text) <= 2400
     assert json.loads(
