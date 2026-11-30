@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import contextvars
 import os
 import socket
 import threading
@@ -37,9 +38,13 @@ def _reap_pending_windows_writes(win32event, win32file) -> None:
 WAKE_NOTICE = "Pallium Relay wake notice: new messages available."
 
 
+# Set by the wake worker around one attempt so the frame carries the reservation's durable identity.
+wake_frame_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("wake_frame_id", default=None)
+
+
 def _wake_frame() -> dict:
     """One peer frame; the msg_id marker makes content unique so the native duplicate filter keeps it."""
-    msg_id = uuid.uuid4().hex
+    msg_id = wake_frame_id.get() or uuid.uuid4().hex
     content = f"{WAKE_NOTICE} [pallium-wake:v1:{msg_id}]"
     return {"msgV": 1, "msg_id": msg_id, "type": "user", "message": {"role": "user", "content": content}, "priority": "next", "from": "pallium-relay"}
 

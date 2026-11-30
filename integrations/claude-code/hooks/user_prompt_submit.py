@@ -46,7 +46,7 @@ _IDE_TAG_RE = re.compile(
 
 _LEGACY_WAKE_NOTICE = "Pallium Relay wake notice: new messages available."
 # Must match app/claude_wake_transport.py _wake_frame(); a cross-check test guards drift.
-_WAKE_NOTICE_RE = re.compile(r"Pallium Relay wake notice: new messages available\. \[pallium-wake:v1:[0-9a-f]{32}\]")
+_WAKE_NOTICE_RE = re.compile(r"Pallium Relay wake notice: new messages available\. \[pallium-wake:v1:([0-9a-f]{32})\]")
 
 def _strip_ide_context(text: str) -> str:
     return _IDE_TAG_RE.sub("", text).strip()
@@ -69,7 +69,8 @@ def main() -> None:
 
         if not isinstance(prompt, str) or not prompt or prompt.startswith("/"):
             return
-        internal_wake = prompt == _LEGACY_WAKE_NOTICE or _WAKE_NOTICE_RE.fullmatch(prompt) is not None
+        marked_wake = _WAKE_NOTICE_RE.fullmatch(prompt)
+        internal_wake = prompt == _LEGACY_WAKE_NOTICE or marked_wake is not None
         source_turn_id = source_turn_key(payload.get("prompt_id"))
         if not internal_wake and session_id and not (has_session and source_turn_id) and check_dedup(
             prompt, session_id
@@ -103,7 +104,7 @@ def main() -> None:
         ) if has_session else ""
         if relay_scope:
             work_refs_status = "unavailable"
-            relay_response = relay_turn("claude-code", session_id, container_ref, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=0.75, request=relay_request)
+            relay_response = relay_turn("claude-code", session_id, container_ref, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=0.75, request=relay_request, claude_wake_frame_id=marked_wake.group(1) if marked_wake else None)
             relay_response = relay_response or {}
             confirmed_refs = confirmed_registry_work_refs(relay_response)
             candidate_status = relay_response.get("structural_work_refs_status")

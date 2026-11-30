@@ -11,7 +11,7 @@ import uuid
 import weakref
 from typing import TYPE_CHECKING, Any, Callable
 
-from app.claude_wake_transport import claude_wake_transport
+from app.claude_wake_transport import claude_wake_transport, wake_frame_id
 from core.errors import ImmediateTransactionBusyError
 from core.relay import RelayNotFoundError
 from core.relay_activation import ActivationAttemptResult
@@ -178,6 +178,8 @@ def schedule_claude_relay_wake(
                 logger.exception("claude_relay_wake unreachable callback failed")
                 raise
 
+        frame_id = uuid.uuid4().hex
+        frame_token = wake_frame_id.set(frame_id)
         try:
             attempt = registry.attempt(
                 runtime="claude-code",
@@ -188,12 +190,14 @@ def schedule_claude_relay_wake(
                 recipient_endpoint_id=endpoint_id,
                 still_pending=still_pending,
                 on_unreachable=notify_unreachable,
+                frame_id=frame_id,
             )
             category = attempt.outcome
         except Exception:
             attempt = ActivationAttemptResult("uncertain", "worker_error", ("submission_attempted",))
             category = attempt.reason
         finally:
+            wake_frame_id.reset(frame_token)
             try:
                 _log_outcome(delivery_id, session_ref, category, started)
             finally:

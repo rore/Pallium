@@ -2550,3 +2550,21 @@ def test_activation_warning_preserves_base_exception(tmp_path, monkeypatch, capl
     assert caught.value is interrupted
     assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
     assert not [record for record in caplog.records if record.name == "app.claude_wake"]
+
+
+def test_wake_frame_id_is_durable_only_while_inflight(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    endpoint, frame = "relay-session-" + "a" * 32, "3" * 32
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-1")
+    assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="d1",
+                            recipient_endpoint_id=endpoint, frame_id=frame).outcome == "accepted"
+    rows = lambda: json.loads(registry._canonical.read_text(encoding="utf-8"))["registrations"]
+    assert [row.get("wake_frame_id") for row in rows()] == [frame]
+    reloaded = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id="4" * 32) is False
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id=frame) is True
+    # Non-inflight rows omit the key, so an older loader still reads them.
+    assert all("wake_frame_id" not in row for row in rows())

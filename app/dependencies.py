@@ -890,6 +890,14 @@ def build_router(
             # transition itself; a late stamp here would overwrite its idle.
             if request.get("claude_turn_admission") == "none":
                 return
+            frame_id = request.get("claude_wake_frame_id")
+            if isinstance(frame_id, str):
+                # The admitted wake prompt consumed this exact frame, even when another
+                # claimant holds the delivery; only that durable reservation is released.
+                session = result.get("session") if isinstance(result, dict) else None
+                endpoint_id = session.get("endpoint_id") if isinstance(session, dict) else None
+                if isinstance(endpoint_id, str):
+                    registry.release_consumed(recipient_endpoint_id=endpoint_id, frame_id=frame_id)
             registry.mark_busy(
                 runtime="claude-code",
                 session_ref=session_ref,

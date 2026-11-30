@@ -28,6 +28,7 @@ MAX_CONTAINER_CHARS = 512
 MAX_SOCKET_CHARS = 4096
 MAX_TOKEN_CHARS = 8192
 _ENDPOINT_RE = re.compile(r"^relay-session-[0-9a-f]{32}$")
+_FRAME_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 logger = logging.getLogger(__name__)
 
 
@@ -136,6 +137,7 @@ class _Registration:
     attempted_at: float | None = None
     recipient_endpoint_id: str | None = None
     admission_id: str | None = None
+    wake_frame_id: str | None = None
 
 
 Transport = Callable[[str, str], object]
@@ -328,7 +330,7 @@ class ClaudeWakeRegistry:
             if registration.state == "wake_inflight":
                 return True
             self._generation += 1
-            busy = replace(registration, generation=self._generation, idle=False, state="busy", delivery_id=None, attempted_at=None, recipient_endpoint_id=None)
+            busy = replace(registration, generation=self._generation, idle=False, state="busy", delivery_id=None, attempted_at=None, recipient_endpoint_id=None, wake_frame_id=None)
             key = (runtime, session_ref, container_ref)
             if self._state_dir is None or self._write_canonical_locked({**self._registrations, key: busy}):
                 self._registrations[key] = busy
@@ -350,12 +352,14 @@ class ClaudeWakeRegistry:
         recipient_endpoint_id: str | None = None,
         still_pending: Callable[[], bool] | None = None,
         on_unreachable: Callable[[], None] | None = None,
+        frame_id: str | None = None,
     ) -> bool:
         return self.attempt(
             runtime=runtime, session_ref=session_ref, container_ref=container_ref,
             transport=transport, delivery_id=delivery_id,
             recipient_endpoint_id=recipient_endpoint_id,
             still_pending=still_pending, on_unreachable=on_unreachable,
+            frame_id=frame_id,
         ).outcome == "accepted"
 
     def attempt(
@@ -369,6 +373,7 @@ class ClaudeWakeRegistry:
         recipient_endpoint_id: str | None = None,
         still_pending: Callable[[], bool] | None = None,
         on_unreachable: Callable[[], None] | None = None,
+        frame_id: str | None = None,
     ) -> ActivationAttemptResult:
         if transport is None:
             return ActivationAttemptResult("deferred", "transport_unavailable", native_retry_safe=True)
@@ -402,6 +407,7 @@ class ClaudeWakeRegistry:
                 state="wake_inflight", delivery_id=delivery_id,
                 attempted_at=self._wall_clock(),
                 recipient_endpoint_id=recipient_endpoint_id,
+                wake_frame_id=frame_id if isinstance(frame_id, str) and _FRAME_ID_RE.fullmatch(frame_id) else None,
             )
             key = (runtime, session_ref, container_ref)
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: consumed}):
@@ -427,7 +433,7 @@ class ClaudeWakeRegistry:
                 consumed,
                 idle=result.destination_health_update is None,
                 state="unreachable" if result.destination_health_update == "unreachable" else "idle",
-                delivery_id=None, attempted_at=None, recipient_endpoint_id=None,
+                delivery_id=None, attempted_at=None, recipient_endpoint_id=None, wake_frame_id=None,
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: updated}):
                 self._rehydration_refused = True
@@ -459,7 +465,35 @@ class ClaudeWakeRegistry:
             self._generation += 1
             released = replace(
                 current, generation=self._generation, idle=False, state="busy",
-                delivery_id=None, attempted_at=None, recipient_endpoint_id=None,
+                delivery_id=None, attempted_at=None, recipient_endpoint_id=None, wake_frame_id=None,
+            )
+            if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: released}):
+                self._rehydration_refused = True
+                self._durability_degraded = not self._quarantine_or_mark_unusable_locked()
+                return False
+            self._registrations[key] = released
+            return True
+
+    def release_consumed(self, *, recipient_endpoint_id: str, frame_id: str) -> bool:
+        """Release only the reservation whose exact durable frame an admitted wake turn consumed."""
+        if not (isinstance(recipient_endpoint_id, str) and _ENDPOINT_RE.fullmatch(recipient_endpoint_id)
+                and isinstance(frame_id, str) and _FRAME_ID_RE.fullmatch(frame_id)):
+            return False
+        with self._lock:
+            matches = [
+                (key, item)
+                for key, item in self._registrations.items()
+                if item.state == "wake_inflight"
+                and item.recipient_endpoint_id == recipient_endpoint_id
+                and item.wake_frame_id == frame_id
+            ]
+            if len(matches) != 1:
+                return False
+            key, current = matches[0]
+            self._generation += 1
+            released = replace(
+                current, generation=self._generation, idle=False, state="busy",
+                delivery_id=None, attempted_at=None, recipient_endpoint_id=None, wake_frame_id=None,
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: released}):
                 self._rehydration_refused = True
@@ -787,7 +821,7 @@ class ClaudeWakeRegistry:
             "attempted_at",
         }
         if (not required <= set(item)
-            or set(item) - required - {"recipient_endpoint_id", "admission_id"}
+            or set(item) - required - {"recipient_endpoint_id", "admission_id", "wake_frame_id"}
             or ("admission_id" in item and not _valid(item["admission_id"], 128))):
             return False
         if (
@@ -804,8 +838,11 @@ class ClaudeWakeRegistry:
         endpoint_id = item.get("recipient_endpoint_id")
         if state not in {"idle", "busy", "wake_inflight", "unreachable"} or item["idle"] != (state == "idle"):
             return False
+        frame_id = item.get("wake_frame_id")
         if state != "wake_inflight":
-            return delivery_id is None and attempted_at is None and endpoint_id is None
+            return delivery_id is None and attempted_at is None and endpoint_id is None and "wake_frame_id" not in item
+        if "wake_frame_id" in item and not (isinstance(frame_id, str) and _FRAME_ID_RE.fullmatch(frame_id)):
+            return False
         return (
             _valid(delivery_id, 128)
             and type(attempted_at) in (int, float)
@@ -901,6 +938,8 @@ class ClaudeWakeRegistry:
         for row in rows:
             if row["admission_id"] is None:
                 row.pop("admission_id")
+            if row["wake_frame_id"] is None:
+                row.pop("wake_frame_id")
         payload = {"version": 1, "registrations": rows}
         return self._atomic_write(self._canonical, payload)
 

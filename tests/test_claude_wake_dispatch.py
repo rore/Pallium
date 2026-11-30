@@ -3005,7 +3005,7 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
         else:
             pytest.fail("Claude recovery exceeded eight explicit natural Stop events")
     assert time.monotonic() < deadline, "Claude recovery exceeded wall-time bound"
-    assert len(transport_calls) == 1  # An accepted wake remains fenced until its exact ACK.
+    assert len(transport_calls) == 1  # No re-send while the accepted frame or its delivery claim is outstanding.
     assert forced == (["prompt", "stop"] if force_claim_refusals else [])
     assert output.count("wake after crash ✓") == 1
     assert acknowledged_ids == [claimed["delivery_id"]]
@@ -3326,12 +3326,19 @@ def test_unflagged_claude_turn_still_marks_busy(client) -> None:
     assert registry._registrations[tuple(scope.values())].state == "idle"
     assert _turn(http).status_code == 200
     assert registry._registrations[tuple(scope.values())].state == "busy"
+    assert _turn(http, claude_wake_frame_id="a" * 32).status_code == 200
+    assert registry._registrations[tuple(scope.values())].state == "busy"
 
 
 @pytest.mark.parametrize(
     "body",
     [
         {"runtime": "codex", "claude_turn_admission": "none"},
+        {"runtime": "codex", "claude_wake_frame_id": "a" * 32},
+        {"runtime": "claude-code", "claude_turn_admission": "wake"},
+        {"runtime": "claude-code", "claude_wake_frame_id": "A" * 32},
+        {"runtime": "claude-code", "claude_wake_frame_id": "a" * 31},
+        {"runtime": "claude-code", "claude_turn_admission": "none", "claude_wake_frame_id": "a" * 32},
         {"runtime": "claude-code", "claude_turn_admission": "busy"},
         {
             "runtime": "claude-code", "claude_turn_admission": "none",
@@ -3537,3 +3544,212 @@ def test_ambiguous_busy_after_newer_idle_leaves_lease_custody(
         recovered = relay.turn(runtime="claude-code", session_ref=session, **scope)["deliveries"]
         assert [item["delivery_id"] for item in recovered] == [delivery["delivery_id"]]
         assert recovered[0]["attempts"] == 2
+
+
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_orphaned_stop_claim_after_accepted_wake_rewakes_once_after_lease_expiry(
+    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys, relay_admission_clock,
+) -> None:
+    """Incident M2: a Stop claim orphans the reserved delivery; the consumed wake must not pin the fence."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import storage.sqlite_relay as sqlite_relay
+    from app.claude_wake import drain_claude_relay_wakes
+    from app.dependencies import build_router, recover_expired_relay_wakes
+    from core.relay import RelayService
+    from tests.test_claude_code_integration import _load_claude_hook
+
+    clock = [datetime(2030, 9, 5, tzinfo=timezone.utc)]
+    monkeypatch.setattr(sqlite_relay, "_now", lambda value=None: (
+        (value or clock[0]) if (value or clock[0]).tzinfo is not None else (value or clock[0]).replace(tzinfo=timezone.utc)))
+    scope = {"container_ref": PAYLOAD["container_ref"]}
+    registry = ClaudeWakeRegistry()
+    assert registry.register(**PAYLOAD, idle=False)
+    app = FastAPI()
+    app.include_router(build_router(
+        client.app.state.pallium_service,
+        relay_storage=client.app.state.pallium_service._storage,
+        claude_wake_registry=registry,
+    ))
+    http = TestClient(app, client=("127.0.0.1", 50000))
+    store = client.app.state.pallium_service._storage
+    relay = RelayService(store)
+    with relay_admission_clock(store, expected_admissions=2):
+        relay.turn(runtime="codex", session_ref="sender", **scope)
+        relay.turn(runtime="claude-code", session_ref=PAYLOAD["session_ref"], **scope)
+    from app.claude_wake_transport import wake_frame_id
+
+    transport_calls: list[str] = []
+    frames: list[str] = []
+    transported = threading.Event()
+    monkeypatch.setattr(
+        "app.claude_wake.claude_wake_transport",
+        lambda path, token: transport_calls.append(path) or frames.append(wake_frame_id.get()) or transported.set() or True,
+    )
+
+    def register(session, container, **kwargs):
+        return http.post("/internal/claude-wake/register", json={
+            **PAYLOAD, "session_ref": session, "container_ref": container, "idle": kwargs.get("idle", False),
+        }).status_code == 204
+
+    orphan, acknowledged_ids, admissions = [False], [], []
+
+    def relay_request(method, path, body, *, timeout=0.75):
+        if path == "/relay/turn":
+            admissions.append(body.get("claude_wake_frame_id"))
+        response = http.request(method, path, json=body)
+        assert response.status_code == 200, response.text
+        # The orphaned Stop claim commits server-side but its client times out.
+        return None if orphan[0] else (response.json() if response.content else None)
+
+    def acknowledge(deliveries, **_kwargs):
+        for delivery in deliveries:
+            assert http.post("/relay/deliveries/ack", json={
+                "delivery_id": delivery["delivery_id"], "claim_token": delivery["claim_token"], **scope,
+            }).status_code == 200
+            acknowledged_ids.append(delivery["delivery_id"])
+        return deliveries
+
+    def load(name, hook_input):
+        hook = _load_claude_hook(name, monkeypatch)
+        common = sys.modules[hook.relay_turn.__module__]
+        monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "hook-sessions")
+        monkeypatch.setattr(common, "STATE_DIR", tmp_path / "hook-state")
+        for attr, value in (("resolve_container_ref", lambda *_: scope["container_ref"]),
+                            ("derive_actor_ref", lambda *_: "local"), ("register_claude_wake", register),
+                            ("relay_request", relay_request), ("acknowledge_relay", acknowledge),
+                            ("read_hook_input", lambda: hook_input)):
+            monkeypatch.setattr(hook, attr, value)
+        if hasattr(hook, "pallium_request"):
+            monkeypatch.setattr(hook, "pallium_request", lambda *_a, **_k: None)
+        return hook
+
+    def run(hook):
+        try:
+            hook.main()
+        except SystemExit:
+            pass
+        captured = capsys.readouterr()
+        return captured.out + captured.err
+
+    stop = load("stop", {"session_id": PAYLOAD["session_ref"], "cwd": str(tmp_path), "transcript_path": ""})
+    assert register(PAYLOAD["session_ref"], scope["container_ref"], idle=True)
+    sent = relay.send(sender_runtime="codex", sender_session_ref="sender",
+                      recipient="claude-code:" + PAYLOAD["session_ref"], payload="orphaned wake ✓", **scope)
+    delivery_id = sent["deliveries"][0]["delivery_id"]
+    # The idle registration's wake passes its pending check and is accepted...
+    recover_expired_relay_wakes(relay, registry)
+    assert transported.wait(timeout=5)
+    assert registry.recovery_candidates()[0]["state"] == "wake_inflight"
+    # ...while the Stop hook's turn claims the same delivery and loses the response.
+    orphan[0] = True
+    assert "orphaned wake ✓" not in run(stop)
+    orphan[0] = False
+    status = relay.message_status(message_id=sent["message_id"], **scope)["deliveries"][0]
+    assert status["delivery_id"] == delivery_id and status["state"] == "claimed"
+
+    # A typed prompt that runs ahead of the queued frame never releases the reservation.
+    typed = load("user_prompt_submit", {"session_id": PAYLOAD["session_ref"], "cwd": str(tmp_path),
+                                        "prompt": "unrelated typed prompt"})
+    run(typed)
+    assert admissions[-1] is None
+    assert registry.recovery_candidates()[0]["state"] == "wake_inflight"
+
+    # The queued frame runs a wake turn; the lease hides the delivery from its claim.
+    prompt = load("user_prompt_submit", {})
+    monkeypatch.setattr(prompt, "read_hook_input", lambda: {
+        "session_id": PAYLOAD["session_ref"], "cwd": str(tmp_path),
+        "prompt": f"Pallium Relay wake notice: new messages available. [pallium-wake:v1:{frames[-1]}]"})
+    assert "orphaned wake ✓" not in run(prompt)
+    assert acknowledged_ids == []
+    assert "orphaned wake ✓" not in run(stop)
+
+    # Lease expiry returns the delivery; recovery must re-wake exactly once.
+    clock[0] += timedelta(seconds=61)
+    transported.clear()
+    recover_expired_relay_wakes(relay, registry)
+    assert transported.wait(timeout=5), "consumed wake left the reservation pinned"
+    recover_expired_relay_wakes(relay, registry)
+    drain_claude_relay_wakes(registry)
+    assert len(transport_calls) == 2
+    # Only marked wake prompts report their exact consumed frame; Stop and typed prompts send none.
+    assert [a for a in admissions if a] == frames[:1] and len(set(frames)) == 2
+    assert "orphaned wake ✓" in run(prompt)
+    assert acknowledged_ids == [delivery_id]
+    assert relay.message_status(message_id=sent["message_id"], **scope)["deliveries"][0]["state"] == "delivered"
+    assert [a for a in admissions if a] == frames  # each wake turn reported exactly its own frame
+
+
+def test_release_consumed_requires_exact_endpoint_and_durable_frame() -> None:
+    endpoint, other = "relay-session-" + "a" * 32, "relay-session-" + "b" * 32
+    fa, fb = "1" * 32, "2" * 32
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    registry = ClaudeWakeRegistry()
+    assert registry.register(**PAYLOAD, idle=True)
+    assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id=fa) is False  # idle stays idle
+    assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="d1",
+                            recipient_endpoint_id=endpoint, frame_id=fa).outcome == "accepted"
+    for bad_endpoint, bad_frame in ((other, fa), (endpoint, fb), (endpoint, "F" * 32), ("not-an-endpoint", fa)):
+        assert registry.release_consumed(recipient_endpoint_id=bad_endpoint, frame_id=bad_frame) is False
+    assert registry.recovery_candidates()[0]["state"] == "wake_inflight"
+    assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id=fa) is True
+    assert registry.release_delivery("d1") is False  # ACK after release is a no-op
+
+    # A reservation without durable frame proof never releases.
+    assert registry.register(**PAYLOAD, idle=True)
+    assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="d2",
+                            recipient_endpoint_id=endpoint).outcome == "accepted"
+    assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id=fa) is False
+    assert registry.recovery_candidates()[0]["state"] == "wake_inflight"
+
+
+def test_late_old_frame_cannot_release_newer_reservation(client) -> None:
+    """A wake turn carrying an older frame's marker must leave a newer reservation fenced."""
+    registry = ClaudeWakeRegistry()
+    http, _storage = _real_turn_http(client, registry)
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    endpoint = _turn(http).json()["session"]["endpoint_id"]
+    assert http.post("/internal/claude-wake/register", json={**PAYLOAD, "idle": True}).status_code == 204
+    fa, fb = "a" * 32, "b" * 32
+    assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="dA",
+                            recipient_endpoint_id=endpoint, frame_id=fa).outcome == "accepted"
+    assert registry.release_delivery("dA") is True  # A was claimed, emitted and ACKed by a Stop turn
+    assert http.post("/internal/claude-wake/register", json={**PAYLOAD, "idle": True}).status_code == 204
+    assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="dB",
+                            recipient_endpoint_id=endpoint, frame_id=fb).outcome == "accepted"
+    # A's still-queued frame now runs its wake turn.
+    assert _turn(http, claude_wake_frame_id=fa).status_code == 200
+    fence, = registry.recovery_candidates()
+    assert (fence["state"], fence["delivery_id"]) == ("wake_inflight", "dB")
+    assert _turn(http, claude_wake_frame_id=fb).status_code == 200
+    assert registry.recovery_candidates() == []
+
+
+def test_turn_with_wake_frame_field_still_admits_and_claims(client) -> None:
+    """Mixed versions: the same request must claim on a service that knows the field and one that ignores it."""
+    from api.schemas import RelayTurnRequest
+    from core.relay import RelayService
+
+    assert RelayTurnRequest.model_config.get("extra") != "forbid"
+    http, storage = _real_turn_http(client, ClaudeWakeRegistry())
+    relay = RelayService(storage)
+    scope = {"container_ref": PAYLOAD["container_ref"]}
+    assert _turn(http).status_code == 200
+    relay.turn(runtime="codex", session_ref="sender", **scope)
+    sent = relay.send(sender_runtime="codex", sender_session_ref="sender",
+                      recipient="claude-code:" + PAYLOAD["session_ref"], payload="mixed ✓", **scope)
+    response = _turn(http, claude_wake_frame_id="c" * 32, max_chars=4000)
+    assert response.status_code == 200
+    assert [d["delivery_id"] for d in response.json()["deliveries"]] == [sent["deliveries"][0]["delivery_id"]]
+
+
+def test_real_wake_frame_uses_the_reserved_frame_id() -> None:
+    from app.claude_wake_transport import _wake_frame, wake_frame_id
+
+    token = wake_frame_id.set("d" * 32)
+    try:
+        frame = _wake_frame()
+    finally:
+        wake_frame_id.reset(token)
+    assert frame["msg_id"] == "d" * 32 and frame["message"]["content"].endswith("[pallium-wake:v1:" + "d" * 32 + "]")
