@@ -2003,11 +2003,13 @@ def test_invalid_scope_never_claims_prompt_delivery(monkeypatch, relative, impor
     assert exited.value.code == 0
 
 
-def test_claude_session_start_delivery_includes_exact_scope(monkeypatch, capsys):
+@pytest.mark.parametrize("emitted", [True, False])
+def test_claude_session_start_delivery_includes_exact_scope(monkeypatch, capsys, emitted):
+    """The preserved resume branch emits exact scope and payload before the exact ACK."""
     hook = _load("claude_session_start_scope", "integrations/claude-code/hooks/session_start.py")
     monkeypatch.setattr(
         hook, "read_hook_input",
-        lambda: {"cwd": ".", "session_id": "target-session", "source": "startup"},
+        lambda: {"cwd": ".", "session_id": "target-session", "source": "resume"},
     )
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
@@ -2016,20 +2018,29 @@ def test_claude_session_start_delivery_includes_exact_scope(monkeypatch, capsys)
     monkeypatch.setattr(
         hook, "relay_request", lambda *_a, **_k: _turn_response([DELIVERY]),
     )
+    if not emitted:
+        monkeypatch.setattr(hook, "emit_utf8", lambda _text: False)
     acknowledged = []
     monkeypatch.setattr(
         hook, "acknowledge_relay",
-        lambda deliveries, **_scope: acknowledged.append(deliveries),
+        # Capture what was already emitted at the moment of the ACK call.
+        lambda deliveries, **scope: acknowledged.append((capsys.readouterr().out, deliveries, scope)),
     )
     monkeypatch.setattr(
         hook, "_fetch_orientation",
         lambda *_: pytest.fail("Relay delivery must skip orientation"),
     )
 
+    if not emitted:
+        # A failed emit returns before ACK and before orientation.
+        hook.main()
+        assert acknowledged == []
+        return
     with pytest.raises(SystemExit) as exited:
         hook.main()
     assert exited.value.code == 0
-    relay_text, scope_line = capsys.readouterr().out.rstrip().rsplit("\n\n", 1)
+    (emitted_before_ack, deliveries, scope), = acknowledged
+    relay_text, scope_line = emitted_before_ack.rstrip().rsplit("\n\n", 1)
     assert "Review the migration before editing." in relay_text
     assert json.loads(
         scope_line.removeprefix("[Pallium scope — ").removesuffix("]")
@@ -2037,7 +2048,10 @@ def test_claude_session_start_delivery_includes_exact_scope(monkeypatch, capsys)
         "container_ref": "git:example/repo", "thread_ref": "target-session",
         "actor_ref": "actor", "agent_ref": "claude-code", "visibility": "private",
     }
-    assert acknowledged == [[DELIVERY]]
+    assert [(item["delivery_id"], item["claim_token"]) for item in deliveries] == [
+        (DELIVERY["delivery_id"], DELIVERY["claim_token"]),
+    ]
+    assert scope == {"container_ref": "git:example/repo"}
 
 
 def test_codex_session_start_delivers_and_acks_before_orientation(monkeypatch):
@@ -2304,7 +2318,7 @@ def test_claude_session_start_invalid_scope_never_claims(monkeypatch):
     hook = _load("claude_session_start_invalid", "integrations/claude-code/hooks/session_start.py")
     monkeypatch.setattr(
         hook, "read_hook_input",
-        lambda: {"cwd": ".", "session_id": "target-session", "source": "startup"},
+        lambda: {"cwd": ".", "session_id": "target-session", "source": "resume"},
     )
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "bad\nscope")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
@@ -4828,6 +4842,428 @@ def test_claude_session_start_compact_leaves_relay_custody_for_ordinary_pickup(c
     assert delivery() == ("delivered", 1)
 
 
+@pytest.mark.parametrize("source", ["startup", "clear"])
+def test_claude_session_start_move_keeps_pending_delivery_for_prompt_at_destination(
+    client, monkeypatch, tmp_path, source,
+):
+    """Same session A->B->C through real SessionStart: each move only registers
+    (generations 1 and 2, one-character turns, no claim or ACK) and the prompt
+    at C emits the original delivery before its exact ACK."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from fastapi.testclient import TestClient
+
+    loopback = TestClient(client.app, client=("127.0.0.1", 50000))
+    payload_text = "queued at A before two moves"
+    events, acks, turn_bodies = [], [], []
+
+    class HTTP(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            events.append(self.path)
+            if self.path == "/query":
+                status, body = 200, json.dumps({"injectable_blocks": []}).encode()
+            else:
+                response = loopback.post(self.path, content=raw, headers={"Content-Type": "application/json"})
+                status, body = response.status_code, response.content
+                if self.path == "/relay/deliveries/ack":
+                    acks.append(json.loads(raw))
+                if self.path == "/relay/turn":
+                    turn_bodies.append(json.loads(raw))
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HTTP)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    profile = tmp_path / "profile"
+    projects = [tmp_path / name for name in ("project-a", "project-b", "project-c")]
+    for project in projects:
+        # Only a recognized Git project moves a pinned session's container.
+        project.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=project, check=True, timeout=20)
+        subprocess.run(
+            ["git", "remote", "add", "origin", f"https://example.test/move/{project.name}.git"],
+            cwd=project, check=True, timeout=20,
+        )
+    hooks = ROOT / "integrations" / "claude-code" / "hooks"
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("CLAUDE_CODE_") and key != "PALLIUM_HOOK_ACTOR_REF"
+    }
+    env.update({"USERPROFILE": str(profile), "HOME": str(profile), "PALLIUM_PORT": str(server.server_port)})
+    session = "moving-target"
+
+    def reset():
+        events.clear()
+        acks.clear()
+        turn_bodies.clear()
+
+    try:
+
+        def start(project):
+            reset()
+            run = subprocess.run(
+                [sys.executable, str(hooks / "session_start.py")],
+                input=json.dumps({"cwd": str(project), "session_id": session, "source": source}),
+                env=env, text=True, capture_output=True, check=False, timeout=20,
+            )
+            assert run.returncode == 0, run.stderr
+            return run, list(events), list(acks), list(turn_bodies)
+
+        def endpoint(container):
+            listed = client.get("/relay/sessions", params={
+                "container_ref": container, "runtime": "claude-code", "session_ref": session,
+                "include_inactive": True,
+            })
+            assert listed.status_code == 200, listed.text
+            row, = listed.json()
+            return row["endpoint_id"], row["container_ref"], row["scope_generation"]
+
+        _, _, first_acks, first_turns = start(projects[0])
+        # The hook resolves each container itself; take A from its own turn.
+        a = first_turns[-1]["container_ref"]
+        assert first_acks == [] and [body["max_chars"] for body in first_turns] == [1]
+        endpoint_id, _, generation = endpoint(a)
+        assert generation == 0
+        sender = {"container_ref": a}
+        assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **sender}).status_code == 200
+        sent = client.post("/relay/messages", json={
+            "sender_runtime": "codex", "sender_session_ref": "sender",
+            "recipient": endpoint_id, "payload": payload_text, **sender,
+        })
+        assert sent.status_code == 200, sent.text
+        message_id = sent.json()["message_id"]
+
+        def delivery():
+            found, = client.get(f"/relay/messages/{message_id}", params=sender).json()["deliveries"]
+            return found["delivery_id"], found["state"], found["attempts"]
+
+        seeded_id, *_ = delivery()
+        moved = []
+        for project, expected_generation in ((projects[1], 1), (projects[2], 2)):
+            run, start_events, start_acks, start_turns = start(project)
+            container = start_turns[-1]["container_ref"]
+            moved.append(container)
+            assert endpoint(container) == (endpoint_id, container, expected_generation)
+            assert delivery() == (seeded_id, "pending", 0)
+            assert start_acks == [] and "/relay/deliveries/ack" not in start_events
+            assert start_turns and all(body["max_chars"] == 1 for body in start_turns)
+            assert payload_text not in run.stdout
+        b, c = moved
+        assert len({a, b, c}) == 3
+
+        # The prompt runs in-process against the same profile state.
+        monkeypatch.setenv("USERPROFILE", str(profile))
+        monkeypatch.setenv("HOME", str(profile))
+        monkeypatch.delitem(sys.modules, "common", raising=False)
+        prompt = _load("claude_move_prompt", "integrations/claude-code/hooks/user_prompt_submit.py")
+        common = prompt.relay_turn.__globals__
+        monkeypatch.setitem(common, "PALLIUM_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr(prompt, "register_claude_wake", lambda *_a, **_k: None)
+        monkeypatch.setattr(prompt, "resolve_container_ref", lambda *_args: c)
+        monkeypatch.setattr(prompt, "derive_actor_ref", lambda *_args: "actor")
+        monkeypatch.setattr(prompt, "discover_work_refs", lambda *_args: common["WorkRefDiscovery"]())
+        monkeypatch.setattr(prompt, "get_pending_relay_close_batch", lambda *_args: ([], 0))
+        output = SimpleNamespace(buffer=io.BytesIO(), encoding="utf-8")
+        real_ack, observed = prompt.acknowledge_relay, []
+
+        def observe_ack(deliveries, **ack_scope):
+            observed.append((output.buffer.getvalue().decode("utf-8"), deliveries, ack_scope))
+            return real_ack(deliveries, **ack_scope)
+
+        monkeypatch.setattr(prompt, "acknowledge_relay", observe_ack)
+        monkeypatch.setattr(prompt, "read_hook_input", lambda: {
+            "cwd": str(projects[2]), "session_id": session,
+            "prompt": "Pick up the pending Relay work.", "prompt_id": "p-move",
+        })
+        reset()
+        with monkeypatch.context() as stream:
+            stream.setattr(prompt.sys, "stdout", output)
+            try:
+                prompt.main()
+            except SystemExit:
+                pass
+        final = delivery()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert [(body["container_ref"], body["max_chars"] > 1) for body in turn_bodies] == [(c, True)]
+    (emitted_before_ack, acked, ack_scope), = observed
+    assert payload_text in emitted_before_ack
+    assert f"delivery_id: {seeded_id}" in emitted_before_ack
+    scope_line = emitted_before_ack.rstrip().rsplit("\n", 1)[-1]
+    emitted_scope = json.loads(scope_line.removeprefix("[Pallium scope — ").removesuffix("]"))
+    assert emitted_scope == {
+        "container_ref": c, "thread_ref": session, "actor_ref": "actor",
+        "agent_ref": "claude-code", "visibility": "private",
+    }
+    assert ack_scope == {"container_ref": c}
+    delivery_ack, = acked
+    assert delivery_ack["delivery_id"] == seeded_id
+    assert acks == [{"delivery_id": seeded_id, "claim_token": delivery_ack["claim_token"], "container_ref": c}]
+    assert final == (seeded_id, "delivered", 1)
+
+
+@pytest.mark.parametrize(
+    ("source", "start_session", "deferred", "first", "wake_credentials"),
+    [
+        ("startup", "target", True, "wake", True),
+        ("startup", "target", True, "ordinary", True),
+        ("startup", "target", True, "emit_fail", True),
+        ("clear", "target", True, "wake", True),
+        ("clear", "target", True, "ordinary", True),
+        ("clear", "cleared-new", True, "ordinary", True),
+        ("startup", "fresh-new", True, "ordinary", False),
+        ("resume", "target", False, "wake", True),
+    ],
+)
+def test_claude_session_start_startup_clear_defer_custody_to_first_eligible_prompt(
+    client, monkeypatch, tmp_path, source, start_session, deferred, first, wake_credentials,
+):
+    """startup/clear leave Relay custody to the first eligible prompt; resume keeps it."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from fastapi.testclient import TestClient
+
+    loopback = TestClient(client.app, client=("127.0.0.1", 50000))
+    orientation = "KNOWN STARTUP ORIENTATION BLOCK"
+    payload_text = "startup custody payload"
+    events, registrations, acks, turn_bodies = [], [], [], []
+
+    class HTTP(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            events.append(self.path)
+            if self.path == "/query":
+                status, body = 200, json.dumps({"injectable_blocks": [
+                    {"title": "Orientation", "memory_object_id": "orient-1", "text": orientation},
+                ]}).encode()
+            else:
+                response = loopback.post(self.path, content=raw, headers={"Content-Type": "application/json"})
+                status, body = response.status_code, response.content
+                if self.path == "/internal/claude-wake/register":
+                    registrations.append((status, json.loads(raw)))
+                if self.path == "/relay/deliveries/ack":
+                    acks.append(json.loads(raw))
+                if self.path == "/relay/turn":
+                    turn_bodies.append(json.loads(raw))
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HTTP)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    profile, project = tmp_path / "profile", tmp_path / "project"
+    project.mkdir()
+    wake_dir = client.app.state.claude_wake_registry._state_dir
+    relay_id = json.loads((wake_dir / "relay-owner.json").read_text(encoding="utf-8"))["relay_id"]
+    binding = profile / ".pallium" / "hooks" / "claude-wake-binding.json"
+    binding.parent.mkdir(parents=True)
+    binding.write_text(json.dumps({"port": server.server_port, "relay_id": relay_id, "wake_dir": str(wake_dir)}), encoding="utf-8")
+    hooks = ROOT / "integrations" / "claude-code" / "hooks"
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("CLAUDE_CODE_") and key != "PALLIUM_HOOK_ACTOR_REF"
+    }
+    env.update({
+        "USERPROFILE": str(profile), "HOME": str(profile),
+        "PALLIUM_CLAUDE_WAKE_DIR": str(wake_dir), "PALLIUM_PORT": str(server.server_port),
+    })
+    if wake_credentials:
+        env.update({
+            "CLAUDE_CODE_MESSAGING_SOCKET": r"\\.\pipe\startup-test",
+            "CLAUDE_CODE_MESSAGING_TOKEN": "startup-test-token",
+        })
+    prompt_runs = []
+    try:
+        container_ref = subprocess.run(
+            [sys.executable, "-c", "import sys, common; print(common.resolve_container_ref(sys.argv[1], 'target', True, False))", str(project)],
+            cwd=hooks, env=env, text=True, capture_output=True, check=True, timeout=10,
+        ).stdout.strip()
+        scope = {"container_ref": container_ref}
+        for turn in ({"runtime": "codex", "session_ref": "sender", **scope},
+                     {"runtime": "claude-code", "session_ref": "target", **scope}):
+            assert client.post("/relay/turn", json=turn).status_code == 200
+        sent = client.post("/relay/messages", json={
+            "sender_runtime": "codex", "sender_session_ref": "sender",
+            "recipient": "claude-code:target", "payload": payload_text, **scope,
+        })
+        assert sent.status_code == 200, sent.text
+        message_id = sent.json()["message_id"]
+
+        def delivery(mid=None):
+            found, = client.get(f"/relay/messages/{mid or message_id}", params=scope).json()["deliveries"]
+            return found["state"], found["attempts"]
+
+        seeded_id, = [
+            item["delivery_id"]
+            for item in client.get(f"/relay/messages/{message_id}", params=scope).json()["deliveries"]
+        ]
+
+        def endpoints():
+            # Real Relay listing of the start session's endpoint, active or not.
+            listed = client.get("/relay/sessions", params={
+                **scope, "runtime": "claude-code", "session_ref": start_session, "include_inactive": True,
+            })
+            assert listed.status_code == 200, listed.text
+            return [(row["runtime"], row["session_ref"], row["container_ref"]) for row in listed.json()]
+
+        before_start_rows = endpoints()
+        events.clear()
+        start = subprocess.run(
+            [sys.executable, str(hooks / "session_start.py")],
+            input=json.dumps({"cwd": str(project), "session_id": start_session, "source": source}),
+            env=env, text=True, capture_output=True, check=False, timeout=20,
+        )
+        start_events = list(events)
+        start_acks = list(acks)
+        start_turns = list(turn_bodies)
+        after_start = delivery()
+        after_start_rows = endpoints()
+        new_message_id = new_delivery_id = None
+        new_payload = "pre-prompt send to the new session"
+        if start_session != "target":
+            # A real send before the first prompt must reach the new endpoint.
+            pre_prompt = client.post("/relay/messages", json={
+                "sender_runtime": "codex", "sender_session_ref": "sender",
+                "recipient": f"claude-code:{start_session}", "payload": new_payload, **scope,
+            })
+            assert pre_prompt.status_code == 200, pre_prompt.text
+            new_message_id = pre_prompt.json()["message_id"]
+            new_delivery_id, = [
+                item["delivery_id"]
+                for item in client.get(f"/relay/messages/{new_message_id}", params=scope).json()["deliveries"]
+            ]
+        after_send_new = delivery(new_message_id) if new_message_id else None
+
+        monkeypatch.delitem(sys.modules, "common", raising=False)
+        prompt = _load("claude_startup_prompt", "integrations/claude-code/hooks/user_prompt_submit.py")
+        common = prompt.relay_turn.__globals__
+        monkeypatch.setitem(common, "PALLIUM_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr(prompt, "register_claude_wake", lambda *_a, **_k: None)
+        monkeypatch.setattr(prompt, "resolve_container_ref", lambda *_args: container_ref)
+        monkeypatch.setattr(prompt, "derive_actor_ref", lambda *_args: "actor")
+        monkeypatch.setattr(prompt, "discover_work_refs", lambda *_args: common["WorkRefDiscovery"]())
+        monkeypatch.setattr(prompt, "get_pending_relay_close_batch", lambda *_args: ([], 0))
+        real_ack = prompt.acknowledge_relay
+
+        real_emit = prompt.emit_utf8
+
+        def run_prompt(text, prompt_id, emit=True):
+            monkeypatch.setattr(prompt, "emit_utf8", real_emit if emit else (lambda _text: False))
+            output = SimpleNamespace(buffer=io.BytesIO(), encoding="utf-8")
+            observed = []
+
+            def observe_ack(deliveries, **ack_scope):
+                # Record what was already emitted at the moment of the ACK call.
+                observed.append((output.buffer.getvalue().decode("utf-8"), deliveries, ack_scope))
+                return real_ack(deliveries, **ack_scope)
+
+            monkeypatch.setattr(prompt, "acknowledge_relay", observe_ack)
+            monkeypatch.setattr(prompt, "read_hook_input", lambda: {
+                "cwd": str(project), "session_id": start_session, "prompt": text, "prompt_id": prompt_id,
+            })
+            with monkeypatch.context() as stream:
+                stream.setattr(prompt.sys, "stdout", output)
+                try:
+                    prompt.main()
+                except SystemExit:
+                    pass
+            prompt_runs.append((output.buffer.getvalue().decode("utf-8"), observed))
+
+        acks.clear()
+        run_prompt("/status", "p-slash")
+        after_ineligible = delivery()
+        wake = "Pallium Relay wake notice: new messages available."
+        ordinary = "Pick up the pending Relay work after this start."
+        run_prompt(wake if first == "wake" else ordinary, "p-first", emit=first != "emit_fail")
+        after_first = delivery()
+        after_first_new = delivery(new_message_id) if new_message_id else None
+        after_first_rows = endpoints()
+        run_prompt(wake if first == "wake" else ordinary, "p-repeat")
+        after_repeat = delivery()
+        after_repeat_new = delivery(new_message_id) if new_message_id else None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert start.returncode == 0, start.stderr
+    assert [(status, body["idle"]) for status, body in registrations] == (
+        [(204, False)] if wake_credentials else []
+    )
+    if not deferred:
+        # resume keeps today's SessionStart claim, emit, then exact ACK.
+        assert payload_text in start.stdout
+        assert len(start_acks) == 1
+        assert "/query" not in start_events
+        assert after_start == ("delivered", 1)
+        assert all(payload_text not in out for out, _ in prompt_runs)
+        assert after_repeat == ("delivered", 1)
+        return
+    assert after_start == ("pending", 0)
+    assert start_acks == []
+    # One zero-claim registration turn: every request carries a one-character budget.
+    assert [path for path in start_events if path.startswith("/relay/")] == ["/relay/turn"]
+    assert [(body["session_ref"], body["container_ref"], body["max_chars"]) for body in start_turns] == [
+        (start_session, container_ref, 1),
+    ]
+    assert "/query" in start_events
+    assert orientation in start.stdout
+    assert payload_text not in start.stdout
+    assert after_ineligible == ("pending", 0)
+    assert prompt_runs[0] == ("", [])
+    if start_session != "target":
+        # SessionStart's zero-claim turn makes the new id addressable before any prompt,
+        # with or without native wake credentials.
+        assert before_start_rows == []
+        assert after_start_rows == after_first_rows == [("claude-code", start_session, container_ref)]
+        assert after_send_new == ("pending", 0)
+        # A new session id never takes the old endpoint's delivery.
+        assert after_first == after_repeat == ("pending", 0)
+        assert all(payload_text not in out for out, _ in prompt_runs)
+        payload_text, seeded_id = new_payload, new_delivery_id
+        after_first, after_repeat = after_first_new, after_repeat_new
+    if first == "emit_fail":
+        # A failed first emission sends no ACK; the claim stays leased, not delivered.
+        assert prompt_runs[1][1] == [] and acks == []
+        assert "/relay/deliveries/ack" not in events
+        assert after_first == ("claimed", 1)
+        assert after_repeat == ("claimed", 1)
+        return
+    (emitted_before_ack, acked, ack_scope), = prompt_runs[1][1]
+    assert payload_text in emitted_before_ack
+    assert f"delivery_id: {seeded_id}" in emitted_before_ack
+    scope_line = emitted_before_ack.rstrip().rsplit("\n", 1)[-1]
+    emitted_scope = json.loads(scope_line.removeprefix("[Pallium scope — ").removesuffix("]"))
+    assert emitted_scope == {
+        "container_ref": container_ref, "thread_ref": start_session, "actor_ref": "actor",
+        "agent_ref": "claude-code", "visibility": "private",
+    }
+    assert ack_scope == {"container_ref": container_ref}
+    assert [item["delivery_id"] for item in acked] == [seeded_id]
+    assert acks == [{"delivery_id": seeded_id, "claim_token": acked[0]["claim_token"], "container_ref": container_ref}]
+    assert len(acks) == 1
+    assert after_first == ("delivered", 1)
+    assert prompt_runs[2][1] == [] and payload_text not in prompt_runs[2][0]
+    assert after_repeat == ("delivered", 1)
+
+
 def test_claude_session_start_compact_keeps_idle_wake_eligibility(client, monkeypatch, tmp_path):
     """Idle compaction has no later Stop; compact must not leave an idle session busy."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -5385,11 +5821,14 @@ def test_claude_failed_wake_recovers_by_ordinary_pickup_then_wakes_again(client,
     assert later_view == ("wake_inflight", later_delivery, ("pending", 0))
     assert wakes == [(socket_path, token), (socket_path, token)]
 
-@pytest.mark.parametrize("source", ["startup", "resume", "clear", "", None])
+@pytest.mark.parametrize(
+    "source", ["resume", "fork", "", "<missing>", None, [], {}, "other"],
+    ids=["resume", "fork", "empty", "missing", "null", "list", "dict", "other"],
+)
 def test_claude_session_start_non_compact_keeps_relay_turn(monkeypatch, source):
-    hook = _load(f"claude_start_source_{source}", "integrations/claude-code/hooks/session_start.py")
+    hook = _load("claude_start_source_kept", "integrations/claude-code/hooks/session_start.py")
     payload = {"cwd": ".", "session_id": "target-session"}
-    if source is not None:
+    if source != "<missing>":
         payload["source"] = source
     monkeypatch.setattr(hook, "read_hook_input", lambda: payload)
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
@@ -5404,3 +5843,107 @@ def test_claude_session_start_non_compact_keeps_relay_turn(monkeypatch, source):
     assert registrations == [{"idle": False}]
     assert len(turns) == 1
     assert acknowledged == [[DELIVERY]]
+
+
+@pytest.mark.parametrize("source", ["startup", "clear"])
+def test_claude_session_start_startup_and_clear_leave_relay_to_first_prompt(monkeypatch, source):
+    hook = _load("claude_start_source_deferred", "integrations/claude-code/hooks/session_start.py")
+    monkeypatch.setattr(hook, "read_hook_input", lambda: {"cwd": ".", "session_id": "target-session", "source": source})
+    monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
+    monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
+    monkeypatch.setattr(hook, "pin_container", lambda *_a, **_k: None)
+    registrations, turns, acknowledged, oriented = [], [], [], []
+    monkeypatch.setattr(hook, "register_claude_wake", lambda *args, **kwargs: registrations.append(kwargs))
+
+    def request(method, path, body, **_k):
+        turns.append((method, path, body))
+        # Like the server, a one-character budget fits no rendered delivery.
+        return _turn_response([] if body.get("max_chars") == 1 else [DELIVERY])
+
+    monkeypatch.setattr(hook, "relay_request", request)
+    monkeypatch.setattr(hook, "acknowledge_relay", lambda deliveries, **_scope: acknowledged.append(deliveries))
+    monkeypatch.setattr(hook, "_fetch_orientation", lambda *args: oriented.append(args) or [])
+    with pytest.raises(SystemExit):
+        hook.main()
+    assert registrations == [{"idle": False}]
+    assert [(method, path, body["session_ref"], body["container_ref"], body["max_chars"])
+            for method, path, body in turns] == [
+        ("POST", "/relay/turn", "target-session", "git:example/repo", 1),
+    ]
+    assert acknowledged == []
+    assert len(oriented) == 1
+
+
+@pytest.mark.parametrize("source", ["startup", "clear"])
+@pytest.mark.parametrize("state_case", ["intent", "legacy", "invalid", "locked"])
+def test_claude_session_start_startup_clear_registration_keeps_helper_semantics(
+    monkeypatch, source, state_case,
+):
+    hook = _load("claude_start_source_helper", "integrations/claude-code/hooks/session_start.py")
+    helper = hook.relay_turn.__globals__
+    monkeypatch.setattr(hook, "read_hook_input", lambda: {"cwd": ".", "session_id": "move-session", "source": source})
+    monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:new/repo")
+    monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
+    monkeypatch.setattr(hook, "pin_container", lambda *_a, **_k: None)
+    monkeypatch.setattr(hook, "register_claude_wake", lambda *_a, **_k: None)
+    sessions = helper["SESSIONS_DIR"]
+    sessions.mkdir(parents=True, exist_ok=True)
+    state_file = sessions / "move-session.json"
+    if state_case == "intent":
+        state_file.write_text(json.dumps({
+            "container_ref": "git:old/repo",
+            "last_confirmed_container_ref": "git:old/repo",
+            "last_confirmed_endpoint_id": "relay-session-old",
+            "last_confirmed_scope_generation": 0,
+            "relay_turn_intent": {
+                "runtime": "claude-code", "source_container_ref": "git:old/repo",
+                "destination_container_ref": "git:middle/repo",
+                "endpoint_id": "relay-session-old", "scope_generation": 0,
+            },
+        }), encoding="utf-8")
+    elif state_case == "legacy":
+        # Older hook state kept only the pin; the helper looks the endpoint up first.
+        state_file.write_text(json.dumps({"container_ref": "git:old/repo"}), encoding="utf-8")
+    elif state_case == "invalid":
+        state_file.write_text("{not json", encoding="utf-8")
+    else:
+        monkeypatch.setitem(helper, "_acquire_session_lock", lambda *_a, **_k: None)
+    calls, acknowledged, oriented = [], [], []
+    generations = {"git:old/repo": 0, "git:middle/repo": 1, "git:new/repo": 2 if state_case == "intent" else 1}
+
+    def request(method, path, body, **_k):
+        calls.append((method, path, body))
+        if method == "GET":
+            return [{
+                "endpoint_id": "relay-session-old", "runtime": "claude-code",
+                "session_ref": "move-session", "container_ref": "git:old/repo", "scope_generation": 0,
+            }]
+        return _turn_response(
+            [] if body.get("max_chars") == 1 else [DELIVERY],
+            container_ref=body["container_ref"], endpoint_id="relay-session-old",
+            scope_generation=generations[body["container_ref"]],
+        )
+
+    monkeypatch.setattr(hook, "relay_request", request)
+    monkeypatch.setattr(hook, "acknowledge_relay", lambda deliveries, **_scope: acknowledged.append(deliveries))
+    monkeypatch.setattr(hook, "_fetch_orientation", lambda *args: oriented.append(args) or [])
+    with pytest.raises(SystemExit):
+        hook.main()
+    posts = [(body["container_ref"], body["max_chars"], body.get("max_messages"))
+             for method, _path, body in calls if method == "POST"]
+    assert acknowledged == [] and len(oriented) == 1
+    if state_case in ("invalid", "locked"):
+        # The helper's early returns are unchanged: no request, orientation still runs.
+        assert calls == []
+        return
+    if state_case == "intent":
+        assert posts == [("git:middle/repo", 1, 1), ("git:new/repo", 1, None)]
+    else:
+        assert [method for method, _path, _body in calls] == ["GET", "POST"]
+        assert posts == [("git:new/repo", 1, None)]
+    final = calls[-1][2]
+    assert final["previous_endpoint_id"] == "relay-session-old"
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state["last_confirmed_container_ref"] == "git:new/repo"
+    assert state["last_confirmed_endpoint_id"] == "relay-session-old"
+    assert state["last_confirmed_scope_generation"] == generations["git:new/repo"]
