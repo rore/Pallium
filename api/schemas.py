@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from core.relay import RELAY_DEFAULT_EXPIRY_SECONDS, RELAY_MESSAGE_MAX_CHARS
 from core.visibility import Visibility
@@ -971,9 +971,14 @@ class RelayOpenCodeWakeRequest(BaseModel):
     terminal_message_id: str | None = Field(default=None, pattern=r"^msg_[A-Za-z0-9_-]+$", max_length=128)
     max_chars: int = Field(default=2300, ge=1, le=2400, strict=True)
     max_messages: int = Field(default=1, ge=1, le=3, strict=True)
+    require_unclaimed: bool | None = Field(default=None, strict=True)
 
     @model_validator(mode="after")
     def validate_wake_snapshot(self):
+        if "require_unclaimed" in self.model_fields_set and (
+            self.operation != "context" or self.require_unclaimed is not True
+        ):
+            raise ValueError("require_unclaimed must be true and is supported only for OpenCode context")
         if self.operation != "context" and "max_messages" in self.model_fields_set:
             raise ValueError("max_messages is supported only for OpenCode context")
         snapshot = (self.generation, self.delivery_id, self.native_input_id)
@@ -985,6 +990,13 @@ class RelayOpenCodeWakeRequest(BaseModel):
         if (self.terminal_message_id is not None) != (self.operation == "terminal"):
             raise ValueError("terminal_message_id is required only for terminal settlement")
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize_wake_request(self, serialize):
+        data = serialize(self)
+        if "require_unclaimed" not in self.model_fields_set:
+            data.pop("require_unclaimed", None)
+        return data
 
 
 class RelayWorkRefMutationRequest(RelaySessionMutationRequest):

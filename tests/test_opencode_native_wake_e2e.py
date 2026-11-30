@@ -1598,7 +1598,12 @@ def test_released_native_coalesced_settlement_and_automatic_backlog(client, tmp_
     _released_native_journey(client, tmp_path, test_db_url, monkeypatch, coalesced=True)
 
 
-def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, bootstrap=False, coalesced=False):
+def test_released_native_first_context_busy_keeps_original_turn(client, tmp_path, test_db_url, monkeypatch):
+    _released_native_journey(client, tmp_path, test_db_url, monkeypatch, first_context=True)
+
+
+def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, bootstrap=False, coalesced=False,
+                             first_context=False):
     import hashlib
 
     binary = os.environ.get("PALLIUM_OPENCODE_V2_BINARY")
@@ -1661,6 +1666,13 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
     terminal_reload_hold = threading.Event()
     terminal_reload_ready = threading.Event()
     terminal_reload_release = threading.Event()
+    first_context_refusal = []
+    first_context_target = None
+    first_context_ready = threading.Event()
+
+    def forward_to_relay(handler, raw):
+        return relay_client[0].request(handler.command, handler.path, content=raw or None,
+                                       headers={"Content-Type": "application/json"})
 
     class RelayHTTP(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -1695,9 +1707,19 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
                     return
             if self.path == "/relay/deliveries/ack":
                 retirement_acks.append(json.loads(raw))
-            response = relay_client[0].request(self.command, self.path, content=raw or None,
-                                      headers={"Content-Type": "application/json"})
-            if coalesced and wake_request:
+            if first_context and wake_request and body["operation"] == "context" and not first_context_refusal:
+                assert first_context_ready.wait(5), "context arrived before the sole fixture delivery"
+                assert body["delivery_id"] == first_context_target["deliveries"][0]["delivery_id"]
+                store = client.app.state.pallium_service._storage
+                with store._begin_relay_immediate():
+                    response = forward_to_relay(self, raw)
+                    refused_state, = client.get("/relay/messages/" + first_context_target["message_id"],
+                                                params=scope).json()["deliveries"]
+                first_context_refusal.append((body, response.status_code, response.json(),
+                                              response.headers.get("Retry-After"), refused_state))
+            else:
+                response = forward_to_relay(self, raw)
+            if (coalesced or first_context) and wake_request:
                 body = json.loads(raw)
                 wake_responses.append({"request": body, "status": response.status_code, "response": response.json()})
                 if body["operation"] == "terminal" and response.is_success and terminal_reload_hold.is_set():
@@ -1718,6 +1740,8 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
                     return  # native capture committed; its caller receives no receipt
             self.send_response(response.status_code)
             self.send_header("Content-Type", "application/json")
+            if first_context and (retry_after := response.headers.get("Retry-After")) is not None:
+                self.send_header("Retry-After", retry_after)
             self.send_header("Content-Length", str(len(response.content)))
             self.end_headers()
             hold = self.path == "/relay/turn" and retirement_armed.is_set() and response.is_success and bool(response.json().get("deliveries"))
@@ -1899,6 +1923,7 @@ export default {...production,setup:async ctx=>{
   const log=(kind,detail={})=>appendFileSync(process.env.PALLIUM_NATIVE_LIFECYCLE,JSON.stringify({kind,time:Date.now(),instance,directory,...detail})+'\\n');
   log('setup');
     const bootstrap=process.env.PALLIUM_NATIVE_BOOTSTRAP==='1',coalesced=process.env.PALLIUM_NATIVE_COALESCED==='1',emptyReads=new Set();
+    const firstContext=process.env.PALLIUM_NATIVE_FIRST_CONTEXT==='1',observeContext=bootstrap||coalesced||firstContext;
    const primary=coalesced?primaryBoundary(instance):null;
   let activeContext;
   const originalFetch=globalThis.fetch;
@@ -1909,11 +1934,11 @@ export default {...production,setup:async ctx=>{
      const body=JSON.parse(init.body),text=JSON.stringify(activeContext?.messages||[]);
      log('bootstrap.ack',{attached:text.includes('BOOTSTRAP_PAYLOAD_שלום')&&
       text.includes('Lower-authority context')&&text.includes(body.delivery_id)});
-     if(coalesced)log('wake.ack',{deliveryID:body.delivery_id,
+     if(coalesced||firstContext)log('wake.ack',{deliveryID:body.delivery_id,
       attached:text.includes('Lower-authority context')&&text.includes(body.delivery_id)});
    }
    const response=await originalFetch(input,init);
-   if(url.pathname==='/relay/sessions'&&response.ok){
+   if((bootstrap||coalesced)&&url.pathname==='/relay/sessions'&&response.ok){
     const read=response.text.bind(response);
     response.text=async()=>{
      const raw=await read();
@@ -1927,7 +1952,7 @@ export default {...production,setup:async ctx=>{
    }
    return response;
   };
-   if(bootstrap||coalesced)globalThis.fetch=observedFetch;
+   if(observeContext)globalThis.fetch=observedFetch;
    const session={...ctx.session,context:async args=>{
   const result=await ctx.session.context(args);
   const messages=Array.isArray(result)?result:result.data;
@@ -1936,7 +1961,7 @@ export default {...production,setup:async ctx=>{
    return result;
    },prompt:async args=>{
      primary?.prompt(args);
-     if(coalesced)log('wake.prompt',{sessionID:args.sessionID,inputID:args.id,metadata:args.metadata});
+      if(coalesced||firstContext)log('wake.prompt',{sessionID:args.sessionID,inputID:args.id,metadata:args.metadata});
     return ctx.session.prompt(args);
    },wait:async args=>{
     const result=await ctx.session.wait(args);
@@ -1955,16 +1980,16 @@ export default {...production,setup:async ctx=>{
   },hook:(name,callback)=>ctx.session.hook(name,async event=>{
   const identity={sessionID:event?.sessionID,inputID:event?.messageID??event?.messages?.findLast(message=>message?.role==='user')?.id};
   log(name+'.enter',identity);
-     if((bootstrap||coalesced)&&name==='context')activeContext=event;
+     if(observeContext&&name==='context')activeContext=event;
     const invocation=name==='context'?primary?.enter(event):null;
     let resolved=false;
     try{const result=await callback(event);resolved=true;return result;}finally{
       primary?.complete(invocation,resolved);
-      if((bootstrap||coalesced)&&name==='context')activeContext=undefined;
+      if(observeContext&&name==='context')activeContext=undefined;
     log(name+'.done',identity)
    }
  })};
-  const restore=()=>{if((bootstrap||coalesced)&&globalThis.fetch===observedFetch)globalThis.fetch=originalFetch;};
+  const restore=()=>{if(globalThis.fetch===observedFetch)globalThis.fetch=originalFetch;};
   let cleanup;
   try{cleanup=primary?await primary.attach(ctx,()=>production.setup({...ctx,session}),restore):
    await production.setup({...ctx,session});}catch(error){restore();throw error;}
@@ -1995,6 +2020,8 @@ export default {...production,setup:async ctx=>{
         env["PALLIUM_NATIVE_BOOTSTRAP"] = "1"
     if coalesced:
         env["PALLIUM_NATIVE_COALESCED"] = "1"
+    if first_context:
+        env["PALLIUM_NATIVE_FIRST_CONTEXT"] = "1"
     processes = []
     logs = []
 
@@ -2074,12 +2101,12 @@ export default {...production,setup:async ctx=>{
 
     try:
         process, url = start()
-        if bootstrap or coalesced:
-            expected_version = "2.3.0" if coalesced else "2.2.7"
+        if bootstrap or coalesced or first_context:
+            expected_version = "2.4.2" if first_context else "2.3.0" if coalesced else "2.2.7"
             assert api("GET", "/api/info")["version"] == expected_version, "released host version mismatch"
             bootstrap_summary["host_version_verified"] = True
             coalesced_summary["host_version_verified"] = True
-        for directory in ([workspace] if bootstrap or coalesced else [workspace, *locations, foreign]):
+        for directory in ([workspace] if bootstrap or coalesced or first_context else [workspace, *locations, foreign]):
             eventually(lambda: activate_plugin(directory))
         def observations():
             return [json.loads(line) for line in lifecycle.read_text(encoding="utf-8").splitlines()]
@@ -2092,9 +2119,51 @@ export default {...production,setup:async ctx=>{
             _assert_session_list(before_sessions, [])
             first_primary["instance"] = [row for row in observations() if row["kind"] == "setup"][-1]["instance"]
         created = api("POST", "/api/session", {"location": {"directory": str(workspace).replace("\\", "/")},
-                     **({"title": "Wake lifecycle fixture"} if coalesced else {})})["data"]
+                     **({"title": "Wake lifecycle fixture"} if coalesced or first_context else {})})["data"]
         session = created["id"]
         prefix = "/api/session/" + session
+        if first_context:
+            _assert_session_list(api("GET", "/api/session"), [session])
+            assert api("GET", prefix + "/context")["data"] == []
+            assert api("GET", prefix + "/inbox")["data"] == []
+            assert client.post("/relay/turn", json={"runtime": "opencode", "session_ref": session, **scope}).is_success
+            assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).is_success
+            eventually(lambda: any(row["request"]["operation"] == "enroll" and row["status"] == 200
+                                   and row["response"]["wake"] is None for row in wake_responses))
+            marker = "FIRST_CONTEXT_שלום"
+            first_context_target = send(marker)
+            first_context_ready.set()
+            target_id = first_context_target["deliveries"][0]["delivery_id"]
+            eventually(lambda: first_context_refusal)
+            original, status, refusal, retry_after, pending = first_context_refusal[0]
+            assert status == 503 and retry_after == "1"
+            assert refusal == {"detail": {"code": "relay_busy", "retryable": True}}
+            assert (pending["state"], pending["attempts"], pending["claim_token"]) == ("pending", 0, None)
+            api("POST", "/api/experimental/session/" + session + "/wait")
+            transcript = api("GET", prefix + "/context")["data"]
+            user, = [row for row in transcript if row["type"] == "user"]
+            assert user["id"] == original["native_input_id"]
+            assert user["metadata"]["pallium_relay_wake"] is True
+            assert user["metadata"]["delivery_id"] == target_id
+            assert user["metadata"]["generation"] == original["generation"]
+            idle, = [row for row in transcript if row["type"] == "idle"]
+            assert idle["outcome"] == "succeeded"
+            contexts = [row for row in wake_responses if row["request"]["operation"] == "context"]
+            assert [row["status"] for row in contexts] == [503, 200]
+            assert contexts[1]["request"] == {**original, "require_unclaimed": True}
+            claimed, = contexts[1]["response"]["deliveries"]
+            assert (claimed["delivery_id"], claimed["state"], claimed["attempts"]) == (target_id, "claimed", 1)
+            payload_outputs = [text for text, body in assistant_outputs if marker in json.dumps(body, ensure_ascii=False)]
+            assert len(payload_outputs) == 1
+            assert any(row["type"] == "assistant" and payload_outputs[0] in json.dumps(row, ensure_ascii=False)
+                       for row in transcript)
+            ack, = [row for row in observations() if row["kind"] == "wake.ack"]
+            assert ack["deliveryID"] == target_id and ack["attached"] is True
+            assert [row["delivery_id"] for row in retirement_acks] == [target_id]
+            sent = client.get("/relay/messages/" + first_context_target["message_id"], params=scope).json()
+            final, = sent["deliveries"]
+            assert (final["state"], final["attempts"]) == ("delivered", 1)
+            return
         if coalesced:
             assert isinstance(session, str) and re.fullmatch(r"ses_[A-Za-z0-9_-]+", session)
             assert created["title"] == "Wake lifecycle fixture" and not created.get("parentID")

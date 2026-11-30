@@ -145,6 +145,7 @@ export default {
         item.wake = null;
         item.wakeRevision = {};
         item.confirmedWake = null;
+        item.firstWakeContext = null;
       }
       item.endpointId = session.endpoint_id;
       item.scopeGeneration = session.scope_generation;
@@ -203,7 +204,7 @@ export default {
     };
     const wakeResponseContext = (id, item) => ({ signal: item.abort.signal, binding: base(id, item),
       revision: item.wakeRevision, witness: item.witness, flight: item.wakeBusy });
-    const applyWakeResponse = (id, item, request, response) => {
+    const applyWakeResponse = (id, item, request, response, fromPoll = false) => {
       if (!live(id, item, request.signal) ||
           !Object.entries(request.binding).every(([key, value]) => base(id, item)[key] === value)) return false;
       const reject = () => {
@@ -235,6 +236,11 @@ export default {
       }
       if (item.witness && !sameWake(item.witness.wake, wake)) item.witness = null;
       if (item.confirmedWake && !sameWakeIdentity(item.confirmedWake.wake, wake)) item.confirmedWake = null;
+      if (!sameWakeIdentity(known, wake)) {
+        item.firstWakeContext = fromPoll && known !== undefined && wake && !wake.admitted && !wake.terminal
+          ? { retryAvailable: true, inFlight: false }
+          : null;
+      }
       item.wake = wake;
       item.wakeRevision = {}; // Null releases also advance freshness; null itself can recur.
       item.wakeRegistration = item.wakeRevision;
@@ -337,10 +343,10 @@ export default {
           guard.remaining();
           return result;
         },
-        async pause() {
+        async pause(delay = POLL_MS) {
           let timer;
           try {
-            await guard.wait(new Promise((resolve) => { timer = setTimeout(resolve, Math.min(POLL_MS, guard.remaining())); }));
+            await guard.wait(new Promise((resolve) => { timer = setTimeout(resolve, Math.min(delay, guard.remaining())); }));
           } finally { clearTimeout(timer); }
         },
         close() {
@@ -496,7 +502,7 @@ export default {
           if (item.witness === witness) item.witness = null;
           return;
         }
-        if (applied ? item.wake !== response.wake : !applyWakeResponse(id, item, request, response)) return;
+        if (applied ? item.wake !== response.wake : !applyWakeResponse(id, item, request, response, true)) return;
         if (response.wake && !response.wake.terminal && sameLocation(response.wake.native_location, cwd))
           void runWake(id, item, response.wake);
       } catch (error) { if (live(id, item, signal)) log(`V2 poll deferred: ${String(error)}`); }
@@ -782,7 +788,7 @@ export default {
     }));
 
     registrations.push(await ctx.session.hook("context", async (event) => {
-      let wake = false, guard;
+      let wake = false, guard, firstLookup;
       try {
       if (disposed || !event?.sessionID || !Array.isArray(event.messages)) return;
       const id = event.sessionID;
@@ -859,10 +865,26 @@ export default {
           const seen = {};
           seen.onHttpError = (status, error) => { seen.status = status; seen.errorSeen = true; seen.error = error; };
           seen.request = { ...guard.request(),
-            onHeaders: (status) => { seen.headers = true; seen.status = status; } };
+            onHeaders: (status, retryAfter) => {
+              seen.headers = true;
+              seen.status = status;
+              seen.retryAfter = retryAfter;
+              seen.receivedAt = performance.now();
+            } };
           return seen;
         };
         let outage = false, enrollmentUsed = false;
+        const first = item.firstWakeContext;
+        let canRetryFirst = false;
+        if (!matchingConfirmation() && first) {
+          if (first.inFlight) throw new Error("Pallium first wake context already in flight");
+          if (first.retryAvailable) {
+            canRetryFirst = true;
+            first.retryAvailable = false;
+            first.inFlight = true;
+            firstLookup = first;
+          }
+        }
         for (;;) {
           const seen = observe();
           response = await wait(wakeRequest(id, item, "context", fields, seen.onHttpError, seen.request));
@@ -878,6 +900,32 @@ export default {
               throw new Error("Pallium internal wake continuation recovery refused");
             break;
           }
+          if (canRetryFirst && seen.headers && seen.status === 503 && seen.errorSeen &&
+              seen.error?.detail?.code === "relay_busy" && seen.error.detail.retryable === true) {
+            const retryCurrent = () => guard.valid && bound() && item.firstWakeContext === first &&
+              !item.wake.terminal && !item.confirmedWake;
+            const due = relayAckNotBefore(seen.retryAfter, seen.receivedAt, null);
+            if (!Number.isFinite(due))
+              throw new Error("Pallium first wake context retry refused");
+            do {
+              const delay = due - performance.now();
+              if (delay >= guard.remaining() || !retryCurrent())
+                throw new Error("Pallium first wake context retry refused");
+              if (delay > 0) await guard.pause(Math.ceil(delay));
+              if (!retryCurrent() || !await wait(owned(id, item, signal, undefined, guard)) || !retryCurrent())
+                throw new Error("Pallium first wake context retry refused");
+            } while (performance.now() < due);
+            response = await wait(wakeRequest(id, item, "context", { ...binding, ...fields, require_unclaimed: true },
+              undefined, guard.request()));
+            const anchor = response?.deliveries?.[0], admitted = response?.wake?.admitted;
+            if (!retryCurrent() || typeof admitted !== "boolean" || item.wake.admitted && !admitted ||
+                response?.wake?.terminal !== false || !wakeContextMatches(id, item, user, response, admitted) ||
+                response.restored !== false || anchor?.state !== "claimed" || anchor.attempts !== 1 ||
+                typeof anchor.claim_token !== "string" || !anchor.claim_token.trim() || anchor.claim_token.length > 128)
+              throw new Error("Pallium first wake context retry refused");
+            break;
+          }
+          canRetryFirst = false;
           const registrationMissing = seen.status === 409 && seen.error?.detail === "OpenCode registration is missing or stale";
           if (registrationMissing && !enrollmentUsed && (outage ? continuationProof() : proof())) {
             enrollmentUsed = true;
@@ -990,7 +1038,10 @@ export default {
       } catch (error) {
         if (wake || guard && !guard.valid) throw error;
         log(`V2 ordinary context failed: ${String(error)}`);
-      } finally { guard?.close(); }
+      } finally {
+        if (firstLookup) firstLookup.inFlight = false;
+        guard?.close();
+      }
     }));
 
     registrations.push(await ctx.session.hook("compaction", async (event) => {
