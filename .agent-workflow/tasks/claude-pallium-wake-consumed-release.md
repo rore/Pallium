@@ -243,3 +243,23 @@ Rollback runbook (replaces the earlier one): no registry move is needed. An olde
 Agent technical review: clean-context read-only subagent on the working-tree delta over `93fc662a`, GO-with-changes, 216 passed and 4 skipped.
 Reviewed revision: working-tree delta over `93fc662a` before the persisted disposition and ACK rule. Its two changes were applied afterwards (ACK release follows the disposition; flip-back test), and the in-memory ceiling is documented.
 Verification adequacy: Good for the registry and persistence logic, and adequate for the hook and compatibility. Every registration that applies to a `wake_inflight` row goes through the one `replace` that sets the disposition, including intent replay. Close and remove leave in-flight rows. The base loader accepts the new row key set, and the hook reader ignores the top-level key. Accepted residual: a prompt whose busy registration fails outright stamps no busy.
+
+## v4 delta: pending intent outranks the applied disposition
+
+Finding (independent delta review on `0312fbdb`, low): the reservation is made after the Stop hook's first idle registration, and the Stop's trailing idle then sets `inflight_idle=True`. If the woken prompt's busy registration is refused before it applies, a frame release would idle a running turn, because the hook always sends `"none"`.
+
+Fix: `release_consumed` and `release_delivery` now read the disposition through `_disposition_locked`. The hook writes its intent before the request, and only a registration that applies deletes it. A pending intent with a boolean `idle` is therefore newer than the last applied registration, and it wins. Replaying the intent later still applies it. A missing or unreadable intent falls back to `inflight_idle`, which is the behaviour before this fix. Closed intents carry no `idle`, so they fall back too. The earlier accepted residual ("a prompt whose busy registration fails outright stamps no busy") is closed for releases.
+
+CI fix: the rollback test now reads a pinned copy of the released registry (`tests/fixtures/claude_wake_abff75b8.py.txt`, byte-identical to `abff75b8:core/claude_wake.py`). CI test checkouts are shallow. The `test (3.12)` e2e `relay_busy` 503 failure is in a Codex-runtime test. It passed on 3.13 in the same run and passes locally.
+
+Manager evidence (independent gate, before v4): core SHA-256 `59AFBA41…D48E` and durability tests `1F9C2D7A…BFD18E`. Actual hook plus held HTTP passed both lost-response arms (wake_inflight → idle, idle → idle). Private reload check: unknown stayed fenced, busy stayed busy, and idle became eligible only after the exact release. 10 durability/rollback tests passed.
+
+Verification:
+- New `test_pending_prompt_intent_outranks_an_earlier_stop_idle[frame|ack]` fails without the fix (2 failed) and passes with it.
+- Durability, dispatch, Relay hooks and Claude Code integration: 532 passed, 4 skipped.
+
+## Result review v4
+
+Agent technical review: clean-context read-only subagent. On `0312fbdb` over `93fc662a`: GO, 492 passed and 4 skipped, one low finding and two nits. On `1e5f8cf4` (the fix): GO. The unlocked intent read is safe because writes are atomic with `os.replace` and server deletes run under `_lock`. Leftover intents carry the hook's latest intention, and close leaves no `idle`.
+Reviewed revision: `1e5f8cf4`, plus this Work Record text.
+Verification adequacy: Good. The late ACK, lost response, reload, rollback and refused-registration arms each have a test. The rollback test no longer depends on git history. One nit was applied (the `app/dependencies.py` comment). Not applied: the generation bump before the disposition read in `release_delivery`, which is the existing pattern and harmless.
