@@ -2627,13 +2627,11 @@ def test_orphan_wake_frame_is_dropped_and_fence_kept(tmp_path: Path) -> None:
 def test_base_reader_and_writer_keep_the_fence_with_top_level_frames(tmp_path: Path) -> None:
     """Rollback: the merged-base registry reads the new snapshot, and its rewrite keeps wake_inflight."""
     import importlib.util
-    import subprocess
     import sys
 
     registry, endpoint = _inflight(tmp_path)
-    root = Path(__file__).resolve().parents[1]
-    base_src = subprocess.run(["git", "-C", str(root), "show", "abff75b8:core/claude_wake.py"],
-                              capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    # Pinned copy of the released reader/writer (abff75b8): CI test checkouts are shallow.
+    base_src = (Path(__file__).parent / "fixtures" / "claude_wake_abff75b8.py.txt").read_text(encoding="utf-8")
     base_file = tmp_path / "base_claude_wake.py"
     base_file.write_text(base_src, encoding="utf-8")
     spec = importlib.util.spec_from_file_location("base_claude_wake", base_file)
