@@ -5,7 +5,7 @@
 **Constraints:** No claim, emit or ACK in StopFailure, because its output is ignored and a claim would orphan. `register()` keeps preserving `wake_inflight`. The tested contract that compaction keeps busy is unchanged. No service or schema change.
 **Completion criteria:** The installer adds exactly one StopFailure hook, idempotently. The hook registers idle with Stop's container arguments and exits 0. The hook deadline-safety suite covers the new script. Focused suites pass.
 **Requirement baseline:**
-{"source":"owner directive in session: fix the local service ASAP, then align main and local","outcome":"API-error turn ends restore wake eligibility"}
+{"source": "owner directive in session: fix the local service ASAP, then align main and local", "outcome": "API-error turn ends restore wake eligibility", "scope": "New StopFailure hook that only registers idle; one installer row; focused tests", "constraints": "No claim, emit or ACK in StopFailure; register() keeps preserving wake_inflight; the compaction keeps-busy contract is unchanged; no service or schema change", "completion_criteria": "Installer adds exactly one StopFailure hook idempotently; the hook registers idle with Stop's container arguments and exits 0; deadline-safety coverage; focused suites pass; a real hook/HTTP API-error qualification is recorded before merge"}
 **Relationships:**
 {"schema_version":1,"sources":[],"pull_requests":[]}
 **Risk:** Elevated
