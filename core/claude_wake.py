@@ -468,7 +468,7 @@ class ClaudeWakeRegistry:
             key, current = matches[0]
             self._generation += 1
             # A late ACK after the turn's Stop must not strand the session busy; unknown keeps busy.
-            idle = current.inflight_idle is True
+            idle = self._disposition_locked(key, current) is True
             released = replace(
                 current, generation=self._generation, idle=idle, state="idle" if idle else "busy",
                 delivery_id=None, attempted_at=None, recipient_endpoint_id=None, wake_frame_id=None,
@@ -480,6 +480,16 @@ class ClaudeWakeRegistry:
                 return False
             self._registrations[key] = released
             return True
+
+    def _disposition_locked(self, key: tuple[str, str, str], current: _Registration) -> bool | None:
+        # A hook writes its intent before the request, and only an applied registration deletes it.
+        # So a pending intent is newer than the last applied one: e.g. a refused prompt busy must
+        # not let an earlier trailing Stop idle release a running wake turn. Its replay applies later.
+        if self._state_dir is not None:
+            intent = self._read_intent_locked(*key)
+            if intent is not None and type(intent.get("idle")) is bool:
+                return intent["idle"]
+        return current.inflight_idle
 
     def release_consumed(self, *, recipient_endpoint_id: str, frame_id: str) -> bool:
         """Release only the reservation whose exact durable frame an admitted wake turn consumed."""
@@ -500,7 +510,7 @@ class ClaudeWakeRegistry:
             # Registrations apply in hook order (intent compare-before-apply). If the last one was a
             # Stop's idle, the consuming turn already ended: a late release must leave the session idle.
             # Unknown disposition keeps the fence for ACK or lease recovery.
-            idle = current.inflight_idle
+            idle = self._disposition_locked(key, current)
             if idle is None:
                 return False
             self._generation += 1

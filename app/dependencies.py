@@ -894,8 +894,8 @@ def build_router(
                 endpoint_id = session.get("endpoint_id") if isinstance(session, dict) else None
                 if isinstance(endpoint_id, str):
                     registry.release_consumed(recipient_endpoint_id=endpoint_id, frame_id=frame_id)
-            # A hook whose own intent-fenced registration was confirmed owns the busy/idle
-            # transition; an unfenced stamp here could land after its Stop and overwrite idle.
+            # The hook's own intent-fenced registration owns the busy/idle transition, even when
+            # its response was lost; an unfenced stamp here could land after its Stop and overwrite idle.
             if request.get("claude_turn_admission") == "none":
                 return
             registry.mark_busy(

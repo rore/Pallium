@@ -2566,6 +2566,20 @@ def _inflight(tmp_path: Path, frame: str = "3" * 32):
     return registry, endpoint
 
 
+@pytest.mark.parametrize("path", ["frame", "ack"])
+def test_pending_prompt_intent_outranks_an_earlier_stop_idle(tmp_path: Path, path: str) -> None:
+    """Trailing Stop idle applied after the reservation; the woken prompt's busy was written but refused."""
+    registry, endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")  # Stop's trailing idle
+    _write_intent(tmp_path, {**PAYLOAD, "idle": False}, "busy-4")  # prompt busy, never applied
+    if path == "frame":
+        assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is True
+    else:
+        assert registry.release_delivery("d1") is True
+    assert PAYLOAD["session_ref"] not in {c["session_ref"] for c in registry.recovery_candidates()}  # busy
+    assert registry.register(**{**PAYLOAD, "idle": False}, intent_id="busy-4")  # the replay still applies
+
+
 def test_wake_frame_persists_top_level_with_base_shaped_rows(tmp_path: Path) -> None:
     registry, endpoint = _inflight(tmp_path)
     frame = "3" * 32
