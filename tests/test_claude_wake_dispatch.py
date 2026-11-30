@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import socket
@@ -90,6 +91,7 @@ class TestTransport:
         assert frame["msgV"] == 1 and frame["type"] == "user"
         assert frame["message"]["role"] == "user" and frame["priority"] == "next"
         assert frame["from"] == "pallium-relay"
+        assert frame["message"]["content"].endswith(f" [pallium-wake:v1:{frame['msg_id']}]")
 
     @pytest.mark.skipif(os.name == "nt", reason="Unix socket test")
     def test_posix_transport_missing_path_is_unreachable(self) -> None:
@@ -146,6 +148,37 @@ class TestTransport:
         assert result.outcome == "accepted"
         auth, frame = (json.loads(data) for data in writes)
         assert auth["type"] == "auth" and frame["type"] == "user"
+
+    def test_windows_transport_marks_each_frame_uniquely(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import sys
+        import app.claude_wake_transport as transport
+
+        writes: list[bytes] = []
+        fail_frame = [True]
+
+        def write(_handle, data, *_):
+            writes.append(data)
+            if b'"type": "user"' in data and fail_frame[0]:
+                fail_frame[0] = False
+                return False
+            return True
+
+        monkeypatch.setitem(sys.modules, "pywintypes", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "win32event", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "winerror", SimpleNamespace())
+        monkeypatch.setitem(sys.modules, "win32file", SimpleNamespace(GENERIC_WRITE=1, OPEN_EXISTING=2, FILE_FLAG_OVERLAPPED=4, CreateFile=lambda *_: "pipe", CloseHandle=lambda *_: None))
+        monkeypatch.setattr(transport, "_windows_write", write)
+        outcomes = [transport._windows_transport(r"\\.\pipe\claude", "token").outcome for _ in range(3)]
+        assert outcomes == ["uncertain", "accepted", "accepted"]
+        frames = [json.loads(data) for data in writes if b'"type": "user"' in data]
+        assert len(frames) == 3
+        for frame in frames:
+            assert set(frame) == {"msgV", "msg_id", "type", "message", "priority", "from"}
+            assert (frame["msgV"], frame["type"], frame["priority"], frame["from"]) == (1, "user", "next", "pallium-relay")
+            assert frame["message"] == {"role": "user", "content": (
+                f"Pallium Relay wake notice: new messages available. [pallium-wake:v1:{frame['msg_id']}]")}
+            assert re.fullmatch(r"[0-9a-f]{32}", frame["msg_id"])
+        assert len({frame["message"]["content"] for frame in frames}) == 3
 
     @pytest.mark.parametrize("code, expected", [(2, "failed"), (231, "deferred"), (121, "deferred"), (5, "deferred")])
     def test_windows_transport_classifies_fake_open_errors(self, monkeypatch: pytest.MonkeyPatch, code: int, expected: str) -> None:
@@ -2998,15 +3031,26 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
     assert acknowledged_ids == [claimed["delivery_id"]]
 
 
-@pytest.mark.parametrize("decoration", ["exact", "prefix", "suffix"])
+@pytest.mark.parametrize("decoration", [
+    "exact", "marked", "prefix", "suffix", "marked_upper", "marked_v2", "marked_suffix",
+])
 def test_claude_empty_wake_notice_and_near_match_memory_boundaries(client, monkeypatch, tmp_path, decoration):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from app.claude_wake_transport import _wake_frame
     from app.dependencies import build_router
     from tests.test_claude_code_integration import _load_claude_hook
 
     notice = "Pallium Relay wake notice: new messages available."
-    text = {"exact": notice, "prefix": "Please explain: " + notice, "suffix": notice + " user note"}[decoration]
+    marked = _wake_frame()["message"]["content"]
+    text = {
+        "exact": notice, "marked": marked,
+        "prefix": "Please explain: " + notice, "suffix": notice + " user note",
+        "marked_upper": marked[:-33] + "F" * 32 + "]",
+        "marked_v2": marked.replace(":v1:", ":v2:"),
+        "marked_suffix": marked + " user note",
+    }[decoration]
+    wake = decoration in {"exact", "marked"}
     scope = {"container_ref": PAYLOAD["container_ref"]}
     app = FastAPI()
     app.include_router(build_router(client.app.state.pallium_service,
@@ -3051,9 +3095,9 @@ def test_claude_empty_wake_notice_and_near_match_memory_boundaries(client, monke
                 hook.main()
             except SystemExit as exited:
                 assert exited.code == 0
-            assert len(relay_calls) == (invocation if decoration == "exact" else 1)
-            assert len(memory_calls) == (0 if decoration == "exact" else 1)
-        if decoration != "exact":
+            assert len(relay_calls) == (invocation if wake else 1)
+            assert len(memory_calls) == (0 if wake else 1)
+        if not wake:
             method, path, body = memory_calls[0]
             assert (method, path, body["content"], body["query_text"]) == ("POST", "/item-and-query", text, text)
 

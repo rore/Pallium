@@ -5947,3 +5947,28 @@ def test_claude_session_start_startup_clear_registration_keeps_helper_semantics(
     assert state["last_confirmed_container_ref"] == "git:new/repo"
     assert state["last_confirmed_endpoint_id"] == "relay-session-old"
     assert state["last_confirmed_scope_generation"] == generations["git:new/repo"]
+
+
+def test_claude_prompt_wake_notice_matching_is_strict(monkeypatch):
+    from app.claude_wake_transport import _wake_frame
+
+    monkeypatch.delitem(sys.modules, "common", raising=False)
+    prompt = _load("claude_wake_marker_prompt", "integrations/claude-code/hooks/user_prompt_submit.py")
+    marked = _wake_frame()["message"]["content"]
+    hexpart = marked[-33:-1]
+
+    def is_wake(text):
+        return text == prompt._LEGACY_WAKE_NOTICE or prompt._WAKE_NOTICE_RE.fullmatch(text) is not None
+
+    assert marked != _wake_frame()["message"]["content"]
+    assert is_wake("Pallium Relay wake notice: new messages available.")
+    assert is_wake(marked)
+    base = "Pallium Relay wake notice: new messages available."
+    for text in (
+        marked + "\n", marked + "\r", "\n" + marked, marked + " ", " " + marked,
+        marked.replace(hexpart, "F" * 32), marked.replace(hexpart, "g" * 32),
+        marked.replace(hexpart, hexpart[:31]), marked.replace(hexpart, hexpart + "0"),
+        marked.replace(":v1:", ":v2:"), marked.replace(". [", ".["), marked + " user note",
+        base + " [pallium-wake:v1:]", base + "\n", base + " ", "Please explain: " + marked,
+    ):
+        assert not is_wake(text), repr(text)

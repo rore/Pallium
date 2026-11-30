@@ -44,6 +44,10 @@ _IDE_TAG_RE = re.compile(
     re.DOTALL,
 )
 
+_LEGACY_WAKE_NOTICE = "Pallium Relay wake notice: new messages available."
+# Must match app/claude_wake_transport.py _wake_frame(); a cross-check test guards drift.
+_WAKE_NOTICE_RE = re.compile(r"Pallium Relay wake notice: new messages available\. \[pallium-wake:v1:[0-9a-f]{32}\]")
+
 def _strip_ide_context(text: str) -> str:
     return _IDE_TAG_RE.sub("", text).strip()
 
@@ -65,7 +69,7 @@ def main() -> None:
 
         if not isinstance(prompt, str) or not prompt or prompt.startswith("/"):
             return
-        internal_wake = prompt == "Pallium Relay wake notice: new messages available."
+        internal_wake = prompt == _LEGACY_WAKE_NOTICE or _WAKE_NOTICE_RE.fullmatch(prompt) is not None
         source_turn_id = source_turn_key(payload.get("prompt_id"))
         if not internal_wake and session_id and not (has_session and source_turn_id) and check_dedup(
             prompt, session_id

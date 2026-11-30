@@ -34,6 +34,16 @@ def _reap_pending_windows_writes(win32event, win32file) -> None:
         with _pending_windows_writes_lock:
             _pending_windows_writes.extend(retained)
 
+WAKE_NOTICE = "Pallium Relay wake notice: new messages available."
+
+
+def _wake_frame() -> dict:
+    """One peer frame; the msg_id marker makes content unique so the native duplicate filter keeps it."""
+    msg_id = uuid.uuid4().hex
+    content = f"{WAKE_NOTICE} [pallium-wake:v1:{msg_id}]"
+    return {"msgV": 1, "msg_id": msg_id, "type": "user", "message": {"role": "user", "content": content}, "priority": "next", "from": "pallium-relay"}
+
+
 def claude_wake_transport(socket_path: str, token: str) -> ActivationAttemptResult:
     """Write auth and one peer frame, preserving pre/post-frame certainty."""
     return _windows_transport(socket_path, token) if os.name == "nt" else _posix_transport(socket_path, token)
@@ -47,7 +57,7 @@ def _posix_transport(socket_path: str, token: str) -> ActivationAttemptResult:
         sock.settimeout(2.0)
         sock.connect(socket_path)
         sock.sendall((json.dumps({"type": "auth", "token": token}) + "\n").encode("utf-8"))
-        frame = {"msgV": 1, "msg_id": uuid.uuid4().hex, "type": "user", "message": {"role": "user", "content": "Pallium Relay wake notice: new messages available."}, "priority": "next", "from": "pallium-relay"}
+        frame = _wake_frame()
         frame_started = True
         sock.sendall((json.dumps(frame) + "\n").encode("utf-8"))
         return ActivationAttemptResult(
@@ -88,7 +98,7 @@ def _windows_transport(socket_path: str, token: str) -> ActivationAttemptResult:
         auth = (json.dumps({"type": "auth", "token": token}) + "\n").encode("utf-8")
         if not _windows_write(handle, auth, pywintypes, win32event, win32file, winerror):
             return ActivationAttemptResult("deferred", "auth_write_failed", native_retry_safe=True)
-        frame = {"msgV": 1, "msg_id": uuid.uuid4().hex, "type": "user", "message": {"role": "user", "content": "Pallium Relay wake notice: new messages available."}, "priority": "next", "from": "pallium-relay"}
+        frame = _wake_frame()
         frame_started = True
         if not _windows_write(handle, (json.dumps(frame) + "\n").encode("utf-8"), pywintypes, win32event, win32file, winerror):
             return ActivationAttemptResult(
