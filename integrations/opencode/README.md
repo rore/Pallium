@@ -247,9 +247,27 @@ snapshot keeps the existing admission path; this is not global one-shot deduplic
 
 This settles activation, not the requested business task. Failed or interrupted
 work is not reported as successful. ACK, wait alone, elapsed time, an unknown or
-outcomeless idle, and a missing wake input do not authorize this extra path.
+outcomeless idle, and a missing wake input do not authorize this context-only path.
 No transcript or proof is stored. The plugin never prompts again merely to
-reconstruct missing proof. A separate fresh-witness path can settle an absent
+reconstruct missing proof.
+
+For unmodified OpenCode **2.4.3**, an admitted wake removed by compaction can
+instead use the existing authenticated read-only history endpoint. This route
+requires the supported managed registration to name this exact plugin process.
+Its loopback URL, PID, version and registration identity must stay fixed.
+Authenticated `/api/info` must independently confirm the same PID and version.
+The plugin does not run a CLI, start a service, follow redirects or change auth.
+
+One unfiltered newest-first page of at most 200 records must contain both the
+exact marked wake and its first subsequent outcome-idle, with no intervening
+user. The plugin never follows cursors or assumes a short page is complete.
+It repeats the exact proof around the backend fence and freshly corroborates
+the selected idle ID/outcome through native plugin context. Missing or changed
+proof, unsupported versions, non-managed hosts, pages over 4 MiB, or an anchor
+outside that page keep the wake held. A failed or interrupted idle settles
+activation but is not task success. Existing context-only correlation is unchanged.
+
+A separate fresh-witness path can settle an absent
 admitted anchor after compaction/reload, but only prospectively:
 
 - The certified producer must have observed the exact native wake promoted
@@ -269,7 +287,8 @@ admitted anchor after compaction/reload, but only prospectively:
 This witness is ephemeral. Compaction, reload, shutdown, move, revert, disposal,
 duplicate input, binding changes or verification errors discard it. Loss of the
 event subscription disables this path for that plugin lifetime. Old completed
-manual turns cannot be blessed retrospectively. With no eligible fresh witness,
+manual turns cannot be blessed retrospectively. Without exact stock history
+proof or an eligible fresh witness,
 the anchor stays held even if a normal turn collects backlog. A lost terminal
 reply is reconciled by normal polling, never by replaying the old payload.
 Backend transactions fence backend changes; they do not create an atomic native

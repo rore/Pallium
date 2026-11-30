@@ -1598,12 +1598,28 @@ def test_released_native_coalesced_settlement_and_automatic_backlog(client, tmp_
     _released_native_journey(client, tmp_path, test_db_url, monkeypatch, coalesced=True)
 
 
+def test_released_native_243_stale_anchor_and_fresh_recovery(client, tmp_path, test_db_url, monkeypatch):
+    if os.environ.get("PALLIUM_OPENCODE_STALE_ANCHOR_243") != "1":
+        pytest.skip("set PALLIUM_OPENCODE_STALE_ANCHOR_243=1 for the isolated 2.4.3 control")
+    _released_native_journey(client, tmp_path, test_db_url, monkeypatch, coalesced=True, stale_anchor_243=True)
+
+
+def test_native_compacted_wake_retires_without_ordinary_prompt(client, tmp_path, test_db_url, monkeypatch):
+    version = os.environ.get("PALLIUM_OPENCODE_UNATTENDED_HOST_VERSION")
+    if not version:
+        pytest.skip("set PALLIUM_OPENCODE_UNATTENDED_HOST_VERSION to the exact isolated host version")
+    _released_native_journey(
+        client, tmp_path, test_db_url, monkeypatch, coalesced=True, stale_anchor_243=True,
+        unattended_version=version,
+    )
+
+
 def test_released_native_first_context_busy_keeps_original_turn(client, tmp_path, test_db_url, monkeypatch):
     _released_native_journey(client, tmp_path, test_db_url, monkeypatch, first_context=True)
 
 
 def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, bootstrap=False, coalesced=False,
-                             first_context=False):
+                             first_context=False, stale_anchor_243=False, unattended_version=None):
     import hashlib
 
     binary = os.environ.get("PALLIUM_OPENCODE_V2_BINARY")
@@ -2024,10 +2040,13 @@ export default {...production,setup:async ctx=>{
         env["PALLIUM_NATIVE_FIRST_CONTEXT"] = "1"
     processes = []
     logs = []
+    managed_stock = unattended_version == "2.4.3"
+    managed_auth = [None]
 
     def start():
         out = queue.Queue()
-        process = subprocess.Popen([binary, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"],
+        process = subprocess.Popen([binary, "serve", "--service" if managed_stock else "--stdio",
+                                    "--hostname", "127.0.0.1", "--port", "0"],
             cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
@@ -2042,6 +2061,15 @@ export default {...production,setup:async ctx=>{
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
             assert process.poll() is None, logs[-15:]
+            if managed_stock:
+                registration = tmp_path / "state" / "opencode" / "service.json"
+                try:
+                    managed = json.loads(registration.read_text(encoding="utf-8"))
+                    if managed["pid"] == process.pid and managed["version"] == "2.4.3":
+                        managed_auth[0] = base64.b64encode(("opencode:" + managed["password"]).encode()).decode()
+                        return process, managed["url"]
+                except (FileNotFoundError, ValueError, KeyError):
+                    pass
             try:
                 line = out.get(timeout=.2)
             except queue.Empty:
@@ -2059,6 +2087,16 @@ export default {...production,setup:async ctx=>{
         with urlopen(request, timeout=45) as response:
                 raw = response.read()
                 return json.loads(raw) if raw else None
+
+    if managed_stock:
+        stock_api = api
+
+        def managed_api(method, path, body=None, headers=None):
+            return stock_api(method, path, body, {
+                "Authorization": "Basic " + managed_auth[0], **(headers or {}),
+            })
+
+        api = managed_api
 
     def activate_plugin(directory):
         directory = str(directory).replace("\\", "/")
@@ -2078,7 +2116,7 @@ export default {...production,setup:async ctx=>{
 
     def stop(process, graceful=True):
         if process.poll() is None:
-            if graceful:
+            if graceful and not managed_stock:
                 process.stdin.close()
             else:
                 process.terminate()
@@ -2103,6 +2141,8 @@ export default {...production,setup:async ctx=>{
         process, url = start()
         if bootstrap or coalesced or first_context:
             expected_version = "2.4.2" if first_context else "2.3.0" if coalesced else "2.2.7"
+            if stale_anchor_243:
+                expected_version = unattended_version or "2.4.3"
             assert api("GET", "/api/info")["version"] == expected_version, "released host version mismatch"
             bootstrap_summary["host_version_verified"] = True
             coalesced_summary["host_version_verified"] = True
@@ -2301,18 +2341,108 @@ export default {...production,setup:async ctx=>{
 
             # Hold only the plugin's outside-hook wait continuation while a real
             # native compaction removes its exact input. Never substitute context.
-            proof_hold.set()
+            if stale_anchor_243:
+                # Match the observed ordering: compaction runs before the
+                # wake's first idle, with no delay in the plugin's wait.
+                release.clear()
+            else:
+                proof_hold.set()
             missing = send("MISSING_PROOF_PAYLOAD_שלום")
-            assert proof_held.wait(15), "outside-hook native wait did not reach the compaction gate"
+            if not stale_anchor_243:
+                assert proof_held.wait(15), "outside-hook native wait did not reach the compaction gate"
             missing_delivery = missing["deliveries"][0]["delivery_id"]
             missing_wake = eventually(lambda: wake_rows("admitted", missing_delivery))[-1]["request"]
             assert delivered(missing)
             assert any("MISSING_PROOF_PAYLOAD_שלום" in json.dumps(body, ensure_ascii=False) for body in requests)
-            api("POST", prefix + "/compact", {"id": "msg_missing_proof_compaction", "delivery": "queue"})
+            api("POST", prefix + "/compact", {"id": "msg_missing_proof_compaction",
+                                              "delivery": "steer" if stale_anchor_243 else "queue"})
+            if stale_anchor_243:
+                release.set()
             api("POST", "/api/experimental/session/" + session + "/wait")
             compacted = api("GET", prefix + "/context")["data"]
             assert any(row.get("id") == "msg_missing_proof_compaction" and row.get("status") == "completed" for row in compacted)
             assert not any(row.get("id") == missing_wake["native_input_id"] for row in compacted)
+            if stale_anchor_243:
+                native_history = list(reversed(api("GET", prefix + "/message?limit=100")["data"]))
+                start = next(i for i, row in enumerate(native_history) if row["id"] == missing_wake["native_input_id"])
+                outcome = next(i for i, row in enumerate(native_history[start + 1:], start + 1)
+                               if row["type"] in ("idle", "user"))
+                assert native_history[outcome]["type"] == "idle" and native_history[outcome]["outcome"] == "succeeded"
+                assert any(row["id"] == "msg_missing_proof_compaction" and row["status"] == "completed"
+                           for row in native_history[start + 1:outcome])
+                if unattended_version:
+                    original_idle = native_history[outcome]["id"]
+                    original_outputs = [text for text, body in assistant_outputs
+                                        if "MISSING_PROOF_PAYLOAD_שלום" in json.dumps(body, ensure_ascii=False)]
+                    assert original_outputs and any(
+                        row["type"] == "assistant" and any(
+                            text in json.dumps(row, ensure_ascii=False) for text in original_outputs
+                        ) for row in native_history[start + 1:outcome]
+                    ), "original compacted wake needs observable assistant output"
+                    boundary = len(requests)
+                    marker = "UNATTENDED_SUCCESSOR_界"
+                    successor = send(marker)
+                    successor_id = successor["deliveries"][0]["delivery_id"]
+                    poll_boundary = len(wake_responses)
+                    try:
+                        eventually(lambda: wake_rows("terminal", missing_delivery))
+                    except pytest.fail.Exception:
+                        polls = [row for row in wake_responses[poll_boundary:]
+                                 if row["status"] == 200 and row["request"]["operation"] == "poll"]
+                        held = sum((row["response"].get("wake") or {}).get("delivery_id") == missing_delivery
+                                   and row["response"]["wake"]["terminal"] is False for row in polls)
+                        state, = client.get("/relay/messages/" + successor["message_id"], params=scope).json()["deliveries"]
+                        pytest.fail(
+                            f"No exact terminal receipt after compaction; {held}/{len(polls)} successful polls "
+                            f"retained the old nonterminal wake; successor {state['state']}/{state['attempts']}"
+                        )
+                    eventually(lambda: wake_rows("terminal", successor_id))
+                    api("POST", "/api/experimental/session/" + session + "/wait")
+
+                    root_terminal, = [row["request"] for row in wake_rows("terminal", missing_delivery)]
+                    next_terminal, = [row["request"] for row in wake_rows("terminal", successor_id)]
+                    assert root_terminal["terminal_message_id"] == original_idle
+                    assert root_terminal["native_input_id"] == missing_wake["native_input_id"]
+                    assert root_terminal["generation"] == missing_wake["generation"] < next_terminal["generation"]
+                    assert all(missing_wake[key] == root_terminal[key] == next_terminal[key]
+                               for key in ("owner_id", "endpoint_id", "scope_generation",
+                                           "container_ref", "native_location", "session_ref"))
+                    native_history = api("GET", prefix + "/message?limit=200&order=asc")["data"]
+                    next_start = next(i for i, row in enumerate(native_history)
+                                      if row["id"] == next_terminal["native_input_id"])
+                    next_idle = next(i for i in range(next_start + 1, len(native_history))
+                                     if native_history[i]["type"] in ("idle", "user"))
+                    assert [row["id"] for row in native_history[start:next_idle + 1] if row["type"] == "user"] == [
+                        missing_wake["native_input_id"], next_terminal["native_input_id"],
+                    ]
+                    assert native_history[next_start]["metadata"]["delivery_id"] == successor_id
+                    assert native_history[next_start]["metadata"]["pallium_relay_wake"] is True
+                    assert native_history[next_start]["metadata"]["generation"] == next_terminal["generation"]
+                    assert native_history[next_idle]["id"] == next_terminal["terminal_message_id"]
+                    assert native_history[next_idle]["id"] != original_idle
+                    assert native_history[next_idle]["outcome"] == "succeeded"
+                    outputs = [text for text, body in assistant_outputs
+                               if marker in json.dumps(body, ensure_ascii=False)]
+                    assert outputs and any(
+                        row["type"] == "assistant"
+                        and any(text in json.dumps(row, ensure_ascii=False) for text in outputs)
+                        for row in native_history[next_start + 1:next_idle]
+                    )
+                    for sent, delivery_id in ((missing, missing_delivery), (successor, successor_id)):
+                        assert len(wake_rows("admitted", delivery_id)) == 1
+                        ack, = [row for row in observations() if row["kind"] == "wake.ack"
+                                and row["deliveryID"] == delivery_id]
+                        assert ack["attached"] is True
+                        final, = client.get("/relay/messages/" + sent["message_id"], params=scope).json()["deliveries"]
+                        assert (final["state"], final["attempts"]) == ("delivered", 1)
+                    assert not any("MISSING_PROOF_PAYLOAD_שלום" in json.dumps(body, ensure_ascii=False)
+                                   for body in requests[boundary:])
+                    coalesced_summary["unattended_compaction_successor"] = True
+                    api("DELETE", prefix)
+                    eventually(lambda: client.get("/relay/sessions", params={"runtime": "opencode", **scope,
+                        "include_inactive": True}).json()[0]["state"] == "closed")
+                    return
+                assert not wake_rows("terminal", missing_delivery)
             held_backlog = send("HELD_BACKLOG_界")
             proof_release.set()
 
@@ -2324,6 +2454,13 @@ export default {...production,setup:async ctx=>{
             boundary = len(wake_responses)
             eventually(lambda: held_polls_since(boundary))
             assert not wake_rows("terminal", missing_delivery) and not delivered(held_backlog)
+            if stale_anchor_243:
+                backlog, = client.get("/relay/messages/" + held_backlog["message_id"], params=scope).json()["deliveries"]
+                assert (backlog["state"], backlog["attempts"]) == ("pending", 0)
+                backlog_id = backlog["delivery_id"]
+                assert not any(row.get("metadata", {}).get("delivery_id") == backlog_id
+                               for row in observations() if row["kind"] == "wake.prompt")
+                assert api("GET", prefix + "/inbox")["data"] == []
             coalesced_summary["missing_proof_compaction_hold"] = True
             reload_plugin()
             boundary = len(wake_responses)
