@@ -1312,7 +1312,7 @@ def test_subprocess_qualification_admits_only_control_approved_git_blobs(tmp_pat
     control = workspace / "control"
     control.mkdir(parents=True)
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=control, text=True).strip()
+        return subprocess.check_output(["git", *args], cwd=control, encoding="utf-8").strip()
     git("init", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
