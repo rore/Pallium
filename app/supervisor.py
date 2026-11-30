@@ -709,6 +709,7 @@ def run_supervisor(
                 api_process = next((slot.process for slot in slots if slot.use_retry_start), None)
             elif not any(process is api_process for process in all_processes):
                 all_processes.append(api_process)
+            other_cleanup_error = None
 
             def cleanup_log(component, message, **kwargs):
                 try:
@@ -717,16 +718,22 @@ def run_supervisor(
                     pass
 
             def running(process) -> bool | None:
+                nonlocal other_cleanup_error
                 try:
                     return process.poll() is None
                 except Exception as exc:
+                    if process is not api_process:
+                        other_cleanup_error = other_cleanup_error or exc
                     cleanup_log("supervisor", f"shutdown poll failed pid={process.pid} error_type={type(exc).__name__}", stderr=True)
                     return None
 
             def cleanup_kill(process, **kwargs):
+                nonlocal other_cleanup_error
                 try:
                     kill_fn(process, log=cleanup_log, **kwargs)
                 except Exception as exc:
+                    if process is not api_process:
+                        other_cleanup_error = other_cleanup_error or exc
                     cleanup_log("supervisor", f"shutdown kill failed pid={process.pid} error_type={type(exc).__name__}", stderr=True)
 
             # Three-pass shutdown to bound total wall time:
@@ -744,18 +751,32 @@ def run_supervisor(
                     try:
                         process.wait(timeout=5)
                     except Exception as exc:
+                        if process is not api_process and not isinstance(exc, subprocess.TimeoutExpired):
+                            other_cleanup_error = other_cleanup_error or exc
+                            continue
+                        live_state = running(process) if process is api_process else True
+                        if live_state is False:
+                            continue
                         cleanup_log(
                             "supervisor",
                             f"forcing process shutdown pid={process.pid} after wait failure error_type={type(exc).__name__}",
                             stderr=True,
                         )
-                        if process is not api_process or running(process) is True:
+                        if live_state is True:
                             cleanup_kill(process, force=True)
+                        else:
+                            # Without a confirmed live PID, use the exact handle
+                            # rather than a PID-based tree operation.
+                            try:
+                                process.kill()
+                                process.wait(timeout=5)
+                            except Exception as kill_error:
+                                cleanup_log("supervisor", f"api handle shutdown failed pid={process.pid} error_type={type(kill_error).__name__}", stderr=True)
 
             if api_process is not None and running(api_process) is not False:
                 cleanup_log("supervisor", f"api cleanup failed pid={api_process.pid}: exit unconfirmed; skipping shutdown snapshot", stderr=True)
                 exit_code = exit_code or 1
-            elif snapshot_config.enabled and snapshot_config.snapshot_path:
+            elif other_cleanup_error is None and snapshot_config.enabled and snapshot_config.snapshot_path:
                 try:
                     snapshot_dir = Path(snapshot_config.snapshot_path)
                     live_db_path = resolve_live_db_paths(config)
@@ -772,6 +793,8 @@ def run_supervisor(
                         f"shutdown snapshot failed (data loss window ~{snapshot_config.interval_seconds}s): {exc}",
                         stderr=True,
                     )
+            if other_cleanup_error is not None and sys.exc_info()[1] is None:
+                raise other_cleanup_error
     if _log_fh is not None and _owns_log_fh:
         _log_fh.close()
     return exit_code

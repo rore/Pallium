@@ -289,7 +289,7 @@ def test_stop_during_runtime_retry_is_success(monkeypatch):
 @pytest.mark.parametrize(
     "outcome",
     ["adopted", "cancelled", "exhausted", "late-log", "cleanup-errors", "unknown-exit",
-     "ready-survives", "worker-survives"],
+     "ready-survives", "worker-survives", "worker-wait-error", "api-escalation-poll-error"],
 )
 def test_supervisor_owns_exact_api_child_through_startup_and_shutdown(
     monkeypatch, replacement, outcome,
@@ -308,12 +308,13 @@ def test_supervisor_owns_exact_api_child_through_startup_and_shutdown(
     worker = FakePopen()
     spawned, readiness_nonces, retry_kills, shutdown_kills, messages = [], [], [], [], []
     startup_error = RuntimeError("startup diagnostic failed")
+    worker_error = OSError("worker wait failed")
 
     def spawn(command, **kwargs):
         if "serve" not in command:
-            if outcome == "worker-survives" and "app.processor" in command:
+            if outcome in {"worker-survives", "worker-wait-error"} and "app.processor" in command:
                 return worker
-            assert (replacement and len(spawned) == 1) or outcome == "worker-survives"
+            assert (replacement and len(spawned) == 1) or outcome in {"worker-survives", "worker-wait-error"}
             return FakePopen()
         process = original if replacement and not spawned else child
         spawned.append((process, kwargs["env"]["PALLIUM_API_LAUNCH_TOKEN"]))
@@ -327,9 +328,9 @@ def test_supervisor_owns_exact_api_child_through_startup_and_shutdown(
         if outcome in {"ready-survives", "late-log", "cleanup-errors"}:
             stop.requested = True
             return True
-        if outcome == "worker-survives":
+        if outcome in {"worker-survives", "worker-wait-error"}:
             return True
-        if outcome == "cancelled":
+        if outcome in {"cancelled", "api-escalation-poll-error"}:
             stop.requested = True
         if outcome == "adopted" and len(readiness_nonces) == 2:
             stop.requested = True
@@ -346,9 +347,16 @@ def test_supervisor_owns_exact_api_child_through_startup_and_shutdown(
             raise OSError("secondary log error")
 
     def wait(timeout):
-        if outcome in {"adopted", "late-log", "worker-survives"}:
+        if outcome in {"adopted", "late-log", "worker-survives", "worker-wait-error"} or child._killed:
             child.returncode = 0
             return 0
+        if outcome == "api-escalation-poll-error":
+            def poll():
+                if not child._killed:
+                    raise OSError("API status temporarily unavailable")
+                return child.returncode
+
+            child.poll = poll
         if outcome in {"cleanup-errors", "unknown-exit"}:
             raise OSError("secondary wait error")
         raise subprocess.TimeoutExpired("test-api", timeout)
@@ -368,8 +376,10 @@ def test_supervisor_owns_exact_api_child_through_startup_and_shutdown(
             raise OSError("secondary kill error")
 
     child.wait = wait
-    if outcome == "worker-survives":
+    if outcome in {"worker-survives", "worker-wait-error"}:
         def worker_wait(timeout):
+            if outcome == "worker-wait-error":
+                raise worker_error
             raise subprocess.TimeoutExpired("test-worker", timeout)
 
         worker.wait = worker_wait
@@ -382,21 +392,34 @@ def test_supervisor_owns_exact_api_child_through_startup_and_shutdown(
         with pytest.raises(RuntimeError) as raised:
             run_supervisor(arguments, **kwargs)
         assert raised.value is startup_error
+    elif outcome == "worker-wait-error":
+        with pytest.raises(OSError) as raised:
+            run_supervisor(arguments, **kwargs)
+        assert raised.value is worker_error
     else:
-        assert run_supervisor(arguments, **kwargs) == (0 if outcome in {"adopted", "worker-survives"} else 1)
+        clean = outcome in {"adopted", "worker-survives", "api-escalation-poll-error"}
+        assert run_supervisor(arguments, **kwargs) == (0 if clean else 1)
 
     assert [process for process, _ in spawned] == ([original] if replacement else []) + [child]
     expected_windows = 5 if outcome in {"exhausted", "unknown-exit"} else 2 if outcome == "adopted" else 1
     assert readiness_nonces == [spawned[-1][1]] * expected_windows
-    assert retry_kills == ([child] if outcome in {"adopted", "cancelled", "exhausted", "unknown-exit"} else [])
-    child_exited = outcome in {"adopted", "late-log", "worker-survives"}
+    assert retry_kills == ([child] if outcome in {
+        "adopted", "cancelled", "exhausted", "unknown-exit", "api-escalation-poll-error",
+    } else [])
+    child_exited = outcome in {
+        "adopted", "late-log", "worker-survives", "worker-wait-error", "api-escalation-poll-error",
+    }
     expected_kills = [(child, False)] if child_exited else [(child, False), (child, True)]
     assert [(process, force) for process, force in shutdown_kills if process is child] == expected_kills
     assert all(process is not original for process, _ in shutdown_kills)
-    assert snapshots == ([True] if child_exited else [])
+    assert snapshots == ([True] if child_exited and outcome != "worker-wait-error" else [])
     assert any("api cleanup failed" in message for message in messages) is not child_exited
     if outcome == "worker-survives":
         assert worker.poll() is None and (worker, True) in shutdown_kills
+    if outcome == "worker-wait-error":
+        assert (worker, False) in shutdown_kills and (worker, True) not in shutdown_kills
+    if outcome == "api-escalation-poll-error":
+        assert child._killed and child.poll() == 0
 
 
 def test_supervisor_adopts_real_child_with_original_health_proof(monkeypatch, tmp_path):

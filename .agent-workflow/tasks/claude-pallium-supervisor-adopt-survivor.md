@@ -137,6 +137,29 @@ Agent technical review: Independent OpenCode scout, supervisor result rereview, 
 Reviewed revision: `567d9d39` plus `app/supervisor.py` blob `214b7dae01c04ff12026c74bb18a9fd4dcfc84bd` and `tests/test_supervisor.py` blob `5782e941ed22f8e2f8088b6cf148daa4fc1751ce`.
 Verification adequacy: Accepted both API caller paths. Cleanup prefers the pending exact child and falls back to the ready slot only when there is no pending child. The tests assert the shutdown calls on that exact object and exclude the old process. The reviewer verified 9,602 passes, 37 skips, two expected failures, and zero failures or errors in the full local lane.
 
+Hosted review of [#447](https://github.com/rore/Pallium/pull/447)
+found two cleanup edge cases and a misleading escalation log. The
+follow-up retains a non-API cleanup exception without masking an
+active startup exception, and skips the snapshot when that legacy
+cleanup fails. If API status is unknown at escalation, it attempts
+bounded cleanup through the exact handle rather than sending a
+PID-based tree kill. The force log now follows the escalation
+decision. Both initial and replacement tests cover the new controls;
+213 tests in the affected subsystem passed. Independent follow-up
+review accepted `app/supervisor.py` blob
+`17ffb537d3555694db5fbad1e69cae9fd14b5e72` and
+`tests/test_supervisor.py` blob `58e1cbeb3b9cef4f5ac7a77410f683d612f1eff2`.
+The 9,602-pass full lane applies to `31993da2`. Full validation on
+the reviewed follow-up passed: 9,606 passed, 37 skipped, two expected
+failures, and zero failures or errors. Log and JUnit:
+`review-corrections-full.{log,xml}`.
+
+The first hosted aggregate failed on three unchanged nodes: the
+dashboard Relay window returned HTTP 503 on Linux 3.12; the Claude
+lock isolation and unreachable-wake pickup cases failed on Linux
+3.13. Windows smoke and governance passed. These failures remain
+recorded and still need isolated disposition.
+
 ## Discovery
 
 Incident shape (private details kept out of this record): the first API
