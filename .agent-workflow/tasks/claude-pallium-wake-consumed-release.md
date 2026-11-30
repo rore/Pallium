@@ -8,9 +8,9 @@
 {"source":"owner directive relayed to manager, message claude-pallium-m2-owner-priority-2026-11-30","outcome":"A Claude wake reservation whose wake frame the host has already consumed no longer blocks later wakes: when the Claude UserPromptSubmit hook runs an internal wake turn and the server admits that turn, the session's `wake_inflight` reservation becomes `busy`, so the turn's Stop can re-arm idle and the still-pending delivery is woken again once any orphaned claim lease expires.","scope":"One new `claude_turn_admission` value (`\"wake\"`) sent only by internal wake turns; server admission releases that session's `wake_inflight` to `busy`; focused route/hook boundary tests in `tests/test_claude_wake_dispatch.py`; this record.","constraints":"ACK release and elapsed-time behavior unchanged (time still never releases a reservation). A refused or failed wake-turn admission keeps the fence. Ordinary prompts, Stop hooks and Codex/OpenCode unchanged. No change to frame content (the marker fix is a separate release). No installed service, active host, commit or publication changes without manager approval.","completion_criteria":"Boundary control reproducing incident M2 through the real router, Relay store and actual hooks is red on base: the Stop claim orphans the reserved delivery, the wake turn claims nothing, and recovery never re-wakes after lease expiry. On the candidate, the same sequence re-wakes exactly once after lease expiry and the delivery is delivered and ACKed. The existing crash-after-claim fence test and wake, dedup, resume and durability tests stay green."}
 **Relationships:**
 {"schema_version":1,"sources":[],"pull_requests":[]}
-**Risk:** Elevated
+**Risk:** High
 **Complexity:** Simple
-**Reason:** Changes an accepted wake-reservation invariant on the Relay wake path (`app/**`, `core/**`, installed hook). A wrong release could put two wake frames in one host queue; a missing release leaves recipients unwakeable until a typed prompt.
+**Reason:** Changes an accepted wake-reservation invariant on the Relay wake path (`app/**`, `core/**`, installed hook) and adds an additive field to the red-zone `api/schemas.py` Relay turn contract. A wrong release could put two wake frames in one host queue; a missing release leaves recipients unwakeable until a typed prompt.
 **Discovery:** Incident M2, 2026-11-30, recipient's own transcript plus service log and traces:
 1. The recipient's Stop hook registered idle at about 13:00:22Z, which triggered a wake attempt for a pending delivery.
 2. The attempt's pending check passed, and the Stop hook's `relay_turn` claimed the delivery at 13:00:23.574.
@@ -48,7 +48,7 @@ Reviewer findings recorded:
 - The fence is kept on 503 and on errors, because admission runs only after success.
 - A timeout before admission keeps the fence, and the session is stuck until a typed prompt, as on base.
 - Version skew: an old service returns 422 for `"wake"` and the hook swallows it, so a wake turn claims nothing until restart. No hook fallback; the install procedure must restart the service when the new hooks go live.
-**Approvals:** Owner directive (verbatim, in session): "i want to validate the fix and to get it ready, and tell the manager i want to prioritize it". Manager notified; isolated worktree only, no live changes.
+**Approvals:** Owner directive (verbatim, in session): "i want to validate the fix and to get it ready, and tell the manager i want to prioritize it". Manager notified; isolated worktree only, no live changes. Approved by user 2026-11-30T15:46:05Z: "Approve" (answer to the question: "PR #450 (the stuck-wake fix) touches the Relay API schema, so the repo's workflow classes it High risk. High risk requires a recorded human approval, quoted word for word, and the manager is an agent, so their approval doesn't count. Do you approve this High-risk change?"). Publication approver per owner: "the manager should approve this".
 **State:** Ready for review
 <!-- agent-workflow:end -->
 
