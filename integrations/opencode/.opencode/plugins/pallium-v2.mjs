@@ -1,4 +1,6 @@
 import path from "node:path";
+import { homedir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import * as pallium from "./pallium-common.mjs";
 
@@ -433,6 +435,131 @@ export default {
       } catch (error) { log(`V2 fresh witness deferred: ${String(error)}`); }
       finally { if (!notReady && item.witness === proof) item.witness = null; }
     };
+    let stockOwnerKey;
+    const settleStockHistory = async (id, item, wake, current, fields) => {
+      if (!wake.admitted || wake.terminal || !/^ses_[A-Za-z0-9_-]{1,508}$/.test(id)) return;
+      const binding = { ...base(id, item) }, pin = pallium.getPinnedContainer(id);
+      const valid = () => current() && pallium.getPinnedContainer(id) === pin &&
+        Object.entries(binding).every(([key, value]) => base(id, item)[key] === value);
+      try {
+        const registration = async () => {
+          if (!valid()) throw new Error();
+          const text = await readFile(path.join(process.env.XDG_STATE_HOME || path.join(homedir(), ".local", "state"),
+            "opencode", "service.json"), "utf8");
+          if (!valid() || text.length > 16384) throw new Error();
+          const service = JSON.parse(text);
+          if (typeof service?.url !== "string") throw new Error();
+          const url = new URL(service.url);
+          if (service.pid !== process.pid || service.version !== "2.4.3" ||
+              typeof service.id !== "string" || !service.id || service.id.length > 512 ||
+              typeof service.password !== "string" || !service.password || service.password.length > 4096 ||
+              url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname) ||
+              !url.port || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+            throw new Error();
+          const key = JSON.stringify([service.id, service.version, service.pid, service.url, service.password]);
+          if (stockOwnerKey !== undefined && stockOwnerKey !== key) throw new Error();
+          return { service, url, key };
+        };
+        const native = async () => {
+          if (!valid()) throw new Error();
+          const session = await ctx.session.get({ sessionID: id });
+          if (!valid() || session?.id !== id || !sameLocation(session.location?.directory, binding.native_location) ||
+              session.revert != null) throw new Error();
+        };
+        await native();
+        await ctx.session.wait({ sessionID: id });
+        await native();
+        const owner = await registration();
+        const sameOwner = async () => {
+          if ((await registration()).key !== owner.key) throw new Error();
+        };
+        const get = async (route) => {
+          if (!valid()) throw new Error();
+          const signal = item.abort.signal, controller = new AbortController();
+          const cancel = () => controller.abort();
+          signal.addEventListener("abort", cancel, { once: true });
+          const timer = setTimeout(cancel, 2000);
+          try {
+            const response = await fetch(new URL(route, owner.url), {
+              headers: { Authorization: "Basic " + Buffer.from("opencode:" + owner.service.password).toString("base64") },
+              redirect: "error", signal: controller.signal,
+            });
+            if (!valid() || !response.ok || !response.body) throw new Error();
+            const reader = response.body.getReader(), chunks = [];
+            let length = 0;
+            try {
+              while (true) {
+                const chunk = await reader.read();
+                if (!valid() || controller.signal.aborted) throw new Error();
+                if (chunk.done) break;
+                length += chunk.value.length;
+                // ponytail: one page, 4 MiB ceiling; larger evidence holds until a bounded host read exists.
+                if (length > 4 * 1024 * 1024) throw new Error();
+                chunks.push(chunk.value);
+              }
+            } finally { await reader.cancel().catch(() => {}); }
+            await sameOwner();
+            return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", cancel);
+            cancel();
+          }
+        };
+        const proof = async () => {
+          const info = await get("/api/info");
+          if (info?.pid !== process.pid || info.version !== owner.service.version) throw new Error();
+          // A later poll must not adopt a registration rejected during a proof.
+          if (stockOwnerKey !== undefined && stockOwnerKey !== owner.key) throw new Error();
+          stockOwnerKey = owner.key;
+          const page = await get(`/api/session/${encodeURIComponent(id)}/message?limit=200&order=desc`);
+          if (!Array.isArray(page?.data) || !page.data.length || page.data.length > 200 ||
+              !page.cursor || ["previous", "next"].some((key) => typeof page.cursor[key] !== "string" ||
+                !page.cursor[key] || page.cursor[key].length > 8192) ||
+              page.data.some((m) => !m || !["agent-switched", "model-switched", "location-switched",
+                "user", "synthetic", "system", "skill", "shell", "assistant", "compaction", "idle"].includes(m.type) ||
+                !validInput(m.id)) ||
+              new Set(page.data.map((m) => m.id)).size !== page.data.length) throw new Error();
+          // Never walk cursors or filter away an interfering user/idle. Both bounds must be in this page.
+          const messages = [...page.data].reverse();
+          const index = messages.findIndex((m) => m.id === fields.native_input_id);
+          const anchor = messages[index];
+          if (anchor?.type !== "user" || anchor.text !== WAKE_TEXT || anchor.metadata?.pallium_relay_wake !== true ||
+              anchor.metadata.generation !== fields.generation || anchor.metadata.delivery_id !== fields.delivery_id)
+            throw new Error();
+          const following = messages.slice(index + 1), end = following.findIndex((m) => m.type === "idle");
+          if (end < 0 || following.slice(0, end).some((m) => m.type === "user") ||
+              !["succeeded", "failed", "interrupted"].includes(following[end].outcome)) throw new Error();
+          return { id: following[end].id, outcome: following[end].outcome,
+            prefix: JSON.stringify([anchor, ...following.slice(0, end + 1)]) };
+        };
+        const corroborate = async (selected) => {
+          if (!valid()) throw new Error();
+          const response = await ctx.session.context({ sessionID: id });
+          const messages = Array.isArray(response) ? response : response?.data;
+          const matches = Array.isArray(messages) && messages.filter((m) => m?.id === selected.id);
+          if (!valid() || !matches || matches.length !== 1 || matches[0].type !== "idle" ||
+              matches[0].outcome !== selected.outcome) throw new Error();
+        };
+        const selected = await proof();
+        await corroborate(selected);
+        if (!valid()) return;
+        const response = await wakeRequest(id, item, "poll"), session = response?.session;
+        if (!valid() || !sameWake(wake, response?.wake) || session?.runtime !== "opencode" ||
+            session.session_ref !== id || session.container_ref !== binding.container_ref ||
+            session.endpoint_id !== binding.endpoint_id || session.scope_generation !== binding.scope_generation ||
+            session.state !== "recent" || session.destination_health !== "active") return;
+        await native();
+        const final = await proof();
+        if (final.id !== selected.id || final.outcome !== selected.outcome || final.prefix !== selected.prefix) return;
+        await native();
+        await corroborate(selected);
+        await sameOwner();
+        if (!valid()) return;
+        // Backend commit fences backend authority; this is not an atomic cross-service snapshot.
+        await wakeRequest(id, item, "terminal", { ...fields, terminal_message_id: selected.id });
+      } catch { log("V2 stock history proof unavailable; admitted wake held"); }
+    };
     const runWake = async (id, item, wake) => {
       const signal = item?.abort.signal;
       if (!live(id, item, signal) || item.wakeBusy || !validInput(wake?.native_input_id) || !validDelivery(wake?.delivery_id) || !Number.isInteger(wake?.generation)) return;
@@ -453,7 +580,11 @@ export default {
           m.text === WAKE_TEXT && m.metadata?.pallium_relay_wake === true &&
           m.metadata.generation === fields.generation && m.metadata.delivery_id === fields.delivery_id);
         if (!observed(history)) {
-          if (wake.admitted) { await settleFreshWitness(id, item); return; } // Never replay a missing admitted input.
+          if (wake.admitted) {
+            if (item.witness) await settleFreshWitness(id, item);
+            else await settleStockHistory(id, item, wake, current, fields);
+            return; // Never replay a missing admitted input.
+          }
           // The stable native ID makes a lost prompt response safe to retry.
           await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
             metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
@@ -469,6 +600,7 @@ export default {
         if (!await owned(id, item, signal) || !current()) return;
         const terminalId = terminalAfter(after, fields.native_input_id) || coalescedTerminalAfter(after, fields);
         if (terminalId) await wakeRequest(id, item, "terminal", { ...fields, terminal_message_id: terminalId });
+        else await settleStockHistory(id, item, wake, current, fields);
       } catch (error) { discardWitness(); log(`V2 wake deferred: ${String(error)}`); }
       finally { if (live(id, item, signal) && item.wakeBusy === flight) item.wakeBusy = false; }
     };
