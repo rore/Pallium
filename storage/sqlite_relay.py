@@ -405,13 +405,15 @@ class SQLiteRelayMixin:
     def relay_opencode_wake(
         self, *, operation, session_ref, container_ref, endpoint_id, scope_generation,
         native_location, owner_id, generation=None, delivery_id=None,
-        native_input_id=None, terminal_message_id=None, max_chars=2300, max_messages=1, now=None,
+        native_input_id=None, terminal_message_id=None, max_chars=2300, max_messages=1,
+        require_unclaimed=False, now=None,
     ) -> dict[str, Any]:
         request = dict(
             session_ref=session_ref, container_ref=container_ref, endpoint_id=endpoint_id,
             scope_generation=scope_generation, native_location=native_location,
             owner_id=owner_id, generation=generation, delivery_id=delivery_id,
             native_input_id=native_input_id,
+            require_unclaimed=require_unclaimed,
         )
         current = _now(now)
         if operation == "context":
@@ -419,7 +421,8 @@ class SQLiteRelayMixin:
                 runtime="opencode", session_ref=session_ref, container_ref=container_ref,
                 title=None, max_chars=max_chars, max_messages=max_messages,
                 lease_seconds=60, register_session=False, exact_delivery_id=delivery_id,
-                opencode_wake=request, now=current,
+                opencode_wake=request,
+                now=now if require_unclaimed else current,
             )
         with self._begin_relay_immediate() as db:
             owner = None
@@ -1640,7 +1643,10 @@ class SQLiteRelayMixin:
         check_claim_expiry("before_acquisition")
         current = _now(now)
         managed_expiry = getattr(self, "_relay_expiry_managed", False) is True
+        require_unclaimed = opencode_wake is not None and opencode_wake.get("require_unclaimed") is True
         with self._begin_relay_immediate() as db:
+            if require_unclaimed:
+                current = _now(now)
             check_claim_expiry("after_acquisition")
 
             owner = expiry_owner = None
@@ -1715,6 +1721,12 @@ class SQLiteRelayMixin:
             if opencode_wake is not None:
                 if runtime != "opencode" or register_session or exact_delivery_id is None:
                     raise RelayConflictError("OpenCode wakes cannot register or change scope")
+                if require_unclaimed and (
+                    type(opencode_wake.get("generation")) is not int
+                    or opencode_wake.get("delivery_id") != exact_delivery_id
+                    or not opencode_wake.get("native_input_id")
+                ):
+                    raise RelayConflictError("OpenCode native wake snapshot is stale")
                 registered, wake = self._opencode_binding(db, opencode_wake, current)
                 delivery = db.get(RelayDeliveryRecord, exact_delivery_id)
                 message = db.get(RelayMessageRecord, delivery.message_id) if delivery else None
@@ -1725,6 +1737,12 @@ class SQLiteRelayMixin:
                     or delivery.recipient_container_ref != container_ref
                 ):
                     raise RelayNotFoundError("OpenCode delivery not found in the current endpoint scope")
+                if require_unclaimed and (
+                    wake.terminal or wake.claim_attempts is not None or delivery.state != "pending"
+                    or delivery.attempts != 0 or delivery.claim_token is not None
+                    or delivery.lease_expires_at is not None or _now(message.expires_at) <= current
+                ):
+                    raise RelayConflictError("OpenCode wake anchor is not unclaimed")
                 if delivery.state in {"pending", "claimed"} and _now(message.expires_at) <= current:
                     delivery.state = "expired"
                     delivery.claim_token = None

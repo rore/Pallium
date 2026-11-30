@@ -63,6 +63,223 @@ def _activation(client, base):
     return next(row["activation"] for row in rows if row["endpoint_id"] == base["endpoint_id"])
 
 
+@pytest.mark.parametrize("competing", [None, "claim", "ack"])
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_first_context_guard_after_real_writer_refusal(client, relay_admission_clock, competing):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    anchor = _send(client, base, "anchor", relay_admission_clock=relay_admission_clock).json()
+    sibling = _send(client, base, "sibling", relay_admission_clock=relay_admission_clock).json()
+    anchor_id = anchor["deliveries"][0]["delivery_id"]
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert wake["delivery_id"] == anchor_id
+    exact = _snapshot(base, wake)
+    store = client.app.state.pallium_service._storage
+
+    def state(message):
+        row, = client.get("/relay/messages/" + message["message_id"], params=SCOPE).json()["deliveries"]
+        return row
+
+    def ack(delivery):
+        response = client.post("/relay/deliveries/ack", json={
+            **SCOPE, "delivery_id": delivery["delivery_id"], "claim_token": delivery["claim_token"],
+        })
+        assert response.status_code == 200, response.text
+
+    with store._begin_relay_immediate():
+        refused = _wake(client, base, "context", **exact, max_messages=3)
+        assert refused.status_code == 503
+        assert refused.json() == {"detail": {"code": "relay_busy", "retryable": True}}
+        assert refused.headers["Retry-After"] == "1"
+        for message in (anchor, sibling):
+            row = state(message)
+            assert (row["state"], row["attempts"], row["claim_token"]) == ("pending", 0, None)
+
+    if competing:
+        won = _wake(client, base, "context", **exact)
+        assert won.status_code == 200, won.text
+        if competing == "ack":
+            ack(won.json()["deliveries"][0])
+        before = [state(message) for message in (anchor, sibling)]
+        retry = _wake(client, base, "context", **exact, max_messages=3, require_unclaimed=True)
+        assert retry.status_code == 409
+        assert retry.json() == {"detail": "OpenCode wake anchor is not unclaimed"}
+        assert [state(message) for message in (anchor, sibling)] == before
+    else:
+        retry = _wake(client, base, "context", **exact, max_messages=3, require_unclaimed=True)
+        assert retry.status_code == 200, retry.text
+        result = retry.json()
+        claimed = result["deliveries"][0]
+        assert not result["restored"] and result["wake"] == wake
+        assert (claimed["delivery_id"], claimed["state"], claimed["attempts"]) == (anchor_id, "claimed", 1)
+        ack(claimed)
+        assert (state(anchor)["state"], state(anchor)["attempts"]) == ("delivered", 1)
+
+
+@pytest.mark.parametrize("fault", ["runner", "callback"])
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_first_context_guard_rejects_committed_claim(request, monkeypatch, relay_admission_clock, fault):
+    from app import dependencies
+    from core.errors import ImmediateTransactionBusyError
+
+    create_router = dependencies.create_router
+    submissions = None
+
+    def observe_router(service, **kwargs):
+        runner = kwargs["relay_runner"]
+        project = kwargs["relay_activation_callback"]
+
+        async def run(operation):
+            nonlocal submissions
+            if submissions is not None:
+                submissions += 1
+                if fault == "runner" and submissions == 2:
+                    raise ImmediateTransactionBusyError("isolated projection runner refusal")
+            return await runner(operation)
+
+        def callback(row):
+            if fault == "callback" and submissions is not None:
+                raise ImmediateTransactionBusyError("isolated projection callback refusal")
+            return project(row)
+
+        return create_router(service, **{**kwargs, "relay_runner": run, "relay_activation_callback": callback})
+
+    monkeypatch.setattr(dependencies, "create_router", observe_router)
+    client = request.getfixturevalue("client")
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    anchor = _send(client, base, "anchor", relay_admission_clock=relay_admission_clock).json()
+    sibling = _send(client, base, "sibling", relay_admission_clock=relay_admission_clock).json()
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert wake["delivery_id"] == anchor["deliveries"][0]["delivery_id"]
+    exact = _snapshot(base, wake)
+    submissions = 0
+    first = _wake(client, base, "context", **exact, max_messages=1)
+    assert submissions == 2
+    submissions = None
+    if fault == "runner":
+        assert first.status_code == 503 and first.headers["Retry-After"] == "1"
+        assert first.json() == {"detail": {"code": "relay_busy", "retryable": True}}
+    else:
+        assert first.status_code == 200 and first.json()["session"]["activation"] is None
+        assert first.json()["deliveries"][0]["attempts"] == 1
+
+    def state(message):
+        row, = client.get("/relay/messages/" + message["message_id"], params=SCOPE).json()["deliveries"]
+        return row
+
+    claimed, waiting = state(anchor), state(sibling)
+    assert (claimed["state"], claimed["attempts"]) == ("claimed", 1)
+    assert (waiting["state"], waiting["attempts"]) == ("pending", 0)
+    retry = _wake(client, base, "context", **exact, max_messages=1, require_unclaimed=True)
+    assert retry.status_code == 409
+    assert retry.json() == {"detail": "OpenCode wake anchor is not unclaimed"}
+    assert [state(anchor), state(sibling)] == [claimed, waiting]
+
+
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_first_context_guard_requires_snapshot_from_direct_service(client, relay_admission_clock):
+    from core.relay import RelayConflictError, RelayService
+    from storage.sqlite_schema import RelayOpenCodeWakeRecord
+
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    anchor = _send(client, base, "anchor", relay_admission_clock=relay_admission_clock).json()
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert wake["delivery_id"] == anchor["deliveries"][0]["delivery_id"]
+    other = _send(client, base, "other", relay_admission_clock=relay_admission_clock).json()
+    sibling = _send(client, base, "sibling", relay_admission_clock=relay_admission_clock).json()
+    store = client.app.state.pallium_service._storage
+
+    def snapshot():
+        rows = [client.get("/relay/messages/" + item["message_id"], params=SCOPE).json()["deliveries"][0]
+                for item in (anchor, other, sibling)]
+        with store._relay_session_factory() as db:
+            row = db.get(RelayOpenCodeWakeRecord, base["endpoint_id"])
+            reservation = tuple(getattr(row, column.key) for column in row.__table__.columns)
+        return reservation, rows
+
+    before = snapshot()
+    assert all((row["state"], row["attempts"], row["claim_token"]) == ("pending", 0, None)
+               for row in before[1])
+    with pytest.raises(RelayConflictError) as refused:
+        RelayService(store).opencode_wake(
+            **base, operation="context", require_unclaimed=True, max_messages=3,
+            delivery_id=other["deliveries"][0]["delivery_id"],
+        )
+    assert str(refused.value) == "OpenCode native wake snapshot is stale"
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("guard", [False, None, "true", 1, 1.0])
+def test_first_context_guard_requires_literal_true(client, guard):
+    base = _setup(client)
+    exact = {**base, "generation": 1, "delivery_id": "relay-delivery-" + "a" * 32,
+             "native_input_id": "msg_valid"}
+    refused = _wake(client, base, "context", **exact, require_unclaimed=guard)
+    assert refused.status_code == 422
+    assert _wake(client, base, "poll", require_unclaimed=True).status_code == 422
+
+
+@pytest.mark.parametrize("boundary", ["message", "owner", "residual-lease", "terminal", "stale"])
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_first_context_guard_checks_written_state_at_acquisition(client, monkeypatch, relay_admission_clock, boundary):
+    from contextlib import contextmanager
+    from storage import sqlite_relay
+    from storage.sqlite_schema import RelayDeliveryRecord
+
+    now = datetime.now(timezone.utc)
+    clock = [now]
+    real_now = sqlite_relay._now
+    monkeypatch.setattr(sqlite_relay, "_now", lambda value=None: real_now(value) if value is not None else clock[0])
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    # Extend owner life past message TTL for the message-only boundary.
+    sent = _send(client, base, expires_in_seconds=60, relay_admission_clock=relay_admission_clock).json()
+    clock[0] += timedelta(seconds=30 if boundary == "owner" else 55)
+    assert _wake(client, base, "enroll").status_code == 200
+    wake = _wake(client, base, "poll").json()["wake"]
+    path = "/relay/messages/" + sent["message_id"]
+    exact = _snapshot(base, wake)
+    sibling = _send(client, base, "sibling", relay_admission_clock=relay_admission_clock).json()
+    sibling_path = "/relay/messages/" + sibling["message_id"]
+    sibling_before, = client.get(sibling_path, params=SCOPE).json()["deliveries"]
+    if boundary == "terminal":
+        assert _wake(client, base, "terminal", **exact, terminal_message_id="msg_guard_terminal").status_code == 200
+    if boundary == "stale":
+        exact["native_input_id"] = "msg_stale_snapshot"
+    store = client.app.state.pallium_service._storage
+    begin = store._begin_relay_immediate
+    if boundary == "residual-lease":
+        with begin() as db:
+            db.get(RelayDeliveryRecord, wake["delivery_id"]).lease_expires_at = clock[0] + timedelta(seconds=30)
+
+    @contextmanager
+    def decide_at_boundary():
+        with begin() as db:
+            if boundary in {"message", "owner"}:
+                clock[0] = now + timedelta(seconds=60 if boundary == "message" else 45)
+            yield db
+
+    before = client.get(path, params=SCOPE).json()["deliveries"]
+    monkeypatch.setattr(store, "_begin_relay_immediate", decide_at_boundary)
+    retry = _wake(client, base, "context", **exact, max_messages=3, require_unclaimed=True)
+    assert retry.status_code == 409
+    expected = {
+        "owner": "OpenCode registration is missing or stale",
+        "stale": "OpenCode native wake snapshot is stale",
+    }.get(boundary, "OpenCode wake anchor is not unclaimed")
+    assert retry.json() == {"detail": expected}
+    with store._relay_session_factory() as db:
+        row = db.get(RelayDeliveryRecord, wake["delivery_id"])
+        assert row.state == "pending" and row.attempts == 0 and row.claim_token is None
+        if boundary == "residual-lease":
+            assert real_now(row.lease_expires_at) == clock[0] + timedelta(seconds=30)
+    if boundary == "residual-lease":
+        assert client.get(path, params=SCOPE).json()["deliveries"] == before
+    sibling_after, = client.get(sibling_path, params=SCOPE).json()["deliveries"]
+    # Owner expiry changes the projected availability, not the delivery.
+    sibling_before.pop("activation")
+    sibling_after.pop("activation")
+    assert sibling_after == sibling_before
+
+
 @pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
 @pytest.mark.parametrize("pending", [False, True], ids=["idle", "pending"])
 def test_poll_activation_opt_out_preserves_poll_contract(request, monkeypatch, relay_admission_clock, pending):

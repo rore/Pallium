@@ -714,6 +714,10 @@ class RelayService:
         request["native_location"] = _opaque(request["native_location"], "native_location", maximum=4096)
         if request.get("operation") not in {"enroll", "poll", "admitted", "terminal", "detach", "context"}:
             raise ValueError("invalid OpenCode wake operation")
+        if "require_unclaimed" in request and (
+            request["operation"] != "context" or request["require_unclaimed"] is not True
+        ):
+            raise ValueError("require_unclaimed must be true and is supported only for OpenCode context")
         if "max_messages" in request and (
             request["operation"] != "context" or type(request["max_messages"]) is not int
             or not 1 <= request["max_messages"] <= 3

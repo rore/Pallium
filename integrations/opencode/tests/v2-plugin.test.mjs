@@ -1407,9 +1407,9 @@ async function contextOutageFixture(t, options = {}) {
   const restored = () => ({ session: relaySession, wake: known, restored: true,
     deliveries: [{ ...delivery, state: "delivered", claim_token: undefined }] });
   pinContainer(sessionID, container, undefined, "fixture-actor");
-  const f = await callerFixture({ wake: known, list: options.list, response: options.response,
+  const f = await callerFixture({ wake: options.first ? null : known, list: options.list, response: options.response,
     log: (entry) => logs.push(entry.message),
-    history: [{ type: "user", id: nativeID, text: projectedWake().content[0].text, metadata: projectedWake().metadata }],
+    history: options.first ? [] : [{ type: "user", id: nativeID, text: projectedWake().content[0].text, metadata: projectedWake().metadata }],
     get: (input) => options.get?.(input, armed) ?? { id: input.sessionID, location: { directory: location } },
     fetch: async (route, body, init) => {
       if (route === "/relay/deliveries/ack") {
@@ -1432,11 +1432,15 @@ async function contextOutageFixture(t, options = {}) {
         outageResponse({ session: relaySession, wake: known });
     },
   });
-  if (options.confirm !== "admitted") await f.hooks.context({ sessionID, messages: [projectedWake()] });
+  if (!options.first && options.confirm !== "admitted") await f.hooks.context({ sessionID, messages: [projectedWake()] });
   armed = true;
+  if (options.first) {
+    await f.tick();
+    assert.equal(f.native.prompt.length, 1);
+  }
   globalThis.performance = { now: () => mono };
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const advance = async (ms) => { mono += ms; t.mock.timers.tick(ms); await outageFlush(); };
+  const advance = async (ms, elapsed = ms) => { mono += elapsed; t.mock.timers.tick(ms); await outageFlush(); };
   return { ...f, known, restored, logs, attempts: () => attempts, enrollments: () => enrollments,
     acks: () => f.calls.filter((c) => c.path === "/relay/deliveries/ack").length,
     run: (user = projectedWake()) => f.hooks.context({ sessionID, messages: [user] }),
@@ -1446,6 +1450,106 @@ async function contextOutageFixture(t, options = {}) {
       try { await f.close(); } finally { removeSessionPin(sessionID); }
     },
   };
+}
+
+const firstClaim = () => outageResponse({
+  session: relaySession, wake: snapshot(), deliveries: [{ ...delivery, state: "claimed" }], restored: false,
+});
+
+test("first exact context retries typed writer refusal once", async (t) => {
+  const busy = () => new Response('{"detail":{"code":"relay_busy","retryable":true}}',
+    { status: 503, headers: { "Retry-After": "1" } });
+  const f = await contextOutageFixture(t, { first: true, admitted: false,
+    reply: (attempt) => attempt === 1 ? busy() : firstClaim() });
+  const user = projectedWake();
+  const result = f.run(user).then(() => null, (error) => error);
+  try {
+    await outageUntil(() => f.attempts() === 1);
+    await f.advance(999);
+    assert.equal(f.attempts(), 1);
+    const competing = projectedWake();
+    await assert.rejects(f.run(competing), /already in flight/);
+    assert.equal(competing.content.length, 1);
+    assert.equal(f.attempts(), 1);
+    await f.advance(1, 0.5); // Timer fires while monotonic Retry-After still has 0.5 ms left.
+    assert.equal(f.attempts(), 1);
+    await f.advance(1, 0.5);
+    assert.ifError(await result);
+    const [first, retry] = f.calls.filter((call) => call.body.operation === "context");
+    assert.deepEqual(retry.body, { ...first.body, require_unclaimed: true });
+    assert.equal(f.attempts(), 2);
+    assert.equal(user.content.length, 2);
+    assert.equal(f.acks(), 1);
+    assert.equal(f.enrollments(), 0);
+    assert.equal(f.native.prompt.length, 1);
+  } finally { await f.close(); await result; }
+});
+
+for (const fault of ["generic", "startup", "unreadable", "headerless", "lost-200",
+  "missing-delay", "invalid-delay", "no-budget", "second-busy", "old-server", "wrong-attempt",
+  "wrong-endpoint", "retired", "replaced", "terminal", "prior-ambiguous", "adopted"]) {
+  test(`first exact context fails closed: ${fault}`, async (t) => {
+    const typedBusy = (retryAfter) => new Response('{"detail":{"code":"relay_busy","retryable":true}}',
+      { status: 503, headers: retryAfter == null ? {} : { "Retry-After": retryAfter } });
+    const canSendRetry = ["second-busy", "old-server", "wrong-attempt", "wrong-endpoint"].includes(fault);
+    const ordinaryLookup = barrier();
+    let polled = snapshot();
+    const f = await contextOutageFixture(t, { first: fault !== "adopted", confirm: "admitted", admitted: false,
+      poll: () => outageResponse({ session: relaySession, wake: polled }), reply: async (attempt) => {
+      if (fault === "prior-ambiguous") {
+        if (attempt === 1) throw new Error("response uncertain");
+        if (attempt === 2) await ordinaryLookup.wait();
+        return typedBusy("1");
+      }
+      if (attempt === 2 && fault === "old-server") return outageResponse({ detail: "extra field" }, 422);
+      if (attempt === 2 && fault === "wrong-attempt")
+        return outageResponse({ session: relaySession, wake: snapshot(),
+          deliveries: [{ ...delivery, state: "claimed", attempts: 2 }], restored: false });
+      if (attempt === 2 && fault === "wrong-endpoint")
+        return outageResponse({ session: { ...relaySession, endpoint_id: "relay-session-" + "c".repeat(32) },
+          wake: snapshot(), deliveries: [{ ...delivery, state: "claimed" }], restored: false });
+      if (fault === "generic") return outageBusy();
+      if (fault === "startup") return outageResponse({ error: "service not initialized" }, 503);
+      if (fault === "unreadable") return new Response("{", { status: 503 });
+      if (fault === "headerless") throw new Error("headerless");
+      if (fault === "lost-200") return { ok: true, status: 200, text: async () => { throw new Error("body lost"); } };
+      return typedBusy(fault === "missing-delay" ? null : { "invalid-delay": "-1", "no-budget": "120" }[fault] ?? "1");
+    } });
+    const user = projectedWake();
+    const result = f.run(user).then(() => null, (error) => error);
+    let second;
+    try {
+      await outageUntil(() => f.attempts() === 1);
+      if (fault === "retired") await f.dispose();
+      if (fault === "replaced") polled = snapshot({ generation: 2, native_input_id: "msg_successor", admitted: true });
+      if (fault === "terminal") polled = snapshot({ terminal: true });
+      if (["prior-ambiguous", "replaced", "terminal"].includes(fault)) {
+        const polls = () => f.calls.filter((call) => call.body.operation === "poll").length;
+        const before = polls();
+        const heartbeat = f.tick();
+        await outageUntil(() => polls() > before);
+        await f.advance(20);
+        await heartbeat;
+      }
+      if (canSendRetry) await f.advance(1000);
+      assert.ok(await result);
+      if (fault === "prior-ambiguous") {
+        // The poll cannot rearm retry or serialize later ordinary lookups.
+        second = f.run(projectedWake()).then(() => null, (error) => error);
+        await outageUntil(() => f.attempts() === 2);
+        await assert.rejects(f.run(projectedWake()), /lookup did not return/);
+        ordinaryLookup.release();
+        assert.match((await second)?.message ?? "", /lookup did not return/);
+        assert.ok(f.calls.filter((call) => call.body.operation === "context").every((call) =>
+          !Object.hasOwn(call.body, "require_unclaimed")));
+      }
+      assert.equal(f.attempts(), fault === "prior-ambiguous" ? 3 : canSendRetry ? 2 : 1);
+      assert.equal(user.content.length, 1);
+      assert.equal(f.acks(), 0);
+      assert.equal(f.enrollments(), 0);
+      assert.equal(f.native.prompt.length, fault === "adopted" ? 0 : 1);
+    } finally { ordinaryLookup.release(); await f.close(); await result; await second; }
+  });
 }
 
 for (const fault of ["none", "no-ack", "lost-ack", "wrong-attempt", "wrong-generation",
