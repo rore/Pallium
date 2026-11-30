@@ -360,21 +360,25 @@ def _start_api_with_retry(
 ) -> subprocess.Popen | None:
     """Start the API server, retrying on startup crashes.
 
-    Each attempt mints a fresh launch token via ``token_fn`` and exports it as
+    Each spawn mints a fresh launch token via ``token_fn`` and exports it as
     ``PALLIUM_API_LAUNCH_TOKEN`` to the child environment. ``wait_for_api_fn``
     receives ``expected_nonce`` so it can verify the responding launch.
     """
+    proc = None
+    retry_killed = False
     for attempt in range(1, _API_START_MAX_ATTEMPTS + 1):
         if stop is not None and getattr(stop, "requested", False):
             return None
-        nonce = token_fn()
-        env = {**os.environ, "PALLIUM_API_LAUNCH_TOKEN": nonce}
-        env.pop("PALLIUM_API_RELAY_EXPIRY_DATABASE_URL", None)
-        if relay_expiry_database_url is not None:
-            env["PALLIUM_API_RELAY_EXPIRY_DATABASE_URL"] = relay_expiry_database_url
         started = time.monotonic()
-        proc = popen_factory(cmd, cwd=os.getcwd(), env=env)
-        emit_runtime_log("supervisor", f"started api pid={proc.pid} host={host} port={port} attempt={attempt} budget_seconds={_API_START_TIMEOUT_SECONDS:.0f}")
+        if proc is None or proc.poll() is not None:
+            nonce = token_fn()
+            env = {**os.environ, "PALLIUM_API_LAUNCH_TOKEN": nonce}
+            env.pop("PALLIUM_API_RELAY_EXPIRY_DATABASE_URL", None)
+            if relay_expiry_database_url is not None:
+                env["PALLIUM_API_RELAY_EXPIRY_DATABASE_URL"] = relay_expiry_database_url
+            proc = popen_factory(cmd, cwd=os.getcwd(), env=env)
+            retry_killed = False
+            emit_runtime_log("supervisor", f"started api pid={proc.pid} host={host} port={port} attempt={attempt} budget_seconds={_API_START_TIMEOUT_SECONDS:.0f}")
         if wait_for_api_fn(
             host, port, timeout=_API_START_TIMEOUT_SECONDS, process=proc,
             expected_nonce=nonce, stop=stop,
@@ -382,13 +386,16 @@ def _start_api_with_retry(
             emit_runtime_log("supervisor", f"api startup outcome=ready pid={proc.pid} attempt={attempt} elapsed_seconds={time.monotonic() - started:.3f}")
             return proc
         emit_runtime_log("supervisor", f"api startup outcome=unverified pid={proc.pid} attempt={attempt} elapsed_seconds={time.monotonic() - started:.3f}", stderr=True)
-        # wait_for_api returned False. Two sub-cases:
-        #   (a) process is alive but probe failed. This may be slow startup or a
-        #       foreign bind; neither is verified readiness. Kill and retry
-        #       only after the bounded startup allowance rather
-        #       than handing the supervisor a child that will never serve.
-        #   (b) process exited on its own — fall through to retry log.
-        if proc.poll() is None:
+        # An unverified child gets one retry kill. If it survives, keep
+        # checking its original launch in the remaining readiness windows.
+        if proc.poll() is not None:
+            emit_runtime_log(
+                "supervisor",
+                f"api startup failed attempt={attempt}/{_API_START_MAX_ATTEMPTS} code={proc.returncode}",
+                stderr=True,
+            )
+        elif not retry_killed:
+            retry_killed = True
             emit_runtime_log(
                 "supervisor",
                 f"api probe failed (process alive but unverified), killing pid={proc.pid} for retry attempt={attempt}/{_API_START_MAX_ATTEMPTS}",
@@ -398,12 +405,6 @@ def _start_api_with_retry(
                 _kill_tree(proc, force=True, log=emit_runtime_log)
             except Exception:
                 pass
-        else:
-            emit_runtime_log(
-                "supervisor",
-                f"api startup failed attempt={attempt}/{_API_START_MAX_ATTEMPTS} code={proc.returncode}",
-                stderr=True,
-            )
         if stop is not None and getattr(stop, "requested", False):
             return None
         if attempt < _API_START_MAX_ATTEMPTS:
@@ -487,6 +488,7 @@ def run_supervisor(
 
     # Each managed slot: (command, label, process, restart_times)
     slots: list[_ManagedSlot] = []
+    pending_api: subprocess.Popen | None = None
     exit_code = 0
     _log_fh: IO[str] | None = None
     _owns_log_fh = False
@@ -511,8 +513,15 @@ def run_supervisor(
             kwargs.setdefault("stderr", _log_fh)
         return popen_factory(cmd, **kwargs)
 
+    def _spawn_api(cmd: list[str], **kwargs) -> subprocess.Popen:
+        nonlocal pending_api
+        pending_api = _popen_with_log(cmd, **kwargs)
+        return pending_api
+
     with graceful_stop(install=True) as stop:
-        try:
+        def run() -> int:
+            nonlocal pending_api
+            exit_code = 0
             if relay_expiry_database_url is not None:
                 if stop.requested:
                     return 0
@@ -535,7 +544,7 @@ def run_supervisor(
             server_cmd = build_server_command(parsed.host, parsed.port)
             server = _start_api_with_retry(
                 server_cmd, parsed.host, parsed.port,
-                popen_factory=_popen_with_log,
+                popen_factory=_spawn_api,
                 sleep_fn=sleep_fn,
                 wait_for_api_fn=wait_for_api_fn,
                 stop=stop,
@@ -554,6 +563,7 @@ def run_supervisor(
                 use_retry_start=True,
                 restart_times=[],
             ))
+            pending_api = None
 
             for index in range(1, parsed.processors + 1):
                 if stop.requested:
@@ -639,7 +649,7 @@ def run_supervisor(
                     if slot.use_retry_start:
                         new_proc = _start_api_with_retry(
                             slot.command, parsed.host, parsed.port,
-                            popen_factory=_popen_with_log,
+                            popen_factory=_spawn_api,
                             sleep_fn=sleep_fn,
                             wait_for_api_fn=wait_for_api_fn,
                             stop=stop,
@@ -658,6 +668,7 @@ def run_supervisor(
                     )
                     slot.process = new_proc
                     if slot.use_retry_start:
+                        pending_api = None
                         _probe_failures = 0
                         _last_probe = clock()  # give new API a full probe interval before first check
                     if stop.requested:
@@ -687,8 +698,44 @@ def run_supervisor(
                                 _probe_failures = 0
                                 _last_probe = clock()  # replacement gets full probe interval before first check
                 sleep_fn(0.1)
+            return exit_code
+
+        try:
+            exit_code = run()
         finally:
             all_processes = [slot.process for slot in slots]
+            api_process = pending_api
+            if api_process is None:
+                api_process = next((slot.process for slot in slots if slot.use_retry_start), None)
+            elif not any(process is api_process for process in all_processes):
+                all_processes.append(api_process)
+            other_cleanup_error = None
+
+            def cleanup_log(component, message, **kwargs):
+                try:
+                    emit_runtime_log(component, message, **kwargs)
+                except Exception:
+                    pass
+
+            def running(process) -> bool | None:
+                nonlocal other_cleanup_error
+                try:
+                    return process.poll() is None
+                except Exception as exc:
+                    if process is not api_process:
+                        other_cleanup_error = other_cleanup_error or exc
+                    cleanup_log("supervisor", f"shutdown poll failed pid={process.pid} error_type={type(exc).__name__}", stderr=True)
+                    return None
+
+            def cleanup_kill(process, **kwargs):
+                nonlocal other_cleanup_error
+                try:
+                    kill_fn(process, log=cleanup_log, **kwargs)
+                except Exception as exc:
+                    if process is not api_process:
+                        other_cleanup_error = other_cleanup_error or exc
+                    cleanup_log("supervisor", f"shutdown kill failed pid={process.pid} error_type={type(exc).__name__}", stderr=True)
+
             # Three-pass shutdown to bound total wall time:
             #   1. Fan out SIGTERM/taskkill /T to every live child without waiting.
             #   2. Wait up to 5s per child for graceful exit (sequential, but
@@ -697,22 +744,39 @@ def run_supervisor(
             # Without pass 1's wait_timeout=0, _kill_tree would block its own
             # internal wait *and* the outer process.wait, doubling the budget.
             for process in reversed(all_processes):
-                if process.poll() is None:
-                    kill_fn(process, force=False, wait_timeout=0, log=emit_runtime_log)
+                if running(process) is True:
+                    cleanup_kill(process, force=False, wait_timeout=0)
             for process in reversed(all_processes):
-                if process.poll() is None:
+                if running(process) is not False:
                     try:
                         process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        emit_runtime_log(
+                    except Exception as exc:
+                        if process is not api_process and not isinstance(exc, subprocess.TimeoutExpired):
+                            other_cleanup_error = other_cleanup_error or exc
+                            continue
+                        live_state = running(process) if process is api_process else True
+                        if live_state is False:
+                            continue
+                        cleanup_log(
                             "supervisor",
-                            f"forcing process shutdown pid={process.pid} after terminate timeout",
+                            f"forcing process shutdown pid={process.pid} after wait failure error_type={type(exc).__name__}",
                             stderr=True,
                         )
-                        kill_fn(process, force=True, log=emit_runtime_log)
+                        if live_state is True:
+                            cleanup_kill(process, force=True)
+                        else:
+                            # Without a confirmed live PID, use the exact handle
+                            # rather than a PID-based tree operation.
+                            try:
+                                process.kill()
+                                process.wait(timeout=5)
+                            except Exception as kill_error:
+                                cleanup_log("supervisor", f"api handle shutdown failed pid={process.pid} error_type={type(kill_error).__name__}", stderr=True)
 
-            # Best-effort shutdown snapshot
-            if snapshot_config.enabled and snapshot_config.snapshot_path:
+            if api_process is not None and running(api_process) is not False:
+                cleanup_log("supervisor", f"api cleanup failed pid={api_process.pid}: exit unconfirmed; skipping shutdown snapshot", stderr=True)
+                exit_code = exit_code or 1
+            elif other_cleanup_error is None and snapshot_config.enabled and snapshot_config.snapshot_path:
                 try:
                     snapshot_dir = Path(snapshot_config.snapshot_path)
                     live_db_path = resolve_live_db_paths(config)
@@ -721,14 +785,16 @@ def run_supervisor(
                         pages_per_step=-1, sleep_between=0,
                     )
                     if path is not None:
-                        emit_runtime_log("supervisor", f"shutdown snapshot: {path.name}")
+                        cleanup_log("supervisor", f"shutdown snapshot: {path.name}")
                         prune_old_snapshots(snapshot_dir, keep=snapshot_config.max_snapshots)
                 except Exception as exc:
-                    emit_runtime_log(
+                    cleanup_log(
                         "supervisor",
                         f"shutdown snapshot failed (data loss window ~{snapshot_config.interval_seconds}s): {exc}",
                         stderr=True,
                     )
+            if other_cleanup_error is not None and sys.exc_info()[1] is None:
+                raise other_cleanup_error
     if _log_fh is not None and _owns_log_fh:
         _log_fh.close()
     return exit_code

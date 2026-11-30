@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-"""Unit tests for app.supervisor — health probe and restart resilience.
-
-All tests use fake time, fake processes, and injectable parameters.
-No real processes are spawned.  Not marked slow (fast, no real sleeping).
-"""
+"""Supervisor health probe and restart resilience tests."""
 
 from contextlib import contextmanager
 import itertools
 import os
+import subprocess
+import sys
+import time
 from unittest.mock import patch
 
 import pytest
@@ -52,31 +51,33 @@ class FakePopen:
 
     def __init__(self, poll_returns=None):
         self.pid = next(self._pid_counter)
-        self.returncode = 1
-        # poll_returns: iterable of values; exhausted → returns None forever
+        self.returncode = None
         self._poll_iter = iter(poll_returns if poll_returns is not None else [])
         self._poll_exhausted = False
         self._killed = False
         self._terminated = False
 
     def poll(self):
-        if self._poll_exhausted:
-            return None
+        if self.returncode is not None or self._poll_exhausted:
+            return self.returncode
         try:
-            val = next(self._poll_iter)
-            return val
+            self.returncode = next(self._poll_iter)
+            return self.returncode
         except StopIteration:
             self._poll_exhausted = True
             return None
 
     def kill(self):
         self._killed = True
+        self.returncode = -9
 
     def terminate(self):
         self._terminated = True
 
     def wait(self, timeout=None):
-        pass
+        if self.returncode is None and self._terminated:
+            self.returncode = 0
+        return self.returncode
 
 
 def _fake_kill_fn(process, *, force=False, **kwargs):
@@ -88,9 +89,9 @@ def _fake_kill_fn(process, *, force=False, **kwargs):
     (._killed, ._terminated) keep their meaning.
     """
     if force:
-        process._killed = True
+        process.kill()
     else:
-        process._terminated = True
+        process.terminate()
 
 
 def _make_clock(times):
@@ -166,7 +167,7 @@ def test_initial_api_retry_exhaustion_is_failure(monkeypatch):
     )
 
     assert result == 1
-    assert len(killed) == 5
+    assert len(killed) == 1
 
 
 def test_stop_during_initial_readiness_keeps_child_owned_and_skips_helpers(monkeypatch):
@@ -244,7 +245,7 @@ def test_runtime_api_retry_exhaustion_is_failure(monkeypatch):
     )
 
     assert result == 1
-    assert len(popen_calls) == 6
+    assert len(popen_calls) == 2
 
 
 def test_stop_during_runtime_retry_is_success(monkeypatch):
@@ -282,6 +283,222 @@ def test_stop_during_runtime_retry_is_success(monkeypatch):
 
     assert result == 0
     assert retry_kills == [popen_calls[1].pid]
+
+
+@pytest.mark.parametrize("replacement", [False, True], ids=["initial", "replacement"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["adopted", "cancelled", "exhausted", "late-log", "cleanup-errors", "unknown-exit",
+     "ready-survives", "worker-survives", "worker-wait-error", "api-escalation-poll-error"],
+)
+def test_supervisor_owns_exact_api_child_through_startup_and_shutdown(
+    monkeypatch, replacement, outcome,
+):
+    from types import SimpleNamespace
+
+    stop = SimpleNamespace(requested=False)
+    _use_stop(monkeypatch, stop)
+    monkeypatch.setenv("PALLIUM_SNAPSHOT_ENABLED", "true")
+    monkeypatch.setattr("app.supervisor.resolve_live_db_paths", lambda _config: None)
+    snapshots = []
+    monkeypatch.setattr("app.supervisor.create_snapshot", lambda *_a, **_kw: snapshots.append(True))
+    monkeypatch.setattr("app.supervisor._tcp_probe", lambda *_a: pytest.fail("unexpected TCP probe"))
+    original = FakePopen([1])
+    child = FakePopen()
+    worker = FakePopen()
+    spawned, readiness_nonces, retry_kills, shutdown_kills, messages = [], [], [], [], []
+    startup_error = RuntimeError("startup diagnostic failed")
+    worker_error = OSError("worker wait failed")
+
+    def spawn(command, **kwargs):
+        if "serve" not in command:
+            if outcome in {"worker-survives", "worker-wait-error"} and "app.processor" in command:
+                return worker
+            assert (replacement and len(spawned) == 1) or outcome in {"worker-survives", "worker-wait-error"}
+            return FakePopen()
+        process = original if replacement and not spawned else child
+        spawned.append((process, kwargs["env"]["PALLIUM_API_LAUNCH_TOKEN"]))
+        return process
+
+    def readiness(_host, _port, *, process, expected_nonce, **_kwargs):
+        if process is original:
+            return True
+        assert process is child
+        readiness_nonces.append(expected_nonce)
+        if outcome in {"ready-survives", "late-log", "cleanup-errors"}:
+            stop.requested = True
+            return True
+        if outcome in {"worker-survives", "worker-wait-error"}:
+            return True
+        if outcome in {"cancelled", "api-escalation-poll-error"}:
+            stop.requested = True
+        if outcome == "adopted" and len(readiness_nonces) == 2:
+            stop.requested = True
+            return True
+        return False
+
+    def log(_component, message, **_kwargs):
+        messages.append(message)
+        if outcome in {"late-log", "cleanup-errors"}:
+            late_message = "restarted api" if replacement else "api startup outcome=ready"
+            if late_message in message and str(child.pid) in message:
+                raise startup_error
+        if outcome == "cleanup-errors" and "shutdown" in message:
+            raise OSError("secondary log error")
+
+    def wait(timeout):
+        if outcome in {"adopted", "late-log", "worker-survives", "worker-wait-error"} or child._killed:
+            child.returncode = 0
+            return 0
+        if outcome == "api-escalation-poll-error":
+            def poll():
+                if not child._killed:
+                    raise OSError("API status temporarily unavailable")
+                return child.returncode
+
+            child.poll = poll
+        if outcome in {"cleanup-errors", "unknown-exit"}:
+            raise OSError("secondary wait error")
+        raise subprocess.TimeoutExpired("test-api", timeout)
+
+    def kill(process, *, force, log, **_kwargs):
+        shutdown_kills.append((process, force))
+        if process is worker:
+            return
+        if process is not child:
+            _fake_kill_fn(process, force=force)
+        elif outcome in {"cleanup-errors", "unknown-exit"}:
+            if force:
+                def poll():
+                    raise OSError("secondary poll error")
+
+                child.poll = poll
+            raise OSError("secondary kill error")
+
+    child.wait = wait
+    if outcome in {"worker-survives", "worker-wait-error"}:
+        def worker_wait(timeout):
+            if outcome == "worker-wait-error":
+                raise worker_error
+            raise subprocess.TimeoutExpired("test-worker", timeout)
+
+        worker.wait = worker_wait
+    monkeypatch.setattr("app.supervisor.emit_runtime_log", log)
+    monkeypatch.setattr("app.supervisor._kill_tree", lambda proc, **_kw: retry_kills.append(proc))
+    arguments = ["--processors", "1", "--cleaners", "0"]
+    kwargs = dict(popen_factory=spawn, wait_for_api_fn=readiness, kill_fn=kill,
+                  sleep_fn=lambda _: None, clock=lambda: 0.0, should_stop=_counter_stop(2))
+    if outcome in {"late-log", "cleanup-errors"}:
+        with pytest.raises(RuntimeError) as raised:
+            run_supervisor(arguments, **kwargs)
+        assert raised.value is startup_error
+    elif outcome == "worker-wait-error":
+        with pytest.raises(OSError) as raised:
+            run_supervisor(arguments, **kwargs)
+        assert raised.value is worker_error
+    else:
+        clean = outcome in {"adopted", "worker-survives", "api-escalation-poll-error"}
+        assert run_supervisor(arguments, **kwargs) == (0 if clean else 1)
+
+    assert [process for process, _ in spawned] == ([original] if replacement else []) + [child]
+    expected_windows = 5 if outcome in {"exhausted", "unknown-exit"} else 2 if outcome == "adopted" else 1
+    assert readiness_nonces == [spawned[-1][1]] * expected_windows
+    assert retry_kills == ([child] if outcome in {
+        "adopted", "cancelled", "exhausted", "unknown-exit", "api-escalation-poll-error",
+    } else [])
+    child_exited = outcome in {
+        "adopted", "late-log", "worker-survives", "worker-wait-error", "api-escalation-poll-error",
+    }
+    expected_kills = [(child, False)] if child_exited else [(child, False), (child, True)]
+    assert [(process, force) for process, force in shutdown_kills if process is child] == expected_kills
+    assert all(process is not original for process, _ in shutdown_kills)
+    assert snapshots == ([True] if child_exited and outcome != "worker-wait-error" else [])
+    assert any("api cleanup failed" in message for message in messages) is not child_exited
+    if outcome == "worker-survives":
+        assert worker.poll() is None and (worker, True) in shutdown_kills
+    if outcome == "worker-wait-error":
+        assert (worker, False) in shutdown_kills and (worker, True) not in shutdown_kills
+    if outcome == "api-escalation-poll-error":
+        assert child._killed and child.poll() == 0
+
+
+def test_supervisor_adopts_real_child_with_original_health_proof(monkeypatch, tmp_path):
+    """A live, slow child serves signed health and is reaped by the supervisor."""
+    child_script = """
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from app._startup_proof import CHALLENGE_HEADER, PROOF_HEADER, startup_proof
+
+port_file, release = map(Path, sys.argv[1:])
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        ready = release.exists()
+        self.send_response(200 if ready else 503)
+        self.send_header(PROOF_HEADER, startup_proof(
+            os.environ["PALLIUM_API_LAUNCH_TOKEN"], self.headers[CHALLENGE_HEADER],
+        ))
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok","initialized":true}' if ready
+                         else b'{"status":"initializing","initialized":false}')
+
+with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    pending_port = port_file.with_suffix(".tmp")
+    pending_port.write_text(str(server.server_port))
+    pending_port.replace(port_file)
+    server.serve_forever()
+"""
+    children = []
+    windows = []
+    release = tmp_path / "accept-health"
+
+    def spawn(_command, *, env, **_kwargs):
+        port_file = tmp_path / "port"
+        assert not children
+        process = subprocess.Popen(
+            [sys.executable, "-c", child_script, str(port_file), str(release)],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        children.append(process)
+        deadline = time.monotonic() + 10
+        while not port_file.exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+        return process
+
+    def readiness(host, _port, *, timeout, **kwargs):
+        port = int((tmp_path / "port").read_text())
+        ready = _wait_for_api(host, port, timeout=min(timeout, 4 if windows else 0.3), **kwargs)
+        windows.append(ready)
+        return ready
+
+    def retry_kill(process, *, force, **_kwargs):
+        assert process is children[0] and process.poll() is None and force
+        release.touch()
+
+    def shutdown(process, *, force, **_kwargs):
+        assert process is children[0]
+        if force:
+            process.kill()
+        else:
+            process.terminate()
+
+    monkeypatch.setattr("app.supervisor._kill_tree", retry_kill)
+    try:
+        assert run_supervisor(
+            ["--processors", "0", "--cleaners", "0"], popen_factory=spawn,
+            wait_for_api_fn=readiness, sleep_fn=lambda _: None,
+            should_stop=lambda: True, kill_fn=shutdown,
+        ) == 0
+        assert windows == [False, True]
+        assert len(children) == 1 and children[0].poll() is not None
+    finally:
+        for process in children:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
 
 
 def test_stop_during_successful_runtime_replacement_cleans_owned_child(monkeypatch):
@@ -1114,15 +1331,8 @@ def test_start_api_with_retry_kills_alive_unverified_proc(monkeypatch):
         token_fn=lambda: "tk",
     )
 
-    # Each unverified attempt should have triggered a kill (force=True)
-    assert len(killed) >= 1, (
-        f"expected the retry loop to kill alive-but-unverified procs, got kills={killed!r}"
-    )
-    assert all(force is True for _, force in killed), (
-        f"unverified procs must be force-killed (taskkill /F /T), got {killed!r}"
-    )
-    # And the retry budget should have been exhausted (multiple Popen calls)
-    assert len(procs) == 5, f"expected 5 attempts, got {len(procs)}"
+    assert killed == [(procs[0].pid, True)]
+    assert len(procs) == 1
 
 
 @pytest.mark.parametrize("scenario", ["slow_ready", "timeout", "foreign", "stopped", "dead"])
@@ -1157,8 +1367,9 @@ def test_startup_budget_preserves_real_probe_fencing(monkeypatch, caplog, scenar
 
     def wait(host, port, **kwargs):
         budgets.append(kwargs["timeout"])
+        started = elapsed[0]
         result = _wait_for_api(host, port, **kwargs, clock=lambda: elapsed[0], sleep_fn=advance)
-        durations.append(elapsed[0])
+        durations.append(elapsed[0] - started)
         return result
 
     monkeypatch.setattr("socket.socket", ProbeSocket)
@@ -1170,7 +1381,7 @@ def test_startup_budget_preserves_real_probe_fencing(monkeypatch, caplog, scenar
         sleep_fn=lambda _delay: None, wait_for_api_fn=wait, stop=stop,
         token_fn=lambda: nonce,
     )
-    assert budgets == [120.0] * len(spawned)
+    assert budgets == [120.0] * (1 if scenario in {"slow_ready", "stopped"} else 5)
     assert nonce not in caplog.text
     if scenario == "slow_ready":
         assert result is process
@@ -1180,7 +1391,7 @@ def test_startup_budget_preserves_real_probe_fencing(monkeypatch, caplog, scenar
     else:
         assert result is None
         assert "outcome=unverified" in caplog.text
-        assert len(spawned) == (1 if scenario == "stopped" else 5)
+        assert len(spawned) == (5 if scenario == "dead" else 1)
         assert len(killed) == (0 if scenario == "dead" else len(spawned))
         if scenario in {"timeout", "foreign"}:
             assert durations == [120.0] * 5
