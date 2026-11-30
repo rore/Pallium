@@ -435,6 +435,7 @@ export default {
       } catch (error) { log(`V2 fresh witness deferred: ${String(error)}`); }
       finally { if (!notReady && item.witness === proof) item.witness = null; }
     };
+    let stockOwnerKey;
     const settleStockHistory = async (id, item, wake, current, fields) => {
       if (!wake.admitted || wake.terminal || !/^ses_[A-Za-z0-9_-]{1,508}$/.test(id)) return;
       const binding = { ...base(id, item) }, pin = pallium.getPinnedContainer(id);
@@ -455,7 +456,9 @@ export default {
               url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname) ||
               !url.port || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
             throw new Error();
-          return { service, url, key: JSON.stringify([service.id, service.version, service.pid, service.url, service.password]) };
+          const key = JSON.stringify([service.id, service.version, service.pid, service.url, service.password]);
+          if (stockOwnerKey !== undefined && stockOwnerKey !== key) throw new Error();
+          return { service, url, key };
         };
         const native = async () => {
           if (!valid()) throw new Error();
@@ -472,30 +475,43 @@ export default {
         };
         const get = async (route) => {
           if (!valid()) throw new Error();
-          const response = await fetch(new URL(route, owner.url), {
-            headers: { Authorization: "Basic " + Buffer.from("opencode:" + owner.service.password).toString("base64") },
-            redirect: "error", signal: AbortSignal.any([item.abort.signal, AbortSignal.timeout(2000)]),
-          });
-          if (!valid() || !response.ok || !response.body) throw new Error();
-          const reader = response.body.getReader(), chunks = [];
-          let length = 0;
+          const signal = item.abort.signal, controller = new AbortController();
+          const cancel = () => controller.abort();
+          signal.addEventListener("abort", cancel, { once: true });
+          const timer = setTimeout(cancel, 2000);
           try {
-            while (true) {
-              const chunk = await reader.read();
-              if (!valid()) throw new Error();
-              if (chunk.done) break;
-              length += chunk.value.length;
-              // ponytail: one page, 4 MiB ceiling; larger evidence holds until a bounded host read exists.
-              if (length > 4 * 1024 * 1024) throw new Error();
-              chunks.push(chunk.value);
-            }
-          } finally { await reader.cancel().catch(() => {}); }
-          await sameOwner();
-          return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const response = await fetch(new URL(route, owner.url), {
+              headers: { Authorization: "Basic " + Buffer.from("opencode:" + owner.service.password).toString("base64") },
+              redirect: "error", signal: controller.signal,
+            });
+            if (!valid() || !response.ok || !response.body) throw new Error();
+            const reader = response.body.getReader(), chunks = [];
+            let length = 0;
+            try {
+              while (true) {
+                const chunk = await reader.read();
+                if (!valid() || controller.signal.aborted) throw new Error();
+                if (chunk.done) break;
+                length += chunk.value.length;
+                // ponytail: one page, 4 MiB ceiling; larger evidence holds until a bounded host read exists.
+                if (length > 4 * 1024 * 1024) throw new Error();
+                chunks.push(chunk.value);
+              }
+            } finally { await reader.cancel().catch(() => {}); }
+            await sameOwner();
+            return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", cancel);
+            cancel();
+          }
         };
         const proof = async () => {
           const info = await get("/api/info");
           if (info?.pid !== process.pid || info.version !== owner.service.version) throw new Error();
+          // A later poll must not adopt a registration rejected during a proof.
+          if (stockOwnerKey !== undefined && stockOwnerKey !== owner.key) throw new Error();
+          stockOwnerKey = owner.key;
           const page = await get(`/api/session/${encodeURIComponent(id)}/message?limit=200&order=desc`);
           if (!Array.isArray(page?.data) || !page.data.length || page.data.length > 200 ||
               !page.cursor || ["previous", "next"].some((key) => typeof page.cursor[key] !== "string" ||
@@ -538,6 +554,7 @@ export default {
         if (final.id !== selected.id || final.outcome !== selected.outcome || final.prefix !== selected.prefix) return;
         await native();
         await corroborate(selected);
+        await sameOwner();
         if (!valid()) return;
         // Backend commit fences backend authority; this is not an atomic cross-service snapshot.
         await wakeRequest(id, item, "terminal", { ...fields, terminal_message_id: selected.id });

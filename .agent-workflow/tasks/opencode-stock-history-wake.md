@@ -80,9 +80,13 @@ Private task root stock-history-wake:
   whole-change check.
 - Final source/stock-binary and evidence hashes are frozen in private receipt-final.json, candidate-final.patch and frozen-source-final/. These supersede receipt.json for the final test-helper source. Work Record updates do not change application identity.
 - The original qualification checkout is retained. The publication checkout uses the current main base for Redline and Agent Workflow validation.
+- PR #448's first hosted run passed Windows smoke and governance. Linux 3.12 stopped in the unchanged Hermes Unicode boundary case with `relay_busy` at connection setup. That exact case passed on clean main in isolation; retain the aggregate failure. Linux 3.13 exposed a candidate defect: a subsequent poll could adopt a replacement managed registration after the previous proof rejected it.
+- The correction pins the first authenticated registration for the plugin instance and checks it again before the terminal write. It also uses Node 18-compatible cancellation and waits for actual provider observation before compaction in the native fixture. The complete controlled file plus standalone fixture contract passed (57 tests); the unmodified 2.4.3 native case passed again in 50.61 seconds with two successful unattended wakes.
 
 ## Result review
 
 Agent technical review: Independent OpenCode scout, stock-host result review, 2026-11-30.
 Reviewed revision: source hashes in private receipt-final.json, base 567d9d39210b51dffb4e3ef1016c93b693034b98, stock binary d8161e79507438637d27443acf5dba06b7e2256627356a38f3ff6d036c253672 and candidate patch 01d6f929a719259fe94b414cc930dd87d4ae9997f483fdd26658d422d40b1a79.
 Verification adequacy: Technical GO. The reviewer verified the unchanged host, same-process loopback binding, bounded ordered read, native ownership and backend terminal fences, no replay, and the exact unattended native pass. Local aggregate failures and their exact passing reruns are recorded above. Hosted validation remains open. Production plugin SHA-256 is `219af35acf62edc0bc4fb0eef751ecfdb2ab9f20fd78baab06194ddc9813724e`.
+
+Independent delta review against `69577682`: GO for the registration pin, cancellation and fixture barriers. Corrected plugin SHA-256 is `e9a3c71f931a33739234c67e177e3ec22451097e2e5452bc75fc07d8c8ce66d3`. Hosted checks must validate the corrected head.

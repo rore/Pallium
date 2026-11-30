@@ -20,7 +20,7 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
 
 
 @pytest.mark.parametrize("case", [
-    "success", "reload", "199", "200", "201", "unsupported", "empty", "error",
+    "success", "legacy-abort", "reload", "199", "200", "201", "unsupported", "empty", "error",
     "missing-anchor", "wrong-id", "wrong-text", "wrong-marker", "wrong-generation", "wrong-delivery",
     "missing-continuation", "oversize", "duplicate", "competing-user", "invalid-first-idle",
     "failed", "interrupted", "changed-prefix", "changed-idle", "reordered", "native-move",
@@ -120,6 +120,7 @@ for(const name of ['exec','execFile','spawnSync','execSync','execFileSync']){
 }
 syncBuiltinESMExports();
 const mode=process.env.HISTORY_CASE,cwd=process.env.HISTORY_DIRECTORY,id='ses_history_wake';
+if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefined});
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
 let tick,cleanup,compacted=false,historyReads=0,waits=0;
 let corroborations=0;
@@ -228,12 +229,17 @@ try{
  await until(()=>logs.some(l=>l.includes('wake deferred'))||waits>0);
  if(mode==='reload'){await cleanup();cleanup=await production.setup(ctx);
   await until(()=>calls.filter(c=>c.body?.operation==='enroll'&&c.status===200).length===2);}
- const positive=['success','reload','199','200','failed','interrupted'].includes(mode);
+ const positive=['success','legacy-abort','reload','199','200','failed','interrupted'].includes(mode);
  // Explicit ticks run actual plugin polls; no ordinary prompt or receipt mutation.
  for(let n=0;n<4&&!terminals().length;n++){
   tick();await new Promise(resolve=>setTimeout(resolve,50));
  }
  if(mode==='timeout')await until(()=>logs.some(line=>line.includes('stock history proof unavailable')));
+ if(mode==='registration-replaced'){
+  const refusals=()=>logs.filter(line=>line.includes('stock history proof unavailable')).length;
+  await until(()=>{tick();return refusals()>=2||terminals().length>0});
+  assert.equal(historyReads,1,'later polls must refuse the replacement before reading history');
+ }
  if(positive)await until(()=>terminals().length===1);
  else assert.equal(terminals().length,0,JSON.stringify(calls));
  assert.equal(prompts.length,1);
@@ -261,7 +267,7 @@ try{
         delivered, = client.get("/relay/messages/" + sent["message_id"], params=SCOPE).json()["deliveries"]
         assert (delivered["state"], delivered["attempts"]) == ("delivered", 1)
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
-        assert len(terminals) == int(case in ("success", "reload", "199", "200", "failed", "interrupted"))
+        assert len(terminals) == int(case in ("success", "legacy-abort", "reload", "199", "200", "failed", "interrupted"))
         if terminals:
             assert terminals[0]["body"]["terminal_message_id"] == "msg_terminal_history"
     finally:

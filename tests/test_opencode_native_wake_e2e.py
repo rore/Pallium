@@ -2353,7 +2353,8 @@ export default {...production,setup:async ctx=>{
             missing_delivery = missing["deliveries"][0]["delivery_id"]
             missing_wake = eventually(lambda: wake_rows("admitted", missing_delivery))[-1]["request"]
             assert delivered(missing)
-            assert any("MISSING_PROOF_PAYLOAD_שלום" in json.dumps(body, ensure_ascii=False) for body in requests)
+            eventually(lambda: any("MISSING_PROOF_PAYLOAD_שלום" in json.dumps(body, ensure_ascii=False)
+                                   for body in requests))
             api("POST", prefix + "/compact", {"id": "msg_missing_proof_compaction",
                                               "delivery": "steer" if stale_anchor_243 else "queue"})
             if stale_anchor_243:
