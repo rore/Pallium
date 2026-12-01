@@ -331,6 +331,16 @@ class ClaudeWakeRegistry:
             if registration is None or registration.container_ref != container_ref:
                 return False
             if registration.state == "wake_inflight":
+                # Only a hook that could not publish its intent asks for this stamp; record busy so
+                # a later release cannot idle the running turn on an older Stop (fail closed).
+                if registration.inflight_idle is not False:
+                    self._generation += 1
+                    marked = replace(registration, generation=self._generation, inflight_idle=False)
+                    key = (runtime, session_ref, container_ref)
+                    if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: marked}):
+                        self._rehydration_refused = True
+                        self._durability_degraded = not self._quarantine_or_mark_unusable_locked()
+                    self._registrations[key] = marked
                 return True
             self._generation += 1
             busy = replace(registration, generation=self._generation, idle=False, state="busy", delivery_id=None, attempted_at=None, recipient_endpoint_id=None, wake_frame_id=None)
@@ -485,11 +495,22 @@ class ClaudeWakeRegistry:
         # A hook writes its intent before the request, and only an applied registration deletes it.
         # So a pending intent is newer than the last applied one: e.g. a refused prompt busy must
         # not let an earlier trailing Stop idle release a running wake turn. Its replay applies later.
-        if self._state_dir is not None:
-            intent = self._read_intent_locked(*key)
-            if intent is not None and type(intent.get("idle")) is bool:
-                return intent["idle"]
-        return current.inflight_idle
+        # Absent means no newer intent; an unreadable or malformed one is unknown (None), not absent.
+        path = self._intent_path(*key) if self._state_dir is not None else None
+        if path is None:
+            return current.inflight_idle
+        try:
+            with _open_atomic_state_file(path) as source:
+                intent = json.loads(source.read())
+        except FileNotFoundError:
+            return current.inflight_idle
+        except (OSError, ValueError):
+            return None
+        if isinstance(intent, dict) and type(intent.get("idle")) is bool and intent.get("closed") is not True:
+            return intent["idle"]
+        if isinstance(intent, dict) and intent.get("closed") is True:
+            return current.inflight_idle  # a pending close leaves the reservation to its own path
+        return None
 
     def release_consumed(self, *, recipient_endpoint_id: str, frame_id: str) -> bool:
         """Release only the reservation whose exact durable frame an admitted wake turn consumed."""
@@ -509,7 +530,7 @@ class ClaudeWakeRegistry:
             key, current = matches[0]
             # Registrations apply in hook order (intent compare-before-apply). If the last one was a
             # Stop's idle, the consuming turn already ended: a late release must leave the session idle.
-            # Unknown disposition keeps the fence for ACK or lease recovery.
+            # Unknown disposition keeps the fence; the exact ACK still releases it (lease recovery skips it).
             idle = self._disposition_locked(key, current)
             if idle is None:
                 return False

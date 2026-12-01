@@ -1656,16 +1656,19 @@ def register_claude_wake(
     container_ref: object,
     *,
     idle: bool = False
-) -> bool:
-    """Write ahead the credential handoff; ambiguous HTTP leaves that intent intact."""
+) -> bool | None:
+    """Write ahead the credential handoff; ambiguous HTTP leaves that intent intact.
+
+    True: applied. False: intent published, request unconfirmed. None: no intent was published.
+    """
     socket_path = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
     token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
     values = ("claude-code", session_ref, container_ref, socket_path, token)
     if not all(_credential_value(value, maximum) for value, maximum in zip(values[:3], _CREDENTIAL_LIMITS[:3], strict=True)):
-        return False
+        return None
     if not all(_credential_value(value, maximum) for value, maximum in zip(values[3:], _CREDENTIAL_LIMITS[3:], strict=True)):
         close_claude_wake(session_ref, container_ref, credential_loss=True)
-        return False
+        return None
     body_data: dict[str, object] = {
         "runtime": "claude-code",
         "session_ref": session_ref,
@@ -1678,9 +1681,9 @@ def register_claude_wake(
     body = json.dumps(body_data).encode("utf-8")
     if len(body) > _CREDENTIAL_BODY_MAX_BYTES:
         close_claude_wake(session_ref, container_ref, credential_loss=True)
-        return False
+        return None
     if not _write_wake_intent(body_data):
-        return False
+        return None
     request = urllib.request.Request(
         f"{PALLIUM_BASE_URL}{CLAUDE_WAKE_REGISTER_PATH}",
         data=body,

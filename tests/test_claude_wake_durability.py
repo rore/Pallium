@@ -2580,6 +2580,61 @@ def test_pending_prompt_intent_outranks_an_earlier_stop_idle(tmp_path: Path, pat
     assert registry.register(**{**PAYLOAD, "idle": False}, intent_id="busy-4")  # the replay still applies
 
 
+@pytest.mark.parametrize("path", ["frame", "ack"])
+@pytest.mark.parametrize("pending", ["unreadable", "malformed"])
+def test_unreadable_pending_intent_is_unknown_not_absent(tmp_path: Path, monkeypatch, path: str, pending: str) -> None:
+    """A durable pending busy that cannot be read must not let an older Stop idle release the turn."""
+    import core.claude_wake as wake
+
+    registry, endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")  # Stop's trailing idle
+    _write_intent(tmp_path, {**PAYLOAD, "idle": False}, "busy-4")  # real pending busy
+    target = _intent_path(tmp_path, PAYLOAD["session_ref"])
+    if pending == "malformed":
+        target.write_text("{", encoding="utf-8")
+    else:
+        native = wake._open_atomic_state_file
+
+        def guarded(candidate):
+            if Path(candidate) == target:
+                raise PermissionError("controlled")
+            return native(candidate)
+
+        monkeypatch.setattr(wake, "_open_atomic_state_file", guarded)
+    if path == "frame":
+        assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is False
+        assert [c["state"] for c in registry.recovery_candidates() if c["delivery_id"] == "d1"] == ["wake_inflight"]
+    else:
+        assert registry.release_delivery("d1") is True
+        assert PAYLOAD["session_ref"] not in {c["session_ref"] for c in registry.recovery_candidates()}  # busy
+
+
+@pytest.mark.parametrize("path", ["frame", "ack"])
+def test_absent_intent_follows_the_last_applied_stop(tmp_path: Path, path: str) -> None:
+    """Control: no pending intent, so the trailing Stop idle is the newest truth."""
+    registry, endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")
+    assert not _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
+    if path == "frame":
+        assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is True
+    else:
+        assert registry.release_delivery("d1") is True
+    states = {c["session_ref"]: c["state"] for c in registry.recovery_candidates()}
+    assert states.get(PAYLOAD["session_ref"]) == "idle"
+
+
+def test_unfenced_stamp_on_a_reservation_records_busy(tmp_path: Path) -> None:
+    """An unpublished prompt intent falls back to mark_busy; a later ACK must not idle the turn."""
+    registry, _endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")  # Stop's trailing idle
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    assert registry.mark_busy(**key) is True
+    assert ClaudeWakeRegistry(state_dir=tmp_path).release_delivery("d1") is True  # survives reload
+    assert PAYLOAD["session_ref"] not in {
+        c["session_ref"] for c in ClaudeWakeRegistry(state_dir=tmp_path).recovery_candidates()
+    }
+
+
 def test_wake_frame_persists_top_level_with_base_shaped_rows(tmp_path: Path) -> None:
     registry, endpoint = _inflight(tmp_path)
     frame = "3" * 32
@@ -2661,7 +2716,7 @@ def test_base_reader_and_writer_keep_the_fence_with_top_level_frames(tmp_path: P
         sys.modules.pop("base_claude_wake", None)
     raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
     assert "wake_frames" not in raw
-    # Back on the candidate: the fence survived; without frame proof only ACK or lease recovery releases it.
+    # Back on the candidate: the fence survived; without frame proof only the exact ACK releases it.
     again = ClaudeWakeRegistry(state_dir=tmp_path)
     assert again.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is False
     assert again.release_delivery("d1") is True

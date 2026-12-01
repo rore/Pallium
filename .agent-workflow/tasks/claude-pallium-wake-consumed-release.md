@@ -216,7 +216,7 @@ Findings:
 Rejected direction: a wall-clock admission deadline. The hook can lose its request early (connection reset), so its Stop can register before the deadline while the callback is still running. The manager's probe showed the deadline-only candidate still flips to busy.
 
 Delta:
-- Persistence. Rows are back to the base shape. Frame ids live in one optional top-level `wake_frames: {recipient_endpoint_id: {"frame_id": 32-hex, "idle"?: bool}}` in the same atomic snapshot. `idle` is the last applied in-flight registration, absent when unknown. The new reader is strict about shape and refuses a non-dict map, a bad endpoint, a bad frame, a non-bool `idle` or an extra key. An orphan entry is dropped with a warning, and its row keeps the fence. Base readers ignore the key, and the base writer drops it while keeping `wake_inflight`. After that, release fails closed and ACK or lease recovery applies.
+- Persistence. Rows are back to the base shape. Frame ids live in one optional top-level `wake_frames: {recipient_endpoint_id: {"frame_id": 32-hex, "idle"?: bool}}` in the same atomic snapshot. `idle` is the last applied in-flight registration, absent when unknown. The new reader is strict about shape and refuses a non-dict map, a bad endpoint, a bad frame, a non-bool `idle` or an extra key. An orphan entry is dropped with a warning, and its row keeps the fence. Base readers ignore the key, and the base writer drops it while keeping `wake_inflight`. After that, a frame release fails closed and only the exact ACK releases the fence (lease recovery skips `wake_inflight`).
 - Causal ordering. Registrations already apply in hook order through the intent compare-before-apply in `register()`. The UserPromptSubmit hook already registers busy through it. Changes:
   - The hook now always sends `claude_turn_admission="none"`, so the server never applies an unfenced busy stamp for a prompt, even when the busy registration's response is lost.
   - `claude_wake_frame_id` may ride with `"none"`.
@@ -236,7 +236,7 @@ Verification:
 - Updated expectations: the short-prompt payload now carries `"none"`; the stubbed-registration failed-wake case stays `unreachable`.
 - Pre-existing local failure, unrelated (it also fails on 93fc662a): `test_capacity_limiter_reserves_released_token_for_waiting_borrower`.
 
-Rollback runbook (replaces the earlier one): no registry move is needed. An older service reads the snapshot, and its first write drops only `wake_frames`. In-flight fences survive, and they release by ACK or lease recovery.
+Rollback runbook (replaces the earlier one; corrected in v5): no registry move is needed and none is allowed, because moving the registry drops in-flight fences. An older service reads the snapshot, and its first write drops only `wake_frames`. In-flight fences survive. Lease recovery skips `wake_inflight`, so only the exact ACK releases them. The older service's ACK always releases to `busy`, so a session whose turn had already ended stays busy (not wake-eligible) until its next Stop or prompt registration. That is fail-closed, with no unsafe wake.
 
 ## Result review v3
 
