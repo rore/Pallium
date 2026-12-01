@@ -41,10 +41,11 @@ Applied before merge: the hook file was copied into the installed checkout (untr
 
 - `tests/test_claude_code_integration.py` and `tests/test_hook_deadline_safety.py`: 63 passed.
 - `tests/test_agent_relay_hooks.py -k "compact or stop"`: passed.
-- Real API-error qualification: pending; it blocks merge.
+- Released Claude Code 2.1.333, tested at `621d00e3` against a loopback fixture provider and an isolated Pallium service. Both turns returned the fixture API error and ran `UserPromptSubmit` followed by `StopFailure`, with no normal `Stop`. The observation-only control left the actual registry busy. The real StopFailure hook registered idle over HTTP. This verifies the API-error path only. See the [qualification receipt](https://github.com/rore/Pallium/pull/452#issuecomment-7305484577).
+- Hosted Windows smoke and governance passed. Both Linux aggregates failed on Relay deadlines. All four exact failed nodes passed in isolation on `621d00e3`; the failed aggregates remain on record.
 
 ## Result review
 
 Agent technical review: clean-context read-only subagent on #451 (`da84c040`), GO.
 Reviewed revision: `da84c040`. This branch carries the identical code diff.
-Verification adequacy: Adequate for the unit and installer scope. It found installer idempotence, the exact registration arguments, deadline coverage and uninstall coverage. The real API-error qualification is tracked as a merge blocker.
+Verification adequacy: Independent source review covered installer idempotence, the exact registration arguments, deadline coverage and uninstall. A separate coordinator-run native control verified real hook dispatch and the HTTP registry transition against the same application blobs.
