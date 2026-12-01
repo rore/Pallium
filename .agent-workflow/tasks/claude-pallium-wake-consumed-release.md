@@ -263,3 +263,31 @@ Verification:
 Agent technical review: clean-context read-only subagent. On `0312fbdb` over `93fc662a`: GO, 492 passed and 4 skipped, one low finding and two nits. On `1e5f8cf4` (the fix): GO. The unlocked intent read is safe because writes are atomic with `os.replace` and server deletes run under `_lock`. Leftover intents carry the hook's latest intention, and close leaves no `idle`.
 Reviewed revision: `1e5f8cf4`, plus this Work Record text.
 Verification adequacy: Good. The late ACK, lost response, reload, rollback and refused-registration arms each have a test. The rollback test no longer depends on git history. One nit was applied (the `app/dependencies.py` comment). Not applied: the generation bump before the disposition read in `release_delivery`, which is the existing pattern and harmless.
+
+## v5 delta: unknown intent, frame forwarding and rollback outcome
+
+Findings (manager reproduction of CodeRabbit on `40a5280a`):
+- A real pending busy intent that could not be read was treated as absent. An older Stop's idle then released both the frame and the ACK to idle.
+- The prompt hook forwarded the frame even when no intent was published.
+- The rollback runbook claimed lease recovery releases fences.
+
+Fix:
+- `_disposition_locked` reads the intent directly. FileNotFoundError means absent, and the applied disposition applies. Any other read error, or a malformed intent, is unknown: the frame release keeps the fence, and the ACK releases to busy. A pending closed intent falls back to the applied disposition.
+- `register_claude_wake` now returns None when no intent was published, False when it was published but unconfirmed, and True when it applied. `user_prompt_submit` sends `"none"` and the frame only once the intent is published, so a lost HTTP confirmation still keeps both. Without a published intent the turn forwards no frame and keeps the server's busy stamp.
+- `mark_busy` on a `wake_inflight` row now records the busy disposition durably, so a later ACK releases to busy. This fails closed: a session can stay busy until its next prompt only when the trailing Stop also publishes no intent.
+- The rollback runbook is corrected, with the operator action.
+
+Verification:
+- The new tests below fail on `40a5280a` (6 failed) and pass on the candidate. The `absent`, `applied` and `lost-response` controls pass on both.
+  - `test_unreadable_pending_intent_is_unknown_not_absent[unreadable|malformed × frame|ack]`
+  - `test_absent_intent_follows_the_last_applied_stop[frame|ack]`
+  - `test_unfenced_stamp_on_a_reservation_records_busy`
+  - `test_claude_wake_prompt_forwards_frame_only_after_intent_publication[applied|lost-response|unpublished]`
+- Two hook tests return to their base expectations, because their hook publishes no intent and keeps the server stamp.
+- Focused suites, covering durability, dispatch, the Relay hooks, Claude Code integration and hook deadline safety: 542 passed and 4 skipped, plus 61 passed.
+
+## Result review v5
+
+Agent technical review: clean-context read-only subagent on `6365976b` over `40a5280a`, GO, 14 selected passed. No caller relies on a plain False. A lost HTTP confirmation keeps `"none"` and the frame. The `mark_busy` write-failure branch mirrors the existing busy branch. The `mark_busy` stamp from Stop's legacy turn is corrected by its trailing idle registration, and otherwise fails closed.
+Reviewed revision: `6365976b`. `8b1ce2fa` adds only the runbook's operator action.
+Verification adequacy: Good. Each manager and CodeRabbit arm has a test that fails on the previous head, plus controls for the absent intent and lost confirmation. Residual: a dropped frame leaves the fence to the exact ACK alone, as the runbook states.
