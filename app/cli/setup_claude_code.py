@@ -172,6 +172,7 @@ def _register_hooks(settings: dict) -> dict:
         ("SessionEnd", "session_end.py", 8),
         ("UserPromptSubmit", "user_prompt_submit.py", 12),
         ("Stop", "stop.py", 15),
+        ("StopFailure", "stop_failure.py", 8),
         ("PreCompact", "pre_compact.py", 8),
     ]
 
