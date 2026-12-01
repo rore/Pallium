@@ -2550,3 +2550,194 @@ def test_activation_warning_preserves_base_exception(tmp_path, monkeypatch, capl
     assert caught.value is interrupted
     assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
     assert not [record for record in caplog.records if record.name == "app.claude_wake"]
+
+
+
+def _inflight(tmp_path: Path, frame: str = "3" * 32):
+    from unittest.mock import MagicMock
+
+    endpoint = "relay-session-" + "a" * 32
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-1")
+    assert _register(registry, tmp_path, {**PAYLOAD, "session_ref": "other-session", "idle": True}, "idle-2")
+    assert registry.attempt(**key, transport=MagicMock(return_value=True), delivery_id="d1",
+                            recipient_endpoint_id=endpoint, frame_id=frame).outcome == "accepted"
+    return registry, endpoint
+
+
+@pytest.mark.parametrize("path", ["frame", "ack"])
+def test_pending_prompt_intent_outranks_an_earlier_stop_idle(tmp_path: Path, path: str) -> None:
+    """Trailing Stop idle applied after the reservation; the woken prompt's busy was written but refused."""
+    registry, endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")  # Stop's trailing idle
+    _write_intent(tmp_path, {**PAYLOAD, "idle": False}, "busy-4")  # prompt busy, never applied
+    if path == "frame":
+        assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is True
+    else:
+        assert registry.release_delivery("d1") is True
+    assert PAYLOAD["session_ref"] not in {c["session_ref"] for c in registry.recovery_candidates()}  # busy
+    assert registry.register(**{**PAYLOAD, "idle": False}, intent_id="busy-4")  # the replay still applies
+
+
+@pytest.mark.parametrize("path", ["frame", "ack"])
+@pytest.mark.parametrize("pending", ["unreadable", "malformed"])
+def test_unreadable_pending_intent_is_unknown_not_absent(tmp_path: Path, monkeypatch, path: str, pending: str) -> None:
+    """A durable pending busy that cannot be read must not let an older Stop idle release the turn."""
+    import core.claude_wake as wake
+
+    registry, endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")  # Stop's trailing idle
+    _write_intent(tmp_path, {**PAYLOAD, "idle": False}, "busy-4")  # real pending busy
+    target = _intent_path(tmp_path, PAYLOAD["session_ref"])
+    if pending == "malformed":
+        target.write_text("{", encoding="utf-8")
+    else:
+        native = wake._open_atomic_state_file
+
+        def guarded(candidate):
+            if Path(candidate) == target:
+                raise PermissionError("controlled")
+            return native(candidate)
+
+        monkeypatch.setattr(wake, "_open_atomic_state_file", guarded)
+    if path == "frame":
+        assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is False
+        assert [c["state"] for c in registry.recovery_candidates() if c["delivery_id"] == "d1"] == ["wake_inflight"]
+    else:
+        assert registry.release_delivery("d1") is True
+        assert PAYLOAD["session_ref"] not in {c["session_ref"] for c in registry.recovery_candidates()}  # busy
+
+
+@pytest.mark.parametrize("path", ["frame", "ack"])
+def test_absent_intent_follows_the_last_applied_stop(tmp_path: Path, path: str) -> None:
+    """Control: no pending intent, so the trailing Stop idle is the newest truth."""
+    registry, endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")
+    assert not _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
+    if path == "frame":
+        assert registry.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is True
+    else:
+        assert registry.release_delivery("d1") is True
+    states = {c["session_ref"]: c["state"] for c in registry.recovery_candidates()}
+    assert states.get(PAYLOAD["session_ref"]) == "idle"
+
+
+def test_unfenced_stamp_on_a_reservation_records_busy(tmp_path: Path) -> None:
+    """An unpublished prompt intent falls back to mark_busy; a later ACK must not idle the turn."""
+    registry, _endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")  # Stop's trailing idle
+    key = {k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")}
+    assert registry.mark_busy(**key) is True
+    assert ClaudeWakeRegistry(state_dir=tmp_path).release_delivery("d1") is True  # survives reload
+    assert PAYLOAD["session_ref"] not in {
+        c["session_ref"] for c in ClaudeWakeRegistry(state_dir=tmp_path).recovery_candidates()
+    }
+
+
+def test_wake_frame_persists_top_level_with_base_shaped_rows(tmp_path: Path) -> None:
+    registry, endpoint = _inflight(tmp_path)
+    frame = "3" * 32
+    raw = lambda: json.loads(registry._canonical.read_text(encoding="utf-8"))
+    assert raw()["wake_frames"] == {endpoint: {"frame_id": frame}}
+    assert all("wake_frame_id" not in row and "inflight_idle" not in row for row in raw()["registrations"])
+    reloaded = ClaudeWakeRegistry(state_dir=tmp_path)
+    # No registration since the reservation: unknown disposition survives reload and keeps the fence.
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id=frame) is False
+    assert raw()["wake_frames"] == {endpoint: {"frame_id": frame}}
+    assert _register(reloaded, tmp_path, {**PAYLOAD, "idle": False}, "busy-1")  # the wake prompt after restart
+    assert raw()["wake_frames"] == {endpoint: {"frame_id": frame, "idle": False}}
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id="4" * 32) is False
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id=frame) is True
+    assert "wake_frames" not in raw()
+
+
+@pytest.mark.parametrize("last_idle", [False, True], ids=["prompt-busy", "stop-idle"])
+def test_reload_keeps_the_last_applied_disposition(tmp_path: Path, last_idle: bool) -> None:
+    """A restart between the last registration and the admission callback keeps busy/idle exact."""
+    registry, endpoint = _inflight(tmp_path)
+    assert _register(registry, tmp_path, {**PAYLOAD, "idle": False}, "busy-1")
+    if last_idle:
+        assert _register(registry, tmp_path, {**PAYLOAD, "idle": True}, "idle-3")  # the turn ended first
+    reloaded = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is True
+    states = {c["session_ref"]: c["state"] for c in reloaded.recovery_candidates()}
+    assert states.get(PAYLOAD["session_ref"]) == ("idle" if last_idle else None)  # busy rows are not candidates
+
+
+@pytest.mark.parametrize("frames", [
+    [],
+    {"relay-session-bad": {"frame_id": "3" * 32}},
+    {"relay-session-" + "a" * 32: {"frame_id": "F" * 32}},
+    {"relay-session-" + "a" * 32: "3" * 32},
+    {"relay-session-" + "a" * 32: {"frame_id": "3" * 32, "idle": 1}},
+    {"relay-session-" + "a" * 32: {"frame_id": "3" * 32, "extra": True}},
+])
+def test_malformed_wake_frames_refuse_rehydration(tmp_path: Path, frames) -> None:
+    registry, _endpoint = _inflight(tmp_path)
+    raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
+    raw["wake_frames"] = frames
+    registry._canonical.write_text(json.dumps(raw), encoding="utf-8")
+    assert ClaudeWakeRegistry(state_dir=tmp_path)._rehydration_refused is True
+
+
+def test_orphan_wake_frame_is_dropped_and_fence_kept(tmp_path: Path) -> None:
+    registry, endpoint = _inflight(tmp_path)
+    raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
+    raw["wake_frames"]["relay-session-" + "b" * 32] = {"frame_id": "5" * 32, "idle": False}
+    registry._canonical.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert reloaded._rehydration_refused is False
+    assert _register(reloaded, tmp_path, {**PAYLOAD, "idle": False}, "busy-1")
+    assert reloaded.release_consumed(recipient_endpoint_id="relay-session-" + "b" * 32, frame_id="5" * 32) is False
+    assert reloaded.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is True
+
+
+def test_base_reader_and_writer_keep_the_fence_with_top_level_frames(tmp_path: Path) -> None:
+    """Rollback: the merged-base registry reads the new snapshot, and its rewrite keeps wake_inflight."""
+    import importlib.util
+    import sys
+
+    registry, endpoint = _inflight(tmp_path)
+    # Pinned copy of the released reader/writer (abff75b8): CI test checkouts are shallow.
+    base_src = (Path(__file__).parent / "fixtures" / "claude_wake_abff75b8.py.txt").read_text(encoding="utf-8")
+    base_file = tmp_path / "base_claude_wake.py"
+    base_file.write_text(base_src, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("base_claude_wake", base_file)
+    base = importlib.util.module_from_spec(spec)
+    sys.modules["base_claude_wake"] = base
+    try:
+        spec.loader.exec_module(base)
+        old = base.ClaudeWakeRegistry(state_dir=tmp_path)
+        assert old._rehydration_refused is False
+        assert [c["state"] for c in old.recovery_candidates() if c["delivery_id"] == "d1"] == ["wake_inflight"]
+        assert _register(old, tmp_path, {**PAYLOAD, "session_ref": "other-session", "idle": False}, "busy-2")
+    finally:
+        sys.modules.pop("base_claude_wake", None)
+    raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
+    assert "wake_frames" not in raw
+    # Back on the candidate: the fence survived; without frame proof only the exact ACK releases it.
+    again = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert again.release_consumed(recipient_endpoint_id=endpoint, frame_id="3" * 32) is False
+    assert again.release_delivery("d1") is True
+
+
+def test_hook_registry_reader_accepts_top_level_frames(tmp_path: Path, monkeypatch) -> None:
+    """Credential-loss close for an unrelated session must still read the snapshot while a frame is in flight."""
+    import importlib.util
+    import sys
+
+    _inflight(tmp_path)
+    hooks = Path(__file__).resolve().parents[1] / "integrations" / "claude-code" / "hooks"
+    spec = importlib.util.spec_from_file_location("claude_hook_common_reader", hooks / "common.py")
+    common = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "claude_hook_common_reader", common)
+    sys.path.insert(0, str(hooks))
+    try:
+        spec.loader.exec_module(common)
+    finally:
+        sys.path.pop(0)
+    monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", tmp_path)
+    monkeypatch.setattr(common, "_wake_binding_matches_service", lambda: True)
+    assert common._captured_wake_admission("other-session", PAYLOAD["container_ref"])[0] is True
+    assert common._captured_wake_admission(PAYLOAD["session_ref"], PAYLOAD["container_ref"])[0] is True

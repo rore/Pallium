@@ -46,7 +46,7 @@ _IDE_TAG_RE = re.compile(
 
 _LEGACY_WAKE_NOTICE = "Pallium Relay wake notice: new messages available."
 # Must match app/claude_wake_transport.py _wake_frame(); a cross-check test guards drift.
-_WAKE_NOTICE_RE = re.compile(r"Pallium Relay wake notice: new messages available\. \[pallium-wake:v1:[0-9a-f]{32}\]")
+_WAKE_NOTICE_RE = re.compile(r"Pallium Relay wake notice: new messages available\. \[pallium-wake:v1:([0-9a-f]{32})\]")
 
 def _strip_ide_context(text: str) -> str:
     return _IDE_TAG_RE.sub("", text).strip()
@@ -61,15 +61,20 @@ def main() -> None:
         has_session = isinstance(session_id, str) and bool(session_id)
         container_ref = resolve_container_ref(cwd, session_id if has_session else None, True, False)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
-        if has_session:
-            register_claude_wake(session_id, container_ref, idle=False)
+        # Registration is intent-fenced, so a delayed one can never overwrite this turn's Stop.
+        # Once the intent is published the turn below never asks for an unfenced busy stamp, even
+        # when the response is lost: the request may still apply, and a stamp could land after Stop.
+        # Without a published intent the server has nothing newer than an earlier Stop, so the turn
+        # forwards no frame and asks for the busy stamp instead (fail closed).
+        published = has_session and register_claude_wake(session_id, container_ref, idle=False) is not None
         pending_closes, close_generation = get_pending_relay_close_batch(
             session_id if has_session else None
         )
 
         if not isinstance(prompt, str) or not prompt or prompt.startswith("/"):
             return
-        internal_wake = prompt == _LEGACY_WAKE_NOTICE or _WAKE_NOTICE_RE.fullmatch(prompt) is not None
+        marked_wake = _WAKE_NOTICE_RE.fullmatch(prompt)
+        internal_wake = prompt == _LEGACY_WAKE_NOTICE or marked_wake is not None
         source_turn_id = source_turn_key(payload.get("prompt_id"))
         if not internal_wake and session_id and not (has_session and source_turn_id) and check_dedup(
             prompt, session_id
@@ -103,7 +108,7 @@ def main() -> None:
         ) if has_session else ""
         if relay_scope:
             work_refs_status = "unavailable"
-            relay_response = relay_turn("claude-code", session_id, container_ref, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=0.75, request=relay_request)
+            relay_response = relay_turn("claude-code", session_id, container_ref, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=0.75, request=relay_request, claude_turn_admission="none" if published else None, claude_wake_frame_id=marked_wake.group(1) if marked_wake and published else None)
             relay_response = relay_response or {}
             confirmed_refs = confirmed_registry_work_refs(relay_response)
             candidate_status = relay_response.get("structural_work_refs_status")

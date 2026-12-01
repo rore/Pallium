@@ -914,6 +914,10 @@ class RelayTurnRequest(BaseModel):
         default=None,
         description="Claude Stop hooks with a confirmed idle registration opt out of the post-turn busy stamp.",
     )
+    claude_wake_frame_id: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{32}$",
+        description="Additive: the marker of the Claude wake frame this internal wake turn consumed.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -938,6 +942,8 @@ class RelayTurnRequest(BaseModel):
             raise ValueError("previous_container_ref, previous_endpoint_id, and previous_scope_generation are required together")
         if self.claude_turn_admission is not None and self.runtime != "claude-code":
             raise ValueError("claude_turn_admission is supported only for Claude Code")
+        if self.claude_wake_frame_id is not None and self.runtime != "claude-code":
+            raise ValueError("claude_wake_frame_id is supported only for Claude Code wake turns")
         if self.wake_delivery_id is not None:
             if self.runtime not in {"codex", "hermes"}:
                 raise ValueError("wake_delivery_id is supported only for Codex and Hermes")
