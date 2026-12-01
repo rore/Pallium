@@ -236,7 +236,7 @@ Verification:
 - Updated expectations: the short-prompt payload now carries `"none"`; the stubbed-registration failed-wake case stays `unreachable`.
 - Pre-existing local failure, unrelated (it also fails on 93fc662a): `test_capacity_limiter_reserves_released_token_for_waiting_borrower`.
 
-Rollback runbook (replaces the earlier one; corrected in v5): no registry move is needed and none is allowed, because moving the registry drops in-flight fences. An older service reads the snapshot, and its first write drops only `wake_frames`. In-flight fences survive. Lease recovery skips `wake_inflight`, so only the exact ACK releases them. The older service's ACK always releases to `busy`, so a session whose turn had already ended stays busy (not wake-eligible) until its next Stop or prompt registration. That is fail-closed, with no unsafe wake.
+Rollback runbook (replaces the earlier one; corrected in v5): no registry move is needed and none is allowed, because moving the registry drops in-flight fences. An older service reads the snapshot, and its first write drops only `wake_frames`. In-flight fences survive. Lease recovery skips `wake_inflight`, so only the exact ACK releases them. The older service's ACK always releases to `busy`, so a session whose turn had already ended stays busy (not wake-eligible) until its next Stop or prompt registration. That is fail-closed, with no unsafe wake. Operator action to restore it: submit any prompt in that Claude session. Its Stop registers idle, and queued Relay messages then wake normally. The registry must not be edited or moved.
 
 ## Result review v3
 
