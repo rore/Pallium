@@ -186,6 +186,10 @@ def test_close_endpoint_write_failure_preserves_exact_intent_for_recovery(
         newer = {**PAYLOAD, "token": "new-token", "intent_id": "new"}
         write_intent(newer)
     registry.recover_intents()
+    if replace_closed_intent:
+        # The replayed newer idle stays unconfirmed until its own live request confirms it.
+        assert registry.recovery_candidates() == []
+        assert client.post("/internal/claude-wake/register", json=newer).status_code == 204
     restarted = ClaudeWakeRegistry(state_dir=state_dir)
     if not replace_closed_intent:
         assert not intent.exists() and restarted.recovery_candidates() == []

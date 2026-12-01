@@ -238,6 +238,10 @@ class ClaudeWakeRegistry:
         self._rehydration_refused = False
         self._durability_degraded = False
         self._reconcile_signal: Callable[[], None] | None = None
+        # Exact idle intent progress, in memory only (never idle proof): scope key ->
+        # (intent_id, stage). Stages: replay-persisted/replay-completed for a replayed
+        # (unconfirmed) idle, live-applied/live-completed for a live idle registration.
+        self._handled: dict[tuple[str, str, str], tuple[str, str]] = {}
         if state_dir is not None:
             self._load()
 
@@ -252,8 +256,13 @@ class ClaudeWakeRegistry:
         idle: bool = False,
         intent_id: str | None = None,
         complete_registration: Callable[..., bool | None] | None = None,
+        replayed: bool = False,
     ) -> bool:
-        """Admit safety state, then consume intent only after completion (False defers)."""
+        """Admit safety state, then consume intent only after completion (False defers).
+
+        ``replayed`` marks an intent recovered from disk. A replayed idle is not live
+        evidence: it is applied busy and kept, so only its own live request can confirm idle.
+        """
         if not isinstance(idle, bool) or not self._valid_registration(
             runtime, session_ref, container_ref, socket_path, token
         ):
@@ -281,6 +290,25 @@ class ClaudeWakeRegistry:
                     return False
             elif key not in self._registrations and len(self._registrations) >= MAX_REGISTRATIONS:
                 raise ValueError("registration capacity reached")
+            tracked = self._state_dir is not None and idle
+            entry = self._handled.get(key) if tracked else None
+            stage = entry[1] if entry is not None and entry[0] == intent_id else None
+            if stage == "live-completed" or (replayed and stage == "replay-completed"):
+                return True  # Exact duplicate: no write, activation or unlink.
+            if stage == "live-applied" or (replayed and stage == "replay-persisted"):
+                # Idle (or busy) is already persisted; finish only the activation.
+                if complete_registration is not None and complete_registration(
+                    runtime=runtime, session_ref=session_ref, container_ref=container_ref,
+                ) is False:
+                    return False
+                if stage == "live-applied":
+                    self._delete_intent_locked(runtime, session_ref, container_ref, expected_intent_id=intent_id)
+                    self._handled[key] = (intent_id, "live-completed")
+                    self.signal_reconcile()
+                else:
+                    self._handled[key] = (intent_id, "replay-completed")
+                return True
+            unconfirmed = tracked and replayed
             self._generation += 1
             existing = self._registrations.get(key)
             # Reader-first stage: new admissions remain legacy; native transitions
@@ -297,23 +325,35 @@ class ClaudeWakeRegistry:
                     socket_path=socket_path, token=token, generation=self._generation,
                     admission_id=None,
                     expires_at=(float("inf") if self._state_dir else self._clock() + TTL_SECONDS),
-                    idle=idle, state="idle" if idle else "busy",
+                    idle=idle and not unconfirmed,
+                    state="idle" if idle and not unconfirmed else "busy",
                 )
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: registration}):
+                if unconfirmed:
+                    self._registrations[key] = registration  # Never wake on it; retry next pass.
                 return False
             if self._state_dir is not None and not self._clear_unusable_locked():
                 return False
             self._registrations[key] = registration
+            if tracked:
+                self._handled[key] = (intent_id, "replay-persisted" if unconfirmed else "live-applied")
+            else:
+                self._handled.pop(key, None)
             if complete_registration is not None and complete_registration(
                 runtime=runtime, session_ref=session_ref, container_ref=container_ref,
             ) is False:
                 return False
+            if unconfirmed:
+                self._handled[key] = (intent_id, "replay-completed")
+                return True  # Keep the intent for its own live request.
             if self._state_dir is not None:
                 self._delete_intent_locked(
                     runtime, session_ref, container_ref,
                     expected_intent_id=intent_id,
                 )
+                if tracked:
+                    self._handled[key] = (intent_id, "live-completed")
                 self.signal_reconcile()
             return True
 
@@ -560,6 +600,7 @@ class ClaudeWakeRegistry:
                             applied = self.register(
                                 **{key: intent[key] for key in ("runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id")},
                                 complete_registration=complete_registration,
+                                replayed=True,
                             )
                     except (KeyError, ValueError):
                         applied = False
@@ -576,6 +617,7 @@ class ClaudeWakeRegistry:
                 ):
                     updated = dict(self._registrations)
                     updated.pop(scope, None)
+                    self._handled.pop(scope, None)
                     if not self._write_canonical_locked(updated):
                         self._registrations = updated
                         self._rehydration_refused = True
@@ -622,6 +664,7 @@ class ClaudeWakeRegistry:
                     if not self._write_canonical_locked(updated):
                         return
                     self._registrations = updated
+                    self._handled.pop((runtime, session_ref, container_ref), None)
             # Never remove the scoped intent: it may represent a competing admission.
             if self._read_json(path) == notice:
                 try:
@@ -689,6 +732,7 @@ class ClaudeWakeRegistry:
         if self._state_dir is not None and not self._write_canonical_locked(updated):
             return False
         self._registrations = updated
+        self._handled.pop(key, None)
         self._delete_intent_locked(
             runtime, session_ref, container_ref,
             expected_intent_id=expected_intent_id,
@@ -826,6 +870,7 @@ class ClaudeWakeRegistry:
             del updated[key]
             if self._write_canonical_locked(updated):
                 self._registrations = updated
+                self._handled.pop(key, None)
                 return True
         return False
 
