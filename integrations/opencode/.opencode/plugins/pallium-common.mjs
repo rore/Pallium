@@ -490,18 +490,25 @@ export function formatInjection(injectableBlocks, containerRef, budgetChars, thr
 
 // --- HTTP -------------------------------------------------------------------
 
-export async function palliumRequest(method, reqPath, payload, signal) {
+export async function palliumRequest(method, reqPath, payload, signal, deadline, canIssue, onIssue) {
   if (signal?.aborted) return null;
   const url = `${PALLIUM_BASE_URL}${reqPath}`;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener("abort", cancel, { once: true });
-  const timer = setTimeout(() => controller.abort(), HTTP_TIMEOUT_MS);
+  let timer = deadline === undefined ? setTimeout(() => controller.abort(), HTTP_TIMEOUT_MS) : undefined;
   try {
     const init = { method, signal: controller.signal, headers: {} };
     if (payload !== undefined && payload !== null) {
       init.body = JSON.stringify(payload);
       init.headers["Content-Type"] = "application/json";
+    }
+    if (deadline !== undefined) {
+      if (canIssue?.() === false || signal?.aborted) return null;
+      const remaining = deadline - performance.now();
+      if (!(remaining > 0)) return null;
+      timer = setTimeout(() => controller.abort(), Math.min(HTTP_TIMEOUT_MS, remaining));
+      onIssue?.();
     }
     const resp = await fetch(url, init);
     // Treat any non-2xx as failure (returns null), matching the Python hooks
@@ -524,23 +531,29 @@ export async function palliumRequest(method, reqPath, payload, signal) {
   }
 }
 
-export async function relayRequest(method, reqPath, payload, timeoutMs, signal, onHttpError, onHeaders) {
+export async function relayRequest(method, reqPath, payload, timeoutMs, signal, onHttpError, onHeaders, deadline) {
   if (signal?.aborted) return null;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener("abort", cancel, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timer = deadline === undefined ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
     const isGet = method === "GET";
     const query = isGet ? "?" + new URLSearchParams(payload).toString() : "";
-    const resp = await fetch(`${PALLIUM_BASE_URL}${reqPath}${query}`, {
+    const init = {
       method,
       signal: controller.signal,
       ...(isGet ? {} : {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       }),
-    });
+    };
+    if (deadline !== undefined) {
+      const remaining = deadline - performance.now();
+      if (!(remaining > 0) || signal?.aborted) return null;
+      timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, remaining));
+    }
+    const resp = await fetch(`${PALLIUM_BASE_URL}${reqPath}${query}`, init);
     // Observe before reading the body: a timeout must not erase Retry-After.
     try { onHeaders?.(resp.status, resp.headers?.get("Retry-After") ?? null); } catch {}
     if (!resp.ok) {
