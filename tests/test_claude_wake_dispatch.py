@@ -1845,10 +1845,25 @@ def test_post_start_lost_http_idle_stays_unconfirmed_without_wake(
     from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
     from tests.test_claude_code_integration import _load_claude_hook
 
+    import app.claude_wake as wake
+
     scope = {"container_ref": PAYLOAD["container_ref"]}
     transport_called = threading.Event()
     http_opened = threading.Event()
     transport_calls: list[tuple[str, str]] = []
+    key = ("claude-code", "lost-http", scope["container_ref"])
+    armed = threading.Event()
+    replayed_pass = threading.Event()
+    original_recover = wake.recover_claude_relay_wakes
+
+    def observed_recover(registry, *args, **kwargs):
+        started_after_send = armed.is_set()
+        original_recover(registry, *args, **kwargs)
+        # Only a full pass that began after the send, with the replayed row present, counts.
+        if started_after_send and key in registry._registrations:
+            replayed_pass.set()
+
+    monkeypatch.setattr(wake, "recover_claude_relay_wakes", observed_recover)
     monkeypatch.setattr(
         "app.claude_wake.claude_wake_transport",
         lambda socket_path, token: transport_calls.append((socket_path, token)) or transport_called.set() or True,
@@ -1895,10 +1910,13 @@ def test_post_start_lost_http_idle_stays_unconfirmed_without_wake(
         })
         assert sent.status_code == 200
         message_id = sent.json()["message_id"]
-        # Reconciliation replays the lost idle as unconfirmed (busy): it must not wake. The
-        # wait covers more than one natural poll; this is not an SLA.
-        assert not transport_called.wait(timeout=2.5), "a replayed idle must not reach transport"
-        assert transport_calls == []
+        # Reconciliation replays the lost idle as unconfirmed (busy): it must not wake.
+        registry = app.state.claude_wake_registry
+        armed.set()
+        registry.signal_reconcile()
+        assert replayed_pass.wait(timeout=10), "a reconcile pass after the send must process the replayed idle"
+        assert registry._registrations[key].state == "busy"
+        assert not transport_called.is_set() and transport_calls == []
         status = http.get(f"/relay/messages/{message_id}", params=scope)
         assert status.status_code == 200
         delivery = status.json()["deliveries"][0]
