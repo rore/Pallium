@@ -690,7 +690,7 @@ def create_router(
     audit_log_enabled: bool = False,
     relay_service: RelayService | None = None,
     claude_wake_registry: ClaudeWakeRegistry | None = None,
-    claude_wake_verify_binding: Callable[..., bool] | None = None,
+    claude_wake_verify_binding: Callable[..., bool | None] | None = None,
     relay_send_callback: Callable[[dict[str, Any], dict[str, str]], None] | None = None,
     relay_turn_callback: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     relay_turn_snapshot_callback: Callable[[dict[str, Any]], CodexWakeReservation | None] | None = None,
@@ -1321,10 +1321,13 @@ def create_router(
                         if exc.status_code != 404:
                             raise
 
-            if not await _run_relay_operation(lambda: wake_registry.register(
+            registered = await _run_relay_operation(lambda: wake_registry.register(
                 **payload, complete_registration=complete_registration,
                 verify_binding=claude_wake_verify_binding,
-            )):
+            ))
+            if registered is None:
+                raise HTTPException(status_code=503, detail="claude_wake_binding_unavailable")
+            if not registered:
                 raise HTTPException(status_code=409, detail="registration rejected")
         except (TypeError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
             raise HTTPException(status_code=400, detail="invalid registration")

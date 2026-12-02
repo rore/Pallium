@@ -833,7 +833,10 @@ def build_router(
         session_ref = projection.get("session_ref", projection.get("recipient_session_ref"))
         container_ref = projection.get("container_ref", projection.get("recipient_container_ref"))
         runtime = projection.get("runtime", projection.get("recipient_runtime"))
-        claude_state = registry.state_for(recipient_endpoint_id=endpoint_id, session_ref=session_ref, container_ref=container_ref) if runtime == "claude-code" and all(isinstance(value, str) for value in (endpoint_id, session_ref, container_ref)) else None
+        claude_state = registry.state_for(
+            recipient_endpoint_id=endpoint_id, session_ref=session_ref, container_ref=container_ref,
+            scope_generation=projection.get("scope_generation"),
+        ) if runtime == "claude-code" and all(isinstance(value, str) for value in (endpoint_id, session_ref, container_ref)) else None
         codex_reserved = runtime == "codex" and isinstance(endpoint_id, str) and (
             endpoint_id in reserved_endpoints if reserved_endpoints is not None
             else codex_registry.snapshot_if_usable(endpoint_id) is not None

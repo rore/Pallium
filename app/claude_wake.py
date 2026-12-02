@@ -118,6 +118,7 @@ def schedule_claude_relay_wake(
     session_ref = delivery.get("recipient_session_ref")
     recipient = result.get("recipient")
     container_ref = delivery.get("recipient_container_ref") or scope.get("container_ref")
+    original_container = container_ref
     selector = recipient.removeprefix("claude-code:") if isinstance(recipient, str) else ""
     valid_selector = selector == session_ref or bool(
         re.fullmatch(r"@[a-z0-9][a-z0-9_-]{0,31}", selector)
@@ -189,7 +190,7 @@ def schedule_claude_relay_wake(
                 pass
 
         def notify_unreachable() -> None:
-            if on_unreachable is None:
+            if on_unreachable is None or container_ref != original_container:
                 return
             try:
                 on_unreachable(attempt_started_at)
@@ -262,13 +263,15 @@ def schedule_claude_relay_wake(
     assert worker is not None
     return worker
 
-def claude_wake_binding_verifier(relay_service: Any) -> Callable[..., bool]:
+def claude_wake_binding_verifier(relay_service: Any) -> Callable[..., bool | None]:
     """Idle authority: the scope must currently hold exactly this endpoint at this generation."""
-    def verify(*, runtime, session_ref, container_ref, endpoint_id, scope_generation) -> bool:
+    def verify(*, runtime, session_ref, container_ref, endpoint_id, scope_generation) -> bool | None:
         try:
             view = relay_service.session_view_by_endpoint(endpoint_id)
-        except Exception:
+        except RelayNotFoundError:
             return False
+        except Exception:
+            return None  # Lookup unavailable; the matching intent stays live for a retry.
         return (
             isinstance(view, dict)
             and view.get("runtime") == runtime

@@ -1737,16 +1737,34 @@ def _register_claude_wake(
     request_timeout = _bounded_timeout(_CREDENTIAL_HTTP_TIMEOUT)
     if request_timeout <= 0:
         return False
+    request_deadline = HookDeadline(time.monotonic() + request_timeout) if bound is not None else None
     try:
         opener = _build_opener(
             urllib.request.ProxyHandler({}),
             _RejectCredentialRedirects(),
         )
         def send_request():
-            with opener.open(request, timeout=request_timeout):
+            timeout = request_timeout if request_deadline is None else min(
+                request_deadline.remaining(), remaining_safe_time(),
+            )
+            if timeout <= 0:
+                return False
+            try:
+                with opener.open(request, timeout=timeout):
+                    return True
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    if request_deadline is None or exc.code != 503 or json.loads(exc.read(256)) != {
+                        "detail": "claude_wake_binding_unavailable",
+                    }:
+                        return False
+            remaining = min(request_deadline.remaining(), remaining_safe_time())
+            if remaining <= 0:
+                return False
+            with opener.open(request, timeout=remaining):
                 return True
 
-        return _run_before_deadline(send_request)
+        return _run_before_deadline(send_request, request_deadline)
     except Exception:
         return False
 

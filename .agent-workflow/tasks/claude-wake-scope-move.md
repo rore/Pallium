@@ -14,14 +14,17 @@
 **Discovery:** Stop can publish idle in the destination while the endpoint remains in the source. An exact metadata-only move preserves the endpoint and historical delivery scope. An idle bound only to the scope can arm a replacement or stale generation.
 **Material assumptions:** The existing one-character rendering limit prevents claim mutation. One exact retry within the existing hook deadline can recover either loss ordering. If both responses are lost or registration is unconfirmed, the delivery remains available to ordinary pull.
 **Plan:** Use the locked existing endpoint move with a one-character budget and at most one identical retry. Publish bound idle only after a confirmed move from a listener advertising support. Use a single intent slot for old and new hooks. Check the endpoint and generation before registration and in the final SQLite pending-candidate read. Refresh bound idle on confirmed return trips. Validate the optional binding pair in strict readers while preserving exact close and ACK rules. Keep the old listener and no-credential Stop pickup paths.
+
+Address the final PR review within the same scope: distinguish a definite binding mismatch from an unavailable lookup. Preserve a matching scoped intent on lookup failure, before any mutation. Return a distinct 503 for this case only. The live bound hook retries that response once with the identical POST, within the original one-second request budget and overall hook deadline. Generic errors and mismatches do not retry; replay still cannot grant idle. In `state_for`, keep the existing exact `wake_inflight` endpoint check first, regardless of the current binding. For other bound rows, return unknown unless both endpoint and generation match. API projections already have the generation; dashboard projections read it alongside the endpoint without per-row lookups. In the shared wake worker, capture the original callback scope and suppress `on_unreachable` when dispatch retargets to another container; for same-scope updates retain the storage `last_seen_at` guard.
 **Verification plan:**
 - Both response-loss orderings and custody → `tests/test_claude_wake_scope_move.py` and isolated stock Claude 2.1.334 qualification.
 - Replacement, stale generation, delayed idle, return trip, and bound-row cleanup → exact controls in `tests/test_claude_wake_scope_move.py`.
 - Compatibility and regression → affected Claude wake suites and required whole-change CI.
-**Plan review:** Agent technical review: independent architecture review approved the single-intent-slot plan. Later result review covered exact retry, final generation checking, removal of the competing claim fallback, bound-idle refresh, and strict reader compatibility.
-**Approvals:** Approved by user 2026-12-02: "i approve". Covers the repository-move plan and API wiring correction. Separate human result review remains pending.
+- Transient lookup failure, stale readiness, and retargeted unreachable outcome → focused registration, projection, and dispatch controls with the real hook/router/storage paths.
+**Plan review:** Agent technical review: independent architecture review approved the single-intent-slot plan. Later review covered the move retry, generation checking, binding refresh, and strict readers. A clean-context plan review approved the three final PR corrections after confirming the exact retry budget, in-flight custody priority, and original-scope guard.
+**Approvals:** Approved by user 2026-12-02: "i approve". Covers the repository-move plan and API wiring correction. The task owner's separate result approval for `90c3ea4d` is recorded on PR #455. The final review corrections stay within the approved repository-move scope.
 **Exceptions:** —
-**State:** Blocked
+**State:** Ready to implement
 <!-- agent-workflow:end -->
 
 ## Evidence
@@ -47,3 +50,11 @@ Independent architecture review and the task owner approved the wiring correctio
 Import-linter reported zero violations. `tests/test_claude_wake_scope_move.py` and `tests/test_claude_wake_registration.py` passed together: 105 tests.
 
 The Windows full non-slow suite on `6aa7879a` (AnyIO 4.14.2) stopped at 3,135 passes, five skips, one xfail, and two Codex failures. The dashboard timing test passed serially on both the candidate and base. The delayed prompt subprocess hit its eight-second deadline again on the candidate and passed once serially on the base. The same timeout occurred during earlier OpenCode-only qualification, so a regression is not established. Preserve these failures without changing assertions or retrying the broad local suite. A draft PR can run the required hosted checks; merge remains blocked pending those checks and human result review.
+
+## Final PR review
+
+On `90c3ea4d`, Linux 3.12 and 3.13, Windows smoke, aggregate CI, Redline and Agent Workflow passed. The task owner approved the result. Final review found three actionable gaps in the same repository-move contract: transient verifier errors were treated as definitive mismatches, projections could report a stale bound row as ready, and a retargeted wake could mark an endpoint in the original scope unreachable. Correct these on this branch and reuse the prior native evidence for the unchanged move-loss path.
+
+The correction preserves the intent on lookup errors, bounds the live retry to the typed response, and keeps replay busy-only. The API and dashboard pass the endpoint generation to the registry; a retargeted attempt cannot report an unreachable result to its old scope. The focused scope-move file passed 30 tests and the import-boundary check reported zero violations.
+
+The affected scope-move, registration, dispatch, and dashboard files passed 243 tests with two skips. Independent result review cleared all three corrections after the retry test confirmed exact pending delivery custody before retry, no premature wake or ACK, and one successful ACK for that delivery after hook emission. Both final retry cases passed. The full non-slow lane is running on this correction; hosted CI must pass again on the new PR head.

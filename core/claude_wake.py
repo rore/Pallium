@@ -262,12 +262,13 @@ class ClaudeWakeRegistry:
         replayed: bool = False,
         bound_endpoint_id: str | None = None,
         bound_scope_generation: int | None = None,
-        verify_binding: Callable[..., bool] | None = None,
-    ) -> bool:
+        verify_binding: Callable[..., bool | None] | None = None,
+    ) -> bool | None:
         """Admit safety state, then consume intent only after completion (False defers).
 
         ``replayed`` marks an intent recovered from disk. A replayed idle is not live
         evidence: it is applied busy and kept, so only its own live request can confirm idle.
+        A None result means the binding lookup failed before any registration mutation.
         """
         if not isinstance(idle, bool) or not self._valid_registration(
             runtime, session_ref, container_ref, socket_path, token
@@ -301,13 +302,17 @@ class ClaudeWakeRegistry:
                     or intent.get("bound_scope_generation") != bound_scope_generation
                 ):
                     return False
-            if bound and (verify_binding is None or verify_binding(
-                runtime=runtime, session_ref=session_ref, container_ref=container_ref,
-                endpoint_id=bound_endpoint_id, scope_generation=bound_scope_generation,
-            ) is not True):
-                # A stale binding can never become valid: retire it, arm nothing.
-                self._delete_intent_locked(runtime, session_ref, container_ref, expected_intent_id=intent_id)
-                return False
+            if bound:
+                verified = verify_binding(
+                    runtime=runtime, session_ref=session_ref, container_ref=container_ref,
+                    endpoint_id=bound_endpoint_id, scope_generation=bound_scope_generation,
+                ) if verify_binding is not None else False
+                if verified is None:
+                    return None
+                if verified is not True:
+                    # A stale binding can never become valid: retire it, arm nothing.
+                    self._delete_intent_locked(runtime, session_ref, container_ref, expected_intent_id=intent_id)
+                    return False
             if self._state_dir is not None:
                 if key not in self._registrations:
                     # A replayed idle never evicts: retained intents would evict each other forever.
@@ -553,6 +558,7 @@ class ClaudeWakeRegistry:
         recipient_endpoint_id: str,
         session_ref: str,
         container_ref: str,
+        scope_generation: int | None = None,
     ) -> str | None:
         # Read paths must not wait behind a native write; unknown is truthful here.
         if not self._lock.acquire(blocking=False):
@@ -567,6 +573,12 @@ class ClaudeWakeRegistry:
                 ):
                     return item.state
             item = self._active_locked(RUNTIME, session_ref, container_ref)
+            if item is not None and item.bound_endpoint_id is not None and (
+                item.bound_endpoint_id != recipient_endpoint_id
+                or type(scope_generation) is not int
+                or item.bound_scope_generation != scope_generation
+            ):
+                return None
             return item.state if item is not None else None
         finally:
             self._lock.release()
@@ -604,7 +616,7 @@ class ClaudeWakeRegistry:
             ]
     def recover_intents(
         self, *, complete_registration: Callable[..., bool | None] | None = None,
-        verify_binding: Callable[..., bool] | None = None,
+        verify_binding: Callable[..., bool | None] | None = None,
     ) -> None:
         """Apply write-ahead intents after startup without claiming Relay work."""
         if self._intents is None:

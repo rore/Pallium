@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import threading
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -130,6 +131,8 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
     h = type("H", (), {})()
     h.stop, h.prompt, h.common, h.registry, h.http, h.relay = stop, prompt, commons[0], registry, http, relay
     h.cwd, h.capability, h.transport, h.turns = [A], [True], [], []
+    h.registrations = []
+    h.acks = []
     h.lose = []      # per /relay/turn POST: None, "before" (never reaches) or "after" (response lost)
     h.woke = threading.Event()
 
@@ -146,6 +149,8 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
             response = http.get(path, params=body)
         else:
             response = http.request(method, path, json=body)
+        if path == "/relay/deliveries/ack":
+            h.acks.append((body["delivery_id"], response.status_code))
         if response.status_code != 200:
             return None
         data = response.json() if response.content else None
@@ -157,8 +162,13 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
         def open(self, request, timeout):
             path = request.full_url.removeprefix(commons[0]["PALLIUM_BASE_URL"])
             response = http.post(path, content=request.data, headers={"Content-Type": "application/json"})
+            if path == "/internal/claude-wake/register":
+                h.registrations.append((request.data, timeout, response.status_code))
             if response.status_code >= 400:
-                raise OSError(response.status_code)
+                raise urllib.error.HTTPError(
+                    request.full_url, response.status_code, "fixture response", response.headers,
+                    io.BytesIO(response.content),
+                )
             return io.BytesIO(b"")
 
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", CRED["socket_path"])
@@ -186,10 +196,12 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
     def send(container=A):
         assert http.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender",
                                               "container_ref": container}).status_code == 200
-        assert http.post("/relay/messages", json={
+        response = http.post("/relay/messages", json={
             "sender_runtime": "codex", "sender_session_ref": "sender",
             "recipient": "claude-code:" + SID, "payload": "D-payload", "container_ref": container,
-        }).status_code == 200
+        })
+        assert response.status_code == 200
+        return response.json()["deliveries"][0]["delivery_id"]
 
     def natural_prompt() -> str:
         try:
@@ -211,6 +223,7 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
     assert commons[0]["relay_turn"]("claude-code", SID, A, request=relay_request)
     assert commons[0]["register_claude_wake"](SID, A, idle=False) is True
     h.turns.clear()
+    h.registrations.clear()
     try:
         yield h
     finally:
@@ -315,6 +328,52 @@ def test_refused_binding_arms_nothing_and_claims_nothing(harness, monkeypatch) -
     h.run_stop()
     assert len(h.turns) == 1 and h.deliveries() == [("pending", 0, A)] and h.transport == []
     assert _state(h.registry) is None
+    assert [status for _, _, status in h.registrations] == [409]
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_bound_stop_retries_transient_lookup_once_without_replaying_idle(harness, monkeypatch, failures):
+    from app.claude_wake import recover_claude_registration_intents
+
+    h = harness
+    delivery = h.send()
+    original = type(h.relay).session_view_by_endpoint
+    observations = []
+    intent = h.registry._intent_path("claude-code", SID, B)
+
+    def lookup(relay, endpoint):
+        if len(h.registrations) == 1 and not observations:
+            observations.append((
+                json.loads(intent.read_bytes()), _state(h.registry), h.acks[:], h.transport[:],
+                relay.pending_candidate(runtime="claude-code", session_ref=SID, container_ref=B),
+            ))
+        if failures_left[0]:
+            failures_left[0] -= 1
+            raise TimeoutError("test lookup unavailable")
+        return original(relay, endpoint)
+
+    failures_left = [failures]
+    monkeypatch.setattr(type(h.relay), "session_view_by_endpoint", lookup)
+    h.cwd[0] = B
+    h.run_stop()
+
+    first, second = h.registrations
+    assert first[0] == second[0]
+    assert 0 < second[1] <= first[1] <= 1
+    assert (first[2], second[2]) == (503, 204 if failures == 1 else 503)
+    retained, state, acks, wakes, pending = observations[0]
+    assert (retained, state, acks, wakes) == (json.loads(first[0]), None, [], [])
+    assert (pending["delivery_id"], pending["state"]) == (delivery, "pending")
+    if failures == 1:
+        assert not intent.exists()
+        _wake_and_emit_once(h)
+        assert h.acks == [(delivery, 200)]
+    else:
+        assert json.loads(intent.read_bytes()) == json.loads(first[0])
+        assert _state(h.registry) is None
+        recover_claude_registration_intents(h.registry, h.relay)
+        assert _state(h.registry) == "busy"
+        assert h.deliveries() == [("pending", 0, A)] and h.transport == []
 
 
 def test_old_listener_runs_the_whole_legacy_stop_path(harness) -> None:
@@ -379,6 +438,54 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
         wake.drain_claude_relay_wakes(h.registry)
     assert h.transport == [], "old idle at generation g must not dispatch at g+2"
     assert h.deliveries()[0][:2] == ("pending", 0)
+
+
+def test_bound_readiness_tracks_scope_generation_in_api_and_dashboard(harness, client, monkeypatch):
+    h = harness
+    h.cwd[0] = B
+    h.run_stop()
+    monkeypatch.setattr(client.app.state, "claude_wake_registry", h.registry)
+    scope = {"runtime": "claude-code", "session_ref": SID, "container_ref": B}
+    endpoint, = h.relay.list_sessions(**scope)
+    eid, generation = endpoint["endpoint_id"], endpoint["scope_generation"]
+
+    def readiness():
+        api = h.http.get("/relay/sessions", params=scope)
+        dashboard = client.get("/dashboard/api/relay/sessions", params=scope)
+        assert api.status_code == dashboard.status_code == 200
+        return [response["activation"]["availability"] for response in (
+            api.json()[0], dashboard.json()["sessions"][0],
+        )]
+
+    assert readiness() == ["ready", "ready"]
+    for source, target, expected in ((B, C, generation), (C, B, generation + 1)):
+        h.relay.turn(**{**scope, "container_ref": target}, max_chars=1,
+                     previous_container_ref=source, previous_endpoint_id=eid,
+                     previous_scope_generation=expected)
+    assert readiness() == ["unknown", "unknown"]
+
+
+def test_retargeted_unreachable_wake_leaves_old_scope_endpoint_active(harness, monkeypatch):
+    from app.claude_wake import drain_claude_relay_wakes
+    from app.dependencies import dispatch_relay_wake
+
+    h = harness
+    h.send()
+    h.cwd[0] = B
+    h.run_stop()
+    endpoint = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=B)[0]["endpoint_id"]
+    h.relay.turn(runtime="claude-code", session_ref=SID, container_ref=A, max_chars=1)
+    candidate = h.relay.pending_candidate(runtime="claude-code", session_ref=SID, container_ref=B)
+    monkeypatch.setattr("app.claude_wake.claude_wake_transport", lambda *args: h.transport.append(args) or "unreachable")
+    dispatch_relay_wake(
+        {"deliveries": [{**candidate, "recipient_endpoint_id": endpoint, "recipient_runtime": "claude-code",
+                         "recipient_session_ref": SID, "recipient_container_ref": A}]},
+        {"container_ref": A}, relay_service=h.relay, registry=h.registry, codex_registry=None,
+    )
+    drain_claude_relay_wakes(h.registry)
+    old_scope, = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=A)
+    assert old_scope["endpoint_id"] != endpoint and old_scope["destination_health"] == "active"
+    assert len(h.transport) == 1 and _state(h.registry) == "unreachable"
 
 
 @pytest.mark.parametrize("lost", ["before", "after"])
