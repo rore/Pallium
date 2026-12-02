@@ -2696,7 +2696,28 @@ def test_capacity_eviction_drops_handled_entry_so_retained_replay_recreates(tmp_
     assert _register(registry, tmp_path, {**PAYLOAD, "session_ref": "other"}, "other")  # Evicts the replayed row.
     assert tuple(_scope().values()) not in registry._registrations
     assert set(registry._handled) <= set(registry._registrations)
+    registry.recover_intents(complete_registration=activate)  # Full: a replayed idle never evicts.
+    assert calls == [PAYLOAD["session_ref"]]
+    monkeypatch.setattr(wake, "MAX_REGISTRATIONS", 2)  # Space becomes available.
     registry.recover_intents(complete_registration=activate)  # Retained X must be recreated, not skipped.
     assert calls == [PAYLOAD["session_ref"], PAYLOAD["session_ref"]]
     assert registry._registrations[tuple(_scope().values())].state == "busy"
     assert set(registry._handled) <= set(registry._registrations)
+
+
+def test_retained_replayed_idles_at_capacity_never_evict_each_other(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import core.claude_wake as wake
+
+    monkeypatch.setattr(wake, "MAX_REGISTRATIONS", 1)
+    monkeypatch.setattr(ClaudeWakeRegistry, "_endpoint_is_provably_absent", staticmethod(lambda _path: True))
+    _write_intent(tmp_path, PAYLOAD, "stop-x")
+    _write_intent(tmp_path, {**PAYLOAD, "session_ref": "other"}, "stop-y")
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    writes = _count_writes(registry, monkeypatch)
+    calls: list[str] = []
+    activate = lambda **scope: calls.append(scope["session_ref"])  # noqa: E731
+    registry.recover_intents(complete_registration=activate)
+    assert (len(writes), len(calls), len(registry._registrations)) == (1, 1, 1)
+    for _ in range(3):
+        registry.recover_intents(complete_registration=activate)
+    assert (len(writes), len(calls)) == (1, 1)  # No eviction cycle: zero writes and activations.

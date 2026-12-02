@@ -286,8 +286,12 @@ class ClaudeWakeRegistry:
                 # Compare-before-apply: a delayed request can never replace newer state.
                 if intent is None or intent.get("intent_id") != intent_id or not self._intent_matches(intent, runtime, session_ref, container_ref, socket_path, token, idle):
                     return False
-                if key not in self._registrations and not self._ensure_capacity_locked():
-                    return False
+                if key not in self._registrations:
+                    # A replayed idle never evicts: retained intents would evict each other forever.
+                    if replayed and idle and len(self._registrations) >= MAX_REGISTRATIONS:
+                        return False
+                    if not self._ensure_capacity_locked():
+                        return False
             elif key not in self._registrations and len(self._registrations) >= MAX_REGISTRATIONS:
                 raise ValueError("registration capacity reached")
             tracked = self._state_dir is not None and idle
