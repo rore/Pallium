@@ -21,7 +21,7 @@
 **Plan review:** Agent technical review: independent architecture review approved the single-intent-slot plan. Later result review covered exact retry, final generation checking, removal of the competing claim fallback, bound-idle refresh, and strict reader compatibility.
 **Approvals:** Approved by user 2026-12-02: "i approve". Covers the repository-move plan and API wiring correction. Separate human result review remains pending.
 **Exceptions:** —
-**State:** Ready to implement
+**State:** Blocked
 <!-- agent-workflow:end -->
 
 ## Evidence
@@ -44,4 +44,6 @@ Independent architecture review and the task owner approved the wiring correctio
 
 `app.dependencies.build_router` now supplies the existing verifier to the thin API. Verification still runs under the registry lock; direct router callers without a verifier reject bound requests in both durable and memory-only mode. Legacy registration remains supported. The refusal fixture exercises a failed endpoint lookup through the actual injected verifier.
 
-Import-linter reported zero violations. `tests/test_claude_wake_scope_move.py` and `tests/test_claude_wake_registration.py` passed together: 105 tests. The selected full non-slow suite is running on the publication candidate based on `10d1dc59`, with AnyIO 4.14.2.
+Import-linter reported zero violations. `tests/test_claude_wake_scope_move.py` and `tests/test_claude_wake_registration.py` passed together: 105 tests.
+
+The Windows full non-slow suite on `6aa7879a` (AnyIO 4.14.2) stopped at 3,135 passes, five skips, one xfail, and two Codex failures. The dashboard timing test passed serially on both the candidate and base. The delayed prompt subprocess hit its eight-second deadline again on the candidate and passed once serially on the base. The same timeout occurred during earlier OpenCode-only qualification, so a regression is not established. Preserve these failures without changing assertions or retrying the broad local suite. A draft PR can run the required hosted checks; merge remains blocked pending those checks and human result review.
