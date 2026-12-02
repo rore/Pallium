@@ -3951,6 +3951,126 @@ test("V2 in-flight discovery cannot consume a scope-mismatch re-arm", { timeout:
   }
 });
 
+test("V2 ordinary prompt budget skips expired History without dropping joined Relay custody", async () => {
+  const originalPerformance = globalThis.performance;
+  const prompt = { sessionID, messageID: "msg_optional_budget", prompt: { text: "ordinary work" } };
+  const projected = { id: prompt.messageID, role: "user", content: [{ type: "text", text: prompt.prompt.text }] };
+  const receipt = { ...delivery, claimed_at: "2026-11-17T00:00:00Z",
+    lease_expires_at: "2026-11-17T00:01:00Z", expires_at: null };
+  const relayBody = barrier();
+  let mono = 0, bodyStarted = false, attachedAtAck = false, lookups = 0;
+  const f = await callerFixture({ get: ({ sessionID: id }) => {
+    lookups++;
+    return { id, location: { directory: location } };
+  }, fetch: async (route, body) => {
+    if (route === "/relay/turn") return { ok: true, text: async () => {
+      bodyStarted = true;
+      await relayBody.wait();
+      return JSON.stringify({ session: relaySession, deliveries: [receipt] });
+    } };
+    if (route === "/relay/deliveries/ack") {
+      attachedAtAck = projected.content.some(({ text }) => text.includes(receipt.payload));
+      return receiptSuccess(body);
+    }
+  } });
+  const calls = (route) => f.calls.filter((call) => call.path === route);
+  let capture, context;
+  try {
+    pinContainer(sessionID, container, undefined, "fixture-actor");
+    globalThis.performance = { now: () => mono };
+    capture = f.hooks.prompt(prompt);
+    await until(() => bodyStarted, "Relay body did not start");
+    const beforeContext = lookups;
+    context = f.hooks.context({ sessionID, messages: [projected] });
+    await until(() => lookups >= beforeContext + 4, "context did not resolve its ownership while Relay was pending");
+    await outageFlush();
+    assert.equal(calls("/relay/deliveries/ack").length, 0);
+    mono = 6000;
+    relayBody.release();
+    await Promise.all([capture, context]);
+    assert.equal(calls("/relay/turn").length, 1);
+    assert.equal(calls("/item-and-query").length, 0);
+    assert.equal(calls("/relay/deliveries/ack").length, 1);
+    assert.equal(calls("/relay/deliveries/ack")[0].body.delivery_id, deliveryID);
+    assert.ok(attachedAtAck);
+
+    await f.hooks.prompt(prompt);
+    assert.equal(calls("/item-and-query").length, 1, "the local skip must not mark History captured");
+    assert.equal(calls("/relay/turn").length, 1, "retry keeps the original claim");
+  } finally {
+    relayBody.release();
+    await Promise.allSettled([capture, context]);
+    globalThis.performance = originalPerformance;
+    await f.close();
+    removeSessionPin(sessionID);
+  }
+});
+
+test("V2 ordinary prompt budget clamps a stalled History body to its Relay remainder", async (t) => {
+  const originalPerformance = globalThis.performance;
+  let mono = 0, historyStarted = false, historySignal;
+  const f = await callerFixture({ fetch: (route, _body, init) => {
+    if (route === "/relay/turn") mono = 4000;
+    if (route === "/item-and-query") return { ok: true, text: () => {
+      historyStarted = true;
+      historySignal = init.signal;
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+    } };
+  } });
+  let capture;
+  try {
+    pinContainer(sessionID, container, undefined, "fixture-actor");
+    globalThis.performance = { now: () => mono };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    capture = f.hooks.prompt({ sessionID, messageID: "msg_partial_history_budget", prompt: { text: "ordinary work" } });
+    await until(() => historyStarted, "partial History response did not start");
+    mono = 5999;
+    t.mock.timers.tick(1999);
+    assert.equal(historySignal.aborted, false);
+    mono = 6000;
+    t.mock.timers.tick(1);
+    assert.equal(historySignal.aborted, true);
+    await capture;
+  } finally {
+    t.mock.timers.tick(6000);
+    await Promise.allSettled([capture]);
+    t.mock.timers.reset();
+    globalThis.performance = originalPerformance;
+    await f.close();
+    removeSessionPin(sessionID);
+  }
+});
+
+test("V2 ordinary prompt budget fails open when Relay exhausts the allowance", async (t) => {
+  const originalPerformance = globalThis.performance;
+  let mono = 0, relaySignal;
+  const f = await callerFixture({ fetch: (route, _body, init) => {
+    if (route !== "/relay/turn") return;
+    relaySignal = init.signal;
+    return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+  } });
+  let capture;
+  try {
+    pinContainer(sessionID, container, undefined, "fixture-actor");
+    globalThis.performance = { now: () => mono };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    capture = f.hooks.prompt({ sessionID, messageID: "msg_relay_budget_exhausted", prompt: { text: "ordinary work" } });
+    await until(() => relaySignal, "Relay request did not start");
+    mono = 6000;
+    t.mock.timers.tick(6000);
+    await capture;
+    assert.equal(relaySignal.aborted, true);
+    assert.ok(!f.calls.some((call) => ["/item-and-query", "/relay/deliveries/ack"].includes(call.path)));
+  } finally {
+    t.mock.timers.tick(6000);
+    await Promise.allSettled([capture]);
+    t.mock.timers.reset();
+    globalThis.performance = originalPerformance;
+    await f.close();
+    removeSessionPin(sessionID);
+  }
+});
+
 test("V2 prompt capture reservations retry only unissued original attempts", { timeout: 30000 }, async () => {
   const event = { sessionID, messageID: "msg_reservation_retry", prompt: { text: "ordinary unicode 界 source" } };
   for (const failure of ["scope", "after-git", "actor", "actor-pin", "after-claim", "prewrite-error", "null-write"]) {

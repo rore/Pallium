@@ -640,20 +640,25 @@ export default {
       } catch (error) { if (live(id, item, signal)) log(`V2 poll deferred: ${String(error)}`); }
       finally { if (live(id, item, signal)) item.busy = false; }
     };
-    const requestNaturalTurn = (id, item, inputId, relayBudget, discovery, claim, roleTurn = null) => {
+    const requestNaturalTurn = (id, item, inputId, relayBudget, discovery, claim, roleTurn = null, deadline) => {
       if (claim.response) return Promise.resolve(claim.response);
       if (claim.promise) return claim.promise;
       const pending = (async () => {
         const signal = item.abort.signal;
         const current = scopeCurrent(id, item, signal);
-        if (!current() || !scope(id)) return null;
+        if (!current()) return null;
+        const container = scope(id);
+        if (!container) return null;
         const maxChars = relayClaimBudget(relayBudget);
-        claim.issuedAt = performance.now();
-        const response = await pallium.relayRequest("POST", "/relay/turn", {
-          runtime: "opencode", session_ref: id, container_ref: scope(id), max_chars: maxChars,
+        const request = {
+          runtime: "opencode", session_ref: id, container_ref: container, max_chars: maxChars,
           structural_work_refs: discovery.repositoryRef
-            ? pallium.structuralWorkRefsPayload(scope(id), discovery.structuralRefs, discovery.repositoryRef) : [],
-        }, pallium.HTTP_TIMEOUT_MS, signal);
+            ? pallium.structuralWorkRefsPayload(container, discovery.structuralRefs, discovery.repositoryRef) : [],
+        };
+        claim.issuedAt = performance.now();
+        const response = await pallium.relayRequest(
+          "POST", "/relay/turn", request, pallium.HTTP_TIMEOUT_MS, signal, undefined, undefined, deadline,
+        );
         claim.receivedAt = performance.now();
         if (!current()) return null;
         if (response?.session) {
@@ -755,7 +760,7 @@ export default {
       } catch (error) { if (current()) log(`V2 receipt maintenance deferred: ${String(error)}`); }
       finally { if (current()) item.ackMaintenanceFlight = null; }
     };
-    const ensureNaturalTurn = (id, item, inputId, promptText, relayBudget, discovery) => {
+    const ensureNaturalTurn = (id, item, inputId, promptText, relayBudget, discovery, deadline) => {
       const inputHash = createHash("sha256").update(String(promptText || "")).digest("hex");
       const existing = item.naturalClaims.get(inputId);
       if (existing) return existing.inputHash === inputHash ? existing : null;
@@ -763,7 +768,7 @@ export default {
       const claim = { inputHash, acked: false, response: null, promise: null };
       item.roleTurns.set(inputId, roleTurn);
       item.naturalClaims.set(inputId, claim);
-      void requestNaturalTurn(id, item, inputId, relayBudget, discovery, claim, roleTurn);
+      void requestNaturalTurn(id, item, inputId, relayBudget, discovery, claim, roleTurn, deadline);
       return claim;
     };
     const ingestAssistant = async (id) => {
@@ -893,8 +898,9 @@ export default {
       const discovery = { ...pallium.discoverWorkRefs(cwd), repositoryRef };
       const scopeText = pallium.formatInjection([], container, BUDGET, id, actor, pallium.AGENT_REF, "private", null,
         pallium.injectedWorkRef(discovery));
+      const deadline = ordinary ? performance.now() + pallium.HTTP_TIMEOUT_MS : undefined;
       const claim = event.metadata?.pallium_relay_wake === true ? null :
-        ensureNaturalTurn(id, item, event.messageID, content, relayRenderBudget(scopeText), discovery);
+        ensureNaturalTurn(id, item, event.messageID, content, relayRenderBudget(scopeText), discovery, deadline);
       if (claim) await claim.promise;
       if (!current() || !await owned(id, item, signal) || !current()) return;
       const roleTurn = item.roleTurns.get(event.messageID);
@@ -909,8 +915,9 @@ export default {
         query_text: content.slice(0, 500), query_limit: 5, query_actor_ref: actor,
         query_trigger_origin: "user_prompt_submit", metadata: pallium.buildWorkRefsMetadata(cwd, event.metadata?.pallium_work_refs, discovery),
       };
-      item.seen.add(event.messageID); // Issued writes retain existing uncertain-response semantics.
-      const response = await pallium.palliumRequest("POST", "/item-and-query", request, signal);
+      const markIssued = () => item.seen.add(event.messageID); // A locally skipped write must stay retryable.
+      if (!ordinary) markIssued();
+      const response = await pallium.palliumRequest("POST", "/item-and-query", request, signal, deadline, current, markIssued);
       if (!current() || !await owned(id, item, signal) || !current()) return;
       if (!response) item.seen.delete(event.messageID);
       const text = pallium.formatInjection(response?.injectable_blocks || [], container, BUDGET, id, actor, pallium.AGENT_REF, "private", response?.source_item_id);

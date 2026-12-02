@@ -66,6 +66,32 @@ for (const [name, request] of [
   } finally { globalThis.fetch = previous; }
 });
 
+test("History checks its deadline after the final ownership read", async () => {
+  const previousFetch = globalThis.fetch;
+  const previousPerformance = globalThis.performance;
+  let now = 5999, requests = 0, issued = 0;
+  globalThis.performance = { now: () => now };
+  globalThis.fetch = async () => {
+    requests++;
+    return { ok: true, text: async () => "{}" };
+  };
+  const onIssue = () => { issued++; };
+  try {
+    assert.equal(await P.palliumRequest("POST", "/items", [], undefined, 6000, () => {
+      now = 6000;
+      return true;
+    }, onIssue), null);
+    assert.equal(requests, 0);
+    assert.equal(issued, 0);
+    assert.deepEqual(await P.palliumRequest("POST", "/items", [], undefined, 12000, () => true, onIssue), {});
+    assert.equal(requests, 1);
+    assert.equal(issued, 1);
+  } finally {
+    globalThis.fetch = previousFetch;
+    globalThis.performance = previousPerformance;
+  }
+});
+
 test("Relay HTTP error observation preserves legacy null results and body cleanup", async () => {
   const previous = globalThis.fetch;
   let reads = 0;
