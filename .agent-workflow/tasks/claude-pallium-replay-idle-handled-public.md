@@ -1,8 +1,8 @@
 <!-- agent-workflow:start -->
 **Requirement baseline:**
-{"source": "Maintainer-approved replay-idle slice", "outcome": "A replayed Stop idle intent alone never grants wake eligibility. Once successfully processed, an unchanged retained intent causes no recurring SQLite call or canonical write.", "scope": "core/claude_wake.py (register, recover_intents and the row-removal paths), focused tests in the Claude wake test files, and this Work Record.", "constraints": "No new durable schema, worker, polling loop or dispatch fence. No in-place downgrade. Ordinary prompts, natural pull, original durable ACK and exact reservation/successor custody unchanged.", "completion_criteria": "Focused regression tests pass on the real registry; the affected Claude wake suites pass; independent plan review before edits and result review after."}
+{"source":"Maintainer-approved replay-idle slice (approval and review evidence retained privately)","outcome":"A replayed Claude Stop idle intent alone never grants wake eligibility, and after successful processing an unchanged retained intent causes no recurring SQLite call or canonical write.","scope":"core/claude_wake.py (register, recover_intents and the row-removal paths), focused tests in the Claude wake test files, and this Work Record.","constraints":"No new durable schema, worker, polling loop or dispatch fence. No in-place downgrade. Ordinary prompts, natural pull, original durable ACK and exact reservation/successor custody unchanged.","completion_criteria":"Focused regression tests pass on the real registry; the affected Claude wake suites pass; independent plan review before edits and result review after."}
 
-**Outcome:** A replayed Stop idle intent alone never grants wake eligibility. Once successfully processed, an unchanged retained intent causes no recurring SQLite call or canonical write.
+**Outcome:** A replayed Claude Stop idle intent alone never grants wake eligibility, and after successful processing an unchanged retained intent causes no recurring SQLite call or canonical write.
 
 **Target:** `core/claude_wake.py`, plus focused tests.
 
