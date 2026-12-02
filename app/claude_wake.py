@@ -152,11 +152,14 @@ def schedule_claude_relay_wake(
     def still_pending() -> bool:
         if relay_service is None:
             return True
+        # One observation: a move away and back between reads changes the generation.
+        extra = {} if scope_generation is None else {"scope_generation": scope_generation}
         candidate = relay_service.pending_candidate(
             runtime="claude-code",
             session_ref=session_ref,
             container_ref=container_ref,
             delivery_id=delivery_id,
+            **extra,
         )
         return (
             isinstance(candidate, dict)
@@ -165,9 +168,25 @@ def schedule_claude_relay_wake(
             and candidate.get("state") == "pending"
         )
 
+    scope_generation: int | None = None
+
     def run() -> None:
+        nonlocal container_ref, scope_generation
         started = time.monotonic()
         attempt_started_at = datetime.now(timezone.utc)
+        # After a scope move, D keeps its historical scope; wake through E's current one.
+        if relay_service is not None and callable(getattr(relay_service, "session_view_by_endpoint", None)):
+            try:
+                view = relay_service.session_view_by_endpoint(endpoint_id)
+                if (
+                    isinstance(view, dict) and view.get("session_ref") == session_ref
+                    and isinstance(view.get("container_ref"), str) and view["container_ref"]
+                    and type(view.get("scope_generation")) is int
+                ):
+                    container_ref = view["container_ref"]
+                    scope_generation = view["scope_generation"]
+            except Exception:
+                pass
 
         def notify_unreachable() -> None:
             if on_unreachable is None:
@@ -188,6 +207,7 @@ def schedule_claude_relay_wake(
                 recipient_endpoint_id=endpoint_id,
                 still_pending=still_pending,
                 on_unreachable=notify_unreachable,
+                recipient_scope_generation=scope_generation,
             )
             category = attempt.outcome
         except Exception:
@@ -241,6 +261,24 @@ def schedule_claude_relay_wake(
         return None
     assert worker is not None
     return worker
+
+def claude_wake_binding_verifier(relay_service: Any) -> Callable[..., bool]:
+    """Idle authority: the scope must currently hold exactly this endpoint at this generation."""
+    def verify(*, runtime, session_ref, container_ref, endpoint_id, scope_generation) -> bool:
+        try:
+            view = relay_service.session_view_by_endpoint(endpoint_id)
+        except Exception:
+            return False
+        return (
+            isinstance(view, dict)
+            and view.get("runtime") == runtime
+            and view.get("session_ref") == session_ref
+            and view.get("container_ref") == container_ref
+            and view.get("scope_generation") == scope_generation
+            and view.get("state") != "closed"
+        )
+    return verify
+
 
 def recover_claude_registration_intents(
     registry: ClaudeWakeRegistry, relay_service: Any,
@@ -296,7 +334,10 @@ def recover_claude_registration_intents(
             return False
         return True
 
-    registry.recover_intents(complete_registration=complete_registration)
+    registry.recover_intents(
+        complete_registration=complete_registration,
+        verify_binding=claude_wake_binding_verifier(relay_service),
+    )
 
 
 def recover_claude_relay_wakes(

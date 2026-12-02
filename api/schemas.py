@@ -1189,6 +1189,8 @@ class RelayTurnResponse(BaseModel):
     structural_work_refs_status: Literal["unchanged", "complete", "unavailable"] = "unchanged"
     structural_work_refs_error: str | None = None
     work_refs: list[RelayWorkRefResponse] | None = None
+    # Advertised by binding-aware services; old listeners omit it.
+    claude_wake_binding: Literal[1] = 1
 
     @model_validator(mode="after")
     def validate_missing_session(self):

@@ -21,7 +21,7 @@ from app.codex_wake import (
     relay_wake_log_refs,
     schedule_codex_relay_wake,
 )
-from app.claude_wake import schedule_claude_relay_wake
+from app.claude_wake import claude_wake_binding_verifier, schedule_claude_relay_wake
 from app.claude_wake_binding import binding_for_relay_database, claim_wake_directory
 from app.config import AppConfig, EmbeddingProviderConfig, SemanticPackageConfig
 from app.runtime_logging import startup_stage
@@ -901,6 +901,9 @@ def build_router(
         audit_log_enabled=audit_log_enabled,
         relay_service=relay_service,
         claude_wake_registry=registry,
+        claude_wake_verify_binding=(
+            claude_wake_binding_verifier(relay_service) if relay_service is not None else None
+        ),
         relay_send_callback=(
             _relay_wake_dispatch
             if relay_service is not None

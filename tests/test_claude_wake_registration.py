@@ -51,6 +51,20 @@ def _client(registry: ClaudeWakeRegistry, peer: tuple[str, int] = ("127.0.0.1", 
     return TestClient(app, client=peer)
 
 
+def test_direct_router_refuses_bound_registration_without_verifier() -> None:
+    registry = ClaudeWakeRegistry()
+    with _client(registry) as client:
+        response = client.post("/internal/claude-wake/register", json={
+            **PAYLOAD,
+            "intent_id": "bound-stop",
+            "bound_endpoint_id": "relay-session-" + "e" * 32,
+            "bound_scope_generation": 0,
+        })
+        assert response.status_code == 409
+        assert registry.recovery_candidates() == []
+        assert client.post("/internal/claude-wake/register", json=PAYLOAD).status_code == 204
+
+
 def test_registration_keeps_intent_when_store_unusable_marker_cannot_clear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

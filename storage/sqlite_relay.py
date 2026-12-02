@@ -2803,6 +2803,7 @@ class SQLiteRelayMixin:
         container_ref: str,
         delivery_id: str | None = None,
         now: datetime | None = None,
+        scope_generation: int | None = None,
     ) -> dict[str, Any] | None:
         """Read exact-scope Relay state without claiming, ACKing, or admitting a turn."""
         current = _now(now)
@@ -2823,6 +2824,22 @@ class SQLiteRelayMixin:
                 )
                 .order_by(RelayMessageRecord.created_at, RelayDeliveryRecord.id)
             )
+            if scope_generation is not None:
+                # One SELECT observes scope, endpoint, D and generation together.
+                statement = (
+                    statement
+                    .join(RelaySessionRecord, RelaySessionRecord.id == RelayDeliveryRecord.recipient_endpoint_id)
+                    .outerjoin(
+                        RelayEndpointGenerationRecord,
+                        RelayEndpointGenerationRecord.endpoint_id == RelaySessionRecord.id,
+                    )
+                    .where(
+                        RelaySessionRecord.container_ref == container_ref,
+                        RelaySessionRecord.runtime == runtime,
+                        RelaySessionRecord.session_ref == session_ref,
+                        func.coalesce(RelayEndpointGenerationRecord.generation, 0) == scope_generation,
+                    )
+                )
             if delivery_id is not None:
                 statement = statement.where(RelayDeliveryRecord.id == delivery_id)
             else:

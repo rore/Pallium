@@ -14,6 +14,9 @@ from common import (
     acknowledge_relay,
     build_work_trace_metadata,
     build_work_refs_metadata,
+    claude_scope_move_pending,
+    claude_scope_move_then_bind_idle,
+    claude_wake_credentials_usable,
     fetch_confirmed_work_refs,
     derive_actor_ref,
     resolve_container_ref,
@@ -48,11 +51,21 @@ def main() -> None:
         transcript_path = payload.get("transcript_path", "")
         container_ref = resolve_container_ref(cwd, session_id, True, False)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
+        # A credentialed scope move never arms idle before the move is confirmed:
+        # metadata-only move, then idle bound to the confirmed endpoint/generation.
+        move = None
+        if (
+            isinstance(session_id, str) and session_id
+            and claude_wake_credentials_usable()
+            and claude_scope_move_pending(session_id, container_ref)
+        ):
+            move = claude_scope_move_then_bind_idle(session_id, container_ref)
+        legacy = move in (None, "legacy")
         # Only a confirmed idle registration may opt out of the server's late
         # busy stamp; otherwise keep the legacy path.
-        idle_confirmed = register_claude_wake(session_id, container_ref, idle=True) is True
+        idle_confirmed = legacy and register_claude_wake(session_id, container_ref, idle=True) is True
 
-        if payload.get("stop_hook_active") is not True and isinstance(session_id, str) and session_id:
+        if legacy and payload.get("stop_hook_active") is not True and isinstance(session_id, str) and session_id:
             try:
                 relay_scope = format_injection(
                     [], container_ref, budget_chars=RELAY_OUTPUT_BUDGET,
@@ -86,7 +99,8 @@ def main() -> None:
                     raise SystemExit(2)
             except Exception:
                 pass
-            register_claude_wake(session_id, container_ref, idle=True)
+            if legacy:
+                register_claude_wake(session_id, container_ref, idle=True)
         requested_source_turn_id = source_turn_key(payload.get("prompt_id"))
         current_message = payload.get("last_assistant_message")
         source_turn_id = None

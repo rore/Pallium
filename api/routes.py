@@ -690,6 +690,7 @@ def create_router(
     audit_log_enabled: bool = False,
     relay_service: RelayService | None = None,
     claude_wake_registry: ClaudeWakeRegistry | None = None,
+    claude_wake_verify_binding: Callable[..., bool] | None = None,
     relay_send_callback: Callable[[dict[str, Any], dict[str, str]], None] | None = None,
     relay_turn_callback: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     relay_turn_snapshot_callback: Callable[[dict[str, Any]], CodexWakeReservation | None] | None = None,
@@ -1304,6 +1305,9 @@ def create_router(
                 "runtime", "session_ref", "container_ref", "socket_path", "token", "idle",
             }, {
                 "runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id",
+            }, {
+                "runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id",
+                "bound_endpoint_id", "bound_scope_generation",
             }):
                 raise ValueError
             payload.setdefault("idle", False)
@@ -1319,6 +1323,7 @@ def create_router(
 
             if not await _run_relay_operation(lambda: wake_registry.register(
                 **payload, complete_registration=complete_registration,
+                verify_binding=claude_wake_verify_binding,
             )):
                 raise HTTPException(status_code=409, detail="registration rejected")
         except (TypeError, UnicodeDecodeError, ValueError, json.JSONDecodeError):

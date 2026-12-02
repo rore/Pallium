@@ -188,3 +188,6 @@ def isolated_claude_wake_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         monkeypatch.delenv("PALLIUM_CLAUDE_WAKE_DIR", raising=False)
     monkeypatch.setenv("PALLIUM_CODEX_WAKE_DIR", str(tmp_path / "codex-wake"))
     monkeypatch.delenv("PALLIUM_HOOK_ACTOR_REF", raising=False)
+    # A developer running tests inside Claude Code must not leak live wake credentials.
+    monkeypatch.delenv("CLAUDE_CODE_MESSAGING_SOCKET", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_MESSAGING_TOKEN", raising=False)
