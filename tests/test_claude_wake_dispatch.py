@@ -1831,7 +1831,7 @@ def test_empty_stop_rearms_claude_wake_after_turn_admission(client, monkeypatch,
 
 
 @pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
-def test_post_start_lost_http_intent_reconciles_without_claiming_relay(
+def test_post_start_lost_http_idle_stays_unconfirmed_without_wake(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, relay_admission_clock,
 ) -> None:
     from types import SimpleNamespace
@@ -1845,10 +1845,25 @@ def test_post_start_lost_http_intent_reconciles_without_claiming_relay(
     from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
     from tests.test_claude_code_integration import _load_claude_hook
 
+    import app.claude_wake as wake
+
     scope = {"container_ref": PAYLOAD["container_ref"]}
     transport_called = threading.Event()
     http_opened = threading.Event()
     transport_calls: list[tuple[str, str]] = []
+    key = ("claude-code", "lost-http", scope["container_ref"])
+    armed = threading.Event()
+    replayed_pass = threading.Event()
+    original_recover = wake.recover_claude_relay_wakes
+
+    def observed_recover(registry, *args, **kwargs):
+        started_after_send = armed.is_set()
+        original_recover(registry, *args, **kwargs)
+        # Only a full pass that began after the send, with the replayed row present, counts.
+        if started_after_send and key in registry._registrations:
+            replayed_pass.set()
+
+    monkeypatch.setattr(wake, "recover_claude_relay_wakes", observed_recover)
     monkeypatch.setattr(
         "app.claude_wake.claude_wake_transport",
         lambda socket_path, token: transport_calls.append((socket_path, token)) or transport_called.set() or True,
@@ -1895,9 +1910,13 @@ def test_post_start_lost_http_intent_reconciles_without_claiming_relay(
         })
         assert sent.status_code == 200
         message_id = sent.json()["message_id"]
-        # Functional allowance for the one-second poll plus actual admission and dispatch work; this is not an SLA.
-        assert transport_called.wait(timeout=5), "natural intent reconciliation must reach transport within the harness allowance"
-        assert transport_calls == [(PAYLOAD["socket_path"], PAYLOAD["token"])]
+        # Reconciliation replays the lost idle as unconfirmed (busy): it must not wake.
+        registry = app.state.claude_wake_registry
+        armed.set()
+        registry.signal_reconcile()
+        assert replayed_pass.wait(timeout=10), "a reconcile pass after the send must process the replayed idle"
+        assert registry._registrations[key].state == "busy"
+        assert not transport_called.is_set() and transport_calls == []
         status = http.get(f"/relay/messages/{message_id}", params=scope)
         assert status.status_code == 200
         delivery = status.json()["deliveries"][0]
@@ -2171,7 +2190,8 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
             assert storage._begin_relay_immediate == native_sqlite_begin
             recovery_ready.set()
             assert recovered.wait(timeout=1)
-            assert not target.exists()
+            # A replayed idle (lost HTTP) stays on disk unconfirmed for its own live request.
+            assert target.exists() is (lost_http and new_state == "idle")
         finally:
             send_http.set()
             recovery_ready.set()
@@ -2239,12 +2259,15 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
             assert len(attempts) in (1, 2)
             assert attempts[-1]["acquired"] is True and "error" not in attempts[-1]
         assert sent.status_code == 200
-        if new_state == "idle":
+        if new_state == "idle" and not lost_http:
             assert wake_called.wait(timeout=1)
+        elif new_state == "idle":
+            # Lost HTTP: the replayed idle is unconfirmed (busy) and must not wake.
+            assert not wake_called.wait(timeout=1)
         recovered.clear()
         app.state._claude_wake_reconciler.signal()
         assert recovered.wait(timeout=1)
-        assert calls == ([(PAYLOAD["socket_path"], PAYLOAD["token"])] if new_state == "idle" else [])
+        assert calls == ([(PAYLOAD["socket_path"], PAYLOAD["token"])] if new_state == "idle" and not lost_http else [])
         status = http.get(f"/relay/messages/{sent.json()['message_id']}", params=scope)
         assert status.status_code == 200
         delivery = status.json()["deliveries"][0]

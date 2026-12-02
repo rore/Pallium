@@ -222,12 +222,11 @@ def test_compatibility_reader_consumes_modern_notice_without_rewinding(tmp_path,
     registry.recover_intents()
     registry.recover_intents()
     state = registry.state_for(recipient_endpoint_id=ENDPOINT_ID, session_ref=PAYLOAD["session_ref"], container_ref=PAYLOAD["container_ref"])
-    assert state == ("idle" if scenario in {"replacement", "pending"} else "wake_inflight" if scenario == "inflight" else None)
+    # A replayed pending idle stays unconfirmed (busy) until its own live request confirms it.
+    assert state == ("idle" if scenario == "replacement" else "busy" if scenario == "pending" else "wake_inflight" if scenario == "inflight" else None)
     assert not notice.exists()
     if scenario == "pending":
-        tokens = []
-        assert registry.probe(**scope, transport=lambda _path, token: tokens.append(token) or True)
-        assert tokens == ["replacement-token"]
+        assert not registry.probe(**scope, transport=lambda *_: pytest.fail("unconfirmed replayed idle must not wake"))
     if scenario == "inflight":
         assert not registry.probe(**scope, transport=lambda *_: pytest.fail("spent authority must not reopen"))
         assert _register(registry, tmp_path, PAYLOAD, "B")
@@ -348,13 +347,39 @@ def test_compare_before_apply_rejects_delayed_intent_and_restart_uses_latest(tmp
     assert observed == ["new-token"]
 
 
-def test_startup_recovers_pre_http_write_ahead_intent_without_relay_mutation(tmp_path: Path) -> None:
+def test_startup_replays_pre_http_idle_intent_as_unconfirmed_until_live_request(tmp_path: Path) -> None:
+    # A replayed idle cannot tell its own pending Stop from a stale idle behind a later turn
+    # whose busy publication and callback both failed; it never makes the session wake-eligible.
     _write_intent(tmp_path, PAYLOAD, "before-http")
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
     registry.recover_intents()
+    registry.recover_intents()
+    scope = {key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")}
+    assert registry._registrations[tuple(scope.values())].state == "busy"
+    assert registry.recovery_candidates() == []
+    assert not registry.probe(**scope, transport=lambda *_: pytest.fail("unconfirmed idle must not wake"))
+    assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
+    restarted = ClaudeWakeRegistry(state_dir=tmp_path)
+    restarted.recover_intents()
+    assert restarted.recovery_candidates() == []
+    # The same intent's live request (e.g. it raced the reconcile pass) still confirms idle.
+    assert restarted.register(**PAYLOAD, intent_id="before-http")
+    assert not _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
     observed: list[bool] = []
-    assert registry.probe(runtime="claude-code", session_ref=PAYLOAD["session_ref"], container_ref=PAYLOAD["container_ref"], transport=lambda *_: observed.append(True) or True)
+    assert restarted.probe(**scope, transport=lambda *_: observed.append(True) or True)
     assert observed == [True]
+
+
+def test_replayed_idle_write_failure_never_leaves_eligible_idle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert _register(registry, tmp_path, PAYLOAD, "confirmed-idle")
+    _write_intent(tmp_path, PAYLOAD, "stale-idle")
+    monkeypatch.setattr(registry, "_write_canonical_locked", lambda *_: False)
+    registry.recover_intents()
+    scope = {key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")}
+    assert registry._registrations[tuple(scope.values())].state == "busy"
+    assert registry.recovery_candidates() == []
+    assert not registry.probe(**scope, transport=lambda *_: pytest.fail("failed replay write must not keep idle"))
 
 
 def test_busy_persistence_failure_fences_stale_idle_across_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,7 +501,8 @@ def test_idle_registration_write_failure_rejects_and_preserves_recoverable_inten
     assert json.loads(_intent_path(tmp_path, PAYLOAD["session_ref"]).read_text(encoding="utf-8"))["intent_id"] == "idle"
     restarted = ClaudeWakeRegistry(state_dir=tmp_path)
     restarted.recover_intents()
-    assert restarted.recovery_candidates()[0]["state"] == "idle"
+    assert restarted.recovery_candidates() == []  # replayed idle stays unconfirmed (busy)
+    assert restarted._registrations[("claude-code", PAYLOAD["session_ref"], PAYLOAD["container_ref"])].state == "busy"
 
 
 def test_inflight_write_failure_never_transports_or_claims_relay(
@@ -2267,13 +2293,13 @@ def test_registration_activation_refusal_recovers_before_new_http_delivery(
     app = main.create_app(config)
     with TestClient(app, client=("127.0.0.1", 50000)) as restarted:
         assert recovered.wait(5), "initial native recovery did not settle"
-        assert not path.exists()
+        assert path.exists() is idle  # a replayed idle stays unconfirmed until its live request
         assert destination(restarted)["destination_health"] == "active"
         assert native_calls == []
+        ready = registration if idle else {**registration, "idle": True, "intent_id": "fresh-idle"}
         if not idle:
-            ready = {**registration, "idle": True, "intent_id": "fresh-idle"}
             _write_intent(state_dir, ready, ready["intent_id"])
-            assert restarted.post("/internal/claude-wake/register", json=ready).status_code == 204
+        assert restarted.post("/internal/claude-wake/register", json=ready).status_code == 204
         sent = restarted.post("/relay/messages", json={
             "sender_runtime": "codex", "sender_session_ref": "activation-sender",
             "recipient": "claude-code:" + PAYLOAD["session_ref"],
@@ -2331,9 +2357,10 @@ def test_activation_completion_preserves_newer_intent_and_inflight(
     restarted = ClaudeWakeRegistry(state_dir=tmp_path)
     completed = []
     restarted.recover_intents(complete_registration=lambda **scope: completed.append(scope))
-    assert not _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
+    # A replayed idle is applied unconfirmed (busy) and kept for its own live request.
+    assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists() is (replacement != "closed")
     assert completed == ([] if replacement == "closed" else [identity])
-    expected = "wake_inflight" if inflight else None if replacement == "closed" else "idle"
+    expected = "wake_inflight" if inflight else None if replacement == "closed" else "busy"
     assert restarted.state_for(recipient_endpoint_id=ENDPOINT_ID,
         session_ref=identity["session_ref"], container_ref=identity["container_ref"]) == expected
     if inflight:
@@ -2366,9 +2393,12 @@ def test_recovery_defers_only_failed_registration_activation(client, tmp_path, m
     assert sorted(calls) == sorted(payload["session_ref"] for payload in payloads)
     failed = _intent_path(registry._state_dir, PAYLOAD["session_ref"])
     assert failed.exists()
-    assert not _intent_path(registry._state_dir, "other-session").exists()
+    # Replayed idles stay unconfirmed and kept; activation is still retried on the next pass.
+    assert _intent_path(registry._state_dir, "other-session").exists()
+    assert registry.recovery_candidates() == []
     recover_claude_relay_wakes(registry, relay)
-    assert not failed.exists()
+    assert failed.exists()
+    assert registry.recovery_candidates() == []
 
 
 @pytest.mark.parametrize("fault", [
@@ -2477,7 +2507,7 @@ def test_activation_warning_keeps_safe_fields_and_intent_recovery(
         claude_wake.recover_claude_registration_intents(registry, relay, caller=caller)
     assert calls == [identity]
     assert intent.exists()
-    assert registry.recovery_candidates()[0]["session_ref"] == PAYLOAD["session_ref"]
+    assert registry._registrations[("claude-code", PAYLOAD["session_ref"], PAYLOAD["container_ref"])].state == "busy"
     messages = [record.getMessage() for record in caplog.records if record.name == "app.claude_wake"]
     assert messages == ([] if fault == "handler" else [
         f"Claude registration activation deferred caller={expected_caller} error_family={family} "
@@ -2487,7 +2517,7 @@ def test_activation_warning_keeps_safe_fields_and_intent_recovery(
         secret, "private_type_東京", PAYLOAD["token"], PAYLOAD["socket_path"], str(tmp_path),
     ))
     claude_wake.recover_claude_registration_intents(registry, relay)
-    assert not intent.exists()
+    assert intent.exists()  # completed activation; the replayed idle stays unconfirmed for its live request
     readback = client.get("/relay/sessions", params={**identity, "include_inactive": True})
     assert readback.status_code == 200
     assert readback.json()[0]["destination_health"] == "active"
@@ -2530,10 +2560,12 @@ def test_activation_warning_startup_and_reconcile_preserve_real_intent(tmp_path,
         for caller in ("startup", "reconcile")
     ]
     with TestClient(main.create_app(config), client=("127.0.0.1", 50000)) as recovered:
-        assert not intent.exists()  # Actual NotFound completion still consumes the pre-enrollment intent.
+        assert intent.exists()  # A replayed idle stays on disk, unconfirmed, for its live request.
         readback = recovered.get("/relay/sessions", params={"container_ref": PAYLOAD["container_ref"]})
         assert readback.status_code == 200 and readback.json() == []
-        assert recovered.app.state.claude_wake_registry.recovery_candidates()[0]["session_ref"] == PAYLOAD["session_ref"]
+        registry = recovered.app.state.claude_wake_registry
+        assert registry.recovery_candidates() == []
+        assert registry._registrations[("claude-code", PAYLOAD["session_ref"], PAYLOAD["container_ref"])].state == "busy"
     assert len([record for record in caplog.records if record.name == "app.claude_wake"]) == 2
 
 
@@ -2550,3 +2582,142 @@ def test_activation_warning_preserves_base_exception(tmp_path, monkeypatch, capl
     assert caught.value is interrupted
     assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
     assert not [record for record in caplog.records if record.name == "app.claude_wake"]
+
+
+def _scope() -> dict:
+    return {key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")}
+
+
+def _count_writes(registry: ClaudeWakeRegistry, monkeypatch: pytest.MonkeyPatch, fail: list[bool] | None = None) -> list[int]:
+    original = registry._write_canonical_locked
+    writes: list[int] = []
+
+    def counted(registrations):
+        writes.append(1)
+        if fail:
+            return fail.pop(0) and original(registrations)
+        return original(registrations)
+
+    monkeypatch.setattr(registry, "_write_canonical_locked", counted)
+    return writes
+
+
+def test_replayed_idle_one_write_then_activation_retries_then_zero_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_intent(tmp_path, PAYLOAD, "stop-x")
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    writes = _count_writes(registry, monkeypatch)
+    outcomes = [False, False, None]
+    calls: list[dict] = []
+    activate = lambda **scope: calls.append(scope) or outcomes.pop(0)  # noqa: E731
+    for _ in range(3):
+        registry.recover_intents(complete_registration=activate)
+    assert (len(writes), len(calls)) == (1, 3)
+    for _ in range(3):
+        registry.recover_intents(complete_registration=lambda **_: pytest.fail("completed replay must not activate"))
+    assert len(writes) == 1
+    assert registry._registrations[tuple(_scope().values())].state == "busy"
+    assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
+
+
+@pytest.mark.parametrize("failure", ["false", "raise"])
+def test_live_activation_failure_then_busy_then_reconcile_never_reapplies_idle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    _write_intent(tmp_path, PAYLOAD, "stop-x")
+
+    def fail(**_scope):
+        if failure == "raise":
+            raise RuntimeError("activation unavailable")
+        return False
+
+    if failure == "raise":
+        with pytest.raises(RuntimeError):
+            registry.register(**PAYLOAD, intent_id="stop-x", complete_registration=fail)
+    else:
+        assert not registry.register(**PAYLOAD, intent_id="stop-x", complete_registration=fail)
+    assert registry.mark_busy(**_scope())  # The next turn is observed.
+    writes = _count_writes(registry, monkeypatch)
+    calls: list[dict] = []
+    registry.recover_intents(complete_registration=lambda **scope: calls.append(scope))
+    assert (len(writes), len(calls)) == (0, 1)
+    assert not _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
+    _write_intent(tmp_path, PAYLOAD, "stop-x")  # Delayed identical live request with its file.
+    assert registry.register(**PAYLOAD, intent_id="stop-x", complete_registration=lambda **_: pytest.fail("no activation"))
+    assert registry._registrations[tuple(_scope().values())].state == "busy"
+    assert not registry.probe(**_scope(), transport=lambda *_: pytest.fail("no wake into the observed turn"))
+    assert len(writes) == 0
+
+
+def test_failed_unlink_duplicate_live_request_is_inert_after_observed_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    monkeypatch.setattr(registry, "_delete_intent_locked", lambda *a, **k: False)
+    assert _register(registry, tmp_path, PAYLOAD, "stop-x")
+    assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
+    assert registry.mark_busy(**_scope())
+    monkeypatch.undo()  # Unlink would now succeed if attempted.
+    writes = _count_writes(registry, monkeypatch)
+    assert registry.register(**PAYLOAD, intent_id="stop-x", complete_registration=lambda **_: pytest.fail("no activation"))
+    registry.recover_intents(complete_registration=lambda **_: pytest.fail("no activation"))
+    assert registry._registrations[tuple(_scope().values())].state == "busy"
+    assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists()
+    assert not registry.probe(**_scope(), transport=lambda *_: pytest.fail("no wake into the observed turn"))
+    assert len(writes) == 0
+
+
+def test_replay_write_fault_once_fences_scope_then_persists_busy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert _register(first, tmp_path, PAYLOAD, "confirmed-idle")  # Durable idle row.
+    _write_intent(tmp_path, PAYLOAD, "stop-x")
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    writes = _count_writes(registry, monkeypatch, fail=[False])
+    registry.recover_intents()
+    assert not registry.probe(**_scope(), transport=lambda *_: pytest.fail("failed replay write must not wake"))
+    other = {**PAYLOAD, "session_ref": "other-session"}
+    assert _register(registry, tmp_path, other, "other-idle")
+    assert [c["session_ref"] for c in registry.recovery_candidates()] == ["other-session"]  # Other scope stays eligible.
+    registry.recover_intents()  # Storage recovered: busy is persisted.
+    assert ClaudeWakeRegistry(state_dir=tmp_path)._registrations[tuple(_scope().values())].state == "busy"
+    settled = len(writes)
+    for _ in range(3):
+        registry.recover_intents(complete_registration=lambda **_: pytest.fail("completed replay must not activate"))
+    assert len(writes) == settled
+
+
+def test_capacity_eviction_drops_handled_entry_so_retained_replay_recreates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import core.claude_wake as wake
+
+    monkeypatch.setattr(wake, "MAX_REGISTRATIONS", 1)
+    monkeypatch.setattr(ClaudeWakeRegistry, "_endpoint_is_provably_absent", staticmethod(lambda _path: True))
+    _write_intent(tmp_path, PAYLOAD, "stop-x")
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    calls: list[str] = []
+    activate = lambda **scope: calls.append(scope["session_ref"])  # noqa: E731
+    registry.recover_intents(complete_registration=activate)
+    assert calls == [PAYLOAD["session_ref"]]
+    assert _register(registry, tmp_path, {**PAYLOAD, "session_ref": "other"}, "other")  # Evicts the replayed row.
+    assert tuple(_scope().values()) not in registry._registrations
+    assert set(registry._handled) <= set(registry._registrations)
+    registry.recover_intents(complete_registration=activate)  # Full: a replayed idle never evicts.
+    assert calls == [PAYLOAD["session_ref"]]
+    monkeypatch.setattr(wake, "MAX_REGISTRATIONS", 2)  # Space becomes available.
+    registry.recover_intents(complete_registration=activate)  # Retained X must be recreated, not skipped.
+    assert calls == [PAYLOAD["session_ref"], PAYLOAD["session_ref"]]
+    assert registry._registrations[tuple(_scope().values())].state == "busy"
+    assert set(registry._handled) <= set(registry._registrations)
+
+
+def test_retained_replayed_idles_at_capacity_never_evict_each_other(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import core.claude_wake as wake
+
+    monkeypatch.setattr(wake, "MAX_REGISTRATIONS", 1)
+    monkeypatch.setattr(ClaudeWakeRegistry, "_endpoint_is_provably_absent", staticmethod(lambda _path: True))
+    _write_intent(tmp_path, PAYLOAD, "stop-x")
+    _write_intent(tmp_path, {**PAYLOAD, "session_ref": "other"}, "stop-y")
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    writes = _count_writes(registry, monkeypatch)
+    calls: list[str] = []
+    activate = lambda **scope: calls.append(scope["session_ref"])  # noqa: E731
+    registry.recover_intents(complete_registration=activate)
+    assert (len(writes), len(calls), len(registry._registrations)) == (1, 1, 1)
+    for _ in range(3):
+        registry.recover_intents(complete_registration=activate)
+    assert (len(writes), len(calls)) == (1, 1)  # No eviction cycle: zero writes and activations.

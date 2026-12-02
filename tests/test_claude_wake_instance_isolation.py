@@ -113,8 +113,11 @@ def test_two_instances_real_hook_http_and_outage_recovery(
         with TestClient(restarted, client=("127.0.0.1", 50001)):
             try:
                 # Readiness must not depend on the background loop's first pass.
-                assert restarted.state.claude_wake_registry.recovery_candidates()[0]["session_ref"] == session
-                assert not intent.exists()
+                # The offline idle is replayed unconfirmed (busy) and kept for its live request.
+                registry = restarted.state.claude_wake_registry
+                assert registry.recovery_candidates() == []
+                assert registry._registrations[("claude-code", session, container)].state == "busy"
+                assert intent.exists()
                 assert {p.name: p.read_bytes() for p in b_dir.iterdir() if p.is_file()} == b_before
                 if park_first_pass:
                     assert entered.wait(5)  # Prove the owned background pass is still parked.
@@ -285,8 +288,10 @@ def test_installed_default_offline_hook_write_restart_and_close(tmp_path: Path, 
         vector_index=VectorIndexConfig(enabled=False),
     )
     with TestClient(create_app(config)) as app:
-        assert app.app.state.claude_wake_registry.recovery_candidates()[0]["session_ref"] == session
-    assert not intent.exists()
+        registry = app.app.state.claude_wake_registry
+        assert registry.recovery_candidates() == []  # replayed idle stays unconfirmed (busy)
+        assert registry._registrations[("claude-code", session, container)].state == "busy"
+    assert intent.exists()
     assert not hook.close_claude_wake(session, container)
     assert json.loads(intent.read_text(encoding="utf-8"))["closed"] is True
     with TestClient(create_app(config)) as app:
