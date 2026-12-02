@@ -1,0 +1,47 @@
+# Preserve Claude wake eligibility across repository moves
+
+<!-- agent-workflow:start -->
+**Outcome:** After a recoverable repository-move response loss, a credentialed Claude session can wake unattended and receive its queued Relay delivery through the same endpoint.
+**Target:** Claude hooks, Relay wake registration and dispatch, SQLite pending-candidate lookup, and strict wake-state readers.
+**Scope:** Confirm the moving Stop's destination and bind wake eligibility to its exact endpoint and generation. Preserve ordinary pull and endpoint-owned aliases and delivery custody.
+**Constraints:** No cross-container wake authority, claim or credential transfer; no lease or timeout change. Preserve exact ACKs, legacy hooks and ordinary prompts. No in-place downgrade after writing bound rows.
+**Completion criteria:** Both single-response-loss orderings deliver the same queued payload once with one durable ACK and first successful native Stop. A replacement endpoint or stale generation does not wake. A return trip refreshes the binding and credential-loss cleanup removes a valid bound row.
+**Requirement baseline:**
+{"source":"Repository-move reliability task","outcome":"After a recoverable repository-move response loss, a credentialed Claude session can wake unattended and receive its queued Relay delivery through the same endpoint.","scope":"Confirm the moving Stop's destination and bind wake eligibility to its exact endpoint and generation. Preserve ordinary pull and endpoint-owned aliases and delivery custody.","constraints":"No cross-container wake authority, claim or credential transfer; no lease or timeout change. Preserve exact ACKs, legacy hooks and ordinary prompts. No in-place downgrade after writing bound rows.","completion_criteria":"Both single-response-loss orderings deliver the same queued payload once with one durable ACK and first successful native Stop. A replacement endpoint or stale generation does not wake. A return trip refreshes the binding and credential-loss cleanup removes a valid bound row."}
+**Risk:** High
+**Complexity:** Moderate
+**Reason:** Changes the Relay API and persistent wake authorization across repository scopes.
+**Discovery:** Stop can publish idle in the destination while the endpoint remains in the source. An exact metadata-only move preserves the endpoint and historical delivery scope. An idle bound only to the scope can arm a replacement or stale generation.
+**Material assumptions:** The existing one-character rendering limit prevents claim mutation. One exact retry within the existing hook deadline can recover either loss ordering. If both responses are lost or registration is unconfirmed, the delivery remains available to ordinary pull.
+**Plan:** Use the locked existing endpoint move with a one-character budget and at most one identical retry. Publish bound idle only after a confirmed move from a listener advertising support. Use a single intent slot for old and new hooks. Check the endpoint and generation before registration and in the final SQLite pending-candidate read. Refresh bound idle on confirmed return trips. Validate the optional binding pair in strict readers while preserving exact close and ACK rules. Keep the old listener and no-credential Stop pickup paths.
+**Verification plan:**
+- Both response-loss orderings and custody → `tests/test_claude_wake_scope_move.py` and isolated stock Claude 2.1.334 qualification.
+- Replacement, stale generation, delayed idle, return trip, and bound-row cleanup → exact controls in `tests/test_claude_wake_scope_move.py`.
+- Compatibility and regression → affected Claude wake suites and required whole-change CI.
+**Plan review:** Agent technical review: independent architecture review approved the single-intent-slot plan. Later result review covered exact retry, final generation checking, removal of the competing claim fallback, bound-idle refresh, and strict reader compatibility.
+**Approvals:** Approved by user 2026-12-02: "i approve". Covers the repository-move plan and API wiring correction. Separate human result review remains pending.
+**Exceptions:** —
+**State:** Ready to implement
+<!-- agent-workflow:end -->
+
+## Evidence
+
+- Focused scope-move suite: 26 passes on the reviewed code. The return-trip regression verified one wake, one real prompt-hook emission, and `delivered/1`. Credential-loss cleanup removed a valid bound row; malformed pairs were rejected.
+- Isolated stock Claude Code 2.1.334 passed both single-loss orderings. The moving Stop retried the same metadata-only request, followed by one marked native wake, payload flush before one exact HTTP 200 ACK, and one model request carrying the payload. The first native Stop exited 0 and the destination was idle at its new generation. Both deliveries ended `delivered/1` without any intervening prompt or replay. Send-to-model was 0.93 s and 0.75 s, respectively.
+- The earlier loaded regression run reported 1,089 passes, 4 skips, and three failures that did not reproduce when rerun in isolation or in the same order. A later seven-file hook/wake slice reported 640 passes and four skips. Whole-change CI remains required.
+
+## Result review
+
+Agent technical review: independent Pallium architecture review of the final return-trip, binding reader, and unbound-idle corrections.
+Reviewed revision: `89b2709b` code and test snapshot, plus the independently approved wiring correction on `10d1dc59`: `a7cf41ea`, `05d69423`, `db71341d`, `800f62b6`, and `c879204e`.
+Verification adequacy: Technical review accepted the focused and isolated native evidence for the move and gave GO on the verified wiring delta. The separate human result review and whole-change CI remain pending.
+
+## Publication preflight
+
+The import-boundary check found `api.routes → app.claude_wake`, which violates the thin API contract. Move construction of the same binding verifier into `app.dependencies.build_router` and pass it to the route as an optional callback. Keep direct router callers and legacy requests compatible; bound registration without a verifier must fail closed. Recheck the import boundary, the bound registration and refusal cases, and the full selected CI lane. The independent native evidence applies to the reviewed implementation; the wiring change still needs verification.
+
+Independent architecture review and the task owner approved the wiring correction.
+
+`app.dependencies.build_router` now supplies the existing verifier to the thin API. Verification still runs under the registry lock; direct router callers without a verifier reject bound requests in both durable and memory-only mode. Legacy registration remains supported. The refusal fixture exercises a failed endpoint lookup through the actual injected verifier.
+
+Import-linter reported zero violations. `tests/test_claude_wake_scope_move.py` and `tests/test_claude_wake_registration.py` passed together: 105 tests. The selected full non-slow suite is running on the publication candidate based on `10d1dc59`, with AnyIO 4.14.2.
