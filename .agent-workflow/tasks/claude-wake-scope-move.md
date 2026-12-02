@@ -116,3 +116,39 @@ and 1,404 ms in `setup_pragma`. Windows smoke and the separate [Redline and
 Agent Workflow run](https://github.com/rore/Pallium/actions/runs/46934821529)
 passed. Preserve both Linux failures and the earlier manual-run failure;
 there is no green aggregate check for this head.
+
+## Hosted qualification at `8d8fa8cf`
+
+[CI run 46939892464](https://github.com/rore/Pallium/actions/runs/46939892464)
+failed both Linux jobs. Windows smoke, Redline and Agent Workflow passed.
+Linux 3.13 refused the Codex scope-move fixture's setup send before it
+scheduled a worker: `503 relay_busy`, `pre_attempt_deadline`, 1,415 ms
+acquisition-and-cleanup thread CPU in 1,422 ms wall. There was no native
+SQLite error or phase breakdown. The unchanged exact node passed locally.
+Linux 3.12 failed the initial Claude registration in the compaction-state
+fixture and the enrollment in the Codex response-projection fixture. The
+projection traceback reached `setup_deadline`. The Claude output gives no
+refusal phase. None of the failed cases reached its intended behavior.
+
+Test-only plan for the confirmed setup send: use the existing audited
+admission fixture for exactly one HTTP send writer in
+`tests/test_codex_wake.py`. Capture the actual post-persistence scheduling
+arguments in the existing scheduler stub, and assert HTTP 200 plus one
+callback. Outside the audited scope, assert the clock and original writer
+were restored, then invoke the original scheduler with those exact
+arguments and retain the worker, dispatch, move/refusal, durable outcome,
+trace and historical custody assertions. Apply it to both standard cases
+and the existing forced-move-refusal control. No production deadline or
+behavior changes. Review the amendment before editing the test. Preserve
+the Linux 3.12 failures independently; don't attribute either to the send.
+
+Independent plan review gave GO on the one-writer boundary and exact
+callback arguments. Both Linux 3.12 failures passed unchanged in a focused
+local rerun. Their hosted failures remain on record.
+
+All three affected Codex cases passed, including forced move refusal.
+Independent result review confirmed that the response and callback identify
+the same delivery, and that the native clock and writer were restored before
+scheduling. Import boundaries passed; local Agent Workflow reported only the
+existing architecture advisory. The selected full suite is running. Fresh
+hosted checks are required before merge.
