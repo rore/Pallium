@@ -67,9 +67,15 @@
 **Plan review:**
 Agent technical review: independent agent plan review GO on Work Record blob 3132393420b2. The capacity-deferral delta follows a manager preflight finding; its independent result review is pending.
 
-**Approvals:** Maintainer approved the slice, its availability cost and the residual above. The exact approval and review records are retained privately.
+**Approvals:** Approved by user 2026-12-02: "i approve", given directly for this fix after it was presented with the capacity deferral and the rare restart-interruption residual. Earlier approvals of the slice are retained privately. This does not replace independent review or CI.
 
 **Exceptions:** —
 
 **State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: independent non-implementer GO on the capacity and eviction delta. Exact receipt retained privately.
+Reviewed revision: `f97eae13`.
+Verification adequacy: both new capacity regressions fail on the prior revision and pass on the fix; `tests/test_claude_wake_durability.py` 128 passed, 2 skipped. Whole-change CI is still required.
