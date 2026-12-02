@@ -58,3 +58,61 @@ On `90c3ea4d`, Linux 3.12 and 3.13, Windows smoke, aggregate CI, Redline and Age
 The correction preserves the intent on lookup errors, bounds the live retry to the typed response, and keeps replay busy-only. The API and dashboard pass the endpoint generation to the registry; a retargeted attempt cannot report an unreachable result to its old scope. The focused scope-move file passed 30 tests and the import-boundary check reported zero violations.
 
 The affected scope-move, registration, dispatch, and dashboard files passed 243 tests with two skips. Independent result review cleared all three corrections after the retry test confirmed exact pending delivery custody before retry, no premature wake or ACK, and one successful ACK for that delivery after hook emission. Both final retry cases passed. The full non-slow lane is running on this correction; hosted CI must pass again on the new PR head.
+
+## Qualification at `72b748ed`
+
+The local full lane stopped after 6,065 passes at the Codex ACK boundary test's
+initial claim. It returned `503 relay_busy` with 487 ms in `setup_pragma` before
+the test reached its ACK scenario. The unchanged exact node passed serially.
+This is a failed full run, with no evidence that the Claude correction caused it.
+
+[Hosted Linux 3.12](https://github.com/rore/Pallium/actions/runs/46933345066/job/143648185333)
+stopped after 9,628 passes at the periodic generation-race case. The real moving
+Stop failed to establish initial idle before the test induced the generation
+change. No transport or pending-delivery oracle in the race ran. The unchanged
+case passed serially on Windows; the original hosted result remains failed.
+No phase evidence identifies what refused the initial Stop.
+
+Proposed test-only amendment: retain the real moving Stop and bound registry
+write. In the immediate and periodic generation-race cases, run only that
+prerequisite's Relay writers inside the existing audited semantic
+admission scope. Assert the real bound state was established and include the
+observed turn and registration HTTP statuses if it was not. Restore native
+time before the send, the two intervening moves, and the final pending read.
+Separate moving-Stop and native loss-ordering tests retain real timing. This
+removes one source of unrelated deadline sensitivity; it does not attribute
+the original failure to SQLite. Keep all generation-race assertions. Review
+this plan before editing the fixture.
+
+Independent review held the assumed writer count. The binding lookup itself
+is read-only, but after `relay_turn` the registration calls `mark_active` as
+a separate SQLite writer. The audited scope must cover exactly two admissions.
+Assert the clock and storage writer are restored before sending and assert
+native clock at both injected moves and the final pending read. Verify the
+count with the fixture, which fails on either a missing or extra admission.
+
+Clean-context plan review cleared that two-admission boundary. The fixture
+observed HTTP 200 for the move and 204 for live bound registration, then
+restored the original writer and clock. Both race variants passed with
+assertions that the exact endpoint moved twice, the pending selector ran
+under native timing, no transport was attempted, and D stayed `pending/0`.
+All 30 scope-move tests passed before the final race-oracle strengthening;
+both strengthened variants then passed. The two unrelated failures in the
+PR-triggered Linux jobs also passed their unchanged exact serial cases.
+The hosted aggregate remains failed.
+
+Independent result review cleared the test-only amendment. It confirmed the
+audited setup statuses, two endpoint-preserving moves, the exercised
+native-time selector, and the unchanged pending-delivery custody assertion.
+The final focused command passed both variants in 2.56 seconds. Import
+boundaries are clean; local Agent Workflow has only the existing advisory
+architecture checkpoint. Fresh hosted checks are required on the amended
+head before merge.
+
+The later [PR-triggered CI](https://github.com/rore/Pallium/actions/runs/46934821551)
+also failed. One Linux job failed the Codex enrichment-cutoff fixture; the
+other failed the Claude durability fixture with an initial `503 relay_busy`
+and 1,404 ms in `setup_pragma`. Windows smoke and the separate [Redline and
+Agent Workflow run](https://github.com/rore/Pallium/actions/runs/46934821529)
+passed. Preserve both Linux failures and the earlier manual-run failure;
+there is no green aggregate check for this head.

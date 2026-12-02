@@ -131,6 +131,7 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
     h = type("H", (), {})()
     h.stop, h.prompt, h.common, h.registry, h.http, h.relay = stop, prompt, commons[0], registry, http, relay
     h.cwd, h.capability, h.transport, h.turns = [A], [True], [], []
+    h.turn_statuses = []
     h.registrations = []
     h.acks = []
     h.lose = []      # per /relay/turn POST: None, "before" (never reaches) or "after" (response lost)
@@ -143,6 +144,7 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
             if lose == "before":
                 return None
             response = http.request(method, path, json=body)
+            h.turn_statuses.append(response.status_code)
             if lose == "after":
                 return None
         elif method == "GET":
@@ -223,6 +225,7 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
     assert commons[0]["relay_turn"]("claude-code", SID, A, request=relay_request)
     assert commons[0]["register_claude_wake"](SID, A, idle=False) is True
     h.turns.clear()
+    h.turn_statuses.clear()
     h.registrations.clear()
     try:
         yield h
@@ -391,20 +394,42 @@ def test_old_listener_runs_the_whole_legacy_stop_path(harness) -> None:
 
 
 @pytest.mark.parametrize("path", ["immediate", "periodic"])
-def test_generation_change_between_scope_read_and_final_pending_read_never_wakes(harness, path) -> None:
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_generation_change_between_scope_read_and_final_pending_read_never_wakes(
+    harness, path, relay_admission_clock, monkeypatch,
+) -> None:
     """E moves B -> C -> B (generation g+2) after the worker read g, before the final pending read."""
     import app.claude_wake as wake
     from app.claude_wake import recover_claude_relay_wakes, schedule_claude_relay_wake
+    from storage import sqlite_queue
 
     h = harness
+    storage = h.relay._store
+    native_time = sqlite_queue.time
+    native_writer = storage._begin_relay_immediate
+
     h.cwd[0] = B
-    h.run_stop()                                   # bound idle at B/E/g
-    assert _state(h.registry) == "idle"
+    # The metadata-only move and registration's mark_active are separate writes.
+    with relay_admission_clock(storage, expected_admissions=2):
+        h.run_stop()
+        register_statuses = [status for _, _, status in h.registrations]
+        assert (h.turn_statuses, register_statuses) == ([200], [204])
+        assert _state(h.registry) == "idle"
+    assert sqlite_queue.time is native_time
+    assert storage._begin_relay_immediate == native_writer
     wake.stop_claude_relay_wake_admission(h.registry)   # keep the send from scheduling its own wake
     h.send(B)
     wake._closing_registries.discard(h.registry)
     endpoint = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=B,
                                      include_inactive=True)[0]["endpoint_id"]
+    move_statuses, pending_reads = [], []
+    pending_candidate = storage.relay_pending_candidate
+
+    def observe_pending_candidate(*args, **kwargs):
+        pending_reads.append(sqlite_queue.time is native_time and storage._begin_relay_immediate == native_writer)
+        return pending_candidate(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "relay_pending_candidate", observe_pending_candidate)
 
     class MovesBetweenReads:
         def __init__(self, inner):
@@ -417,14 +442,20 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
             view = self._inner.session_view_by_endpoint(endpoint_id)
             g = view["scope_generation"]
             for src, dst, gen in ((B, C, g), (C, B, g + 1)):
-                self._inner.turn(runtime="claude-code", session_ref=SID, container_ref=dst, max_chars=1,
-                                 previous_container_ref=src, previous_endpoint_id=endpoint,
-                                 previous_scope_generation=gen)
+                assert sqlite_queue.time is native_time
+                assert storage._begin_relay_immediate == native_writer
+                moved = self._inner.turn(
+                    runtime="claude-code", session_ref=SID, container_ref=dst, max_chars=1,
+                    previous_container_ref=src, previous_endpoint_id=endpoint,
+                    previous_scope_generation=gen,
+                )
+                move_statuses.append((moved["session"]["endpoint_id"], moved["session"]["scope_generation"]))
             return view
 
     relay = MovesBetweenReads(h.relay)
     if path == "immediate":
         candidate = h.relay.pending_candidate(runtime="claude-code", session_ref=SID, container_ref=B)
+        pending_reads.clear()
         worker = schedule_claude_relay_wake({
             "recipient": "claude-code:" + SID,
             "deliveries": [{"delivery_id": candidate["delivery_id"], "state": "pending",
@@ -436,6 +467,10 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
     else:
         recover_claude_relay_wakes(h.registry, relay)
         wake.drain_claude_relay_wakes(h.registry)
+    assert len(move_statuses) == 2
+    assert all(moved_endpoint == endpoint for moved_endpoint, _ in move_statuses)
+    assert move_statuses[1][1] == move_statuses[0][1] + 1
+    assert pending_reads and all(pending_reads)
     assert h.transport == [], "old idle at generation g must not dispatch at g+2"
     assert h.deliveries()[0][:2] == ("pending", 0)
 
