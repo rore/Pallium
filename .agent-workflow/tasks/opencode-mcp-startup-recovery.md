@@ -159,3 +159,27 @@ Both host-boundary variants and a default `send()` caller passed
 separate one-writer scopes, each ending before message persistence,
 with the scheduling, claim, and ACK assertions unchanged. Local
 Agent Workflow passed. Publish for fresh hosted qualification.
+
+## Hosted qualification at `09822d45`
+
+[Linux 3.12](https://github.com/rore/Pallium/actions/runs/47073446383/job/144138542059)
+stopped after 6,817 passes, 48 skips, and two xfails. The OpenCode
+wrong-owner `admitted` request returned its expected 409. The subsequent
+correct-owner poll, which verifies that the rejection left the wake
+unchanged, returned `503 relay_busy` before the writer entered its
+transaction. The recorder showed 2,280 ms in `session_connection`,
+2,247 ms acquisition-and-cleanup thread CPU, and no native SQLite error.
+The unchanged exact node passed serially (1.36 s). Linux 3.13, Windows
+smoke, Redline, and Agent Workflow passed on this head.
+
+Proposed test-only amendment: use the existing one-writer admission
+fixture for the correct-owner readback poll after the rejected mutation.
+Check HTTP 200 before reading the response, and keep the exact full-wake
+comparison. Keep the rejected operation and its existing 404/409 checks
+under native timing. Run all wrong-binding variants; no production or
+deadline change and no retry of the old head.
+Independent plan review gave GO for the one-writer readback scope
+and unchanged native rejection and exact wake comparison.
+All 21 variants passed in 10.07 s. Independent result review confirmed
+that only the final readback uses the audited scope, requires HTTP 200,
+and compares the full wake. All rejection assertions use native timing.
