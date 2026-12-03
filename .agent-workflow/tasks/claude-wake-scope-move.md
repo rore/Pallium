@@ -226,3 +226,38 @@ variants, and all eight unchanged lock diagnostics. Independent result
 review gave GO on the test-only delta. It verified that the lock still
 runs at its exact path and that the existing move, claim, and ACK checks
 remain intact. Fresh hosted full qualification is required.
+
+## Qualification at `374b63e8`
+
+[CI run 47066571124](https://github.com/rore/Pallium/actions/runs/47066571124)
+passed Linux 3.13 and Windows smoke. Linux 3.12 stopped with 3,389
+passes, 38 skips, one xfail, and one setup error. The retargeting test's
+shared harness reached the server, but its initial Relay turn returned
+busy at `setup_deadline`: 1,479 ms in `setup_pragma`, writer unknown.
+The existing recorder measured 1,410 ms of acquisition-and-cleanup
+thread CPU in 1,481 ms wall time, with no native SQLite error.
+No retargeted wake or unreachable callback ran. Redline and Agent
+Workflow passed. CodeRabbit was rate-limited; the existing review
+thread is resolved.
+
+Test-only amendment: use the existing audited admission fixture for the
+harness's one initial enrollment writer, for every case that uses the
+same seed. Use the fixture's semantic mode by default when explicitly
+requested without a parameter; existing native and semantic
+parametrizations retain their modes. Assert successful enrollment and
+restore native SQLite timing before registration or any test action.
+Keep the live hook lock, actual HTTP and transaction, all wake and
+custody assertions, and the production limits. Verify the exact failed
+case and the full scope-move file, including its separately audited
+generation-race setup, then publish for one fresh hosted run.
+
+The unchanged exact case passed serially (1 passed). Independent plan
+review gave GO for the one audited enrollment writer, with explicit
+fixture modes preserved and native registration and dispatch.
+
+With the hosted fixture recorder enabled, 32 focused cases passed:
+the entire scope-move file and both explicit admission modes in the
+MCP wrong-receipt test. Independent result review gave GO on the
+exact one-writer audit, real HTTP 200 at generation zero, and native
+registration and subject timing. The local workflow check reported
+only its existing architecture advisory.

@@ -107,7 +107,10 @@ def test_unbound_writer_keeps_the_binding(tmp_path: Path) -> None:
 # --- real hooks, real registration POST, real SQLite ----------------------
 
 @pytest.fixture
-def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys, claude_setup_session_lock):
+def harness(
+    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys,
+    claude_setup_session_lock, relay_admission_clock,
+):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -119,15 +122,16 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys, cla
     stop = _load_claude_hook("stop", monkeypatch)
     prompt = _load_claude_hook("user_prompt_submit", monkeypatch)
     commons = [stop.relay_turn.__globals__, prompt.relay_turn.__globals__]
+    storage = client.app.state.pallium_service._storage
     registry = ClaudeWakeRegistry(state_dir=Path(commons[0]["CLAUDE_WAKE_DIR"]))
     app = FastAPI()
     app.include_router(build_router(
         client.app.state.pallium_service,
-        relay_storage=client.app.state.pallium_service._storage,
+        relay_storage=storage,
         claude_wake_registry=registry,
     ))
     http = TestClient(app, client=("127.0.0.1", 50000))
-    relay = RelayService(client.app.state.pallium_service._storage)
+    relay = RelayService(storage)
     h = type("H", (), {})()
     h.stop, h.prompt, h.common, h.registry, h.http, h.relay = stop, prompt, commons[0], registry, http, relay
     h.cwd, h.capability, h.transport, h.turns = [A], [True], [], []
@@ -223,8 +227,10 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys, cla
     try:
         # Session is busy in A with endpoint E at a confirmed generation.
         commons[0]["start_hook_deadline"](15, host_reserve=1)
-        with claude_setup_session_lock(stop, SID):
-            assert commons[0]["relay_turn"]("claude-code", SID, A, request=relay_request)
+        with relay_admission_clock(storage, expected_admissions=1), claude_setup_session_lock(stop, SID):
+            enrolled = commons[0]["relay_turn"]("claude-code", SID, A, request=relay_request)
+            assert h.turn_statuses == [200]
+            assert enrolled and enrolled["session"]["scope_generation"] == 0
         assert commons[0]["register_claude_wake"](SID, A, idle=False) is True
         h.turns.clear()
         h.turn_statuses.clear()

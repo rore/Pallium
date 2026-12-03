@@ -87,6 +87,7 @@ def relay_admission_clock(request, monkeypatch):
     native_time = sqlite_queue.time
     owner = threading.get_ident()
     active = False
+    mode = getattr(request, "param", None)
 
     @contextmanager
     def admission_scope(storage, *, expected_admissions=None):
@@ -94,12 +95,12 @@ def relay_admission_clock(request, monkeypatch):
         assert threading.get_ident() == owner
         assert not active, "semantic admission scopes must not overlap"
         assert sqlite_queue.time is native_time
-        if request.param == "native":
+        if mode == "native":
             assert expected_admissions is None
             yield
             assert sqlite_queue.time is native_time
             return
-        assert request.param == "semantic"
+        assert mode == "semantic" or (mode is None and expected_admissions is not None)
         guarded = expected_admissions is not None
         if guarded:
             assert type(expected_admissions) is int and expected_admissions > 0
