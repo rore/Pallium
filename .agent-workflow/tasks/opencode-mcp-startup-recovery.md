@@ -22,6 +22,8 @@
 - Catalog continuity, execution refusal, and ordinary HTTP access → production startup and shutdown fixtures in `tests/test_health.py`, including terminal failure and missing-MCP cases.
 - Same existing session and exact tool identity → stock 2.4.3 case in `tests/test_opencode_mcp_native_e2e.py`, compared against the old production factory.
 - Repository-wide compatibility and governance → selected whole-change tests, import boundaries, Agent Workflow, and independent result review before publication.
+- Claude compaction fixture correction → all five registry states, unchanged native compact hook and byte/request assertions; both Linux lanes and Windows smoke remain required on the combined revision.
+- Ordinary Claude batch → preserve the native end-to-end ACK deadline and all capture, flush, ACK, and persisted-delivery assertions; verify the separate lock-expiry tests are unchanged and pass.
 **Plan review:** Agent technical review: clean-context review of the revised plan on `10d1dc59` gave GO on one outer-lifespan MCP manager, exact readiness gating, unchanged embedded ownership, and the native and lifecycle verification plan.
 **Approvals:** Approved by user 2026-12-03: “i told you i approve what needs for fixing”, in reply to the quoted proposal to expose the existing catalog during startup and refuse all tool execution until initialization.
 **Exceptions:** —
@@ -230,3 +232,62 @@ the paired wall and thread CPU spans for session connection, pool checkout,
 setup execute, and the nested driver call. Preserve incomplete samples and
 the first failure. Keep the installed API stall separate; this is test-only
 evidence and does not instrument the installed service.
+
+## Hosted result and Claude fixture follow-up
+
+[Run 47085567833](https://github.com/rore/Pallium/actions/runs/47085567833)
+tested `42ec266c` merged with `979fa81d` (`786bdd59`). Windows smoke,
+Redline, Agent Workflow, and CodeRabbit passed. The Linux 3.13 JUnit
+artifact shows one exact Codex claim, `relay_acquisition_split=armed`,
+passed in 0.697 s. The targeted refusal did not recur.
+
+- [Linux 3.13](https://github.com/rore/Pallium/actions/runs/47085567833/job/144180746931):
+  the ordinary Claude batch did not capture the prompt. Its hook logged
+  `session_state_write_failed phase=pre_attempt_deadline` before an OS
+  lock attempt. Preserve the native batch test and its output/ACK ordering.
+- [Linux 3.12](https://github.com/rore/Pallium/actions/runs/47085567833/job/144180746953):
+  the compact state test failed while registering its initial idle fixture,
+  before launching the compact hook. The fixture proxy hit a broken pipe
+  writing the response. That does not establish a compact regression or
+  identify which server-side operation outlasted the request.
+
+Both unchanged failing nodes passed on `786bdd59` on Windows in isolation
+(2 passed, 5.71 s). The exact-tree control is not hosted qualification.
+The first logs and Linux 3.13 JUnit artifact are retained locally.
+
+Proposed test-only change: seed the compact fixture through its existing
+loopback ASGI client and assert the real registry route returns 204. Drop
+the one-second subprocess registration transport from setup. Keep the native
+compact subprocess, the real HTTP bridge for its requests, and every
+negative request and state assertion. Real hook registration has separate
+positive and refusal coverage. This correction does not address the
+ordinary batch lock failure. No rerun or rollout on this evidence alone.
+
+The clean-context plan reviewer gave GO on this test-only correction.
+Keep the exact scope resolved by the subprocess, the real compact
+subprocess and bridge, and the independent native registration tests.
+The first focused attempt returned HTTP 400 in all five variants because
+the durable registry requires an intent ID and matching on-disk intent.
+The fixture now writes that exact intent before calling the real route,
+as the existing registration tests do. No registry validation is bypassed.
+All five corrected cases passed locally (11.91 s). The unchanged native
+registration control passed in the first focused run. Independent result
+review gave GO on the durable seed and unchanged compact oracles.
+
+For the ordinary batch, the hook uses a fresh private sessions directory
+and never sets up a competing writer. `pre_attempt_deadline` identifies
+the initial lock-file setup, before native locking, rather than a
+contended lock or ACK deadline. Proposed test-only change: reuse
+`claude_setup_session_lock` for the one target lock. It keeps the real
+nonblocking acquisition and fails if that acquisition refuses, but
+isolates only the setup clock. Restore native timing before the HTTP
+claim; preserve all real HTTP requests, the ordering and delivery
+assertions, and the measured `<7 s` ACK deadline. Keep the separate
+Claude/Codex pre-attempt and native lock failure controls unchanged.
+This does not establish why initial filesystem setup was slow.
+
+Independent plan review gave GO on that narrow clock boundary and
+flagged that the fixture is absent from the PR head. It already exists
+on current `main` (`979fa81d`) and in GitHub's tested combined tree
+(`786bdd59`). Merge the verified base locally before using the fixture;
+do not copy it into the PR.

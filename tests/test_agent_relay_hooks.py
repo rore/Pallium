@@ -5603,12 +5603,20 @@ def test_claude_session_start_compact_leaves_registry_state_untouched(client, mo
             "import sys, common; print(common.resolve_container_ref(sys.argv[1], 'target', True, False))", str(project),
         )
         key = ("claude-code", "target", container_ref)
-        assert hook_python(
-            "import sys, common; common.start_hook_deadline(8); print(common.register_claude_wake('target', sys.argv[1], idle=True))",
-            container_ref,
-        ) == "True"
         identity = {"runtime": "claude-code", "session_ref": "target", "container_ref": container_ref}
         intent_path = registry._intent_path(*key)
+        # The compact hook is the subject; seed idle state without its own timed hook registration.
+        initial = {
+            **identity,
+            "socket_path": env["CLAUDE_CODE_MESSAGING_SOCKET"],
+            "token": env["CLAUDE_CODE_MESSAGING_TOKEN"],
+            "idle": True,
+            "intent_id": "compact-state-initial",
+        }
+        intent_path.parent.mkdir(parents=True, exist_ok=True)
+        intent_path.write_text(json.dumps(initial), encoding="utf-8")
+        registration = loopback.post("/internal/claude-wake/register", json=initial)
+        assert registration.status_code == 204, registration.text
         if state == "inflight":
             uncertain = ActivationAttemptResult("uncertain", "transport_uncertain", ("submission_attempted",))
             fence = {"delivery_id": "relay-delivery-" + "c" * 32, "recipient_endpoint_id": "relay-session-" + "d" * 32}
