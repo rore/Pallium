@@ -38,6 +38,10 @@
 - Isolated stock Claude on `979fa81d` without #457, claim turns answered after 1.2 s:
   - before: UserPromptSubmit timed out at 765 ms, the wake turn had no payload, the delivery stayed claimed after 1 attempt, and the row stayed `wake_inflight`.
   - after: the payload reached the model 2.0 s after send and it acted, delivered/1 with one ACK, the row went back to bound idle, and the wake turn's first native Stop completed.
+- Known residual, outside the fix (same stock Claude setup on the candidate at `b9241690`):
+  - lost answer (the claim reaches the service, then the connection drops): UserPromptSubmit failed after 44 ms with RemoteDisconnected. The wake turn had no payload, the delivery stayed claimed after 1 attempt, and the row stayed `wake_inflight` with no repeated wake for 100 s.
+  - over budget (the claim answered after 3.6 s): UserPromptSubmit timed out at 3024 ms, with the same outcome.
+  - Both still wait for a natural turn, as before the change. The fix only turns late answers within 3 s into delivery.
 
 ## Result review
 
