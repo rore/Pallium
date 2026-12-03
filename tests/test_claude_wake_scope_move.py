@@ -299,7 +299,7 @@ def test_both_move_responses_lost_arms_nothing_and_natural_turn_delivers(harness
 
 
 def test_slow_move_answer_still_arms_bound_idle(harness) -> None:
-    """Installed incident: two 0.75 s timeouts under load armed nothing for hours."""
+    """A moving Stop whose metadata-only move answers after 0.75 s still arms bound idle."""
     h = harness
     h.send()
     h.lose = ["slow"]

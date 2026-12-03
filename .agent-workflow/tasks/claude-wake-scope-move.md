@@ -314,36 +314,3 @@ enabled. Independent result review confirmed the real seed writer
 and that native timing resumes before send and race. The combined
 test-only patch passes `git diff --check` and local Agent Workflow
 with no blocking predicates. Publish once for fresh hosted qualification.
-
-## Installed follow-up: move timeout under load (after `979fa81d`)
-
-Installed observation: a moving Stop's frozen move timed out twice at
-about 750 ms under writer contention. The outcome was `unknown` and
-nothing was armed. Over a recent day, logged service-side `/relay/turn`
-time reached p99 1051 ms and max 1796 ms, before queueing.
-
-Attribution: this was not what blocked that incident's delivery for
-about two hours. An earlier wake had left a same-endpoint `wake_inflight`
-reservation, which only the exact ACK releases (`reservation_exists`).
-Its claim answer arrived late in the marked turn, a separate cause with
-its own branch. This fix covers a moving Stop whose move times out while
-no wake is in flight.
-
-Fix: the metadata-only frozen move uses a 3 s timeout instead of 0.75 s.
-It never claims, so a slow answer loses nothing. The Stop deadline (15 s)
-covers both exact attempts. True loss still ends as `unknown`.
-
-Evidence:
-- New test `test_slow_move_answer_still_arms_bound_idle`: fails with
-  0.75 s and passes with 3 s. All `tests/test_claude_*.py`: 364 passed,
-  4 skipped.
-- Stock Claude, isolated harness, move answered after 1.2 s, delivery
-  sent while busy in A:
-  - base: two move timeouts in Stop, row busy in A, delivery pending/0,
-    no wake;
-  - candidate: bound idle in B, wake in 2.8 s, payload seen by the model,
-    delivered/1, wake turn's Stop completed.
-
-Separate, not yet fixed: the marked wake turn's UserPromptSubmit claim
-uses the same 0.75 s budget. A late answer commits the claim but drops
-the payload until the lease returns it.
