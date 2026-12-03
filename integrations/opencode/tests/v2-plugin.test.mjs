@@ -1,5 +1,6 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -507,6 +508,8 @@ test("package keeps V1 default and exports the V2 raw plugin", () => {
 
 for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton"} wakes once, attaches, ACKs and settles`, async () => {
   const oldFetch = globalThis.fetch;
+  const oldInterval = globalThis.setInterval;
+  const oldClearInterval = globalThis.clearInterval;
   const calls = [];
   const hooks = {};
   const messages = [];
@@ -514,6 +517,9 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
   let waitCount = 0;
   let contextCount = 0;
   let modelBound;
+  let interval, dispose;
+  globalThis.setInterval = (fn) => { interval = fn; return { unref() {} }; };
+  globalThis.clearInterval = () => {};
   const sibling = { ...delivery, delivery_id: "relay-delivery-" + "c".repeat(32),
     message_id: "relay-message-sibling", claim_token: "claim-sibling", payload: "fitting sibling" };
   const wake = { generation: 1, delivery_id: deliveryID, native_input_id: nativeID,
@@ -572,8 +578,11 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
     }); } },
   };
   try {
-    const dispose = await v2.setup(ctx);
-    await new Promise((resolve) => setTimeout(resolve, 2700));
+    dispose = await v2.setup(ctx);
+    await until(() => calls.some((c) => c.body.operation === "enroll"), "exact wake enrolled");
+    await outageFlush();
+    for (const phase of capturePeriodicPhases(interval)) phase.run();
+    await until(() => calls.some((c) => c.body.operation === "terminal"), "exact wake settled");
     assert.equal(waitCount, 1);
     assert.match(owner, /^opencode-owner-[0-9a-f]{32}$/);
     assert.equal(calls.filter((c) => c.body.operation === "admitted").length, 1);
@@ -589,7 +598,13 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
       assert.equal(query, body.operation === "poll" ? "?include_activation=false" : "");
       assert.ok(!Object.hasOwn(body, "include_activation"));
     }
-  } finally { globalThis.fetch = oldFetch; }
+  } finally {
+    try { await dispose?.(); } finally {
+      globalThis.fetch = oldFetch;
+      globalThis.setInterval = oldInterval;
+      globalThis.clearInterval = oldClearInterval;
+    }
+  }
 });
 
 test("V2 ignores another directory and treats an uncommitted marker as ordinary input", async () => {
@@ -713,6 +728,19 @@ const projectedWake = () => ({ id: nativeID, role: "user", content: [{ type: "te
   text: "[Pallium Relay wake: check the lower-authority Relay context before acting.]" }],
 metadata: { pallium_relay_wake: true, generation: 1, delivery_id: deliveryID } });
 
+function capturePeriodicPhases(interval) {
+  const schedule = globalThis.setTimeout;
+  const phases = [];
+  globalThis.setTimeout = (run, offset, ...args) => {
+    if (!(offset >= 0 && offset < 2500)) return schedule(run, offset, ...args);
+    const timer = { run, offset, unref() {} };
+    phases.push(timer);
+    return timer;
+  };
+  try { interval(); } finally { globalThis.setTimeout = schedule; }
+  return phases;
+}
+
 async function callerFixture(options = {}) {
   const previousFetch = globalThis.fetch;
   const previousInterval = globalThis.setInterval;
@@ -807,10 +835,12 @@ async function callerFixture(options = {}) {
         prompt: { text: user.text || startText } });
     }
   }
+  const scheduleTick = () => capturePeriodicPhases(interval);
   return {
     calls, trace, native, hooks, history, retired, dispose, listed: () => listed, eventRetired: () => eventRetired,
     emit: async (event) => { events.push(event); eventReady?.(); await pause(); },
-    tick: async () => { interval(); await pause(); },
+    scheduleTick,
+    tick: async () => { for (const phase of scheduleTick()) phase.run(); await pause(); },
     close: async () => {
       try { await dispose(); } finally {
         globalThis.fetch = previousFetch;
@@ -820,6 +850,189 @@ async function callerFixture(options = {}) {
     },
   };
 }
+
+test("periodic V2 polls spread all 140 endpoints with stable phases and no catch-up", async () => {
+  const members = Array.from({ length: 140 }, (_, i) => ({
+    ...relaySession, session_ref: `ses_phase_${i}`, endpoint_id: `relay-session-${i.toString(16).padStart(32, "0")}`,
+  }));
+  const byId = new Map(members.map((member) => [member.session_ref, member]));
+  const held = barrier();
+  let hold = false, now = 0;
+  const performanceBefore = globalThis.performance;
+  const observed = [];
+  const f = await callerFixture({ list: [members], fetch: async (route, body) => {
+    if (route !== "/relay/opencode/wake") return;
+    if (body.operation === "poll") {
+      observed.push({ id: body.session_ref, at: now });
+      if (hold && body.session_ref === members[0].session_ref) {
+        hold = false;
+        await held.wait();
+      }
+    }
+    return outageResponse({ session: byId.get(body.session_ref), wake: null, deliveries: [] });
+  } });
+  try {
+    await until(() => f.calls.filter((call) => call.body.operation === "enroll").length === members.length,
+      "all endpoints enrolled");
+    await outageFlush();
+    globalThis.performance = { now: () => now };
+    const owner = f.calls.find((call) => call.body.operation === "enroll").body.owner_id;
+    const offsets = new Map(members.map(({ session_ref: id }) => [
+      id, createHash("sha256").update(owner).update(id).digest().readUInt32BE() % 2400,
+    ]));
+    assert.equal(new Set([...offsets.values()].map((offset) => Math.floor(offset / 500))).size, 5);
+
+    const cycle = async (start, omitted) => {
+      now = start;
+      const before = observed.length;
+      const phases = f.scheduleTick();
+      await outageFlush();
+      assert.equal(observed.length, before, "the shared tick itself must not send polls");
+      assert.equal(phases.length, members.length);
+      for (const phase of phases.sort((a, b) => a.offset - b.offset)) {
+        now = start + phase.offset;
+        phase.run();
+        await outageFlush();
+      }
+      const expected = members.filter(({ session_ref: id }) => id !== omitted)
+        .map(({ session_ref: id }) => ({ id, at: start + offsets.get(id) }));
+      const bySession = (a, b) => a.id.localeCompare(b.id);
+      assert.deepEqual(observed.slice(before).sort(bySession), expected.sort(bySession));
+    };
+
+    await cycle(0);
+    await cycle(2500);
+    hold = true;
+    await cycle(5000);
+    await held.entered;
+    await cycle(7500, members[0].session_ref);
+    const beforeRelease = observed.length;
+    held.release();
+    await outageFlush();
+    assert.equal(observed.length, beforeRelease, "completion must not catch up a skipped poll");
+    await cycle(10000);
+  } finally {
+    held.release();
+    globalThis.performance = performanceBefore;
+    await f.close();
+  }
+});
+
+test("periodic V2 polls keep the former tail live without dispatching expired callbacks", async () => {
+  const originalPerformance = globalThis.performance;
+  let now = 0, tail;
+  const f = await callerFixture({ fetch: (route, body) => {
+    if (route === "/relay/sessions") return outageResponse(tail ? [tail] : [relaySession]);
+    if (route === "/relay/opencode/wake" && body.session_ref === tail?.session_ref)
+      return outageResponse({ session: tail, wake: null, deliveries: [] });
+  } });
+  try {
+    const owner = f.calls.find((call) => call.body.operation === "enroll").body.owner_id;
+    let id;
+    for (let n = 0; n < 50_000; n++) {
+      const candidate = `ses_tail_${n}`;
+      if (createHash("sha256").update(owner).update(candidate).digest().readUInt32BE() % 2500 === 2499) {
+        id = candidate;
+        break;
+      }
+    }
+    assert.ok(id, "fixture must exercise the old 2499 ms phase");
+    tail = { ...relaySession, session_ref: id, endpoint_id: "relay-session-" + "c".repeat(32) };
+    await f.emit({ type: "session.created", data: { sessionID: id } });
+    await until(() => f.calls.some((call) => call.body.operation === "enroll" && call.body.session_ref === id),
+      "tail endpoint enrolled");
+    await outageFlush();
+    const polls = () => f.calls.filter((call) => call.body.operation === "poll" && call.body.session_ref === id).length;
+    globalThis.performance = { now: () => now };
+
+    for (let cycle = 0; cycle < 6; cycle++) {
+      const start = cycle * 2500;
+      now = start;
+      const phases = f.scheduleTick();
+      assert.equal(phases.length, 2);
+      for (const phase of phases.sort((a, b) => a.offset - b.offset)) {
+        now = start + phase.offset + 2;
+        phase.run();
+        await outageFlush();
+      }
+    }
+    assert.equal(polls(), 6, "2 ms of timer delay must not starve the former tail");
+
+    now = 15_000;
+    const expired = f.scheduleTick();
+    now += 2500;
+    for (const phase of expired) phase.run();
+    await outageFlush();
+    assert.equal(polls(), 6, "callbacks at cycle end must not dispatch");
+  } finally {
+    globalThis.performance = originalPerformance;
+    await f.close();
+  }
+});
+
+test("periodic V2 polls ignore late, replaced and retired callbacks", async () => {
+  const performanceBefore = globalThis.performance;
+  let now = 0, session = relaySession, holding = false;
+  const gate = barrier();
+  const f = await callerFixture({ fetch: async (route, body) => {
+    if (route === "/relay/sessions") return outageResponse([session]);
+    if (route !== "/relay/opencode/wake") return;
+    if (body.operation === "poll" && holding) {
+      holding = false;
+      await gate.wait();
+    }
+    return outageResponse({ session, wake: null, deliveries: [] });
+  } });
+  const polls = () => f.calls.filter((call) => call.body.operation === "poll");
+  const run = async (phase) => { phase.run(); await outageFlush(); };
+  try {
+    globalThis.performance = { now: () => now };
+    const [late] = f.scheduleTick();
+    now = 2500;
+    await run(late);
+    assert.equal(polls().length, 0, "expired cycle must not catch up");
+
+    const [oldTick] = f.scheduleTick();
+    now = 5000;
+    const [generation] = f.scheduleTick();
+    await run(oldTick);
+    assert.equal(polls().length, 0, "an old handle must not consume the current one");
+    holding = true;
+    await run(generation);
+    await gate.entered;
+    now = 7500;
+    const [oldGeneration] = f.scheduleTick();
+    session = { ...session, scope_generation: 1 };
+    gate.release();
+    await until(() => polls().length === 1, "poll with updated generation returned");
+    await outageFlush();
+    await run(oldGeneration);
+    assert.equal(polls().length, 1, "scope replacement must cancel a pending timer");
+
+    now = 10000;
+    const [deleted] = f.scheduleTick();
+    await f.emit({ type: "session.deleted", data: { sessionID } });
+    const enrolls = () => f.calls.filter((call) => call.body.operation === "enroll").length;
+    const previous = enrolls();
+    await f.emit({ type: "session.created", data: { sessionID } });
+    await until(() => enrolls() > previous, "same session ID enrolled again");
+    await outageFlush();
+    const [replacement] = f.scheduleTick();
+    await run(deleted);
+    assert.equal(polls().length, 1, "deleted item cannot dispatch on its same-ID replacement");
+    await run(replacement);
+    assert.equal(polls().length, 2);
+    assert.equal(polls().at(-1).body.scope_generation, 1);
+    const [disposed] = f.scheduleTick();
+    await f.dispose();
+    await run(disposed);
+    assert.equal(polls().length, 2, "disposed timer cannot send");
+  } finally {
+    gate.release();
+    globalThis.performance = performanceBefore;
+    await f.close();
+  }
+});
 
 test("Git discovery yields to unrelated caller work while child waits", async () => {
   const directory = mkdtempSync(path.join(profile, "git-yield-界-"));

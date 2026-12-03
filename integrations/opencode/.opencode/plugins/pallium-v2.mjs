@@ -6,6 +6,8 @@ import * as pallium from "./pallium-common.mjs";
 
 const WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before acting.]";
 const POLL_MS = 2500;
+// Leave timer headroom before the cycle cutoff so a small delay cannot starve the latest phase.
+const POLL_PHASE_WINDOW_MS = POLL_MS - 100;
 const BUDGET = 2300;
 const RELAY_NOTICE_RESERVE = 40;
 // Use the real renderer with the shortest possible required fields.
@@ -100,8 +102,15 @@ export default {
     };
     const live = (id, item, signal = item?.abort.signal) => !disposed && item &&
       sessions.get(id) === item && item.abort.signal === signal && !signal.aborted;
+    const cancelPeriodicPoll = (item) => {
+      clearTimeout(item.pollTimer);
+      item.pollTimer = undefined;
+    };
     const retire = (id, item) => {
-      if (item) item.witness = null;
+      if (item) {
+        cancelPeriodicPoll(item);
+        item.witness = null;
+      }
       item?.abort.abort();
       if (sessions.get(id) === item) {
         sessions.delete(id);
@@ -130,6 +139,7 @@ export default {
           session.state !== "recent" || session.destination_health !== "active" ||
           typeof session.endpoint_id !== "string" || !Number.isInteger(session.scope_generation)) return false;
       if (item.endpointId && (item.endpointId !== session.endpoint_id || item.scopeGeneration !== session.scope_generation)) {
+        cancelPeriodicPoll(item);
         item.witness = null;
         item.abort.abort();
         item.abort = new AbortController();
@@ -1279,8 +1289,22 @@ export default {
     };
     void discover();
     const timer = setInterval(() => {
+      const tick = performance.now();
       void discover();
-      for (const [id, item] of sessions) { void maintainReceipts(id, item); void poll(id); }
+      for (const [id, item] of sessions) {
+        void maintainReceipts(id, item);
+        if (!live(id, item) || !item.endpointId) continue;
+        cancelPeriodicPoll(item);
+        const signal = item.abort.signal;
+        item.pollOffset ??= createHash("sha256").update(ownerId).update(id).digest().readUInt32BE() % POLL_PHASE_WINDOW_MS;
+        const pending = setTimeout(() => {
+          if (item.pollTimer !== pending) return;
+          item.pollTimer = undefined;
+          if (live(id, item, signal) && performance.now() < tick + POLL_MS) void poll(id);
+        }, Math.max(0, Math.ceil(tick + item.pollOffset - performance.now())));
+        item.pollTimer = pending;
+        pending.unref?.();
+      }
     }, POLL_MS);
     timer.unref?.();
     return () => {
