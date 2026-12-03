@@ -466,3 +466,36 @@ Result review required the controller to wait for the hook's exit
 after the emit fault. The synchronized exact case passed (2.03 s);
 independent review then gave GO on both changes. Publish the two
 fixture corrections together for one normal PR-triggered run.
+
+## Hosted qualification at `2d180e63`
+
+[Run 47109548448](https://github.com/rore/Pallium/actions/runs/47109548448)
+tested `feef4fd` on `979fa81d`. Linux 3.13, Windows smoke, Redline and
+Agent Workflow passed; the existing review thread remains resolved.
+[Linux 3.12](https://github.com/rore/Pallium/actions/runs/47109548448/job/144264406687)
+failed before the managed-expiry test's first message was seeded. A
+prerequisite sender or target registration in `_messages` received
+`503 relay_busy`. It spent 2,468 ms in `setup_pragma`, with 1,846 ms of
+thread CPU across acquisition and cleanup. No native SQLite error was
+recorded. The failed test and storage source match `979fa81d`; the exact
+case passed locally on the candidate (1.74 s). No merge or restart.
+
+Proposed test-only correction: let this one caller pass the existing
+audited admission scope to `_messages` for each of the two registration
+requests. Use one real writer per scope. Restore native timing before
+all sends, claims, ACKs, and cleaner work. Leave other callers unchanged.
+This isolates the failed prerequisite only. The repeated pre-transaction
+CPU cost across different operations remains unexplained; avoid another
+qualification run until the delta and diagnostic value are reviewed.
+
+Independent plan review gave GO for the exact failing test only.
+The Linux 3.13 JUnit artifact confirms both earlier fixture cases
+passed and the armed exact claim passed in 0.599 s. The Linux 3.12
+capture case passed; fail-fast stopped before the JSON budget case.
+
+All 32 managed-expiry tests passed locally (11.22 s). Independent
+result review confirmed the opt-in matches the exact hosted failure,
+and local Agent Workflow passed. This change warrants one fresh
+PR-triggered qualification because both old fixture fixes passed on
+Linux 3.13 and the remaining failure was an isolated prerequisite.
+Do not retarget the recorder or retry the failed head for this result.
