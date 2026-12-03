@@ -28,7 +28,7 @@
 **Plan review:** Agent technical review: clean-context review of the revised plan on `10d1dc59` gave GO on one outer-lifespan MCP manager, exact readiness gating, unchanged embedded ownership, and the native and lifecycle verification plan.
 **Approvals:** Approved by user 2026-12-03: “i told you i approve what needs for fixing”, in reply to the quoted proposal to expose the existing catalog during startup and refuse all tool execution until initialization.
 **Exceptions:** —
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 The first independent plan review withheld GO pending exact configuration ownership and retirement of an in-flight transform. A follow-up stock 2.4.3 probe confirmed that `ctx.mcp.list()` exposes only the name and connection status, not the remote definition or its revision. The documented read cannot prove the status-to-definition binding required by the plan. Do not ship a transform based on that status alone. Next, verify whether the native location-scoped reconnect is callable from the adapter through a supported interface or whether startup negotiation can be made resilient without exposing partially initialized tools. Application source is unchanged at `10d1dc59`. See [OC-9](../../roadmap/features/fix-opencode-plugin-reliability.md#oc-9--relay-tools-stay-unavailable-after-pallium-starts-urgent) in the manager's roadmap checkout for the incident and stock probes.
@@ -341,3 +341,21 @@ Local qualification also found a missing dev test dependency after
 fixing the MCP import. Both collection failures are retained; use
 the existing isolated dev-extras directory and verify imports before
 the next full run.
+
+The stock OpenCode 2.4.3 startup case passed with MCP 1.29.1
+(1 passed, 38.25 s) using the digest-verified official Windows archive.
+It retained the catalogue through startup and called Relay from the
+existing location. The installed service was not part of the test.
+
+With the dev extras available, the full Windows lane ran 4,521 passes,
+three skips and one expected failure before a Hermes bridge child
+failed importing `pydantic`. That child intentionally drops inherited
+`PYTHONPATH`; the harness needs a disposable interpreter whose packages
+are visible via its own site-packages. Keep the failed run and use a
+complete isolated interpreter, including its `pythonw.exe` sibling,
+for the next local qualification. No product or test workaround.
+The unchanged Hermes case passed with that interpreter (3.98 s).
+The next hosted run is warranted by the two reviewed fixture
+corrections and the supported-SDK startup fix. Use the ordinary PR
+trigger once; retain the full Linux and Windows smoke gates and the
+stock OpenCode witness.
