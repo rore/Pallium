@@ -175,6 +175,37 @@ def relay_admission_clock(request, monkeypatch):
     return admission_scope
 
 
+@pytest.fixture
+def claude_setup_session_lock(monkeypatch):
+    """Keep uncontended fixture lock setup independent of filesystem latency."""
+    @contextmanager
+    def setup_lock(hook, session_id):
+        common = hook.relay_turn.__globals__
+        native_acquire, native_time = common["_acquire_file_lock"], common["time"]
+        expected = common["SESSIONS_DIR"] / f"{session_id}.lock"
+        acquisitions = []
+
+        def acquire(path, budget):
+            assert path == expected and not acquisitions
+            # First attempt only; a native refusal still closes the handle and fails.
+            ticks = iter((0.0, 0.0))
+            clock = SimpleNamespace(**dict(vars(native_time), monotonic=lambda: next(ticks, budget)))
+            with monkeypatch.context() as lock_clock:
+                lock_clock.setitem(common, "time", clock)
+                handle = native_acquire(path, budget)
+            assert common["time"] is native_time
+            assert handle is not None, f"fixture lock was refused: {path.name}"
+            acquisitions.append(path)
+            return handle
+
+        with monkeypatch.context() as lock_setup:
+            lock_setup.setitem(common, "_acquire_file_lock", acquire)
+            yield
+        assert acquisitions == [expected]
+
+    return setup_lock
+
+
 @pytest.fixture(autouse=True)
 def isolated_claude_wake_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Keep trusted-local capability tests out of the developer profile."""

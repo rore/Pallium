@@ -107,7 +107,7 @@ def test_unbound_writer_keeps_the_binding(tmp_path: Path) -> None:
 # --- real hooks, real registration POST, real SQLite ----------------------
 
 @pytest.fixture
-def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
+def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys, claude_setup_session_lock):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -220,14 +220,15 @@ def harness(client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys):
             assert exited.code == 0
 
     h.deliveries, h.send, h.natural_prompt, h.run_stop = deliveries, send, natural_prompt, run_stop
-    # Session is busy in A with endpoint E at a confirmed generation.
-    commons[0]["start_hook_deadline"](15, host_reserve=1)
-    assert commons[0]["relay_turn"]("claude-code", SID, A, request=relay_request)
-    assert commons[0]["register_claude_wake"](SID, A, idle=False) is True
-    h.turns.clear()
-    h.turn_statuses.clear()
-    h.registrations.clear()
     try:
+        # Session is busy in A with endpoint E at a confirmed generation.
+        commons[0]["start_hook_deadline"](15, host_reserve=1)
+        with claude_setup_session_lock(stop, SID):
+            assert commons[0]["relay_turn"]("claude-code", SID, A, request=relay_request)
+        assert commons[0]["register_claude_wake"](SID, A, idle=False) is True
+        h.turns.clear()
+        h.turn_statuses.clear()
+        h.registrations.clear()
         yield h
     finally:
         try:

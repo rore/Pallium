@@ -152,3 +152,37 @@ the same delivery, and that the native clock and writer were restored before
 scheduling. Import boundaries passed; local Agent Workflow reported only the
 existing architecture advisory. The selected full suite is running. Fresh
 hosted checks are required before merge.
+
+## Hosted qualification at `547778e8`
+
+[CI run 46947143392](https://github.com/rore/Pallium/actions/runs/46947143392)
+passed Linux 3.13 and Windows smoke. Redline and Agent Workflow passed; no
+inline review finding remains. Linux 3.12 failed the non-compact SessionStart
+branch check and the scope-move harness's initial enrollment. Both logged
+`session_state_write_failed phase=pre_attempt_deadline`: the hook's file
+lock budget expired before its first OS lock call or Relay request. This
+signal does not measure SQLite or prove which file setup operation was slow.
+
+Proposed test-only amendment: share a narrowly scoped test context for one
+expected Claude session-file lock in these two paths. Use the hook module's
+private clock only inside its real `_acquire_file_lock` for the uncontended
+acquisition, following the cached-actor seed test pattern. Audit the exact
+lock path and one acquisition; fail if the lock is not acquired or retries.
+Restore native time before state I/O or HTTP and leave the scope-move
+subject, hook deadlines, and lock failure/contended tests unmodified. Keep
+the existing one turn and exact ACK assertions. No application changes.
+Verify the same two failures with an injected file-open delay against a
+disposable fixture before and after the test change, or reuse the
+existing deterministic pre-attempt deadline control if it checks the same
+boundary. Independently review the amendment before editing the tests.
+
+Independent plan review gave GO on the exact-path, single-acquisition
+boundary. The existing lock diagnostic test covers the reported phase by
+advancing the clock between lock-file setup and the first native lock call.
+
+The two fixture changes passed 46 focused cases, including the unchanged
+lock deadline controls. Independent result review confirmed that the real
+lock runs once at the expected path, and native time is restored before
+state writes, HTTP, moving Stop, and ACK. Import boundaries passed; the
+local workflow check reported only its existing architecture advisory.
+The full local suite is running and fresh hosted checks are required.
