@@ -317,12 +317,17 @@ with no blocking predicates. Publish once for fresh hosted qualification.
 
 ## Installed follow-up: move timeout under load (after `979fa81d`)
 
-Installed incident: a moving Stop's frozen move timed out twice at about
-750 ms while the service was under writer contention. The outcome was
-`unknown`, nothing was armed, and the row stayed busy in the old scope.
-The pending delivery was deferred as `not_eligible` for about two hours
-until a typed prompt picked it up. Over a recent day, logged service-side
-`/relay/turn` time reached p99 1051 ms and max 1796 ms, before queueing.
+Installed observation: a moving Stop's frozen move timed out twice at
+about 750 ms under writer contention. The outcome was `unknown` and
+nothing was armed. Over a recent day, logged service-side `/relay/turn`
+time reached p99 1051 ms and max 1796 ms, before queueing.
+
+Attribution: this was not what blocked that incident's delivery for
+about two hours. An earlier wake had left a same-endpoint `wake_inflight`
+reservation, which only the exact ACK releases (`reservation_exists`).
+Its claim answer arrived late in the marked turn, a separate cause with
+its own branch. This fix covers a moving Stop whose move times out while
+no wake is in flight.
 
 Fix: the metadata-only frozen move uses a 3 s timeout instead of 0.75 s.
 It never claims, so a slow answer loses nothing. The Stop deadline (15 s)
