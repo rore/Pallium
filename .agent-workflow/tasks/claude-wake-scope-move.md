@@ -314,3 +314,42 @@ enabled. Independent result review confirmed the real seed writer
 and that native timing resumes before send and race. The combined
 test-only patch passes `git diff --check` and local Agent Workflow
 with no blocking predicates. Publish once for fresh hosted qualification.
+
+## Installed follow-up: marked wake turn claim timeout (after `979fa81d`)
+
+Installed incident: a wake was accepted and reserved one delivery
+(`wake_inflight`). The marked turn's UserPromptSubmit `/relay/turn` took
+913 ms on the service, under writer contention, and the hook gave up at
+0.75 s. The claim committed (the delivery later ended `delivered/2`, and
+no other turn could claim in between), but the payload never reached the
+model. Only the exact ACK releases the reservation, and elapsed time
+does not, so no further wake happened. A typed prompt picked the delivery
+up about two hours later. The answer was late, not lost.
+
+Fix: a 3 s per-request timeout only for marked wake prompts, where no
+person waits. Typed prompts keep 0.75 s. With 7 s of usable
+UserPromptSubmit budget, the normal worst case is about 4.5 s: 1 s
+registration, a 3 s claim and a 0.5 s ACK. Every request stays capped by
+the shared deadline. Unchanged: a lost or slower-than-3 s answer still
+waits for a natural turn, and there is no blind retry.
+
+Evidence:
+- New tests:
+  - `test_slow_claim_on_a_marked_wake_turn_still_emits_the_payload`:
+    fails with 0.75 s, passes with 3 s;
+  - `test_late_claim_on_a_typed_prompt_keeps_the_short_budget`: a typed
+    prompt's late answer leaves the delivery claimed after 1 attempt
+    without emitting it; fails if typed prompts get 3 s.
+- `tests/test_claude_*.py`: 365 passed, 4 skipped.
+- Stock Claude, isolated, claim turns answered after 1.2 s, on
+  `979fa81d` without the move-timeout change:
+  - before: UserPromptSubmit timed out at 765 ms, no payload, the
+    delivery claimed after 1 attempt, the row stuck in `wake_inflight`;
+  - after: the payload reached the model 2.0 s after send and the model
+    acted on it, delivered after 1 attempt, the row back to bound idle,
+    and the wake turn's Stop completed.
+
+Tracked separately, not in this change: a legacy Stop pickup also uses
+0.75 s, and 36 single Stop timeouts showed up in recent transcripts.
+Acceptance case: a Stop pickup answered after 1.2 s while the row is
+idle must emit the exact payload once, with one ACK, and no wake for it.
