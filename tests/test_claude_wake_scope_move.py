@@ -299,7 +299,7 @@ def test_both_move_responses_lost_arms_nothing_and_natural_turn_delivers(harness
 
 
 def test_slow_claim_on_a_marked_wake_turn_still_emits_the_payload(harness) -> None:
-    """Installed incident: a 0.75 s timeout committed the claim and dropped the payload."""
+    """A marked wake turn whose claim answers after 0.75 s still emits the exact payload."""
     h = harness
     h.send()
     h.lose = ["slow"]
