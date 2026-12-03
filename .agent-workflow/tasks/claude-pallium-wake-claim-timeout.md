@@ -9,7 +9,7 @@
 **Requirement baseline:**
 {"source":"Manager assignment: Claude wake reliability, marked-turn claim slice (split from the moving-Stop timeout)","outcome":"When a marked Claude wake turn's claim is answered late, but within 3 s, the model still receives the exact payload, the delivery is acknowledged once, and the wake reservation is released, with no human input.","scope":"Use a 3 s per-request timeout for the UserPromptSubmit relay turn only when the prompt is the marked wake notice. Add regression tests.","constraints":"Typed prompts keep 0.75 s. No blind retry and no new claim protocol. A lost answer, or one slower than 3 s, still waits for a natural turn. Keep exact ACK custody, busy-only replay, and no repeated wake. Stay within the UserPromptSubmit deadline. Moving-Stop timeout (#457), legacy Stop pickup, and #450 are out of scope.","completion_criteria":"With claim turns answered after 1.2 s, stock Claude's marked wake turn shows the exact payload to the model, which acts on it; the delivery ends delivered/1 with one ACK; the row returns to idle; and the wake turn's first native Stop succeeds. Before the fix, the same setup commits the claim without emitting the payload. A typed prompt's late claim still uses 0.75 s."}
 **Relationships:**
-{"schema_version":1,"sources":null,"pull_requests":[]}
+{"schema_version":1,"sources":null,"pull_requests":["https://github.com/rore/Pallium/pull/458"]}
 **Risk:** Elevated
 **Complexity:** Simple
 **Reason:** The changed hook path is gray under Redline, as on #457, so the floor is Elevated. Simple: one conditional timeout and two tests.
