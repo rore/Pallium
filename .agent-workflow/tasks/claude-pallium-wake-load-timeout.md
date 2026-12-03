@@ -43,6 +43,10 @@
 
 First failure on head `b5ef0e6d`: hosted run 47117612528, Linux 3.13, at `test_hook_ack_rearms_next_codex_batch_without_changing_ack_contract`. It failed during `/relay/messages` seeding, with `setup_pragma` at 1531 ms and 1519 ms of acquisition CPU. The Claude regressions passed on both Linux versions, and the failing Codex node passed locally unchanged. Redline, Agent Workflow and Windows smoke were green. The manager is investigating a setup-path failure shared with #458 and kept the first logs and JUnit results. No repeated CI and no timeout or test changes here.
 
+Fixture isolation for that node, separate from the product change and not a SQLite root-cause fix: each of its two seed sends to `/relay/messages` runs inside the existing audited `relay_admission_clock` with `expected_admissions=1` on the client fixture's storage. Native time is restored and asserted before the claims, stale ACK, exact ACK and every rearm/custody assertion. Those assertions and all production bytes are unchanged. The audit proves one writer per send: the node passes at 1 and fails the audit at 2. Locally, `tests/test_codex_wake.py` and `tests/test_claude_wake_scope_move.py` give 284 passed and 1 failed. The scope-move module alone, which this diff does not touch, gives 1 to 2 setup errors per run under local machine load, where `register_claude_wake` returns False inside its 1 s timeout. That is recorded as an observation, not changed here.
+
+Agent technical review of the fixture isolation: independent Pallium architecture review, GO for plan and result on test blob `dcc67d83` over `2503a24d`. It confirmed one audited writer per seed send on the router storage, native time before the first claim, and unchanged assertions and production files. It reused the subject pass and the expected-count negative control. This is not a green combined run, and not a diagnosis of hosted SQLite latency.
+
 ## Result review
 
 Agent technical review: independent Pallium architecture review, GO for the slow moving Stop with no wake in flight.
