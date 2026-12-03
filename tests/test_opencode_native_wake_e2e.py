@@ -339,7 +339,15 @@ globalThis.fetch=async(input,init={})=>{
  if(body?.operation==='terminal'&&response.ok)terminal++;
  return response;
 };
-globalThis.setInterval=(fn)=>{tick=fn;return{unref(){}}};
+globalThis.setInterval=(fn)=>{tick=()=>{
+ const schedule=globalThis.setTimeout,phases=[];
+ globalThis.setTimeout=(run,offset,...args)=>{
+  if(!(offset>=0&&offset<2500))return schedule(run,offset,...args);
+  phases.push(run);return{unref(){}};
+ };
+ try{fn();}finally{globalThis.setTimeout=schedule;}
+ for(const run of phases)run();
+};return{unref(){}}};
 globalThis.clearInterval=()=>{};
 const request=async(method,path,body)=>{
  const response=await fetch(origin+path,{method,headers:{'Content-Type':'application/json'},
@@ -1244,7 +1252,15 @@ globalThis.fetch=async(input,init={})=>{
   }
   return response;
 };
-globalThis.setInterval=(fn)=>{tick=fn;return{unref(){}}};
+globalThis.setInterval=(fn)=>{tick=()=>{
+ const schedule=globalThis.setTimeout,phases=[];
+ globalThis.setTimeout=(run,offset,...args)=>{
+  if(!(offset>=0&&offset<2500))return schedule(run,offset,...args);
+  phases.push(run);return{unref(){}};
+ };
+ try{fn();}finally{globalThis.setTimeout=schedule;}
+ for(const run of phases)run();
+};return{unref(){}}};
 globalThis.clearInterval=()=>{};
 const request=async(method,path,body)=>{
  const response=await fetch(origin+path,{method,headers:{'Content-Type':'application/json'},

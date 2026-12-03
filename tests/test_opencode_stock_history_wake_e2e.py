@@ -124,7 +124,15 @@ if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefine
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
 let tick,cleanup,compacted=false,historyReads=0,waits=0;
 let corroborations=0;
-globalThis.setInterval=fn=>{tick=fn;return{unref(){}}};
+globalThis.setInterval=fn=>{tick=()=>{
+ const schedule=globalThis.setTimeout,phases=[];
+ globalThis.setTimeout=(run,offset,...args)=>{
+  if(!(offset>=0&&offset<2500))return schedule(run,offset,...args);
+  phases.push(run);return{unref(){}};
+ };
+ try{fn();}finally{globalThis.setTimeout=schedule;}
+ for(const run of phases)run();
+};return{unref(){}}};
 globalThis.clearInterval=()=>{};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 const until=async check=>{const end=Date.now()+10000;while(!check()){
