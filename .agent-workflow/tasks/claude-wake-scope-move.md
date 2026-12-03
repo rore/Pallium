@@ -185,4 +185,44 @@ lock deadline controls. Independent result review confirmed that the real
 lock runs once at the expected path, and native time is restored before
 state writes, HTTP, moving Stop, and ACK. Import boundaries passed; the
 local workflow check reported only its existing architecture advisory.
-The full local suite is running and fresh hosted checks are required.
+## Qualification at `7cb3e80e`
+
+[CI run 47063219800](https://github.com/rore/Pallium/actions/runs/47063219800)
+passed Windows smoke. Redline, Agent Workflow, and CodeRabbit passed. Both
+Linux lanes and aggregate CI failed. Linux 3.12 stopped at the restricted
+Claude prompt: `pre_attempt_deadline` in the hook-local session lock,
+before Relay HTTP. Linux 3.13 stopped at the first SessionStart in the
+two-move `[clear]` test: no `/relay/turn` was recorded and the fixture
+lost the child's stderr at the failing assertion. The proxy logged a
+broken pipe without the request path. This does not prove a lock failure
+or SQLite refusal in that case.
+
+The full local Windows run stopped before the Codex restart-recovery
+assertions (initial `reserve` refused, 569 ms in `setup_pragma`) and on
+the OpenCode oversize-registration case (zero ACK responses observed).
+The retained fixture databases confirm Codex `pending/0` without a
+reservation and OpenCode `delivered/1` with an admitted, nonterminal
+fence. The OpenCode ACK committed even though the caller did not
+observe its response.
+All four exact failed cases passed unchanged in one focused Windows run
+at `7cb3e80e` (4 passed). Keep the full runs failed.
+
+Proposed test-only amendment: reuse the audited single-lock fixture for
+the restricted-prompt case, where the lock budget is outside the
+restricted delivery and exact ACK contract. Keep the actual lock,
+native HTTP and database timing, and all claim and ACK assertions.
+In the subprocess move test, fail explicitly when a SessionStart
+produces no turn and include child stderr and the seen HTTP paths.
+Keep its subprocess, moves, budgets, and custody assertions unchanged.
+Do not infer the missing phase or add clock isolation to that path
+without evidence. Leave Codex and OpenCode intact in this amendment;
+their first failures and serial controls stay recorded separately.
+
+Independent plan review gave GO for the one-lock boundary and the
+subprocess diagnostics. Preserve native timing on the subprocess path.
+
+Eleven focused tests passed: the restricted prompt, both subprocess move
+variants, and all eight unchanged lock diagnostics. Independent result
+review gave GO on the test-only delta. It verified that the lock still
+runs at its exact path and that the existing move, claim, and ACK checks
+remain intact. Fresh hosted full qualification is required.

@@ -4915,6 +4915,7 @@ def test_claude_session_start_move_keeps_pending_delivery_for_prompt_at_destinat
                 env=env, text=True, capture_output=True, check=False, timeout=20,
             )
             assert run.returncode == 0, run.stderr
+            assert turn_bodies, f"{source} SessionStart sent no Relay turn; paths={events!r}; stderr={run.stderr!r}"
             return run, list(events), list(acks), list(turn_bodies)
 
         def endpoint(container):

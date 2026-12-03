@@ -882,7 +882,7 @@ def test_missing_credentials_retry_close_after_intent_publication_failure(
 
 def test_restricted_claude_prompt_still_delivers_and_acks_pending_relay(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
-    tmp_path: Path, request: pytest.FixtureRequest,
+    tmp_path: Path, request: pytest.FixtureRequest, claude_setup_session_lock,
 ) -> None:
     import time
     from contextlib import contextmanager
@@ -1053,7 +1053,7 @@ def test_restricted_claude_prompt_still_delivers_and_acks_pending_relay(
     monkeypatch.setattr(prompt, "check_dedup", lambda *_: False)
     monkeypatch.setattr(prompt, "get_pending_relay_close_batch", lambda *_: ([], 0))
     monkeypatch.setattr(prompt, "pallium_request", lambda *_a, **_k: pytest.fail("short prompt should not query memory"))
-    with pytest.raises(SystemExit) as exit_info:
+    with claude_setup_session_lock(prompt, session_ref), pytest.raises(SystemExit) as exit_info:
         prompt.main()
     assert exit_info.value.code == 0
     assert "A pending peer task." in capsys.readouterr().out
