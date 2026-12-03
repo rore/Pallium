@@ -183,3 +183,50 @@ and unchanged native rejection and exact wake comparison.
 All 21 variants passed in 10.07 s. Independent result review confirmed
 that only the final readback uses the audited scope, requires HTTP 200,
 and compares the full wake. All rejection assertions use native timing.
+
+## Acquisition diagnostic for the next hosted qualification
+
+[Linux 3.13 at `c8cfc8b1`](https://github.com/rore/Pallium/actions/runs/47081846797/job/144167636728)
+ran the merge candidate `0b74aa4d` against `979fa81d`. The exact Codex
+claim after four successful sends returned `503 relay_busy` before
+`BEGIN IMMEDIATE`: 1,933 ms in `setup_pragma`, 1,923 ms thread CPU
+across acquisition and cleanup, and no native SQLite error. The
+unchanged test passed on the exact merge candidate in isolation. The
+Linux 3.12 response-loss case failed at a different acquisition phase,
+and Windows smoke failed an elapsed-time assertion. Preserve all three
+failures; do not retry this run.
+
+Proposed test-only diagnostic: retarget the existing split recorder to
+`tests/test_codex_wake.py::test_delivery_specific_turn_claims_exact_message_beyond_normal_limit`
+for GitHub Actions on Linux Python 3.13 only. Keep the real claim, native
+deadlines, assertion order, fixture binding, and four-report cap. Update
+only the selector and its gate control. Reuse the existing tests for
+SQLAlchemy and driver spans, refusal propagation, and cleanup. An armed
+pass means the failure did not recur; it does not explain the cost.
+
+Independent plan review gave GO on the exact selector, existing
+recorder and unchanged claim. Keep the Python 3.13 restriction so the
+same node does not arm a second hosted lane.
+
+The exact claim and full SQLite write-retry control file passed locally
+(86 tests, 13.94 s). Selector controls cover the exact Linux 3.13 CI
+node, Linux 3.12, a near match, the former node, Windows CI, and local
+Linux. The claim test and production code are byte-identical. Local
+Agent Workflow passed. The Windows claim run did not arm the recorder;
+the gate and split-output controls exercise selection and reporting
+separately.
+
+Independent result review gave GO on the exact Linux 3.13 gate and
+confirmed the fixture binding, refusal propagation, and four-report cap
+remain unchanged. The task owner directed publication with the next
+qualification. Use the ordinary PR-triggered run so the same run qualifies
+the combined tree and, on a matching refusal, splits the measured setup
+cost. Do not dispatch a duplicate or rerun the old head.
+
+Verify the exact Linux 3.13 JUnit testcase has
+`relay_acquisition_split=armed`. If the fail-fast job stops before reaching
+the case, record the missing observation. On a matching refusal, compare
+the paired wall and thread CPU spans for session connection, pool checkout,
+setup execute, and the nested driver call. Preserve incomplete samples and
+the first failure. Keep the installed API stall separate; this is test-only
+evidence and does not instrument the installed service.
