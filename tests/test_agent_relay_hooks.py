@@ -3696,6 +3696,7 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
     monkeypatch.setattr(hook, "time", SimpleNamespace(monotonic=lambda: logical_now[0]))
     capture_started = threading.Event()
     release_capture = threading.Event()
+    response_ready = threading.Event()
     capture_finished = threading.Event()
     request_started = threading.Event()
     request_finished = threading.Event()
@@ -3709,7 +3710,7 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
     hook_finished = threading.Event()
     acknowledgements = []
     hold_capture = case in {
-        "slow-late-result", "server-body-accepted-hook-return", "emit-failure",
+        "slow-late-result", "server-body-accepted-hook-return",
     }
     expects_capture = case != "global-exhaustion"
 
@@ -3779,6 +3780,10 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
                     response_body = json.dumps({
                         **response.json(), "injectable_blocks": [1],
                     }).encode("utf-8")
+                if case == "emit-failure":
+                    response_ready.set()
+                    if not release_capture.wait(5):
+                        raise TimeoutError("test did not release the capture response")
                 self.send_response(response.status_code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(response_body)))
@@ -3825,6 +3830,9 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
     def observe_emit(*args, **kwargs):
         if case == "emit-failure":
             logical_now[0] = 6.1
+            assert response_ready.wait(1), "capture response did not reach the emit fault"
+            emit_during_request.append(not request_finished.is_set())
+            release_capture.set()
             emit_attempted.set()
             raise OSError("controlled stdout failure")
         result = original_emit(*args, **kwargs)
@@ -3903,9 +3911,12 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
             assert hook_finished.wait(3), "globally exhausted hook did not settle"
         else:
             assert request_started.wait(3), "the hook did not attempt its one capture request"
-        if hold_capture:
-            observed_output = emit_attempted if case == "emit-failure" else scope_emitted
-            assert observed_output.wait(1.0), "scope handling did not reach the enrichment cutoff"
+        if case == "emit-failure":
+            assert emit_attempted.wait(2), "scope handling did not reach the emit fault"
+            emitted_while_capture_live = emit_during_request == [True]
+            assert hook_finished.wait(3), "hook did not finish after the emit fault"
+        elif hold_capture:
+            assert scope_emitted.wait(1.0), "scope handling did not reach the enrichment cutoff"
             emitted_while_capture_live = not request_finished.is_set()
             if case == "server-body-accepted-hook-return":
                 assert hook_finished.wait(3), "hook did not return at the parent deadline"

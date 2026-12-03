@@ -760,9 +760,14 @@ def test_claim_skips_impossible_metadata_without_hiding_later_fit(exact_client, 
 
 
 @pytest.mark.parametrize("total", [2, 11])
-def test_claim_json_append_budget_keeps_escaping_and_count_transitions(exact_client, claim_budget_sample, total):
+def test_claim_json_append_budget_keeps_escaping_and_count_transitions(
+    exact_client, claim_budget_sample, total, relay_admission_clock,
+):
     client, storage = exact_client
-    messages = [send(client, payload="x") for _ in range(total)]
+    messages = []
+    for _ in range(total):
+        with relay_admission_clock(storage, expected_admissions=1):
+            messages.append(send(client, payload="x"))
     with storage._relay_session_factory.begin() as db:
         for item in messages:
             db.get(RelayMessageRecord, item["message_id"]).sender_session_ref = 'source-\\"é界'

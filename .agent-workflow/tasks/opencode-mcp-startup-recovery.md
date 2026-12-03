@@ -405,3 +405,64 @@ passed. The production tree is identical to the previous hosted run.
 Independent result review gave GO. The Linux 3.12 artifact also
 confirmed all five corrected Claude compact cases passed. Publish
 this exact test delta once for the required combined hosted gates.
+
+## Hosted qualification at `04afe34d`
+
+[Run 47104769740](https://github.com/rore/Pallium/actions/runs/47104769740)
+tested `2dca9eb` against `979fa81d`. Windows smoke, Redline, and Agent
+Workflow passed. CodeRabbit was rate-limited; its existing finding remains
+resolved. The unresolved-owner case and forced `setup_deadline` control
+passed in both Linux artifacts. The exact Codex claim passed, armed on
+Linux 3.13 (0.471 s), with no matching refusal.
+
+- [Linux 3.12](https://github.com/rore/Pallium/actions/runs/47104769740/job/144247680327):
+  the JSON append-budget test `[11]` hit `503 relay_busy` while sending
+  seed messages. `setup_pragma` accounted for 2,290 ms. It never reached
+  the claim, so it did not test escaping, paging, or ACKs.
+- [Linux 3.13](https://github.com/rore/Pallium/actions/runs/47104769740/job/144247680322):
+  the Codex capture `emit-failure-5.6` case persisted the prompt but
+  observed its request unfinished at hook exit. Captured stderr reports
+  both the forced stdout error and `hook deadline expired`. The test uses
+  a logical hook clock and real waits across the hook, waiter, and HTTP
+  handler. Retain its completion, persistence, and host-budget assertions
+  while determining what kept the request unfinished.
+
+No merge, restart, or hosted retry. For the Linux 3.12 setup only,
+reuse the audited admission-clock fixture for each real seed send in
+the append-budget test. End each one-writer scope before the tested
+claim. Keep message ordering, escaping, claim, and ACK oracles intact
+and all other callers native. This does not address the separate
+capture failure. Independent plan review gave GO on one audited real
+admission per seed.
+
+Both exact failing tests passed locally on the identical `04afe34d`
+tree (2 passed, 2.38 s). In the capture case the fixture holds the
+server before `/item-and-query` runs, advances the logical clock from
+5.6 to 6.1 at emit failure, then asks the controller to release the
+request. The real HTTP waiter may have up to 1.4 s from its initial
+sample, while the hook's final join has at most 0.9 s from its later
+sample. The test places route work and thread scheduling between the
+release and the stricter join. This explains how the two waiters can
+finish in different orders; the hosted logs cannot identify the
+scheduler or route cost. Do not change either production timeout.
+
+Proposed capture fixture correction: in `emit-failure` only, let the
+real route persist the prompt before holding the HTTP response. The
+faulting emit callback observes that the request is still in flight
+and releases the response itself. This removes the controller-thread
+handoff and the route's persistence work from the final join window.
+Keep the real client, logical cutoff, original production joins, the
+completion-at-exit check, one persisted capture, empty stdout and no
+ACK. The retained-server-body case keeps its original held route and
+expects the hook to exit while capture is still pending.
+Independent plan review gave GO on that ordering and required the
+cleanup path to release the response even on assertion failure.
+
+The full exact-claim test file passed (122 tests, 42.13 s). The capture
+matrix and separate HTTP deadline controls passed (17 tests, 11.79 s).
+Agent Workflow passed and the selector requires full qualification.
+Production files are identical to the previous hosted candidate.
+Result review required the controller to wait for the hook's exit
+after the emit fault. The synchronized exact case passed (2.03 s);
+independent review then gave GO on both changes. Publish the two
+fixture corrections together for one normal PR-triggered run.
