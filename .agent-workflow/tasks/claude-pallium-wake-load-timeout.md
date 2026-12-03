@@ -39,6 +39,10 @@
   - before (`979fa81d`): two Stop TimeoutErrors (771 and 754 ms), the row busy in the old scope, the delivery pending with 0 attempts, no wake.
   - after: bound idle in the new scope, wake 2.8 s after send, the model received the exact payload and acted, `delivered/1`, and the wake turn's first native Stop completed.
 
+## Hosted CI
+
+First failure on head `b5ef0e6d`: hosted run 47117612528, Linux 3.13, at `test_hook_ack_rearms_next_codex_batch_without_changing_ack_contract`. It failed during `/relay/messages` seeding, with `setup_pragma` at 1531 ms and 1519 ms of acquisition CPU. The Claude regressions passed on both Linux versions, and the failing Codex node passed locally unchanged. Redline, Agent Workflow and Windows smoke were green. The manager is investigating a setup-path failure shared with #458 and kept the first logs and JUnit results. No repeated CI and no timeout or test changes here.
+
 ## Result review
 
 Agent technical review: independent Pallium architecture review, GO for the slow moving Stop with no wake in flight.
