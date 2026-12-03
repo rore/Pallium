@@ -126,3 +126,36 @@ outer-lifespan MCP construction and missing-MCP control.
 Verification adequacy: The review checked lifecycle ownership, startup
 failure, shutdown, transport handling, and fixture isolation. It assessed
 the recorded baseline failure and native success; it did not rerun tests.
+
+## Hosted qualification at `27dda030`
+
+[Attempt 1](https://github.com/rore/Pallium/actions/runs/47068134307/attempts/1)
+passed Linux 3.13, Windows smoke, Redline, and Agent Workflow. Linux 3.12
+failed the Codex retained-wake callback after its claim returned HTTP 200
+but before the test observed an ACK response within one second. The exact
+case passed serially on both base and PR head; the failed hosted result
+does not locate a held lock.
+
+This is the first CI run for [PR #456](https://github.com/rore/Pallium/pull/456).
+
+[Attempt 2](https://github.com/rore/Pallium/actions/runs/47068134307/attempts/2)
+failed Linux 3.12 before Hermes's `[scheduled]` host-boundary test reached
+its subject. The sender enrollment inside `send()` returned `503 relay_busy`;
+the recorder measured 2,078 ms in `session_connection`, 1,952 ms thread CPU,
+and no native SQLite error. The unchanged exact case passed serially
+(1.41 s). Retain both hosted failures.
+
+Proposed test-only amendment: let this test pass the existing audited
+one-writer admission context to `send()` for its sender enrollment only.
+Restore native timing before each message write; keep both real sends
+and all unchanged scheduling, claim and ACK assertions. Leave other
+callers unchanged. Verify the scheduled/refused variants and a caller
+using the default helper. Review before editing and publish once.
+
+Independent plan review gave GO for one audited sender enrollment per
+send, with native timing restored before message persistence and polling.
+Both host-boundary variants and a default `send()` caller passed
+(3 tests, 2.14 s). Independent result review confirmed both sends use
+separate one-writer scopes, each ending before message persistence,
+with the scheduling, claim, and ACK assertions unchanged. Local
+Agent Workflow passed. Publish for fresh hosted qualification.

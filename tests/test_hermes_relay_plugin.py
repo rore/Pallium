@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,10 +42,11 @@ def pending(client, **extra):
     })
 
 
-def send(client, endpoint, payload="Hello שלום 🌍"):
-    registered = client.post("/relay/turn", json={
-        "runtime": "claude-code", "session_ref": "sender", **SCOPE,
-    })
+def send(client, endpoint, payload="Hello שלום 🌍", *, enrollment=None):
+    with enrollment if enrollment is not None else nullcontext():
+        registered = client.post("/relay/turn", json={
+            "runtime": "claude-code", "session_ref": "sender", **SCOPE,
+        })
     assert registered.status_code == 200, registered.text
     response = client.post("/relay/messages", json={
         "sender_runtime": "claude-code", "sender_session_ref": "sender",
@@ -1019,8 +1020,9 @@ def test_poller_keeps_named_profile_after_foreground_context_ends(
 
 
 @pytest.mark.parametrize("host_accepted", [True, False], ids=["scheduled", "refused"])
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
 def test_host_boundary_keeps_unobserved_delivery_unclaimed(
-        client, plugin_context, monkeypatch, host_accepted):
+        client, plugin_context, monkeypatch, host_accepted, relay_admission_clock):
     """Host acceptance is scheduling evidence, not proof of either Hermes topology."""
     module, create, _ = plugin_context
     monkeypatch.setattr(module, "POLL_SECONDS", .01)
@@ -1055,7 +1057,9 @@ def test_host_boundary_keeps_unobserved_delivery_unclaimed(
     ctx.hooks["pre_llm_call"](session_id="ses_שלום", turn_id="seed", user_message="seed")
     ctx.hooks["on_session_end"](session_id="ses_שלום")
     endpoint = client.get("/relay/sessions", params={"runtime": "hermes", **SCOPE}).json()[0]["endpoint_id"]
-    message = send(client, endpoint, payload="Queued context שלום 🌍 — original delivery")
+    storage = client.app.state.pallium_service._storage
+    message = send(client, endpoint, payload="Queued context שלום 🌍 — original delivery",
+                   enrollment=relay_admission_clock(storage, expected_admissions=1))
     delivery_id = message["deliveries"][0]["delivery_id"]
     try:
         assert third_candidate.wait(3), "poller did not revisit the positive candidate"
@@ -1107,7 +1111,8 @@ def test_host_boundary_keeps_unobserved_delivery_unclaimed(
 
     ctx.hooks["on_session_end"](session_id="ses_שלום", turn_id="delayed")
     injected.clear()
-    next_message = send(client, endpoint, payload="Next delivery ✓")
+    next_message = send(client, endpoint, payload="Next delivery ✓",
+                        enrollment=relay_admission_clock(storage, expected_admissions=1))
     assert injected.wait(3), "turn end did not permit the next delivery"
     assert len(ctx.injections) == 2
     next_marker, next_target = ctx.injections[1]
