@@ -10,6 +10,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
 from functools import partial, wraps
+from inspect import signature
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -888,6 +889,9 @@ def app(*, on_retained_terminal: Callable[[], None] | None = None,
 
                 raise ToolError("service not initialized")
             return await tool(*args, **kwargs)
+
+        # Older FastMCP releases evaluate postponed annotations in the wrapper's module.
+        guarded.__signature__ = signature(tool, eval_str=True)
         return guarded
 
     @contextlib.asynccontextmanager

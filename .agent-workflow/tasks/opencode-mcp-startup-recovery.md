@@ -24,6 +24,7 @@
 - Repository-wide compatibility and governance → selected whole-change tests, import boundaries, Agent Workflow, and independent result review before publication.
 - Claude compaction fixture correction → all five registry states, unchanged native compact hook and byte/request assertions; both Linux lanes and Windows smoke remain required on the combined revision.
 - Ordinary Claude batch → preserve the native end-to-end ACK deadline and all capture, flush, ACK, and persisted-delivery assertions; verify the separate lock-expiry tests are unchanged and pass.
+- MCP annotation compatibility → production startup and catalogue/metadata controls on `mcp==1.20.0` and the locked SDK; preserve Annotated validators and hidden request Context.
 **Plan review:** Agent technical review: clean-context review of the revised plan on `10d1dc59` gave GO on one outer-lifespan MCP manager, exact readiness gating, unchanged embedded ownership, and the native and lifecycle verification plan.
 **Approvals:** Approved by user 2026-12-03: “i told you i approve what needs for fixing”, in reply to the quoted proposal to expose the existing catalog during startup and refuse all tool execution until initialization.
 **Exceptions:** —
@@ -291,3 +292,52 @@ flagged that the fixture is absent from the PR head. It already exists
 on current `main` (`979fa81d`) and in GitHub's tested combined tree
 (`786bdd59`). Merge the verified base locally before using the fixture;
 do not copy it into the PR.
+
+Integrated `979fa81d` and reused the existing one-lock fixture. The
+combined change passed 15 focused tests in 14.26 s, including all five
+compact cases, the ordinary batch, eight native-lock boundary controls,
+and the separate native registration case. Local Agent Workflow passed.
+Independent combined result review gave GO. Against `786bdd59`, only
+the two fixture sites and this record differ.
+
+The first whole-change local run stopped during collection because the
+MCP extra's Windows dependency could not import from the test process.
+The existing dependencies import with the test process's Win32 module
+directories supplied. The corrected full run keeps its default workers,
+all tests and a separate result artifact. It does not replace hosted CI.
+
+## Supported MCP release compatibility
+
+[Review finding](https://github.com/rore/Pallium/pull/456#discussion_r4783319226)
+reproduced on stock `mcp==1.20.0` in an isolated dependency target.
+The ordinary MCP builder registered successfully; the production
+startup test failed before runtime construction with `InvalidSignature`
+on `Annotated[str, BeforeValidator(_mask_invalid_work_ref)]`.
+That SDK reads postponed annotations using the registered wrapper's
+module globals, where the tool's annotation names are absent.
+
+Proposed fix: keep the startup adapter and assign its wrapper the
+original tool's resolved `inspect.signature(tool, eval_str=True)`.
+Python resolves annotations from the unwrapped callable, keeps
+`Annotated` extras and concrete `Context`, and preserves defaults and
+parameter kinds. Keep API readiness, transport, validators and tools
+unchanged. Do not raise the SDK floor. Add catalogue comparison with
+the ordinary builder to the existing startup control, then run the
+same caller-surface test against 1.20.0 and the locked SDK. Scope
+remains Elevated/Moderate: `app/main.py` is gray; the test is blue.
+
+Before editing, an isolated adapter probe compared every public tool
+definition against the ordinary builder. All 32 matched on MCP 1.20.0
+and 1.29.1, and injected request Context remained hidden. The independent
+plan reviewer gave GO after this check.
+
+The production adapter now exposes the originally resolved signature.
+The caller-surface regression passed on both supported MCP 1.20.0 and
+locked 1.29.1 (two tests each). The HTTP test compares the complete
+catalogue with ordinary registration and retains the readiness, request
+metadata, and shutdown checks. Independent result review gave GO.
+
+Local qualification also found a missing dev test dependency after
+fixing the MCP import. Both collection failures are retained; use
+the existing isolated dev-extras directory and verify imports before
+the next full run.

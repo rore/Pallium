@@ -307,11 +307,14 @@ async def test_production_factory_keeps_http_responsive_during_build(monkeypatch
     import httpx
     import json
     from app import main
-    from app.mcp.server import PalliumMcpClient
+    from app.mcp.server import PalliumMcpClient, create_server
     from fastapi import FastAPI
 
     if mcp_available:
         pytest.importorskip("mcp")
+        ordinary_mcp = create_server(host="0.0.0.0", relay_bind_host="")
+        ordinary_catalog = [tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+                            for tool in await ordinary_mcp.list_tools()]
     else:
         monkeypatch.setattr(main, "_build_mcp", lambda *_args, **_kwargs: (None, None))
     build_started, release_build, build_finished = threading.Event(), threading.Event(), threading.Event()
@@ -408,7 +411,9 @@ async def test_production_factory_keeps_http_responsive_during_build(monkeypatch
                         })
                         assert initialized["serverInfo"]["name"] == "pallium"
                         catalog = (await mcp(client, "tools/list"))["tools"]
-                        assert "pallium_relay_address" in {tool["name"] for tool in catalog}
+                        assert catalog == ordinary_catalog
+                        address_schema = next(tool["inputSchema"] for tool in catalog if tool["name"] == "pallium_relay_address")
+                        assert "request_ctx" not in address_schema["properties"]
                         refused = await mcp(client, "tools/call", tool_request)
                         assert refused["isError"] and "service not initialized" in str(refused)
                         malformed = await client.post("/mcp", content=b"{", headers={

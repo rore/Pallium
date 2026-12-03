@@ -2592,7 +2592,9 @@ def _legacy_scope_clock(common, monkeypatch):
     assert time.monotonic is native_monotonic
 
 
-def test_claude_ordinary_batch_captures_then_flushes_before_individual_ack(client, monkeypatch, tmp_path):
+def test_claude_ordinary_batch_captures_then_flushes_before_individual_ack(
+    client, monkeypatch, tmp_path, claude_setup_session_lock,
+):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -2656,7 +2658,7 @@ def test_claude_ordinary_batch_captures_then_flushes_before_individual_ack(clien
         started = time.monotonic()
         with monkeypatch.context() as stream:
             stream.setattr(hook.sys, "stdout", output)
-            with pytest.raises(SystemExit) as exited:
+            with claude_setup_session_lock(hook, "target"), pytest.raises(SystemExit) as exited:
                 hook.main()
         assert exited.value.code == 0
     finally:
