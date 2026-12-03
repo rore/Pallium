@@ -1857,7 +1857,8 @@ def claude_scope_move_then_bind_idle(
     """
     response = relay_turn(
         "claude-code", session_ref, container_ref,
-        max_chars=1, timeout=0.75, request=request or relay_request, frozen_move=True,
+        # Metadata-only, so a slow answer loses nothing; 0.75 s timed out under load and armed nothing.
+        max_chars=1, timeout=3, request=request or relay_request, frozen_move=True,
     )
     if not (isinstance(response, dict) and isinstance(response.get("session"), dict) and "error" not in response):
         return "unknown"
