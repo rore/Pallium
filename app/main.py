@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -177,22 +177,24 @@ def _recover_interrupted_swap(index_path: Path) -> None:
         logger.info("Cleaned interrupted swap remnants at %s", index_path)
 
 
-def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverrides | None = None,
-               *, _relay_expiry_database_url: str | None = None,
-               bind_host: str | None = None) -> FastAPI:
-    # Check MCP availability
-    mcp_available = False
-    mcp_app = None
-    session_manager = None
+def _build_mcp(bind_host: str | None, *, tool_adapter=None):
     try:
         from app.mcp.server import create_server as create_mcp_server
-        mcp_available = True
         # The ASGI listener owns the bind; FastMCP's mount settings do not.
-        mcp_server = create_mcp_server(host="0.0.0.0", relay_bind_host=bind_host or "")
+        mcp_server = create_mcp_server(
+            host="0.0.0.0", relay_bind_host=bind_host or "", tool_adapter=tool_adapter,
+        )
         mcp_app = mcp_server.streamable_http_app()
-        session_manager = mcp_server._session_manager
+        return mcp_app, mcp_server.session_manager
     except ImportError:
         logger.warning("MCP endpoint not available: mcp[cli] not installed. Run: pip install 'mcp[cli]'")
+        return None, None
+
+
+def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverrides | None = None,
+               *, _relay_expiry_database_url: str | None = None,
+               bind_host: str | None = None, _production_mcp_owned: bool = False) -> FastAPI:
+    mcp_app, session_manager = (None, None) if _production_mcp_owned else _build_mcp(bind_host)
 
     resolved_config = config or AppConfig.from_env()
     claude_binding = binding_for_relay_database(resolved_config.resolved_relay_sqlite_url)
@@ -503,7 +505,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             await anyio.to_thread.run_sync(initialize_runtime, abandon_on_cancel=False)
             async with (
                 session_manager.run()
-                if mcp_available and session_manager is not None
+                if session_manager is not None
                 else contextlib.nullcontext()
             ):
                 app_instance.state._lifespan_complete = True
@@ -833,7 +835,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 if relay_trace_writer is not None else None
             ),
         ))
-        if mcp_available and mcp_app is not None:
+        if mcp_app is not None:
             app.mount("", mcp_app)
             logger.info("MCP endpoint available at /mcp")
     except BaseException:
@@ -849,9 +851,11 @@ class _StartupGate:
         self.app, self.state = app, state
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] in ("http", "websocket") and scope.get("path") not in (
-            "/health", "/status", "/shutdown",
-        ):
+        path = scope.get("path")
+        if (scope["type"] == "http" and path in ("/mcp", "/mcp/") and self.state._mcp_serving):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] in ("http", "websocket") and path not in ("/health", "/status", "/shutdown"):
             built = self.state._initialized_app
             if built is not None and not self.state._closing:
                 await built(scope, receive, send)
@@ -872,16 +876,33 @@ def app(*, on_retained_terminal: Callable[[], None] | None = None,
     expiry_database = os.environ.get("PALLIUM_API_RELAY_EXPIRY_DATABASE_URL")
     if expiry_database is not None and (not expiry_database or not launch_nonce):
         raise RuntimeError("Managed Relay expiry requires the supervisor launch context")
+
+    def require_initialized(_name, tool, _get_context):
+        @wraps(tool)
+        async def guarded(*args, **kwargs):
+            if startup.state._initialized_app is None or startup.state._closing:
+                try:
+                    from mcp.server.fastmcp.exceptions import ToolError
+                except ImportError:
+                    from mcp.server.fastmcp import ToolError
+
+                raise ToolError("service not initialized")
+            return await tool(*args, **kwargs)
+        return guarded
+
     @contextlib.asynccontextmanager
     async def lifespan(startup: FastAPI):
-        if startup.state._owner is not None:
+        if startup.state._lifespan_entered:
             raise RuntimeError("Production startup lifespan already entered")
+        startup.state._lifespan_entered = True
         stopped = asyncio.Event()
         token_path = _write_launch_token()
 
         async def initialize():
             try:
-                factory = create_app if bind_host is None else partial(create_app, bind_host=bind_host)
+                factory = partial(create_app, _production_mcp_owned=True)
+                if bind_host is not None:
+                    factory = partial(factory, bind_host=bind_host)
                 if expiry_database is not None:
                     factory = partial(factory, _relay_expiry_database_url=expiry_database)
                 built = await anyio.to_thread.run_sync(factory, abandon_on_cancel=False)
@@ -890,7 +911,6 @@ def app(*, on_retained_terminal: Callable[[], None] | None = None,
                 if startup.state._closing:
                     await anyio.to_thread.run_sync(built.state._close_constructed, abandon_on_cancel=False)
                     return
-                # The same task owns MCP context entry, lifetime, and exit.
                 async with built.router.lifespan_context(built):
                     if not startup.state._closing:
                         startup.state._initialized_app = built
@@ -901,28 +921,47 @@ def app(*, on_retained_terminal: Callable[[], None] | None = None,
             finally:
                 startup.state._initialized_app = None
 
-        owner = asyncio.create_task(initialize(), name="pallium-initialize")
-        startup.state._owner = owner
         try:
-            yield
+            async with contextlib.AsyncExitStack() as resources:
+                try:
+                    mcp_app, session_manager = _build_mcp(bind_host, tool_adapter=require_initialized)
+                    if session_manager is not None:
+                        await resources.enter_async_context(session_manager.run())
+                        startup.mount("", mcp_app)
+                        startup.state._mcp_serving = True
+                        logger.info("MCP endpoint available at /mcp")
+                except Exception:
+                    startup.state._initialization_error = "service_initialization_failed"
+                    logger.exception("MCP startup failed")
+                    yield
+                    return
+
+                owner = asyncio.create_task(initialize(), name="pallium-initialize")
+                startup.state._owner = owner
+                try:
+                    yield
+                finally:
+                    startup.state._closing = True
+                    startup.state._initialized_app = None
+                    stopped.set()
+                    try:
+                        await asyncio.shield(owner)
+                    except asyncio.CancelledError:
+                        # Native task cancellation must not abandon a constructing worker.
+                        await asyncio.shield(owner)
+                        raise
+                    finally:
+                        startup.state._mcp_serving = False
         finally:
-            startup.state._closing = True
-            startup.state._initialized_app = None
-            stopped.set()
-            try:
-                await asyncio.shield(owner)
-            except asyncio.CancelledError:
-                # Native task cancellation must not abandon a constructing worker.
-                await asyncio.shield(owner)
-                raise
-            finally:
-                _remove_launch_token(token_path)
+            _remove_launch_token(token_path)
 
     startup = FastAPI(title="Pallium", version="0.1.0", lifespan=lifespan)
     startup.state._initialized_app = None
     startup.state._owner = None
+    startup.state._lifespan_entered = False
     startup.state._initialization_error = None
     startup.state._closing = False
+    startup.state._mcp_serving = False
     startup.add_middleware(_StartupGate, state=startup.state)
 
     async def startup_response(kind: str, include_relay_wake: bool = True):

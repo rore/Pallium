@@ -302,16 +302,24 @@ def test_service_builder_preserves_storage_ownership(monkeypatch, test_db_url, b
 
 
 @pytest.mark.asyncio
-async def test_production_factory_keeps_http_responsive_during_build(monkeypatch, client) -> None:
+@pytest.mark.parametrize("mcp_available", [True, False], ids=["mcp", "without-mcp"])
+async def test_production_factory_keeps_http_responsive_during_build(monkeypatch, test_db_url, mcp_available) -> None:
     import httpx
+    import json
     from app import main
+    from app.mcp.server import PalliumMcpClient
     from fastapi import FastAPI
 
+    if mcp_available:
+        pytest.importorskip("mcp")
+    else:
+        monkeypatch.setattr(main, "_build_mcp", lambda *_args, **_kwargs: (None, None))
     build_started, release_build, build_finished = threading.Event(), threading.Event(), threading.Event()
     inner_apps, inner_scope_types = [], []
     worker_threads, production_closes = [], []
     event_loop_thread = threading.get_ident()
-    built = client.app  # Real construction is fixture setup, not a two-second startup SLA.
+    # Real database preparation is fixture setup, not a two-second startup SLA.
+    built = await asyncio.to_thread(main.create_app, _no_vector_config(test_db_url), _production_mcp_owned=True)
     original_close = built.state.pallium_service.close
 
     def observe_close():
@@ -339,6 +347,28 @@ async def test_production_factory_keeps_http_responsive_during_build(monkeypatch
 
     monkeypatch.setattr(main, "create_app", held_builder)
     monkeypatch.setattr(FastAPI, "__call__", observe_inner_scope)
+    monkeypatch.setenv("PALLIUM_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.delenv("PALLIUM_AGENT_REF", raising=False)
+    monkeypatch.delenv("PALLIUM_THREAD_REF", raising=False)
+    tool_calls = []
+    endpoint = "relay-session-" + "a" * 32
+
+    async def recipients(_client, **kwargs):
+        tool_calls.append(kwargs)
+        return [{"runtime": "opencode", "session_ref": "ses_fixture", "endpoint_id": endpoint}]
+
+    monkeypatch.setattr(PalliumMcpClient, "relay_recipients", recipients)
+
+    async def mcp(http, method, params=None):
+        request = {"jsonrpc": "2.0", "id": 1, "method": method}
+        if params is not None:
+            request["params"] = params
+        response = await http.post("/mcp", json=request, headers={"Accept": "application/json, text/event-stream"})
+        assert response.status_code == 200, response.text
+        return json.loads(next(line[6:] for line in response.text.splitlines() if line.startswith("data: ")))["result"]
+
+    tool_request = {"name": "pallium_relay_address", "arguments": {"container_ref": "path:project:fixture"},
+                    "_meta": {"ai.opencode/sessionID": "ses_fixture"}}
     factory = asyncio.create_task(asyncio.to_thread(main.app))
     application = None
     try:
@@ -371,13 +401,27 @@ async def test_production_factory_keeps_http_responsive_during_build(monkeypatch
                     assert not build_finished.is_set(), "health/status waited for construction"
 
                     query = await client.post("/query", json={"text": "startup probe"})
-                    mcp = await client.post("/mcp", json={
-                        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                        "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                                   "clientInfo": {"name": "startup-probe", "version": "1"}},
-                    })
+                    if mcp_available:
+                        initialized = await mcp(client, "initialize", {
+                            "protocolVersion": "2025-03-26", "capabilities": {},
+                            "clientInfo": {"name": "startup-probe", "version": "1"},
+                        })
+                        assert initialized["serverInfo"]["name"] == "pallium"
+                        catalog = (await mcp(client, "tools/list"))["tools"]
+                        assert "pallium_relay_address" in {tool["name"] for tool in catalog}
+                        refused = await mcp(client, "tools/call", tool_request)
+                        assert refused["isError"] and "service not initialized" in str(refused)
+                        malformed = await client.post("/mcp", content=b"{", headers={
+                            "Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+                        })
+                        assert malformed.status_code == 400
+                        assert (await client.post("/mcp", json={
+                            "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                        })).status_code == 406
+                    else:
+                        assert (await client.post("/mcp")).status_code == 503
+                    assert tool_calls == []
                     assert query.status_code == 503
-                    assert mcp.status_code == 503
                     assert not build_finished.is_set(), "operational request reached the partial app"
 
                     websocket_messages = []
@@ -420,6 +464,15 @@ async def test_production_factory_keeps_http_responsive_during_build(monkeypatch
                     assert health_body["ready"] is True
                     assert status.json()["initialized"] is True
                     assert status.json()["ready"] is True
+                    if mcp_available:
+                        assert (await mcp(client, "tools/list"))["tools"] == catalog
+                        address = await mcp(client, "tools/call", tool_request)
+                        assert not address["isError"] and endpoint in str(address)
+                        assert tool_calls == [
+                            {"runtime": "opencode", "session_ref": "ses_fixture", "include_inactive": True},
+                        ]
+                    else:
+                        assert (await client.post("/mcp")).status_code == 404
                     assert (await client.post("/query", json={"text": "startup probe"})).status_code == 200
                     assert "http" in inner_scope_types, "ready request was not delegated to the built app"
             finally:
@@ -428,7 +481,16 @@ async def test_production_factory_keeps_http_responsive_during_build(monkeypatch
         release_build.set()
         if application is None:
             application = await asyncio.wait_for(factory, timeout=5)
+        if not production_closes:
+            await asyncio.to_thread(built.state._close_constructed)
     assert production_closes == [True], "production lifespan must close before fixture cleanup"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=application), base_url="http://test",
+    ) as http:
+        assert (await http.post("/mcp", json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": tool_request,
+        })).status_code == 503
+    assert len(tool_calls) == int(mcp_available)
 
 
 @pytest.mark.asyncio
@@ -449,7 +511,9 @@ async def test_production_factory_keeps_mcp_lifespan_on_one_task(monkeypatch, te
             lifecycle_tasks.append(("exit", asyncio.current_task()))
 
     monkeypatch.setattr(manager.StreamableHTTPSessionManager, "run", run)
-    async with _prebuilt_production_inner(monkeypatch, lambda: create_app(_no_vector_config(test_db_url))):
+    async with _prebuilt_production_inner(
+        monkeypatch, lambda: create_app(_no_vector_config(test_db_url), _production_mcp_owned=True),
+    ):
         application = main.app()
         async with application.router.lifespan_context(application):
             async with httpx.AsyncClient(
@@ -2019,27 +2083,34 @@ async def test_production_failure_keeps_outer_launch_token_for_supervisor(
         yield
 
     monkeypatch.setattr(main, "_write_launch_token", write_token)
-    async with _prebuilt_production_inner(monkeypatch, lambda: create(_no_vector_config(test_db_url))) as inner:
-        storage = inner.state.pallium_service._storage
-        close = storage.close
-        storage.close = lambda: closed.append(storage) or close()
+    async with contextlib.AsyncExitStack() as resources:
         if failure_phase == "runtime":
+            inner = await resources.enter_async_context(_prebuilt_production_inner(
+                monkeypatch, lambda: create(_no_vector_config(test_db_url), _production_mcp_owned=True),
+            ))
+            storage = inner.state.pallium_service._storage
+            close = storage.close
+            storage.close = lambda: closed.append(storage) or close()
             monkeypatch.setattr(main, "start_claude_wake_reconciler", fail_runtime)
         else:
             manager = pytest.importorskip("mcp.server.streamable_http_manager")
             monkeypatch.setattr(manager.StreamableHTTPSessionManager, "run", fail_mcp)
+            monkeypatch.setattr(main, "create_app", lambda **_: fault_entries.append("unexpected build"))
         application = main.app()
         async with application.router.lifespan_context(application):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=application), base_url="http://test",
             ) as client:
                 health, body = await _wait_for_health(client, lambda value: value.get("status") == "failed")
-            await asyncio.wait_for(asyncio.shield(application.state._owner), 5)
+            if failure_phase == "runtime":
+                await asyncio.wait_for(asyncio.shield(application.state._owner), 5)
+                assert closed == [storage], "failed initialization must close storage before fallback"
+            else:
+                assert application.state._owner is None, "failed MCP startup must not acquire storage"
             assert fault_entries == [failure_phase]
             assert len([record for record in caplog.records
                         if record.name == "app.main" and record.exc_info
                         and record.exc_info[1] is failure]) == 1
-            assert closed == [storage], "failed initialization must close storage before fallback"
             assert health.status_code == 503 and body["initialized"] is False and body["ready"] is False
             assert token.is_file(), "inner failure removed the live outer launch token"
             assert json.loads(token.read_text(encoding="utf-8")) == {"pid": os.getpid()}
