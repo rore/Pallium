@@ -228,7 +228,15 @@ def _valid_claude_registration(row: object) -> bool:
         "runtime", "session_ref", "container_ref", "socket_path", "token",
         "generation", "expires_at", "idle", "state", "delivery_id", "attempted_at",
     }
-    if not isinstance(row, dict) or set(row) not in (required, required | {"recipient_endpoint_id"}):
+    bound = {"bound_endpoint_id", "bound_scope_generation"}
+    if not isinstance(row, dict) or set(row) not in (
+        required, required | {"recipient_endpoint_id"}, required | bound, required | {"recipient_endpoint_id"} | bound,
+    ):
+        return False
+    if bound <= set(row) and not (
+        isinstance(row["bound_endpoint_id"], str) and re.fullmatch(r"relay-session-[0-9a-f]{32}", row["bound_endpoint_id"])
+        and type(row["bound_scope_generation"]) is int and row["bound_scope_generation"] >= 0
+    ):
         return False
     if not all(_valid_text(row[name], maximum) for name, maximum in (
         ("runtime", 32), ("session_ref", 512), ("container_ref", 512),
@@ -331,12 +339,22 @@ def _claude_intents(path: Path) -> tuple[dict[str, Any], set[tuple[str, str, str
         if not item.is_file() or item.suffix != ".json":
             raise ValueError("Claude intent store contains an unsupported entry")
         raw = _load_json(item)
-        if not isinstance(raw, dict) or set(raw) not in (register_keys, close_keys):
+        bound_keys = register_keys | {"bound_endpoint_id", "bound_scope_generation"}
+        if not isinstance(raw, dict) or set(raw) not in (register_keys, bound_keys, close_keys):
             raise ValueError("Claude intent store contains an invalid intent")
+        if set(raw) == bound_keys:
+            if not (
+                isinstance(raw["bound_endpoint_id"], str) and re.fullmatch(r"relay-session-[0-9a-f]{32}", raw["bound_endpoint_id"])
+                and type(raw["bound_scope_generation"]) is int and raw["bound_scope_generation"] >= 0
+            ):
+                raise ValueError("Claude intent store contains an invalid intent")
+            raw_register = {key: raw[key] for key in register_keys}
+        else:
+            raw_register = raw
         identity = (raw["runtime"], raw["session_ref"], raw["container_ref"])
         if not all(_valid_text(value, maximum) for value, maximum in zip(identity, (32, 512, 512), strict=True)) or not _valid_text(raw["intent_id"], 128):
             raise ValueError("Claude intent store contains an invalid intent")
-        if set(raw) == register_keys and (not _valid_text(raw["socket_path"], 4096) or not _valid_text(raw["token"], 8192) or type(raw["idle"]) is not bool):
+        if set(raw_register) == register_keys and (not _valid_text(raw["socket_path"], 4096) or not _valid_text(raw["token"], 8192) or type(raw["idle"]) is not bool):
             raise ValueError("Claude intent store contains an invalid intent")
         if set(raw) == close_keys and raw["closed"] is not True:
             raise ValueError("Claude intent store contains an invalid intent")

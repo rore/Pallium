@@ -4915,6 +4915,7 @@ def test_claude_session_start_move_keeps_pending_delivery_for_prompt_at_destinat
                 env=env, text=True, capture_output=True, check=False, timeout=20,
             )
             assert run.returncode == 0, run.stderr
+            assert turn_bodies, f"{source} SessionStart sent no Relay turn; paths={events!r}; stderr={run.stderr!r}"
             return run, list(events), list(acks), list(turn_bodies)
 
         def endpoint(container):
@@ -5833,7 +5834,7 @@ def test_claude_failed_wake_recovers_by_ordinary_pickup_then_wakes_again(client,
     "source", ["resume", "fork", "", "<missing>", None, [], {}, "other"],
     ids=["resume", "fork", "empty", "missing", "null", "list", "dict", "other"],
 )
-def test_claude_session_start_non_compact_keeps_relay_turn(monkeypatch, source):
+def test_claude_session_start_non_compact_keeps_relay_turn(monkeypatch, source, claude_setup_session_lock):
     hook = _load("claude_start_source_kept", "integrations/claude-code/hooks/session_start.py")
     payload = {"cwd": ".", "session_id": "target-session"}
     if source != "<missing>":
@@ -5842,11 +5843,12 @@ def test_claude_session_start_non_compact_keeps_relay_turn(monkeypatch, source):
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(hook, "pin_container", lambda *_a, **_k: None)
+    monkeypatch.setattr(hook, "_fetch_orientation", lambda *_: pytest.fail("Relay pickup was skipped"))
     registrations, turns, acknowledged = [], [], []
     monkeypatch.setattr(hook, "register_claude_wake", lambda *args, **kwargs: registrations.append(kwargs))
     monkeypatch.setattr(hook, "relay_request", lambda *args, **_k: turns.append(args) or _turn_response([DELIVERY]))
     monkeypatch.setattr(hook, "acknowledge_relay", lambda deliveries, **_scope: acknowledged.append(deliveries))
-    with pytest.raises(SystemExit):
+    with claude_setup_session_lock(hook, "target-session"), pytest.raises(SystemExit):
         hook.main()
     assert registrations == [{"idle": False}]
     assert len(turns) == 1

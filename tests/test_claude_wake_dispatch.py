@@ -2285,6 +2285,7 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
 
 def test_expired_claim_rewakes_once_after_real_app_restart(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    claude_setup_session_lock,
     *, force_first_registration_refusal=False,
 ) -> None:
     from itertools import count
@@ -2454,7 +2455,7 @@ def test_expired_claim_rewakes_once_after_real_app_restart(
         monkeypatch.setattr(stop, "register_claude_wake", register)
         monkeypatch.setattr(stop, "relay_request", relay)
         monkeypatch.setattr(stop, "acknowledge_relay", acknowledge)
-        with pytest.raises(SystemExit) as exited:
+        with claude_setup_session_lock(stop, "restart-target"), pytest.raises(SystemExit) as exited:
             stop.main()
         assert exited.value.code == 2
         emitted = capsys.readouterr().err
@@ -2464,7 +2465,8 @@ def test_expired_claim_rewakes_once_after_real_app_restart(
         delivered = http_b.get(f"/relay/messages/{sent['message_id']}", params=scope).json()["deliveries"][0]
         assert delivered["state"] == "delivered" and delivered["attempts"] == 2
 
-        stop.main()
+        with claude_setup_session_lock(stop, "restart-target"):
+            stop.main()
         assert capsys.readouterr().err == ""
         assert claimed_ids == [[delivery["delivery_id"]], []]
         assert acknowledged_ids == [delivery["delivery_id"]]
