@@ -12,14 +12,19 @@ import time
 from core.errors import ImmediateTransactionBusyError
 
 
-_REPLY_CHAIN_NODE = (
-    "tests/test_cross_container_relay_e2e.py::"
-    "test_cross_container_reply_chain_and_bounded_backlog_continuation[semantic]"
+_ACQUISITION_SPLIT_NODE = (
+    "tests/test_codex_wake.py::"
+    "test_delivery_specific_turn_claims_exact_message_beyond_normal_limit"
 )
 
 
 def relay_acquisition_split_enabled(nodeid):
-    return os.environ.get("GITHUB_ACTIONS") == "true" and sys.platform == "linux" and nodeid == _REPLY_CHAIN_NODE
+    return (
+        nodeid == _ACQUISITION_SPLIT_NODE
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and sys.platform == "linux"
+        and sys.version_info[:2] == (3, 13)
+    )
 
 
 def _stamp(clock):

@@ -100,14 +100,15 @@ backfill check and lifespan initialization. A completed stage only means that
 call returned; verify health and `embedding_provider_ok` separately. Delays before
 these markers are not attributed by them.
 
-The production ASGI factory binds before heavyweight service construction. One
-owned task builds the service off the HTTP loop, enters the MCP/runtime lifespan,
-and owns its exit. Embedded `create_app` remains the eager builder. This improves
-responsiveness during initialization; it does not promise less initialization work.
+The production ASGI factory binds before heavyweight service construction. The
+outer lifespan owns the stateless MCP listener. One owned task builds the
+service off the HTTP loop, enters the runtime lifespan, and owns its exit.
+Embedded `create_app` remains the eager builder and owns its own MCP listener.
 
 `/health` and `/status` distinguish `initialized` from `ready`. Before construction
-and runtime/MCP entry finish, both are false and operational HTTP/MCP/WebSocket
-access is refused without reading partial resources. After safe initialization,
+and runtime entry finish, both are false. The MCP handshake and tool catalog
+work during startup, but MCP tool calls and other operational HTTP and WebSocket
+requests cannot read partial resources. After safe initialization,
 lexical and Relay access are available while `ready` remains false during vector
 bootstrap or rebuild. A successful bounded first reconciliation batch (at most50,
 not historical convergence) and completion of any required rebuild establish

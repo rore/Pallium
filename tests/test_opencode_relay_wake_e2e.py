@@ -873,7 +873,11 @@ def test_stale_or_wrong_binding_is_rejected(client, overrides, status_code, oper
     response = _wake(client, {**base, **overrides}, operation, **extra)
     assert response.status_code == status_code, response.text
     if operation != "poll":
-        assert _wake(client, base, "poll").json()["wake"] == wake
+        storage = client.app.state.pallium_service._storage
+        with relay_admission_clock(storage, expected_admissions=1):
+            readback = _wake(client, base, "poll")
+        assert readback.status_code == 200, readback.text
+        assert readback.json()["wake"] == wake
 
 
 @pytest.mark.parametrize("body", [

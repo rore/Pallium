@@ -2592,7 +2592,9 @@ def _legacy_scope_clock(common, monkeypatch):
     assert time.monotonic is native_monotonic
 
 
-def test_claude_ordinary_batch_captures_then_flushes_before_individual_ack(client, monkeypatch, tmp_path):
+def test_claude_ordinary_batch_captures_then_flushes_before_individual_ack(
+    client, monkeypatch, tmp_path, claude_setup_session_lock,
+):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -2656,7 +2658,7 @@ def test_claude_ordinary_batch_captures_then_flushes_before_individual_ack(clien
         started = time.monotonic()
         with monkeypatch.context() as stream:
             stream.setattr(hook.sys, "stdout", output)
-            with pytest.raises(SystemExit) as exited:
+            with claude_setup_session_lock(hook, "target"), pytest.raises(SystemExit) as exited:
                 hook.main()
         assert exited.value.code == 0
     finally:
@@ -3694,6 +3696,7 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
     monkeypatch.setattr(hook, "time", SimpleNamespace(monotonic=lambda: logical_now[0]))
     capture_started = threading.Event()
     release_capture = threading.Event()
+    response_ready = threading.Event()
     capture_finished = threading.Event()
     request_started = threading.Event()
     request_finished = threading.Event()
@@ -3707,7 +3710,7 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
     hook_finished = threading.Event()
     acknowledgements = []
     hold_capture = case in {
-        "slow-late-result", "server-body-accepted-hook-return", "emit-failure",
+        "slow-late-result", "server-body-accepted-hook-return",
     }
     expects_capture = case != "global-exhaustion"
 
@@ -3777,6 +3780,10 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
                     response_body = json.dumps({
                         **response.json(), "injectable_blocks": [1],
                     }).encode("utf-8")
+                if case == "emit-failure":
+                    response_ready.set()
+                    if not release_capture.wait(5):
+                        raise TimeoutError("test did not release the capture response")
                 self.send_response(response.status_code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(response_body)))
@@ -3823,6 +3830,9 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
     def observe_emit(*args, **kwargs):
         if case == "emit-failure":
             logical_now[0] = 6.1
+            assert response_ready.wait(1), "capture response did not reach the emit fault"
+            emit_during_request.append(not request_finished.is_set())
+            release_capture.set()
             emit_attempted.set()
             raise OSError("controlled stdout failure")
         result = original_emit(*args, **kwargs)
@@ -3901,9 +3911,12 @@ def test_codex_prompt_capture_survives_enrichment_cutoff(
             assert hook_finished.wait(3), "globally exhausted hook did not settle"
         else:
             assert request_started.wait(3), "the hook did not attempt its one capture request"
-        if hold_capture:
-            observed_output = emit_attempted if case == "emit-failure" else scope_emitted
-            assert observed_output.wait(1.0), "scope handling did not reach the enrichment cutoff"
+        if case == "emit-failure":
+            assert emit_attempted.wait(2), "scope handling did not reach the emit fault"
+            emitted_while_capture_live = emit_during_request == [True]
+            assert hook_finished.wait(3), "hook did not finish after the emit fault"
+        elif hold_capture:
+            assert scope_emitted.wait(1.0), "scope handling did not reach the enrichment cutoff"
             emitted_while_capture_live = not request_finished.is_set()
             if case == "server-body-accepted-hook-return":
                 assert hook_finished.wait(3), "hook did not return at the parent deadline"
@@ -5604,12 +5617,20 @@ def test_claude_session_start_compact_leaves_registry_state_untouched(client, mo
             "import sys, common; print(common.resolve_container_ref(sys.argv[1], 'target', True, False))", str(project),
         )
         key = ("claude-code", "target", container_ref)
-        assert hook_python(
-            "import sys, common; common.start_hook_deadline(8); print(common.register_claude_wake('target', sys.argv[1], idle=True))",
-            container_ref,
-        ) == "True"
         identity = {"runtime": "claude-code", "session_ref": "target", "container_ref": container_ref}
         intent_path = registry._intent_path(*key)
+        # The compact hook is the subject; seed idle state without its own timed hook registration.
+        initial = {
+            **identity,
+            "socket_path": env["CLAUDE_CODE_MESSAGING_SOCKET"],
+            "token": env["CLAUDE_CODE_MESSAGING_TOKEN"],
+            "idle": True,
+            "intent_id": "compact-state-initial",
+        }
+        intent_path.parent.mkdir(parents=True, exist_ok=True)
+        intent_path.write_text(json.dumps(initial), encoding="utf-8")
+        registration = loopback.post("/internal/claude-wake/register", json=initial)
+        assert registration.status_code == 204, registration.text
         if state == "inflight":
             uncertain = ActivationAttemptResult("uncertain", "transport_uncertain", ("submission_attempted",))
             fence = {"delivery_id": "relay-delivery-" + "c" * 32, "recipient_endpoint_id": "relay-session-" + "d" * 32}

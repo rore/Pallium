@@ -401,6 +401,9 @@ def test_production_factory_forwards_managed_expiry_and_closes_trace_owner(
     startup = main.app()
     with TestClient(startup):
         assert constructed.wait(3)
-    assert calls == ([{"_relay_expiry_database_url": database}] if managed_expiry else [{}])
+    expected = {"_production_mcp_owned": True}
+    if managed_expiry:
+        expected["_relay_expiry_database_url"] = database
+    assert calls == [expected]
     assert startup.state._initialization_error is None
     assert built.state.relay_trace_writer._closed
