@@ -261,3 +261,56 @@ MCP wrong-receipt test. Independent result review gave GO on the
 exact one-writer audit, real HTTP 200 at generation zero, and native
 registration and subject timing. The local workflow check reported
 only its existing architecture advisory.
+
+## Qualification at `d66a70a2`
+
+[Linux 3.13](https://github.com/rore/Pallium/actions/runs/47070068481/job/144126997162)
+stopped after 1,832 passes, 38 skips, and one xfail. In the existing
+expired-claim restart test, native recovery had queued exactly one wake
+and the retained delivery was still `claimed/1`. The following Stop did
+not reach its expected exit 2; its hook logged `pre_attempt_deadline`
+before the first OS lock attempt. The restart fixture's test-owned
+wake-intent writer already uses a private clock; the fresh session-state
+lock in Stop uses native time. The exact unchanged test passed locally
+in 1.78 s. Preserve the hosted failure and the separate 251 ms
+mark-active observation.
+
+Proposed test-only amendment: use the existing exact-path one-lock
+fixture for each of the two Stop calls in this restart test. Each call
+must still acquire and release its real lock. Native timing resumes
+before session-state writes, HTTP, claim, emission, and ACK. Keep the
+real two-app restart, recovery worker clock, lease expiry, exact
+`delivered/2` custody, once-only transport, and all registration oracles.
+Dedicated native lock-deadline tests stay unchanged. Review before editing.
+
+Independent plan review gave GO for two separate uses of the audited
+session-lock fixture, with native timing restored after each acquisition.
+The restart case and all eight unchanged deadline diagnostics passed
+together (9 passed in 1.82 s). The local workflow check reports no
+blocking predicate. Independent result review gave GO and confirmed
+that each Stop still acquires the real lock and all restart, recovery,
+custody, and ACK assertions remain intact. The patch was held until
+Linux 3.12 finished so both first failures could be addressed in one push.
+
+[Linux 3.12](https://github.com/rore/Pallium/actions/runs/47070068481/job/144126997300)
+then stopped after 5,650 passes, 48 skips, and one xfail. Hermes's cached
+refresh test `[wake-missing]` had no enrolled session because its setup
+turn returned `503 relay_busy` before any race. The acquisition recorder
+reported 2,747 ms in `setup_pragma`, 2,695 ms thread CPU and no native
+SQLite error. The unchanged exact case passed serially (1.25 s). The
+rest of the Claude dispatch file passed 73 tests with two skips.
+
+Test-only amendment for Hermes: audit exactly one writer during the
+real seed hook, require a successful session read with exactly one row,
+and restore native timing before sending, injecting the race, and
+checking the endpoint, generation and delivery. Apply this to the
+shared seed for all variants. Include it with the reviewed restart
+fixture fix, and verify all Hermes fence variants before pushing.
+Independent plan review gave GO on the one-writer seed and unchanged
+race, generation, and custody assertions.
+
+All 12 Hermes fence variants passed in 6.11 s with the CI recorder
+enabled. Independent result review confirmed the real seed writer
+and that native timing resumes before send and race. The combined
+test-only patch passes `git diff --check` and local Agent Workflow
+with no blocking predicates. Publish once for fresh hosted qualification.

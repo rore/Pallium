@@ -1984,18 +1984,23 @@ def test_cached_refresh_refuses_changed_or_malformed_session(client, plugin_cont
 
 @pytest.mark.parametrize("race", ["closed", "missing", "moved", "replaced", "generation", "unreachable"])
 @pytest.mark.parametrize("source", ["ordinary", "wake"])
-def test_cached_refresh_uses_atomic_endpoint_and_generation_fence(client, plugin_context, monkeypatch, race, source):
+def test_cached_refresh_uses_atomic_endpoint_and_generation_fence(
+    client, plugin_context, monkeypatch, race, source, relay_admission_clock,
+):
     from storage.sqlite_schema import RelayEndpointGenerationRecord, RelaySessionRecord
 
     module, create, _ = plugin_context
     ctx = create()
     hook = ctx.hooks["pre_llm_call"]
-    hook(session_id="ses_שלום", turn_id="seed", user_message="hello")
-    before = client.get("/relay/sessions", params={**SCOPE, "runtime": "hermes"}).json()[0]
+    storage = client.app.state.pallium_service._storage
+    with relay_admission_clock(storage, expected_admissions=1):
+        hook(session_id="ses_שלום", turn_id="seed", user_message="hello")
+    listing = client.get("/relay/sessions", params={**SCOPE, "runtime": "hermes"})
+    assert listing.status_code == 200, listing.text
+    before, = listing.json()
     if source == "wake":
         message = send(client, before["endpoint_id"])
         _await(lambda: ctx.injections)
-    storage = client.app.state.pallium_service._storage
     http = module._json_request
     attempted = []
 
