@@ -914,7 +914,7 @@ def test_expired_claim_clock_rollback_clamps_without_replaying_active_lease(
 
 @pytest.mark.parametrize("change", ["working", "unknown", "closed", "claim", "acked", "unresolved"])
 def test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
-    http_wake, monkeypatch, change, *, force_initial_refusal=False,
+    http_wake, monkeypatch, change, *, force_initial_refusal=False, force_target_refusal=False,
 ):
     from itertools import count
     from types import SimpleNamespace
@@ -976,6 +976,12 @@ def test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
         assert response.status_code == 200, response.text
     elif change == "unresolved":
         desktop.unresolved = True
+        targets = _observe_transition_attempts(
+            http_wake, monkeypatch, "retry_target",
+            force_refusal=force_target_refusal, forced_stage="setup_deadline",
+        )
+        native_before = (tuple(desktop.writes), tuple(desktop.owners), service.custody,
+                         service.retained_registration)
     else:
         def competing_hook():
             desktop.on_state = None
@@ -993,6 +999,24 @@ def test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
                 assert response.status_code == 200, response.text
         desktop.on_state = competing_hook
     recover(http_wake)
+    if change == "unresolved":
+        target_refused = (_single_typed_transition_refusal(targets)
+                          and targets[0]["acquisition_stage"] == "setup_deadline")
+        assert not force_target_refusal or (target_refused and targets[0].get("forced") is True)
+        if target_refused:
+            assert targets[0]["reservation"] == initial
+            assert registry.snapshot(first["recipient_endpoint_id"]) == initial
+            assert (tuple(desktop.writes), tuple(desktop.owners), service.custody,
+                    service.retained_registration) == native_before
+            response = http.get("/relay/messages/retained-journey", params=SCOPE)
+            assert response.status_code == 200, response.text
+            still_claimed, = response.json()["deliveries"]
+            assert still_claimed["delivery_id"] == first["delivery_id"]
+            assert (still_claimed["state"], still_claimed["attempts"]) == ("claimed", 1)
+            recover(http_wake)
+        assert len(targets) == 1 + int(target_refused)
+        assert targets[-1]["reservation"] == initial
+        assert targets[-1].get("result") == {"runtime": "codex", "session_ref": TARGET, **SCOPE}
     assert len(desktop.owners) == 1
     if change == "acked":
         assert registry.reservations() == ()
@@ -1007,6 +1031,12 @@ def test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
 def test_expired_claim_guards_recover_initial_native_refusal(http_wake, monkeypatch):
     test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
         http_wake, monkeypatch, "closed", force_initial_refusal=True,
+    )
+
+
+def test_expired_claim_unresolved_owner_after_target_setup_refusal(http_wake, monkeypatch):
+    test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
+        http_wake, monkeypatch, "unresolved", force_target_refusal=True,
     )
 
 

@@ -359,3 +359,49 @@ The next hosted run is warranted by the two reviewed fixture
 corrections and the supported-SDK startup fix. Use the ordinary PR
 trigger once; retain the full Linux and Windows smoke gates and the
 stock OpenCode witness.
+
+## Hosted qualification at `9edef026`
+
+The complete isolated interpreter passed the selected non-slow suite:
+9,712 passed, 37 skipped, two expected failures (791.27 s). GitHub's
+candidate `9639eaa` has the identical tree. Windows smoke, Linux 3.12,
+Redline, and Agent Workflow passed on
+[run 47098695016](https://github.com/rore/Pallium/actions/runs/47098695016).
+The Linux 3.13 artifact shows the corrected Claude batch passed. The
+exact Codex claim passed in 0.563 s with `relay_acquisition_split=armed`;
+there is no split refusal sample.
+
+[Linux 3.13](https://github.com/rore/Pallium/actions/runs/47098695016/job/144226537245)
+failed `test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards[unresolved]`.
+The real `retry_target` acquisition returned `setup_deadline` before
+`BEGIN IMMEDIATE`, with 1,236 ms in `setup_pragma`, 1,230 ms thread CPU
+across acquisition and cleanup, and no native SQLite error. The dispatch
+returned before its native `read_thread` call. The retained registration
+therefore stayed intact, and the test never exercised the unresolved
+native owner path. The subject test and the retry code are unchanged
+from `979fa81d`. Preserve this failure; it is not evidence of a failed
+native owner cleanup or the cause of the earlier installed API stall.
+
+Independent review confirmed this is a prerequisite but withheld GO on
+the admission clock: `retry_target` runs on the dispatch worker and the
+fixture must be entered on its owner thread. Do not widen its timing scope.
+The unchanged case passed in the full local suite (0.514 s).
+
+Revised test-only plan: observe the real `retry_target` transition for
+the `unresolved` case. After one exact typed `setup_deadline` refusal,
+require unchanged reservation, claimed delivery and attempt count, and
+no native calls or custody change. Then run one ordinary recovery sweep
+under native timing. Require the exact retry target to succeed and keep
+the original native owner cleanup and delivery assertions. Do not retry
+other errors or any successful acquisition, or change any other case.
+Use the existing transition observer and add a forced-refusal control
+for this exact pre-transaction stage. No retry of the old hosted run.
+Independent plan review gave GO on those conditions. The change stays
+test-only, with native timing and the other refusal cases unchanged.
+All 35 retry-edge tests passed locally (23.09 s), including the forced
+`setup_deadline` case and the existing late-begin refusal control.
+The whole-change selector requires the full lane. Local Agent Workflow
+passed. The production tree is identical to the previous hosted run.
+Independent result review gave GO. The Linux 3.12 artifact also
+confirmed all five corrected Claude compact cases passed. Publish
+this exact test delta once for the required combined hosted gates.
