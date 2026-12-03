@@ -35,7 +35,8 @@ from redaction import redact_sensitive
 from storage.sqlite_schema import (
     HistoricalLookupReuseEventRecord, HistoricalLookupReuseLabelRecord,
     MemoryFeedbackRecord, MemoryFlagRecord, MemoryObjectRecord,
-    RelayCodexWakeReservationRecord, RelayDeliveryRecord, RelayDeliveryTraceRecord, RelayMessageRecord, RelaySessionRecord,
+    RelayCodexWakeReservationRecord, RelayDeliveryRecord, RelayDeliveryTraceRecord, RelayEndpointGenerationRecord,
+    RelayMessageRecord, RelaySessionRecord,
     SourceItemRecord,
 )
 
@@ -142,6 +143,8 @@ def _dashboard_relay_session(
     cutoff: datetime,
     activation=None,
     possible_identity_collision: dict | None = None,
+    *,
+    scope_generation: int = 0,
 ) -> dict:
     last_seen = _dashboard_utc(record.last_seen_at)
     lifecycle = "closed" if record.state == "closed" else (
@@ -158,7 +161,7 @@ def _dashboard_relay_session(
         "closed_at": _dashboard_time(record.closed_at),
     }
     if activation is not None:
-        result["activation"] = activation(result)
+        result["activation"] = activation({**result, "scope_generation": scope_generation})
     if possible_identity_collision is not None:
         result["possible_identity_collision"] = possible_identity_collision
     return result
@@ -506,7 +509,10 @@ def mount_dashboard(
         container_ref = projection.get("container_ref", projection.get("recipient_container_ref"))
         runtime = projection.get("runtime", projection.get("recipient_runtime"))
         registry = getattr(app.state, "claude_wake_registry", None)
-        claude_state = registry.state_for(recipient_endpoint_id=endpoint_id, session_ref=session_ref, container_ref=container_ref) if runtime == "claude-code" and registry is not None and all(isinstance(value, str) for value in (endpoint_id, session_ref, container_ref)) else None
+        claude_state = registry.state_for(
+            recipient_endpoint_id=endpoint_id, session_ref=session_ref, container_ref=container_ref,
+            scope_generation=projection.get("scope_generation"),
+        ) if runtime == "claude-code" and registry is not None and all(isinstance(value, str) for value in (endpoint_id, session_ref, container_ref)) else None
         codex_reserved = dashboard_codex_registry.usable and isinstance(endpoint_id, str) and dashboard_codex_registry.snapshot(endpoint_id) is not None
         opencode_registered = runtime == "opencode" and isinstance(endpoint_id, str) and relay_service is not None and relay_service.opencode_wake_active(endpoint_id)
         return retained_activation_snapshot(relay_activation_snapshot(projection, platform=current_platform(), claude_state=claude_state, codex_reserved=codex_reserved, opencode_registered=opencode_registered))
@@ -1185,18 +1191,22 @@ def mount_dashboard(
             if not connection.connection.driver_connection.in_transaction:
                 connection.exec_driver_sql("BEGIN")
             total = session.scalar(select(func.count()).select_from(RelaySessionRecord).where(clause)) or 0
-            records = session.scalars(select(RelaySessionRecord).where(clause).order_by(
+            records = session.execute(select(
+                RelaySessionRecord, func.coalesce(RelayEndpointGenerationRecord.generation, 0),
+            ).outerjoin(RelayEndpointGenerationRecord, RelayEndpointGenerationRecord.endpoint_id == RelaySessionRecord.id
+            ).where(clause).order_by(
                 RelaySessionRecord.last_seen_at.desc(), RelaySessionRecord.id.desc()).offset(offset).limit(limit)).all()
             collision_by_endpoint = {}
             if not compact:
                 _, collision_by_endpoint = _dashboard_relay_identity_collisions(
-                    session, as_of, endpoint_ids={record.id for record in records},
+                    session, as_of, endpoint_ids={record.id for record, _ in records},
                     include_summary=False,
                 )
         sessions = [_dashboard_relay_session(
             record, cutoff, None if compact else relay_activation,
             None if compact else collision_by_endpoint.get(record.id),
-        ) for record in records]
+            scope_generation=generation,
+        ) for record, generation in records]
         if compact:
             fields = (
                 "id", "runtime", "session_ref", "container_ref", "title", "alias",
@@ -1446,17 +1456,18 @@ def mount_dashboard(
             deliveries = session.scalars(delivery_query).all() if message_ids else []
             endpoint_ids = {message.sender_endpoint_id for message in messages if message.sender_endpoint_id}
             endpoint_ids.update(delivery.recipient_endpoint_id for delivery in deliveries if delivery.recipient_endpoint_id)
-            endpoint_records = session.scalars(select(RelaySessionRecord).where(
-                RelaySessionRecord.id.in_(endpoint_ids),
-            )).all() if endpoint_ids else []
+            endpoint_records = session.execute(select(
+                RelaySessionRecord, func.coalesce(RelayEndpointGenerationRecord.generation, 0),
+            ).outerjoin(RelayEndpointGenerationRecord, RelayEndpointGenerationRecord.endpoint_id == RelaySessionRecord.id
+            ).where(RelaySessionRecord.id.in_(endpoint_ids))).all() if endpoint_ids else []
             _, collision_by_endpoint = _dashboard_relay_identity_collisions(
                 session, as_of, endpoint_ids=endpoint_ids,
                 include_summary=False,
             )
-        endpoint_views = {record.id: _dashboard_relay_session(
+        endpoint_views = {record.id: {**_dashboard_relay_session(
             record, as_of - timedelta(hours=24),
             possible_identity_collision=collision_by_endpoint.get(record.id),
-        ) for record in endpoint_records}
+        ), "scope_generation": generation} for record, generation in endpoint_records}
         deliveries_by_message: dict[str, list[dict]] = {}
         message_by_id = {message.id: message for message in messages}
         for delivery in deliveries:
@@ -1487,7 +1498,8 @@ def mount_dashboard(
                 "deliveries": deliveries_by_message.get(message.id, [])})
         endpoint_sessions = [_dashboard_relay_session(
             record, as_of - timedelta(hours=24), relay_activation, collision_by_endpoint.get(record.id),
-        ) for record in endpoint_records]
+            scope_generation=generation,
+        ) for record, generation in endpoint_records]
         return JSONResponse(content={"messages": items, "endpoint_sessions": endpoint_sessions,
                                      "total": total, "limit": limit, "until": _dashboard_time(as_of),
                                      "as_of": _dashboard_time(as_of), "has_more": has_more,

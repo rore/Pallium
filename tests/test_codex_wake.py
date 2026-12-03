@@ -6530,12 +6530,14 @@ def test_http_ack_after_validation_serializes_with_native_start_and_releases_fen
     ("native_outcome", "durable_outcome"),
     (("queued", "accepted"), ("ambiguous", "uncertain")),
 )
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
 def test_http_scope_move_reads_current_endpoint_activation_and_historical_delivery(
-    client, tmp_path, monkeypatch, native_outcome: str, durable_outcome: str,
+    client, tmp_path, monkeypatch, native_outcome: str, durable_outcome: str, relay_admission_clock,
     *, force_move_refusal=False,
 ) -> None:
     import time
     from core.errors import ImmediateTransactionBusyError
+    from storage import sqlite_queue
 
     native_sleep = time.sleep
     registry_root = tmp_path / native_outcome
@@ -6543,6 +6545,8 @@ def test_http_scope_move_reads_current_endpoint_activation_and_historical_delive
         client.app.state.pallium_service._storage, registry_root,
     )
     storage = client.app.state.pallium_service._storage
+    native_time = sqlite_queue.time
+    native_writer = storage._begin_relay_immediate
     app = FastAPI()
     app.include_router(build_router(
         client.app.state.pallium_service,
@@ -6572,12 +6576,10 @@ def test_http_scope_move_reads_current_endpoint_activation_and_historical_delive
         process.communicate.side_effect = [
             subprocess.TimeoutExpired([], 30), (None, ""),
         ]
-    workers = []
+    scheduled = []
 
     def schedule(result, scope, **kwargs):
-        worker = codex_wake.schedule_codex_relay_wake(result, scope, **kwargs)
-        workers.append(worker)
-        return worker
+        scheduled.append((result, scope, kwargs))
 
     initial_finished, initial_errors = threading.Event(), []
     original_wake = codex_wake._wake_after_debounce
@@ -6598,18 +6600,27 @@ def test_http_scope_move_reads_current_endpoint_activation_and_historical_delive
     ), patch(
         "app.codex_wake._wake_after_debounce", side_effect=initial_wake,
     ) as initial_dispatch:
-        sent = route.post("/relay/messages", json={
-            "sender_runtime": "claude-code",
-            "sender_session_ref": "sender",
-            "recipient": endpoint_id,
-            "payload": "durable scope movement",
-            **source,
-        }).json()
-        assert len(workers) == 1 and workers[0] is not None
+        # Stabilize only the setup send; reservation and dispatch use native timing.
+        with relay_admission_clock(storage, expected_admissions=1):
+            response = route.post("/relay/messages", json={
+                "sender_runtime": "claude-code",
+                "sender_session_ref": "sender",
+                "recipient": endpoint_id,
+                "payload": "durable scope movement",
+                **source,
+            })
+            assert response.status_code == 200, response.text
+        assert sqlite_queue.time is native_time
+        assert storage._begin_relay_immediate == native_writer
+        sent = response.json()
+        (result, scope, options), = scheduled
+        assert result["deliveries"][0]["delivery_id"] == sent["deliveries"][0]["delivery_id"]
+        worker = codex_wake.schedule_codex_relay_wake(result, scope, **options)
+        assert worker is not None
         setup_deadline = time.monotonic() + 5
         assert initial_finished.wait(max(0, setup_deadline - time.monotonic())), "initial native worker did not finish"
-        workers[0].join(timeout=max(0, setup_deadline - time.monotonic()))
-        assert not workers[0].is_alive()
+        worker.join(timeout=max(0, setup_deadline - time.monotonic()))
+        assert not worker.is_alive()
         assert initial_errors == []
         initial_dispatch.assert_called_once()
         native_write.assert_called_once()
@@ -6730,9 +6741,10 @@ def test_http_scope_move_reads_current_endpoint_activation_and_historical_delive
     assert restarted.snapshot(endpoint_id).outcome == durable_outcome
 
 
-def test_http_scope_move_recovers_proven_precommit_refusal(client, tmp_path, monkeypatch):
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_http_scope_move_recovers_proven_precommit_refusal(client, tmp_path, monkeypatch, relay_admission_clock):
     test_http_scope_move_reads_current_endpoint_activation_and_historical_delivery(
-        client, tmp_path, monkeypatch, "ambiguous", "uncertain", force_move_refusal=True,
+        client, tmp_path, monkeypatch, "ambiguous", "uncertain", relay_admission_clock, force_move_refusal=True,
     )
 
 

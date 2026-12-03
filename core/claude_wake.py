@@ -136,6 +136,9 @@ class _Registration:
     attempted_at: float | None = None
     recipient_endpoint_id: str | None = None
     admission_id: str | None = None
+    # Idle authority: the exact Relay endpoint and scope generation this row may wake.
+    bound_endpoint_id: str | None = None
+    bound_scope_generation: int | None = None
 
 
 Transport = Callable[[str, str], object]
@@ -257,17 +260,27 @@ class ClaudeWakeRegistry:
         intent_id: str | None = None,
         complete_registration: Callable[..., bool | None] | None = None,
         replayed: bool = False,
-    ) -> bool:
+        bound_endpoint_id: str | None = None,
+        bound_scope_generation: int | None = None,
+        verify_binding: Callable[..., bool | None] | None = None,
+    ) -> bool | None:
         """Admit safety state, then consume intent only after completion (False defers).
 
         ``replayed`` marks an intent recovered from disk. A replayed idle is not live
         evidence: it is applied busy and kept, so only its own live request can confirm idle.
+        A None result means the binding lookup failed before any registration mutation.
         """
         if not isinstance(idle, bool) or not self._valid_registration(
             runtime, session_ref, container_ref, socket_path, token
         ):
             raise ValueError("invalid registration")
         if self._state_dir is not None and not _valid(intent_id, 128):
+            raise ValueError("invalid registration")
+        bound = bound_endpoint_id is not None or bound_scope_generation is not None
+        if bound and not (
+            isinstance(bound_endpoint_id, str) and _ENDPOINT_RE.fullmatch(bound_endpoint_id)
+            and type(bound_scope_generation) is int and bound_scope_generation >= 0
+        ):
             raise ValueError("invalid registration")
         with self._lock, self._scoped_intent_lock(runtime, session_ref, container_ref) as acquired:
             if not acquired:
@@ -284,8 +297,23 @@ class ClaudeWakeRegistry:
             if self._state_dir is not None:
                 intent = self._read_intent_locked(runtime, session_ref, container_ref)
                 # Compare-before-apply: a delayed request can never replace newer state.
-                if intent is None or intent.get("intent_id") != intent_id or not self._intent_matches(intent, runtime, session_ref, container_ref, socket_path, token, idle):
+                if intent is None or intent.get("intent_id") != intent_id or not self._intent_matches(intent, runtime, session_ref, container_ref, socket_path, token, idle) or (
+                    intent.get("bound_endpoint_id") != bound_endpoint_id
+                    or intent.get("bound_scope_generation") != bound_scope_generation
+                ):
                     return False
+            if bound:
+                verified = verify_binding(
+                    runtime=runtime, session_ref=session_ref, container_ref=container_ref,
+                    endpoint_id=bound_endpoint_id, scope_generation=bound_scope_generation,
+                ) if verify_binding is not None else False
+                if verified is None:
+                    return None
+                if verified is not True:
+                    # A stale binding can never become valid: retire it, arm nothing.
+                    self._delete_intent_locked(runtime, session_ref, container_ref, expected_intent_id=intent_id)
+                    return False
+            if self._state_dir is not None:
                 if key not in self._registrations:
                     # A replayed idle never evicts: retained intents would evict each other forever.
                     if replayed and idle and len(self._registrations) >= MAX_REGISTRATIONS:
@@ -313,8 +341,12 @@ class ClaudeWakeRegistry:
                     self._handled[key] = (intent_id, "replay-completed")
                 return True
             unconfirmed = tracked and replayed
-            self._generation += 1
             existing = self._registrations.get(key)
+            if not bound and existing is not None and existing.bound_endpoint_id is not None:
+                # An unbound writer never strips a binding; dispatch still enforces it.
+                bound_endpoint_id = existing.bound_endpoint_id
+                bound_scope_generation = existing.bound_scope_generation
+            self._generation += 1
             # Reader-first stage: new admissions remain legacy; native transitions
             # preserve any modern ID already loaded from current durable state.
             registration = (
@@ -322,6 +354,7 @@ class ClaudeWakeRegistry:
                     existing, socket_path=socket_path, token=token,
                     generation=self._generation, admission_id=None,
                     expires_at=(float("inf") if self._state_dir else self._clock() + TTL_SECONDS),
+                    bound_endpoint_id=bound_endpoint_id, bound_scope_generation=bound_scope_generation,
                 )
                 if existing is not None and existing.state == "wake_inflight"
                 else _Registration(
@@ -331,6 +364,7 @@ class ClaudeWakeRegistry:
                     expires_at=(float("inf") if self._state_dir else self._clock() + TTL_SECONDS),
                     idle=idle and not unconfirmed,
                     state="idle" if idle and not unconfirmed else "busy",
+                    bound_endpoint_id=bound_endpoint_id, bound_scope_generation=bound_scope_generation,
                 )
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: registration}):
@@ -413,6 +447,7 @@ class ClaudeWakeRegistry:
         recipient_endpoint_id: str | None = None,
         still_pending: Callable[[], bool] | None = None,
         on_unreachable: Callable[[], None] | None = None,
+        recipient_scope_generation: int | None = None,
     ) -> ActivationAttemptResult:
         if transport is None:
             return ActivationAttemptResult("deferred", "transport_unavailable", native_retry_safe=True)
@@ -426,6 +461,11 @@ class ClaudeWakeRegistry:
         with self._lock:
             registration = self._active_locked(runtime, session_ref, container_ref)
             if registration is None or registration.container_ref != container_ref or not registration.idle:
+                return ActivationAttemptResult("deferred", "not_eligible")
+            if registration.bound_endpoint_id is not None and (
+                registration.bound_endpoint_id != recipient_endpoint_id
+                or registration.bound_scope_generation != recipient_scope_generation
+            ):
                 return ActivationAttemptResult("deferred", "not_eligible")
             for current in self._registrations.values():
                 if current.state != "wake_inflight":
@@ -518,6 +558,7 @@ class ClaudeWakeRegistry:
         recipient_endpoint_id: str,
         session_ref: str,
         container_ref: str,
+        scope_generation: int | None = None,
     ) -> str | None:
         # Read paths must not wait behind a native write; unknown is truthful here.
         if not self._lock.acquire(blocking=False):
@@ -532,6 +573,12 @@ class ClaudeWakeRegistry:
                 ):
                     return item.state
             item = self._active_locked(RUNTIME, session_ref, container_ref)
+            if item is not None and item.bound_endpoint_id is not None and (
+                item.bound_endpoint_id != recipient_endpoint_id
+                or type(scope_generation) is not int
+                or item.bound_scope_generation != scope_generation
+            ):
+                return None
             return item.state if item is not None else None
         finally:
             self._lock.release()
@@ -569,6 +616,7 @@ class ClaudeWakeRegistry:
             ]
     def recover_intents(
         self, *, complete_registration: Callable[..., bool | None] | None = None,
+        verify_binding: Callable[..., bool | None] | None = None,
     ) -> None:
         """Apply write-ahead intents after startup without claiming Relay work."""
         if self._intents is None:
@@ -605,6 +653,9 @@ class ClaudeWakeRegistry:
                                 **{key: intent[key] for key in ("runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id")},
                                 complete_registration=complete_registration,
                                 replayed=True,
+                                bound_endpoint_id=intent.get("bound_endpoint_id"),
+                                bound_scope_generation=intent.get("bound_scope_generation"),
+                                verify_binding=verify_binding,
                             )
                     except (KeyError, ValueError):
                         applied = False
@@ -835,8 +886,13 @@ class ClaudeWakeRegistry:
             "attempted_at",
         }
         if (not required <= set(item)
-            or set(item) - required - {"recipient_endpoint_id", "admission_id"}
-            or ("admission_id" in item and not _valid(item["admission_id"], 128))):
+            or set(item) - required - {"recipient_endpoint_id", "admission_id", "bound_endpoint_id", "bound_scope_generation"}
+            or ("admission_id" in item and not _valid(item["admission_id"], 128))
+            or ("bound_endpoint_id" in item) != ("bound_scope_generation" in item)
+            or ("bound_endpoint_id" in item and not (
+                isinstance(item["bound_endpoint_id"], str) and _ENDPOINT_RE.fullmatch(item["bound_endpoint_id"])
+                and type(item["bound_scope_generation"]) is int and item["bound_scope_generation"] >= 0
+            ))):
             return False
         if (
             type(item["generation"]) is not int
@@ -948,8 +1004,9 @@ class ClaudeWakeRegistry:
             return True
         rows = [asdict(item) for item in registrations.values()]
         for row in rows:
-            if row["admission_id"] is None:
-                row.pop("admission_id")
+            for optional in ("admission_id", "bound_endpoint_id", "bound_scope_generation"):
+                if row[optional] is None:
+                    row.pop(optional)
         payload = {"version": 1, "registrations": rows}
         return self._atomic_write(self._canonical, payload)
 

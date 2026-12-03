@@ -694,17 +694,23 @@ class RelayService:
         session_ref: str,
         container_ref: str,
         delivery_id: str | None = None,
+        scope_generation: int | None = None,
     ) -> dict[str, Any] | None:
-        """Read one exact-scope candidate without touching Relay delivery state."""
+        """Read one exact-scope candidate without touching Relay delivery state.
+
+        ``scope_generation`` (optional) is checked in the same storage observation.
+        """
         container = self._scope(container_ref)
         query = getattr(self._store, "relay_pending_candidate", None)
         if not callable(query):
             raise RelayUnavailableError("relay pending-candidate query is not supported by the configured storage")
+        extra = {} if scope_generation is None else {"scope_generation": scope_generation}
         return query(
             runtime=validate_runtime(runtime),
             session_ref=_opaque(session_ref, "session_ref"),
             container_ref=container,
             delivery_id=None if delivery_id is None else _opaque(delivery_id, "delivery_id", maximum=128),
+            **extra,
         )
 
     def opencode_wake(self, **request: Any) -> dict[str, Any]:

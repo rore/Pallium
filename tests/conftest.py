@@ -87,6 +87,7 @@ def relay_admission_clock(request, monkeypatch):
     native_time = sqlite_queue.time
     owner = threading.get_ident()
     active = False
+    mode = getattr(request, "param", None)
 
     @contextmanager
     def admission_scope(storage, *, expected_admissions=None):
@@ -94,12 +95,12 @@ def relay_admission_clock(request, monkeypatch):
         assert threading.get_ident() == owner
         assert not active, "semantic admission scopes must not overlap"
         assert sqlite_queue.time is native_time
-        if request.param == "native":
+        if mode == "native":
             assert expected_admissions is None
             yield
             assert sqlite_queue.time is native_time
             return
-        assert request.param == "semantic"
+        assert mode == "semantic" or (mode is None and expected_admissions is not None)
         guarded = expected_admissions is not None
         if guarded:
             assert type(expected_admissions) is int and expected_admissions > 0
@@ -175,6 +176,37 @@ def relay_admission_clock(request, monkeypatch):
     return admission_scope
 
 
+@pytest.fixture
+def claude_setup_session_lock(monkeypatch):
+    """Keep uncontended fixture lock setup independent of filesystem latency."""
+    @contextmanager
+    def setup_lock(hook, session_id):
+        common = hook.relay_turn.__globals__
+        native_acquire, native_time = common["_acquire_file_lock"], common["time"]
+        expected = common["SESSIONS_DIR"] / f"{session_id}.lock"
+        acquisitions = []
+
+        def acquire(path, budget):
+            assert path == expected and not acquisitions
+            # First attempt only; a native refusal still closes the handle and fails.
+            ticks = iter((0.0, 0.0))
+            clock = SimpleNamespace(**dict(vars(native_time), monotonic=lambda: next(ticks, budget)))
+            with monkeypatch.context() as lock_clock:
+                lock_clock.setitem(common, "time", clock)
+                handle = native_acquire(path, budget)
+            assert common["time"] is native_time
+            assert handle is not None, f"fixture lock was refused: {path.name}"
+            acquisitions.append(path)
+            return handle
+
+        with monkeypatch.context() as lock_setup:
+            lock_setup.setitem(common, "_acquire_file_lock", acquire)
+            yield
+        assert acquisitions == [expected]
+
+    return setup_lock
+
+
 @pytest.fixture(autouse=True)
 def isolated_claude_wake_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Keep trusted-local capability tests out of the developer profile."""
@@ -188,3 +220,6 @@ def isolated_claude_wake_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         monkeypatch.delenv("PALLIUM_CLAUDE_WAKE_DIR", raising=False)
     monkeypatch.setenv("PALLIUM_CODEX_WAKE_DIR", str(tmp_path / "codex-wake"))
     monkeypatch.delenv("PALLIUM_HOOK_ACTOR_REF", raising=False)
+    # A developer running tests inside Claude Code must not leak live wake credentials.
+    monkeypatch.delenv("CLAUDE_CODE_MESSAGING_SOCKET", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_MESSAGING_TOKEN", raising=False)
