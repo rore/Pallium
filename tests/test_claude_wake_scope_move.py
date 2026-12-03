@@ -138,10 +138,11 @@ def harness(
     h.turn_statuses = []
     h.registrations = []
     h.acks = []
-    h.lose = []      # per /relay/turn POST: None, "before" (never reaches) or "after" (response lost)
+    h.lose = []      # per /relay/turn POST: None, "before" (never reaches), "after" (response lost)
+    #                  or "slow" (answered after 1.2 s, as under service load)
     h.woke = threading.Event()
 
-    def relay_request(method, path, body, **_kwargs):
+    def relay_request(method, path, body, **kwargs):
         if method == "POST" and path == "/relay/turn" and body.get("session_ref") == SID:
             h.turns.append(dict(body))
             lose = h.lose.pop(0) if h.lose else None
@@ -149,7 +150,7 @@ def harness(
                 return None
             response = http.request(method, path, json=body)
             h.turn_statuses.append(response.status_code)
-            if lose == "after":
+            if lose == "after" or (lose == "slow" and kwargs["timeout"] < 1.2):
                 return None
         elif method == "GET":
             response = http.get(path, params=body)
@@ -295,6 +296,25 @@ def test_both_move_responses_lost_arms_nothing_and_natural_turn_delivers(harness
     assert h.transport == [] and h.deliveries() == [("pending", 0, A)]
     assert h.natural_prompt().count("D-payload") == 1
     assert h.deliveries() == [("delivered", 1, A)]
+
+
+def test_slow_claim_on_a_marked_wake_turn_still_emits_the_payload(harness) -> None:
+    """A marked wake turn whose claim answers after 0.75 s still emits the exact payload."""
+    h = harness
+    h.send()
+    h.lose = ["slow"]
+    assert h.natural_prompt().count("D-payload") == 1
+    assert h.deliveries() == [("delivered", 1, A)]
+
+
+def test_late_claim_on_a_typed_prompt_keeps_the_short_budget(harness, monkeypatch) -> None:
+    h = harness
+    monkeypatch.setattr(h.prompt, "read_hook_input", lambda: {
+        "session_id": SID, "cwd": ".", "prompt": "an ordinary typed prompt"})
+    h.send()
+    h.lose = ["slow"]
+    assert "D-payload" not in h.natural_prompt()
+    assert h.deliveries()[0][:2] == ("claimed", 1), "late answer: committed claim, payload not emitted"
 
 
 def test_intermediate_intent_is_left_to_the_natural_turn(harness) -> None:
