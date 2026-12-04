@@ -1799,6 +1799,15 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
 
         do_GET = do_POST = forward
 
+    def arm_post_ack_fault():
+        nonlocal post_ack_snapshot
+        assert first_context_ready.wait(5)
+        post_ack_snapshot, = client.get("/relay/messages/" + first_context_target["message_id"],
+                                       params=scope).json()["deliveries"]
+        assert (post_ack_snapshot["state"], post_ack_snapshot["attempts"]) == ("delivered", 1)
+        assert admission_held.wait(5), "admission report never reached the isolated gate"
+        post_ack_fault.set()
+
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -1823,13 +1832,7 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
             if tool:
                 tool_emitted.set()
                 if post_ack:
-                    nonlocal post_ack_snapshot
-                    assert first_context_ready.wait(5)
-                    post_ack_snapshot, = client.get("/relay/messages/" + first_context_target["message_id"],
-                                                    params=scope).json()["deliveries"]
-                    assert (post_ack_snapshot["state"], post_ack_snapshot["attempts"]) == ("delivered", 1)
-                    assert admission_held.wait(5), "admission report never reached the isolated gate"
-                    post_ack_fault.set()
+                    arm_post_ack_fault()
                 else:
                     # Rebuild the same scratch Pallium app after ACK.
                     restarted = TestClient(create_app(AppConfig(
@@ -1886,8 +1889,11 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
         store = client.app.state.pallium_service._storage
         assert Path(store._engine.url.database).resolve() == (tmp_path / "test.db").resolve()
         assert Path(store._relay_engine.url.database).resolve() == (tmp_path / "test-relay.db").resolve()
-        service_home = Path(os.environ["PALLIUM_HOME"]).resolve()
-        assert service_home == tmp_path.parent.parent.resolve() / "service" and service_home.is_dir()
+        service_home = tmp_path.parent.parent.resolve() / "service"
+        configured_home = os.environ.get("PALLIUM_HOME")
+        assert configured_home and Path(configured_home).resolve() == service_home and service_home.is_dir(), (
+            "Set PALLIUM_HOME to an existing disposable service directory beside the pytest --basetemp directory"
+        )
     relay = ThreadingHTTPServer(("127.0.0.1" if post_ack else "localhost", 0), RelayHTTP)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     for server in (relay, provider):

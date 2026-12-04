@@ -15,7 +15,7 @@
 {"source":"Pallium Relay revised post-ACK brief, 2026-12-03","outcome":"The original native wake can finish its tool-driven turn through a bounded Pallium outage after durable Relay ACK.","scope":"Post-ACK wake continuation, the existing plugin and real-HTTP native harness, and a separate reviewed PR after the RED decision.","constraints":"Keep the pre-model context guard, existing timeouts, native input identity and exact delivery custody. Use test-owned loopback ports, disposable main and Relay SQLite files and an isolated host profile. No live fault, replay, broad test run, or product edit before RED review.","completion_criteria":"A released-host RED captures exact durable ACK, the next context lookup's outage and first idle on the original input. GREEN requires the same input, one durable ACK, assistant completion and first successful idle without another claim, user input or injection copy. Report through an independently reviewed PR."}
 
 **Relationships:**
-{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:fix-opencode-plugin-reliability"}],"pull_requests":[]}
+{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:fix-opencode-plugin-reliability"}],"pull_requests":["https://github.com/rore/Pallium/pull/460"]}
 
 **Risk:** Elevated
 
@@ -69,7 +69,7 @@ The architect cleared the narrow implementation. Observe a non-aborted fetch rej
 - The prior stock GREEN passed in 23.98 seconds with the same production files. The final fixture releases the gate after transcript capture on the normal path and in outer teardown if a check fails. The assertion at the restoring response proves admission was still held at that boundary. RED and both GREEN receipts are retained separately.
 - 64 focused V2 cases passed, including first-context, pending and admitted continuation, and 15 new cases for exact ACK authority, transport failures, refusal and admission advancement. Five existing shared HTTP and ACK cases passed. The selector requires the full lane; import boundary and diff checks passed. Full qualification remains pending.
 
-The candidate remains uncommitted on `fix/opencode-post-ack-outage` at `979fa81d`. Git content hashes: shared helper `7806bf1128fb585d4a2fbff6aa70880cab1b9ed0`, V2 plugin `4c7206ad9cdd4bfb02784fc585e96be19234d13c`, V2 tests `a1ddd1cfceb389006b544c7cc2dcff8f55131818`, native fixture `003933dc37db431f0f82a602f5aea1b1fafa3b60`. Retain the isolated worktree for full qualification and the separate PR. The owning roadmap item remains open; this evidence does not attribute the installed outage.
+The candidate on `fix/opencode-post-ack-outage` is based on `979fa81d`. Git content hashes: shared helper `7806bf1128fb585d4a2fbff6aa70880cab1b9ed0`, V2 plugin `4c7206ad9cdd4bfb02784fc585e96be19234d13c`, V2 tests `a1ddd1cfceb389006b544c7cc2dcff8f55131818`, native fixture `003933dc37db431f0f82a602f5aea1b1fafa3b60`. The owning roadmap item remains open; this evidence does not attribute the installed outage.
 
 ## Result review
 
@@ -78,3 +78,23 @@ Agent technical review: Independent architect GO via Pallium Relay on December 3
 Reviewed revision: `979fa81de4ded770bc2bc42460cd7c4755f80a13` plus the four Git content hashes above.
 
 Verification adequacy: The architect matched all four files to the stock receipt and verified capture digest `c03bc05b6d3495b562b36adde892631f441824aac598434ae5210cf625abfbf1`. The review confirmed the exact ACK, binding, transport and restore requirements, no reenrollment or admission regression, one native input, one payload per projection and successful first idle. The nonblocking indentation note is deferred until the hunk next changes. Full qualification, publication and installed acceptance remain pending.
+
+## Publication
+
+Published [PR #460](https://github.com/rore/Pallium/pull/460) with reviewed head `611120edff60a5a0a4bdcb8f425d80946db24b98`, tree `d2de17a2251b97cd2e1750050541e47258ed5d90`, and base `979fa81de4ded770bc2bc42460cd7c4755f80a13`.
+
+## Hosted fixture correction
+
+In the [first automatic CI run](https://github.com/rore/Pallium/actions/runs/47385730114),
+both Linux jobs failed when the existing CI oracle compiled `Provider.do_POST`
+by itself. The fixture-only correction moves the post-ACK fault into a
+callback, gives the extracted handler its explicit `post_ack=False` mode,
+and makes an invalid isolated home fail with the required layout. The fault
+ordering, waits, delivery assertions, and isolation checks are unchanged.
+
+The exact `tests/test_ci_workflow.py::test_opencode_primary_provider_actual_first_gate_and_public_oracle`
+passed in 0.52 s against the corrected fixture in isolation. Both production
+plugin blobs are unchanged. Preserve the first hosted failure. The Windows
+FastAPI/OpenTelemetry failure and the two Codex pre-transaction delays are
+separate from this correction. Hold publication until the next hosted run
+can use the reviewed compatibility change and the acquisition disposition.
