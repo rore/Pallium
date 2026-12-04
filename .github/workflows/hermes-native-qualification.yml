@@ -127,7 +127,7 @@ jobs:
           $python = '${{ steps.pallium-python.outputs.python-path }}'
           & $python -m venv (Join-Path $env:RUNNER_TEMP 'pallium-sdk1')
           if ($LASTEXITCODE) { throw 'Pallium environment creation failed' }
-          & $env:PALLIUM_E2E_PYTHON -m pip install --disable-pip-version-check -e '.[mcp,dev]' 'PyYAML>=6,<7'
+          & $env:PALLIUM_E2E_PYTHON -m pip install --disable-pip-version-check -e '.[mcp,dev]' 'PyYAML>=6,<7' -c .github/ci-constraints.txt
           if ($LASTEXITCODE) { throw 'Pallium dependency installation failed' }
 
       - name: Select Python 3.14.6 for Hermes MCP SDK 2
