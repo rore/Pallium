@@ -1599,6 +1599,79 @@ for (const fault of ["none", "no-ack", "lost-ack", "wrong-attempt", "wrong-gener
   });
 }
 
+for (const fault of ["none", "no-ack", "lost-ack", "busy", "lost-200", "timeout", "deadline", "retired",
+  "stale", "claimed", "wrong-attempt", "wrong-endpoint", "advance", "regression", "advanced-stale"]) {
+  test(`pending admission transport recovery: ${fault}`, async (t) => {
+    const advancing = ["advance", "regression", "advanced-stale"].includes(fault);
+    const immediate = ["no-ack", "lost-ack", "busy", "lost-200", "timeout", "deadline", "retired"].includes(fault);
+    const success = fault === "none" || fault === "advance";
+    const reset = barrier();
+    const f = await contextOutageFixture(t, {
+      admitted: false,
+      confirm: fault === "no-ack" ? "admitted" : fault === "lost-ack" ? "ack-body-lost" : "ack",
+      poll: () => outageResponse({ session: relaySession, wake: snapshot({ admitted: true }) }),
+      reply: async (attempt, _body, init, restored) => {
+        if (attempt === 1) {
+          if (fault === "busy") return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+          if (fault === "lost-200") return { ok: true, status: 200, text: async () => { throw Error("body lost"); } };
+          if (fault === "timeout") await new Promise((_, reject) =>
+            init.signal.addEventListener("abort", () => reject(Error("request aborted")), { once: true }));
+          if (advancing) await reset.wait();
+          throw Error("connection reset");
+        }
+        if (fault === "stale" || fault === "advanced-stale")
+          return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+        const value = restored();
+        if (fault === "claimed") {
+          value.restored = false;
+          value.deliveries = [{ ...delivery, state: "claimed" }];
+        }
+        if (fault === "wrong-attempt") value.deliveries[0].attempts++;
+        if (fault === "wrong-endpoint") value.session = { ...relaySession, endpoint_id: "relay-session-" + "f".repeat(32) };
+        if (fault === "advance") value.wake = snapshot({ admitted: true });
+        return outageResponse(value);
+      },
+    });
+    const user = projectedWake();
+    const outcome = f.run(user).then(() => null, (error) => error);
+    try {
+      await outageUntil(() => f.attempts() === 1);
+      if (advancing) {
+        await reset.entered;
+        const pollCount = () => f.calls.filter((call) => call.body.operation === "poll").length;
+        const before = pollCount();
+        const tick = f.tick();
+        await outageUntil(() => pollCount() > before);
+        await f.advance(20);
+        await tick;
+        reset.release();
+        await outageFlush();
+      }
+      if (fault === "timeout") await f.advance(6000);
+      else if (fault === "deadline") await f.advance(120000);
+      else if (fault === "retired") await f.dispose();
+      else if (!immediate) await f.advance(2500);
+      const error = await outcome;
+      assert.equal(f.attempts(), immediate ? 1 : 2);
+      if (!immediate) {
+        const [, original, retry] = f.calls.filter((call) => call.body.operation === "context");
+        assert.deepEqual(retry.body, original.body);
+      }
+      assert.equal(f.enrollments(), 0);
+      assert.equal(f.acks(), fault === "no-ack" ? 0 : 1);
+      assert.equal(f.native.prompt.length, 0);
+      assert.equal(user.content.length, success ? 2 : 1);
+      if (success) {
+        assert.ifError(error);
+        assert.match(user.content[1].text, /שלום wake payload/);
+        assert.doesNotMatch(user.content[1].text, /claim_token:/);
+      } else {
+        assert.match(error?.message, immediate ? /usable result|interrupted|deadline/ : /continuation recovery refused/);
+      }
+    } finally { reset.release(); await f.close(); await outcome; }
+  });
+}
+
 for (const fault of ["none", "lost-ack", "wrong-attempt"]) {
   test(`late admission preserves the locally ACKed wake attempt through an outage: ${fault}`, async (t) => {
     const admitted = snapshot({ admitted: true });

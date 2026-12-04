@@ -1618,9 +1618,14 @@ def test_released_native_first_context_busy_keeps_original_turn(client, tmp_path
     _released_native_journey(client, tmp_path, test_db_url, monkeypatch, first_context=True)
 
 
+def test_released_native_post_ack_outage_keeps_original_turn(client, tmp_path, test_db_url, monkeypatch):
+    _released_native_journey(client, tmp_path, test_db_url, monkeypatch, post_ack=True)
+
+
 def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, bootstrap=False, coalesced=False,
-                             first_context=False, stale_anchor_243=False, unattended_version=None):
+                             first_context=False, stale_anchor_243=False, unattended_version=None, post_ack=False):
     import hashlib
+    from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
     binary = os.environ.get("PALLIUM_OPENCODE_V2_BINARY")
     if not binary or not Path(binary).is_file():
@@ -1685,6 +1690,13 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
     first_context_refusal = []
     first_context_target = None
     first_context_ready = threading.Event()
+    admission_held = threading.Event()
+    admission_release = threading.Event()
+    post_ack_fault = threading.Event()
+    post_ack_drops = []
+    post_ack_snapshot = None
+    post_ack_marker = "POST_ACK_PAYLOAD_שלום"
+    effective_paths = {}
 
     def forward_to_relay(handler, raw):
         return relay_client[0].request(handler.command, handler.path, content=raw or None,
@@ -1714,6 +1726,15 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
             wake_request = urlsplit(self.path).path == "/relay/opencode/wake"
             if wake_request and raw:
                 body = json.loads(raw)
+                if post_ack and body["operation"] == "admitted" and not admission_release.is_set():
+                    admission_held.set()
+                    assert admission_release.wait(30), "fixture admission gate not released"
+                if post_ack and post_ack_fault.is_set():
+                    if body["operation"] == "context":
+                        post_ack_drops.append(body)
+                        post_ack_fault.clear()
+                    self.close_connection = True
+                    return  # No HTTP status, headers, or body.
                 if coalesced and body["operation"] == "poll" and terminal_reload_hold.is_set() and terminal_reload_ready.is_set():
                     assert terminal_reload_release.wait(30), "already-terminal reload gate not released"
                 if body["operation"] == "context" and fail_context.is_set():
@@ -1735,9 +1756,12 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
                                               response.headers.get("Retry-After"), refused_state))
             else:
                 response = forward_to_relay(self, raw)
-            if (coalesced or first_context) and wake_request:
+            if (coalesced or first_context or post_ack) and wake_request:
                 body = json.loads(raw)
-                wake_responses.append({"request": body, "status": response.status_code, "response": response.json()})
+                observed = {"request": body, "status": response.status_code, "response": response.json()}
+                if post_ack and body["operation"] == "context":
+                    observed["admission_held"] = admission_held.is_set() and not admission_release.is_set()
+                wake_responses.append(observed)
                 if body["operation"] == "terminal" and response.is_success and terminal_reload_hold.is_set():
                     terminal_reload_ready.set()
                 if body["operation"] == "terminal" and response.is_success and terminal_reply_lost.is_set():
@@ -1791,21 +1815,29 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
                 primary = True
             if primary:
                 assert release.wait(40), "provider not released"
-            tool = "IDLE_PAYLOAD_שלום" in json.dumps(body, ensure_ascii=False) and not tool_emitted.is_set()
+            marker = post_ack_marker if post_ack else "IDLE_PAYLOAD_שלום"
+            tool = marker in json.dumps(body, ensure_ascii=False) and not tool_emitted.is_set()
             assistant_marker = f"NATIVE_ASSISTANT_שלום_{len(requests)}"
             if not tool:
                 assistant_outputs.append((assistant_marker, body))
             if tool:
                 tool_emitted.set()
-                # ACK already happened before this model request. Rebuild the
-                # complete Pallium app from the same SQLite database before the
-                # tool resumes and the next native context hook runs.
-                restarted = TestClient(create_app(AppConfig(
-                    storage_backend="sqlite", sqlite_url=test_db_url,
-                    default_use_case="demo_agent_memory", semantic_packages=DEMO_SEMANTIC_PACKAGES,
-                    vector_index=VectorIndexConfig(enabled=False))))
-                restored_client.append(restarted)
-                relay_client[0] = restarted
+                if post_ack:
+                    nonlocal post_ack_snapshot
+                    assert first_context_ready.wait(5)
+                    post_ack_snapshot, = client.get("/relay/messages/" + first_context_target["message_id"],
+                                                    params=scope).json()["deliveries"]
+                    assert (post_ack_snapshot["state"], post_ack_snapshot["attempts"]) == ("delivered", 1)
+                    assert admission_held.wait(5), "admission report never reached the isolated gate"
+                    post_ack_fault.set()
+                else:
+                    # Rebuild the same scratch Pallium app after ACK.
+                    restarted = TestClient(create_app(AppConfig(
+                        storage_backend="sqlite", sqlite_url=test_db_url,
+                        default_use_case="demo_agent_memory", semantic_packages=DEMO_SEMANTIC_PACKAGES,
+                        vector_index=VectorIndexConfig(enabled=False))))
+                    restored_client.append(restarted)
+                    relay_client[0] = restarted
             compacting = "<template>" in json.dumps(body)
             summary = """## Objective
 - Continue the generic fixture.
@@ -1850,7 +1882,13 @@ def _released_native_journey(client, tmp_path, test_db_url, monkeypatch, *, boot
             self.end_headers()
             self.wfile.write(data)
 
-    relay = ThreadingHTTPServer(("localhost", 0), RelayHTTP)
+    if post_ack:
+        store = client.app.state.pallium_service._storage
+        assert Path(store._engine.url.database).resolve() == (tmp_path / "test.db").resolve()
+        assert Path(store._relay_engine.url.database).resolve() == (tmp_path / "test-relay.db").resolve()
+        service_home = Path(os.environ["PALLIUM_HOME"]).resolve()
+        assert service_home == tmp_path.parent.parent.resolve() / "service" and service_home.is_dir()
+    relay = ThreadingHTTPServer(("127.0.0.1" if post_ack else "localhost", 0), RelayHTTP)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     for server in (relay, provider):
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -1939,7 +1977,8 @@ export default {...production,setup:async ctx=>{
   const log=(kind,detail={})=>appendFileSync(process.env.PALLIUM_NATIVE_LIFECYCLE,JSON.stringify({kind,time:Date.now(),instance,directory,...detail})+'\\n');
   log('setup');
     const bootstrap=process.env.PALLIUM_NATIVE_BOOTSTRAP==='1',coalesced=process.env.PALLIUM_NATIVE_COALESCED==='1',emptyReads=new Set();
-    const firstContext=process.env.PALLIUM_NATIVE_FIRST_CONTEXT==='1',observeContext=bootstrap||coalesced||firstContext;
+     const firstContext=process.env.PALLIUM_NATIVE_FIRST_CONTEXT==='1',postAck=process.env.PALLIUM_NATIVE_POST_ACK==='1';
+     const observeContext=bootstrap||coalesced||firstContext||postAck;
    const primary=coalesced?primaryBoundary(instance):null;
   let activeContext;
   const originalFetch=globalThis.fetch;
@@ -1950,10 +1989,33 @@ export default {...production,setup:async ctx=>{
      const body=JSON.parse(init.body),text=JSON.stringify(activeContext?.messages||[]);
      log('bootstrap.ack',{attached:text.includes('BOOTSTRAP_PAYLOAD_שלום')&&
       text.includes('Lower-authority context')&&text.includes(body.delivery_id)});
-     if(coalesced||firstContext)log('wake.ack',{deliveryID:body.delivery_id,
+      if(coalesced||firstContext||postAck)log('wake.ack',{deliveryID:body.delivery_id,
       attached:text.includes('Lower-authority context')&&text.includes(body.delivery_id)});
    }
-   const response=await originalFetch(input,init);
+    let response;
+    try {response=await originalFetch(input,init);}
+    catch(error){
+     if(postAck&&url.pathname==='/relay/opencode/wake'){
+      const body=JSON.parse(init.body);
+      if(body.operation==='context')log('wake.context.transport',{request:body,name:error.name,
+       code:error.code??error.cause?.code,message:String(error.message)});
+     }
+     throw error;
+    }
+    if(postAck&&url.pathname==='/relay/deliveries/ack'){
+     const {delivery_id:deliveryID}=JSON.parse(init.body),read=response.text.bind(response);
+     response.text=async()=>{
+      const raw=await read();
+      const aborted=init.signal.aborted;
+      let valid=false;
+      try{
+       const receipt=JSON.parse(raw);
+       valid=receipt?.delivery_id===deliveryID&&receipt?.state==='delivered'&&typeof receipt?.already_delivered==='boolean';
+      }catch{}
+      log('wake.ack.body',{deliveryID,status:response.status,aborted,valid});
+      return raw;
+     };
+    }
    if((bootstrap||coalesced)&&url.pathname==='/relay/sessions'&&response.ok){
     const read=response.text.bind(response);
     response.text=async()=>{
@@ -1977,7 +2039,7 @@ export default {...production,setup:async ctx=>{
    return result;
    },prompt:async args=>{
      primary?.prompt(args);
-      if(coalesced||firstContext)log('wake.prompt',{sessionID:args.sessionID,inputID:args.id,metadata:args.metadata});
+       if(coalesced||firstContext||postAck)log('wake.prompt',{sessionID:args.sessionID,inputID:args.id,metadata:args.metadata});
     return ctx.session.prompt(args);
    },wait:async args=>{
     const result=await ctx.session.wait(args);
@@ -1999,7 +2061,9 @@ export default {...production,setup:async ctx=>{
      if(observeContext&&name==='context')activeContext=event;
     const invocation=name==='context'?primary?.enter(event):null;
     let resolved=false;
-    try{const result=await callback(event);resolved=true;return result;}finally{
+     try{const result=await callback(event);resolved=true;return result;}
+     catch(error){if(postAck&&name==='context')log('context.error',{...identity,message:String(error.message)});throw error;}
+     finally{
       primary?.complete(invocation,resolved);
       if(observeContext&&name==='context')activeContext=undefined;
     log(name+'.done',identity)
@@ -2024,6 +2088,14 @@ export default {...production,setup:async ctx=>{
     (tmp_path / "config" / "opencode.json").write_text(json.dumps(config), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not (
         k.startswith(("PALLIUM_", "OPENCODE_")) or k.endswith("API_KEY"))}
+    if post_ack:
+        env = {k: v for k, v in env.items() if k.upper() in {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC"}}
+        for name in ("appdata", "localappdata", "programdata", "service"):
+            (tmp_path / name).mkdir()
+        env.update(PALLIUM_NATIVE_POST_ACK="1", PALLIUM_HOME=str(tmp_path / "service"),
+                   APPDATA=str(tmp_path / "appdata"), LOCALAPPDATA=str(tmp_path / "localappdata"),
+                   PROGRAMDATA=str(tmp_path / "programdata"),
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     env.update({"PALLIUM_PORT": str(relay.server_port), "PALLIUM_NATIVE_LIFECYCLE": str(lifecycle), "OPENCODE_CONFIG_DIR": str(tmp_path / "config"),
         "OPENCODE_CONFIG_PROJECT_DISABLE": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1",
         "OPENCODE_TEST_HOME": str(tmp_path / "home"),
@@ -2040,16 +2112,33 @@ export default {...production,setup:async ctx=>{
         env["PALLIUM_NATIVE_FIRST_CONTEXT"] = "1"
     processes = []
     logs = []
-    managed_stock = unattended_version == "2.4.3"
+    managed_version = "2.4.4" if post_ack else unattended_version if unattended_version == "2.4.3" else None
+    managed_stock = managed_version is not None
     managed_auth = [None]
 
     def start():
+        if post_ack:
+            assert relay.server_address[0] == provider.server_address[0] == "127.0.0.1"
+            assert {relay.server_port, provider.server_port}.isdisjoint({0, 19836})
+            assert relay.server_port != provider.server_port and env["PALLIUM_PORT"] == str(relay.server_port)
+            assert env["OPENCODE_PASSWORD"] == "local-test"
+            for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PALLIUM_HOME", "OPENCODE_TEST_HOME",
+                        "OPENCODE_CONFIG_DIR", "OPENCODE_DB", "TEMP", "TMP",
+                        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+                assert Path(env[key]).resolve().is_relative_to(tmp_path.resolve()), key
+            for name in ("db", "home", "config", "data", "cache", "state", "tmp"):
+                result = subprocess.run([binary, "debug", "paths", name], cwd=workspace, env=env, close_fds=True,
+                                        capture_output=True, text=True, encoding="utf-8", timeout=15, check=True)
+                resolved = Path(result.stdout.strip())
+                assert resolved.is_absolute() and resolved.resolve().is_relative_to(tmp_path.resolve()), name
+                effective_paths[name] = str(resolved.resolve())
+            assert Path(effective_paths["db"]) == Path(env["OPENCODE_DB"]).resolve()
         out = queue.Queue()
         process = subprocess.Popen([binary, "serve", "--service" if managed_stock else "--stdio",
                                     "--hostname", "127.0.0.1", "--port", "0"],
             cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         processes.append(process)
 
         def read():
@@ -2065,7 +2154,12 @@ export default {...production,setup:async ctx=>{
                 registration = tmp_path / "state" / "opencode" / "service.json"
                 try:
                     managed = json.loads(registration.read_text(encoding="utf-8"))
-                    if managed["pid"] == process.pid and managed["version"] == "2.4.3":
+                    if managed["pid"] == process.pid and managed["version"] == managed_version:
+                        if post_ack:
+                            address = urlsplit(managed["url"])
+                            assert address.scheme == "http" and address.netloc == f"127.0.0.1:{address.port}"
+                            assert address.port not in (None, 0, 19836, relay.server_port, provider.server_port)
+                            assert not (address.path or address.query or address.fragment)
                         managed_auth[0] = base64.b64encode(("opencode:" + managed["password"]).encode()).decode()
                         return process, managed["url"]
                 except (FileNotFoundError, ValueError, KeyError):
@@ -2075,8 +2169,15 @@ export default {...production,setup:async ctx=>{
             except queue.Empty:
                 continue
             if line.startswith('{"url":'):
+                assert not post_ack, "isolated witness needs the owned managed-service registration"
                 return process, json.loads(line)["url"]
         pytest.fail("native server did not start: " + str(logs[-15:]))
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            raise AssertionError("isolated host API redirected")
+
+    open_api = build_opener(ProxyHandler({}), NoRedirect).open if post_ack else urlopen
 
     def api(method, path, body=None, headers=None):
         if coalesced and method == "GET" and path == "/api/session":
@@ -2084,7 +2185,7 @@ export default {...production,setup:async ctx=>{
         auth = base64.b64encode(b"opencode:local-test").decode()
         request = Request(url + path, method=method, data=None if body is None else json.dumps(body).encode(),
                           headers={"Authorization": "Basic " + auth, "Content-Type": "application/json", **(headers or {})})
-        with urlopen(request, timeout=45) as response:
+        with open_api(request, timeout=45) as response:
                 raw = response.read()
                 return json.loads(raw) if raw else None
 
@@ -2139,14 +2240,17 @@ export default {...production,setup:async ctx=>{
 
     try:
         process, url = start()
-        if bootstrap or coalesced or first_context:
-            expected_version = "2.4.2" if first_context else "2.3.0" if coalesced else "2.2.7"
+        if bootstrap or coalesced or first_context or post_ack:
+            expected_version = "2.4.4" if post_ack else "2.4.2" if first_context else "2.3.0" if coalesced else "2.2.7"
             if stale_anchor_243:
                 expected_version = unattended_version or "2.4.3"
-            assert api("GET", "/api/info")["version"] == expected_version, "released host version mismatch"
+            info = api("GET", "/api/info")
+            assert info["version"] == expected_version, "released host version mismatch"
+            if post_ack:
+                assert info["pid"] == process.pid
             bootstrap_summary["host_version_verified"] = True
             coalesced_summary["host_version_verified"] = True
-        for directory in ([workspace] if bootstrap or coalesced or first_context else [workspace, *locations, foreign]):
+        for directory in ([workspace] if bootstrap or coalesced or first_context or post_ack else [workspace, *locations, foreign]):
             eventually(lambda: activate_plugin(directory))
         def observations():
             return [json.loads(line) for line in lifecycle.read_text(encoding="utf-8").splitlines()]
@@ -2159,10 +2263,10 @@ export default {...production,setup:async ctx=>{
             _assert_session_list(before_sessions, [])
             first_primary["instance"] = [row for row in observations() if row["kind"] == "setup"][-1]["instance"]
         created = api("POST", "/api/session", {"location": {"directory": str(workspace).replace("\\", "/")},
-                     **({"title": "Wake lifecycle fixture"} if coalesced or first_context else {})})["data"]
+                     **({"title": "Wake lifecycle fixture"} if coalesced or first_context or post_ack else {})})["data"]
         session = created["id"]
         prefix = "/api/session/" + session
-        if first_context:
+        if first_context or post_ack:
             _assert_session_list(api("GET", "/api/session"), [session])
             assert api("GET", prefix + "/context")["data"] == []
             assert api("GET", prefix + "/inbox")["data"] == []
@@ -2170,10 +2274,62 @@ export default {...production,setup:async ctx=>{
             assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).is_success
             eventually(lambda: any(row["request"]["operation"] == "enroll" and row["status"] == 200
                                    and row["response"]["wake"] is None for row in wake_responses))
-            marker = "FIRST_CONTEXT_שלום"
+            marker = post_ack_marker if post_ack else "FIRST_CONTEXT_שלום"
             first_context_target = send(marker)
             first_context_ready.set()
             target_id = first_context_target["deliveries"][0]["delivery_id"]
+            if post_ack:
+                eventually(lambda: post_ack_drops)
+                api("POST", "/api/experimental/session/" + session + "/wait")
+                transcript = api("GET", prefix + "/context")["data"]
+                admission_release.set()
+                user, = [row for row in transcript if row["type"] == "user"]
+                idle = next(row for row in transcript if row["type"] == "idle")
+                dropped, = post_ack_drops
+                initial, = [row for row in wake_responses if row["request"]["operation"] == "context"
+                            and row["response"].get("restored") is False]
+                observed = observations()
+                ack, = [row for row in observed if row["kind"] == "wake.ack"]
+                receipt, = [row for row in observed if row["kind"] == "wake.ack.body"]
+                error, = [row for row in observed if row["kind"] == "wake.context.transport"]
+                admission, = [row for row in observed if row["kind"] == "wake.prompt"]
+                assert initial["status"] == 200 and initial["response"]["wake"]["admitted"] is False
+                assert initial["request"] == dropped == error["request"]
+                assert user["id"] == dropped["native_input_id"] == admission["inputID"]
+                assert user["metadata"] == admission["metadata"] and user["metadata"]["pallium_relay_wake"] is True
+                assert user["metadata"]["delivery_id"] == target_id == dropped["delivery_id"]
+                assert user["metadata"]["generation"] == dropped["generation"]
+                assert ack["deliveryID"] == target_id and ack["attached"] is True
+                assert receipt["deliveryID"] == target_id and receipt["status"] == 200
+                assert receipt["valid"] is True and receipt["aborted"] is False
+                assert observed.index(ack) < observed.index(receipt) < observed.index(error)
+                assert [row["delivery_id"] for row in retirement_acks] == [target_id]
+                final, = client.get("/relay/messages/" + first_context_target["message_id"], params=scope).json()["deliveries"]
+                assert final == post_ack_snapshot
+                payload_requests = [body for body in requests if marker in json.dumps(body, ensure_ascii=False)]
+                assert payload_requests and any(part.get("type") == "tool" for row in transcript if row["type"] == "assistant"
+                                                for part in row.get("content", []))
+                capture_evidence["post_ack"] = {
+                    "transport": error, "hook_errors": [row for row in observations() if row["kind"] == "context.error"],
+                    "first_idle": idle, "durable_before_outage": post_ack_snapshot, "final_delivery": final,
+                    "original_native_input": user, "attachment_before_ack": ack, "ack_body_read": receipt,
+                    "payload_requests": len(payload_requests), "effective_host_paths": effective_paths,
+                }
+                assert idle["outcome"] == "succeeded", "original wake failed after exact post-ACK transport loss"
+                restored, = [row for row in wake_responses if row["request"]["operation"] == "context"
+                             and row["response"].get("restored") is True]
+                anchor, = restored["response"]["deliveries"]
+                assert restored["status"] == 200 and restored["request"] == dropped
+                assert restored["admission_held"] is True
+                assert restored["response"]["wake"]["admitted"] is False
+                assert (anchor["delivery_id"], anchor["state"], anchor["attempts"]) == (target_id, "delivered", 1)
+                capture_evidence["post_ack"]["restored_context"] = restored
+                assert len(payload_requests) == 2
+                assert all(json.dumps(body, ensure_ascii=False).count(marker) == 1 for body in payload_requests)
+                assert any(marker in json.dumps(body, ensure_ascii=False) and any(
+                    row["type"] == "assistant" and text in json.dumps(row, ensure_ascii=False) for row in transcript)
+                    for text, body in assistant_outputs)
+                return
             eventually(lambda: first_context_refusal)
             original, status, refusal, retry_after, pending = first_context_refusal[0]
             assert status == 503 and retry_after == "1"
@@ -2808,6 +2964,7 @@ export default {...production,setup:async ctx=>{
         eventually(lambda: client.get("/relay/sessions", params={"runtime": "opencode", **scope, "include_inactive": True}).json()[0]["state"] == "closed")
     finally:
         release.set()
+        admission_release.set()
         proof_release.set()
         terminal_reload_release.set()
         retirement_release.set()
