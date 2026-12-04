@@ -101,7 +101,7 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
-        run: pip install -e ".[dev,vector,mcp]"
+        run: pip install -e ".[dev,vector,mcp]" -c .github/ci-constraints.txt
 
       - name: Verify MCP test dependency
         run: |
@@ -151,7 +151,7 @@ jobs:
           }
 
       - name: Install dependencies
-        run: pip install -e ".[dev,vector,mcp]"
+        run: pip install -e ".[dev,vector,mcp]" -c .github/ci-constraints.txt
 
       - name: Run process-sensitive tests serially
         id: serial
@@ -225,7 +225,7 @@ jobs:
           }
 
       - name: Install dependencies
-        run: pip install -e ".[dev,vector,mcp]"
+        run: pip install -e ".[dev,vector,mcp]" -c .github/ci-constraints.txt
 
       - name: Run process-sensitive tests serially
         id: serial
@@ -274,7 +274,7 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install dependencies
-        run: pip install -e ".[dev,vector,mcp]"
+        run: pip install -e ".[dev,vector,mcp]" -c .github/ci-constraints.txt
 
       - name: Run hermetic slow smoke tests
         run: >

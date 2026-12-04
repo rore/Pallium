@@ -164,7 +164,7 @@ jobs:
               $before[$path] = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
             }
             $before | ConvertTo-Json | Set-Content "$env:QUALIFICATION_ROOT/raw/source-before.json" -Encoding utf8
-            python -m pip install --disable-pip-version-check -e '.[dev,mcp]' *> "$env:QUALIFICATION_ROOT/raw/setup.log"
+            python -m pip install --disable-pip-version-check -e '.[dev,mcp]' -c .github/ci-constraints.txt *> "$env:QUALIFICATION_ROOT/raw/setup.log"
             if ($LASTEXITCODE) { throw 'Dependency setup failed; later phases not run' }
             $archive = "$env:QUALIFICATION_ROOT/opencode.zip"
             Invoke-WebRequest -Uri 'https://github.com/anomalyco/opencode/releases/download/v2.3.0/opencode-windows-x64.zip' -OutFile $archive

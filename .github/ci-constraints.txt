@@ -1,0 +1,3 @@
+# FastAPI 0.165.1 passes positional arguments that OpenTelemetry API 1.46 rejects.
+# Remove once the unconstrained pair passes a logged ASGI request and Windows smoke.
+opentelemetry-api==1.45.3
