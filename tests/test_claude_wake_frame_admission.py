@@ -155,9 +155,9 @@ def test_safe_reset_clears_the_frame_and_survives_restart(tmp_path, tags_on, raw
     assert restarted._rehydration_refused is False and restarted._registrations[KEY].state == state
 
 
-def test_frame_id_is_rejected_on_idle_or_malformed_registration(tmp_path):
+def test_malformed_frame_id_is_rejected(tmp_path):
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
-    for idle, frame in ((True, "a" * 32), (False, "A" * 32), (False, "a" * 31), (False, 7)):
+    for idle, frame in ((True, "A" * 32), (False, "A" * 32), (False, "a" * 31), (False, 7)):
         with pytest.raises(ValueError):
             registry.register(**{**PAYLOAD, "idle": idle}, frame_id=frame, intent_id="x")
 
@@ -198,3 +198,66 @@ def test_unbound_attempt_stays_untagged_legacy(tmp_path, tags_on):
                               transport=transport, delivery_id=ANCHOR, recipient_endpoint_id=ENDPOINT_ID)
     assert result.outcome == "accepted"
     assert registry._registrations[KEY].frame_id is None  # no provable authority: legacy fence
+
+
+def _stop(registry, root, frame_id, intent_id, *, live=True):
+    """The woken prompt's own Stop: bound idle carrying its frame (or only its published intent)."""
+    _write_intent(root, {**PAYLOAD, **BOUND, "frame_id": frame_id}, intent_id)
+    if live:
+        return registry.register(**PAYLOAD, **BOUND, frame_id=frame_id, intent_id=intent_id, verify_binding=_verified)
+    return None
+
+
+@pytest.mark.parametrize("ordering", ["reconcile-first", "stop-overwrites"])
+def test_lost_admission_is_recovered_by_the_woken_prompts_stop(tmp_path, tags_on, ordering):
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
+    transport = TaggedTransport()
+    _attempt(registry, transport, ANCHOR)
+    frame = _hook_frame_id(transport.frames[0])
+    # The marked admission's intent is published but its HTTP request never applies.
+    _write_intent(tmp_path, {**BUSY, **BOUND, "frame_id": frame}, "lost-admission")
+    if ordering == "reconcile-first":
+        registry.recover_intents(verify_binding=_verified)
+        assert registry._registrations[KEY].state == "busy"
+    # Otherwise the Stop's intent replaces the admission intent before any reconcile.
+    assert _stop(registry, tmp_path, frame, "woken-stop")
+    assert registry._registrations[KEY].state == "idle"
+    restarted = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert restarted._registrations[KEY].state == "idle"
+    assert _attempt(restarted, transport, SUCCESSOR).outcome == "accepted" and len(transport.frames) == 2
+
+
+def test_replayed_stop_frame_is_not_live_evidence_and_wrong_frames_keep_the_fence(tmp_path, tags_on):
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
+    transport = TaggedTransport()
+    _attempt(registry, transport, ANCHOR)
+    frame = _hook_frame_id(transport.frames[0])
+    assert _stop(registry, tmp_path, "f" * 32, "wrong-stop")
+    assert registry._registrations[KEY].state == "wake_inflight"
+    # The Stop's request is lost too: replay settles the fence to busy but never arms a successor.
+    _stop(registry, tmp_path, frame, "lost-stop", live=False)
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    registry.recover_intents(verify_binding=_verified)
+    assert registry._registrations[KEY].state == "busy"
+    assert _attempt(registry, transport, SUCCESSOR).reason == "not_eligible"
+    assert _bind(registry, tmp_path, PAYLOAD, "next-natural-stop")  # any later Stop
+    assert _attempt(registry, transport, SUCCESSOR).outcome == "accepted"
+
+
+def test_only_the_woken_prompts_own_stop_gets_its_frame(tmp_path, monkeypatch):
+    import sys
+
+    spec = importlib.util.spec_from_file_location(
+        "ups_frame_state", Path("integrations/claude-code/hooks/user_prompt_submit.py"))
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    common = sys.modules[hook.record_wake_frame.__module__]
+    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "sessions")
+    (tmp_path / "sessions").mkdir()
+    common.record_wake_frame("s1", "a" * 32, "prompt-1")
+    assert common.wake_frame_for_prompt("s1", "prompt-1") == "a" * 32
+    assert common.wake_frame_for_prompt("s1", "prompt-2") is None
+    assert common.wake_frame_for_prompt("s1", None) is None
+    assert common.wake_frame_for_prompt("s2", "prompt-1") is None

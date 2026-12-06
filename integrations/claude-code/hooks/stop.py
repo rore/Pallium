@@ -27,6 +27,7 @@ from common import (
     read_hook_input,
     read_turn,
     register_claude_wake,
+    wake_frame_for_prompt,
     source_turn_key,
     relay_request,
     relay_turn,
@@ -61,9 +62,12 @@ def main() -> None:
         ):
             move = claude_scope_move_then_bind_idle(session_id, container_ref)
         legacy = move in (None, "legacy")
+        # Only the woken prompt's own Stop carries its frame (admission + idle in one step).
+        wake_frame = wake_frame_for_prompt(session_id, payload.get("prompt_id"))
+        frame = {"frame_id": wake_frame} if wake_frame else {}
         # Only a confirmed idle registration may opt out of the server's late
         # busy stamp; otherwise keep the legacy path.
-        idle_confirmed = legacy and register_claude_wake(session_id, container_ref, idle=True) is True
+        idle_confirmed = legacy and register_claude_wake(session_id, container_ref, idle=True, **frame) is True
 
         if legacy and payload.get("stop_hook_active") is not True and isinstance(session_id, str) and session_id:
             try:
@@ -100,7 +104,7 @@ def main() -> None:
             except Exception:
                 pass
             if legacy:
-                register_claude_wake(session_id, container_ref, idle=True)
+                register_claude_wake(session_id, container_ref, idle=True, **frame)
         requested_source_turn_id = source_turn_key(payload.get("prompt_id"))
         current_message = payload.get("last_assistant_message")
         source_turn_id = None
