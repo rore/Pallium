@@ -1663,7 +1663,8 @@ def register_claude_wake(
     An idle for the confirmed scope of a binding-aware listener carries that exact
     endpoint/generation, so a return trip (B -> C -> B) refreshes an older binding.
     """
-    bound = _confirmed_wake_binding(session_ref, container_ref) if idle is True else None
+    # A wake admission carries the confirmed binding so it can only settle that exact authority.
+    bound = _confirmed_wake_binding(session_ref, container_ref) if idle is True or frame_id is not None else None
     return _register_claude_wake(session_ref, container_ref, idle=idle, bound=bound, frame_id=frame_id)
 
 

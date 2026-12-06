@@ -16,6 +16,18 @@ ANCHOR = "relay-delivery-" + "c" * 32
 SUCCESSOR = "relay-delivery-" + "d" * 32
 KEY = (PAYLOAD["runtime"], PAYLOAD["session_ref"], PAYLOAD["container_ref"])
 BUSY = {**PAYLOAD, "idle": False}
+GENERATION = 3
+BOUND = {"bound_endpoint_id": ENDPOINT_ID, "bound_scope_generation": GENERATION}
+
+
+def _verified(**_binding):
+    return True
+
+
+def _bind(registry, root, payload, intent_id, binding=BOUND):
+    """Bound registration through the real intent path (the hook's confirmed binding)."""
+    _write_intent(root, {**payload, **binding}, intent_id)
+    return registry.register(**payload, **binding, intent_id=intent_id, verify_binding=_verified)
 
 
 @pytest.fixture
@@ -32,7 +44,7 @@ class TaggedTransport:
     def __init__(self):
         self.frames = []
 
-    def __call__(self, _socket, _token, *, frame_id):
+    def __call__(self, _socket, _token, *, frame_id=None):
         self.frames.append(_wake_frame(frame_id)["message"]["content"])
         return "accepted"
 
@@ -47,34 +59,38 @@ def _hook_frame_id(content: str) -> str:
 
 def _attempt(registry, transport, delivery_id):
     return registry.attempt(**{k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")},
-                            transport=transport, delivery_id=delivery_id, recipient_endpoint_id=ENDPOINT_ID)
+                            transport=transport, delivery_id=delivery_id, recipient_endpoint_id=ENDPOINT_ID,
+                            recipient_scope_generation=GENERATION)
 
 
-def _admit(registry, root, frame_id, intent_id):
-    _write_intent(root, {**BUSY, "frame_id": frame_id}, intent_id)
-    return registry.register(**BUSY, frame_id=frame_id, intent_id=intent_id)
+def _admit(registry, root, frame_id, intent_id, binding=BOUND, payload=BUSY):
+    _write_intent(root, {**payload, **binding, "frame_id": frame_id}, intent_id)
+    return registry.register(**payload, **binding, frame_id=frame_id, intent_id=intent_id, verify_binding=_verified)
 
 
 def test_exact_admission_then_stop_enables_successor_and_survives_restart(tmp_path, tags_on):
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
-    assert _register(registry, tmp_path, PAYLOAD, "idle-1")
+    assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
     transport = TaggedTransport()
     assert _attempt(registry, transport, ANCHOR).outcome == "accepted"
     frame = _hook_frame_id(transport.frames[0])
     assert frame == registry._registrations[KEY].frame_id  # persisted before the write
     canonical = json.loads(registry._canonical.read_text(encoding="utf-8"))
-    assert canonical["frame_ids"] == {ANCHOR: {"frame_id": frame, "socket_path": PAYLOAD["socket_path"]}}
+    assert canonical["frame_ids"] == {ANCHOR: {"frame_id": frame, "socket_path": PAYLOAD["socket_path"],
+                                               "endpoint_id": ENDPOINT_ID, "scope_generation": GENERATION}}
     assert all("frame_id" not in row for row in canonical["registrations"])  # rows keep the legacy shape
 
     # Ordinary-pickup ACK, an unrelated Stop and a wrong frame keep the fence; so does a restart.
     assert registry.release_delivery(ANCHOR) is False
     assert _register(registry, tmp_path, PAYLOAD, "unrelated-stop")
     assert _admit(registry, tmp_path, "f" * 32, "wrong-frame")
-    # The right frame from a different host endpoint (new process or socket) does not settle it.
-    other_host = {**BUSY, "socket_path": "/other/claude.sock", "frame_id": frame}
-    _write_intent(tmp_path, other_host, "other-host")
-    assert registry.register(**other_host, intent_id="other-host")
+    # The right frame from another host socket, an unbound hook, or a new endpoint or
+    # scope generation for the same session never settles the original authority.
+    assert _admit(registry, tmp_path, frame, "other-host", payload={**BUSY, "socket_path": "/other/claude.sock"})
     _register(registry, tmp_path, BUSY, "same-host-busy")
+    assert _admit(registry, tmp_path, frame, "unbound", binding={})
+    assert _admit(registry, tmp_path, frame, "new-generation", binding={**BOUND, "bound_scope_generation": GENERATION + 1})
+    assert _admit(registry, tmp_path, frame, "new-endpoint", binding={**BOUND, "bound_endpoint_id": "relay-session-" + "9" * 32})
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
     assert registry._registrations[KEY].state == "wake_inflight"
     assert registry._registrations[KEY].delivery_id == ANCHOR
@@ -89,14 +105,14 @@ def test_exact_admission_then_stop_enables_successor_and_survives_restart(tmp_pa
     assert "frame_id" not in registry._canonical.read_text(encoding="utf-8")  # untagged rows keep the old format
 
     # The admitted turn's Stop enables exactly one successor with a fresh frame.
-    assert _register(registry, tmp_path, PAYLOAD, "admitted-stop")
+    assert _bind(registry, tmp_path, PAYLOAD, "admitted-stop")
     assert _attempt(registry, transport, SUCCESSOR).outcome == "accepted"
     assert len(transport.frames) == 2 and _hook_frame_id(transport.frames[1]) != frame
 
 
 def test_untagged_legacy_frame_stays_fenced_through_any_admission(tmp_path):
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
-    assert _register(registry, tmp_path, PAYLOAD, "idle-1")
+    assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
     sent = []
     assert _attempt(registry, lambda s, t: sent.append(_wake_frame()) or "accepted", ANCHOR).outcome == "accepted"
     random_frame = _hook_frame_id(sent[0]["message"]["content"])
@@ -111,7 +127,7 @@ def test_untagged_legacy_frame_stays_fenced_through_any_admission(tmp_path):
 
 def test_loader_refuses_a_frame_for_a_delivery_that_is_not_in_flight(tmp_path):
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
-    assert _register(registry, tmp_path, PAYLOAD, "idle-1")
+    assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
     raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
     raw["frame_ids"] = {ANCHOR: "a" * 32}
     registry._canonical.write_text(json.dumps(raw), encoding="utf-8")
@@ -124,7 +140,7 @@ def test_loader_refuses_a_frame_for_a_delivery_that_is_not_in_flight(tmp_path):
 ])
 def test_safe_reset_clears_the_frame_and_survives_restart(tmp_path, tags_on, raw, state):
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
-    assert _register(registry, tmp_path, PAYLOAD, "idle-1")
+    assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
 
     class Resetting(TaggedTransport):
         def __call__(self, _socket, _token, *, frame_id):
@@ -148,7 +164,7 @@ def test_frame_id_is_rejected_on_idle_or_malformed_registration(tmp_path):
 
 def test_rollback_floor_never_creates_tags_but_keeps_loaded_fences(tmp_path):
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
-    assert _register(registry, tmp_path, PAYLOAD, "idle-1")
+    assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
     transport = TaggedTransport.__new__(TaggedTransport)
     transport.frames = []
     sent = []
@@ -160,7 +176,8 @@ def test_rollback_floor_never_creates_tags_but_keeps_loaded_fences(tmp_path):
 
     # A tag written by a later stage is still enforced by this floor after rollback.
     raw = json.loads(registry._canonical.read_text(encoding="utf-8"))
-    raw["frame_ids"] = {ANCHOR: {"frame_id": "e" * 32, "socket_path": PAYLOAD["socket_path"]}}
+    raw["frame_ids"] = {ANCHOR: {"frame_id": "e" * 32, "socket_path": PAYLOAD["socket_path"],
+                                 "endpoint_id": ENDPOINT_ID, "scope_generation": GENERATION}}
     registry._canonical.write_text(json.dumps(raw), encoding="utf-8")
     floor = ClaudeWakeRegistry(state_dir=tmp_path)
     assert floor.release_delivery(ANCHOR) is False
@@ -168,3 +185,13 @@ def test_rollback_floor_never_creates_tags_but_keeps_loaded_fences(tmp_path):
     assert floor._registrations[KEY].state == "wake_inflight"
     assert _admit(floor, tmp_path, "e" * 32, "admitted")
     assert floor._registrations[KEY].state == "busy"
+
+
+def test_unbound_attempt_stays_untagged_legacy(tmp_path, tags_on):
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert _register(registry, tmp_path, PAYLOAD, "idle-unbound")
+    transport = TaggedTransport()
+    result = registry.attempt(**{k: PAYLOAD[k] for k in ("runtime", "session_ref", "container_ref")},
+                              transport=transport, delivery_id=ANCHOR, recipient_endpoint_id=ENDPOINT_ID)
+    assert result.outcome == "accepted"
+    assert registry._registrations[KEY].frame_id is None  # no provable authority: legacy fence

@@ -148,6 +148,9 @@ class _Registration:
     # persisted before the write; None = untagged legacy.
     frame_id: str | None = None
     frame_socket: str | None = field(default=None, repr=False)
+    # Reservation authority the frame was written under: exact endpoint and scope generation.
+    frame_endpoint: str | None = None
+    frame_generation: int | None = None
 
 
 Transport = Callable[[str, str], object]
@@ -289,6 +292,8 @@ class ClaudeWakeRegistry:
         if self._state_dir is not None and not _valid(intent_id, 128):
             raise ValueError("invalid registration")
         bound = bound_endpoint_id is not None or bound_scope_generation is not None
+        # Admission proves only the binding the request itself carries, never an inherited one.
+        admission_binding = (bound_endpoint_id, bound_scope_generation) if bound else None
         if bound and not (
             isinstance(bound_endpoint_id, str) and _ENDPOINT_RE.fullmatch(bound_endpoint_id)
             and type(bound_scope_generation) is int and bound_scope_generation >= 0
@@ -364,6 +369,7 @@ class ClaudeWakeRegistry:
             admitted = (
                 frame_id is not None and existing is not None and existing.state == "wake_inflight"
                 and existing.frame_id == frame_id and existing.frame_socket == socket_path
+                and admission_binding == (existing.frame_endpoint, existing.frame_generation)
             )
             # Reader-first stage: new admissions remain legacy; native transitions
             # preserve any modern ID already loaded from current durable state.
@@ -499,7 +505,9 @@ class ClaudeWakeRegistry:
                 return ActivationAttemptResult("deferred", "pending_check_failed")
 
             self._generation += 1
-            tagged = _WRITE_FRAME_TAGS and getattr(transport, "accepts_frame_id", False) is True
+            # Only bound attempts carry an authority the admitting hook can prove.
+            tagged = (_WRITE_FRAME_TAGS and getattr(transport, "accepts_frame_id", False) is True
+                      and type(recipient_scope_generation) is int)
             consumed = replace(
                 registration, generation=self._generation, idle=False,
                 state="wake_inflight", delivery_id=delivery_id,
@@ -507,6 +515,8 @@ class ClaudeWakeRegistry:
                 recipient_endpoint_id=recipient_endpoint_id,
                 frame_id=uuid.uuid4().hex if tagged else None,
                 frame_socket=registration.socket_path if tagged else None,
+                frame_endpoint=recipient_endpoint_id if tagged else None,
+                frame_generation=recipient_scope_generation if tagged else None,
             )
             key = (runtime, session_ref, container_ref)
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: consumed}):
@@ -535,7 +545,8 @@ class ClaudeWakeRegistry:
                 consumed,
                 idle=result.destination_health_update is None,
                 state="unreachable" if result.destination_health_update == "unreachable" else "idle",
-                delivery_id=None, attempted_at=None, recipient_endpoint_id=None, frame_id=None, frame_socket=None,
+                delivery_id=None, attempted_at=None, recipient_endpoint_id=None,
+                frame_id=None, frame_socket=None, frame_endpoint=None, frame_generation=None,
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: updated}):
                 self._rehydration_refused = True
@@ -907,9 +918,11 @@ class ClaudeWakeRegistry:
         frames = raw.get("frame_ids", {})
         if not isinstance(frames, dict) or any(
             not isinstance(delivery_id, str) or delivery_id not in inflight_deliveries
-            or not isinstance(frame, dict) or set(frame) != {"frame_id", "socket_path"}
+            or not isinstance(frame, dict) or set(frame) != {"frame_id", "socket_path", "endpoint_id", "scope_generation"}
             or not isinstance(frame["frame_id"], str) or not _FRAME_ID_RE.fullmatch(frame["frame_id"])
             or not _valid(frame["socket_path"], MAX_SOCKET_CHARS)
+            or not isinstance(frame["endpoint_id"], str) or not _ENDPOINT_RE.fullmatch(frame["endpoint_id"])
+            or type(frame["scope_generation"]) is not int or frame["scope_generation"] < 0
             for delivery_id, frame in frames.items()
         ):
             self._rehydration_refused = True
@@ -918,7 +931,10 @@ class ClaudeWakeRegistry:
         for key, registration in loaded.items():
             if registration.state == "wake_inflight" and registration.delivery_id in frames:
                 frame = frames[registration.delivery_id]
-                loaded[key] = replace(registration, frame_id=frame["frame_id"], frame_socket=frame["socket_path"])
+                loaded[key] = replace(
+                    registration, frame_id=frame["frame_id"], frame_socket=frame["socket_path"],
+                    frame_endpoint=frame["endpoint_id"], frame_generation=frame["scope_generation"],
+                )
         self._registrations = loaded
 
     @staticmethod
@@ -1047,12 +1063,14 @@ class ClaudeWakeRegistry:
             return True
         rows = [asdict(item) for item in registrations.values()]
         for row in rows:
-            row.pop("frame_id"), row.pop("frame_socket")  # rows keep the strict legacy shape
+            for frame_key in ("frame_id", "frame_socket", "frame_endpoint", "frame_generation"):
+                row.pop(frame_key)  # rows keep the strict legacy shape
             for optional in ("admission_id", "bound_endpoint_id", "bound_scope_generation"):
                 if row[optional] is None:
                     row.pop(optional)
         payload = {"version": 1, "registrations": rows}
-        frames = {item.delivery_id: {"frame_id": item.frame_id, "socket_path": item.frame_socket}
+        frames = {item.delivery_id: {"frame_id": item.frame_id, "socket_path": item.frame_socket,
+                                     "endpoint_id": item.frame_endpoint, "scope_generation": item.frame_generation}
                   for item in registrations.values()
                   if item.frame_id is not None and item.state == "wake_inflight"}
         if frames:
