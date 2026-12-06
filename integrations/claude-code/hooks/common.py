@@ -1655,7 +1655,8 @@ def register_claude_wake(
     session_ref: object,
     container_ref: object,
     *,
-    idle: bool = False
+    idle: bool = False,
+    frame_id: str | None = None,
 ) -> bool:
     """Write ahead the credential handoff; ambiguous HTTP leaves that intent intact.
 
@@ -1663,7 +1664,7 @@ def register_claude_wake(
     endpoint/generation, so a return trip (B -> C -> B) refreshes an older binding.
     """
     bound = _confirmed_wake_binding(session_ref, container_ref) if idle is True else None
-    return _register_claude_wake(session_ref, container_ref, idle=idle, bound=bound)
+    return _register_claude_wake(session_ref, container_ref, idle=idle, bound=bound, frame_id=frame_id)
 
 
 def _confirmed_wake_binding(session_ref: object, container_ref: object) -> tuple[str, int] | None:
@@ -1702,6 +1703,7 @@ def _register_claude_wake(
     *,
     idle: bool,
     bound: tuple[str, int] | None = None,
+    frame_id: str | None = None,
 ) -> bool:
     socket_path = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
     token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
@@ -1722,6 +1724,8 @@ def _register_claude_wake(
     }
     if bound is not None:
         body_data["bound_endpoint_id"], body_data["bound_scope_generation"] = bound
+    if frame_id is not None and not idle:
+        body_data["frame_id"] = frame_id  # native admission of this exact wake frame
     body = json.dumps(body_data).encode("utf-8")
     if len(body) > _CREDENTIAL_BODY_MAX_BYTES:
         close_claude_wake(session_ref, container_ref, credential_loss=True)
