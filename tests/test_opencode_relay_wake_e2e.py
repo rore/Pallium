@@ -58,6 +58,37 @@ def _snapshot(base, wake):
             "native_input_id": wake["native_input_id"]}
 
 
+def test_local_poll_pause_preserves_ordinary_pickup(client, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    storage = client.app.state.pallium_service._storage
+    assert Path(storage._engine.url.database).resolve() == tmp_path / "test.db"
+    assert Path(storage._relay_engine.url.database).resolve() == tmp_path / "test-relay.db"
+    assert str(client.base_url) == "http://testserver"
+    base = _setup(client)
+    sent = _send(client, base, "Ordinary pickup → 東京")
+    assert sent.status_code == 200, sent.text
+    message = sent.json()
+    delivery_id = message["deliveries"][0]["delivery_id"]
+    with monkeypatch.context() as guard:
+        def reject_writer():
+            pytest.fail("paused poll entered the Relay writer")
+
+        guard.setattr(storage, "_begin_relay_immediate", reject_writer)
+        for query in ("", "?include_activation=false"):
+            poll = client.post("/relay/opencode/wake" + query, json={**base, "operation": "poll"})
+            assert poll.status_code == 503
+            assert poll.json()["detail"] == "OpenCode Relay wake polling is temporarily paused"
+    claimed, = _turn(client)["deliveries"]
+    assert (claimed["delivery_id"], claimed["payload"]) == (delivery_id, "Ordinary pickup → 東京")
+    ack = client.post("/relay/deliveries/ack", json={
+        **SCOPE, "delivery_id": delivery_id, "claim_token": claimed["claim_token"],
+    })
+    assert ack.status_code == 200, ack.text
+    row, = client.get("/relay/messages/" + message["message_id"], params=SCOPE).json()["deliveries"]
+    assert (row["state"], row["attempts"]) == ("delivered", 1)
+
+
 def _activation(client, base):
     rows = client.get("/relay/sessions", params={**SCOPE, "runtime": "opencode"}).json()
     return next(row["activation"] for row in rows if row["endpoint_id"] == base["endpoint_id"])

@@ -1063,6 +1063,9 @@ def create_router(
 
     @router.post("/relay/opencode/wake", response_model=RelayOpenCodeWakeResponse)
     async def opencode_wake(request: RelayOpenCodeWakeRequest, include_activation: str | None = None):
+        # Local incident containment: keep idle polls out of the shared Relay writer.
+        if request.operation == "poll":
+            raise HTTPException(status_code=503, detail="OpenCode Relay wake polling is temporarily paused")
         request_data = request.model_dump()
         if "max_messages" not in request.model_fields_set:
             request_data.pop("max_messages")
