@@ -1684,6 +1684,26 @@ def _confirmed_wake_binding(session_ref: object, container_ref: object) -> tuple
     return None
 
 
+def record_wake_frame(session_ref: object, frame_id: str, prompt_id: object) -> None:
+    """Keep the admitted frame for this native prompt so its own Stop can carry it."""
+    sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
+    if sid is not None and isinstance(prompt_id, str) and prompt_id:
+        _update_session_state(sid, lambda state: {**state, "wake_frame": {"frame_id": frame_id, "prompt_id": prompt_id}})
+
+
+def wake_frame_for_prompt(session_ref: object, prompt_id: object) -> str | None:
+    """The frame admitted by this exact native prompt, or None (never reused by another Stop)."""
+    sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
+    frame = ((_read_session_state(sid) or {}) if sid is not None else {}).get("wake_frame")
+    if (
+        isinstance(prompt_id, str) and prompt_id and isinstance(frame, dict)
+        and frame.get("prompt_id") == prompt_id
+        and isinstance(frame.get("frame_id"), str) and re.fullmatch(r"[0-9a-f]{32}", frame["frame_id"])
+    ):
+        return frame["frame_id"]
+    return None
+
+
 def register_claude_wake_bound(
     session_ref: object, container_ref: object, endpoint_id: object, scope_generation: object,
 ) -> bool:
@@ -1725,7 +1745,7 @@ def _register_claude_wake(
     }
     if bound is not None:
         body_data["bound_endpoint_id"], body_data["bound_scope_generation"] = bound
-    if frame_id is not None and not idle:
+    if frame_id is not None:
         body_data["frame_id"] = frame_id  # native admission of this exact wake frame
     body = json.dumps(body_data).encode("utf-8")
     if len(body) > _CREDENTIAL_BODY_MAX_BYTES:

@@ -287,7 +287,8 @@ class ClaudeWakeRegistry:
             runtime, session_ref, container_ref, socket_path, token
         ):
             raise ValueError("invalid registration")
-        if frame_id is not None and (idle or not isinstance(frame_id, str) or not _FRAME_ID_RE.fullmatch(frame_id)):
+        # A frame on idle is the woken prompt's own Stop: admission and idle in one transition.
+        if frame_id is not None and (not isinstance(frame_id, str) or not _FRAME_ID_RE.fullmatch(frame_id)):
             raise ValueError("invalid registration")
         if self._state_dir is not None and not _valid(intent_id, 128):
             raise ValueError("invalid registration")
