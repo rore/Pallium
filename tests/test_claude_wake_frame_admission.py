@@ -162,7 +162,10 @@ def test_frame_id_is_rejected_on_idle_or_malformed_registration(tmp_path):
             registry.register(**{**PAYLOAD, "idle": idle}, frame_id=frame, intent_id="x")
 
 
-def test_rollback_floor_never_creates_tags_but_keeps_loaded_fences(tmp_path):
+def test_rollback_floor_never_creates_tags_but_keeps_loaded_fences(tmp_path, monkeypatch):
+    import core.claude_wake as wake
+
+    monkeypatch.setattr(wake, "_WRITE_FRAME_TAGS", False)  # stage 1, the rollback floor
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
     assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
     transport = TaggedTransport.__new__(TaggedTransport)
