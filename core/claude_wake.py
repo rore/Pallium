@@ -32,7 +32,7 @@ _ENDPOINT_RE = re.compile(r"^relay-session-[0-9a-f]{32}$")
 _FRAME_ID_RE = re.compile(r"[0-9a-f]{32}")
 # Reader-first rollout: this stage reads and enforces tagged frames but never creates them,
 # so a later tag-writing stage can always roll back to a reader that keeps their fences.
-_WRITE_FRAME_TAGS = False
+_WRITE_FRAME_TAGS = True
 logger = logging.getLogger(__name__)
 
 
