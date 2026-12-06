@@ -1310,6 +1310,9 @@ def create_router(
                 "bound_endpoint_id", "bound_scope_generation",
             }, {
                 "runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id", "frame_id",
+            }, {
+                "runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id",
+                "bound_endpoint_id", "bound_scope_generation", "frame_id",
             }):
                 raise ValueError
             payload.setdefault("idle", False)
