@@ -3205,7 +3205,8 @@ def _claude_stop_with_delivery(monkeypatch, name, registration_results):
     )
     monkeypatch.setattr(
         hook, "relay_request",
-        lambda _m, _p, payload, **_k: payloads.append(payload) or _turn_response([DELIVERY]),
+        lambda _m, _p, payload, **_k: events.append(("pickup",))
+        or payloads.append(payload) or _turn_response([DELIVERY]),
     )
     monkeypatch.setattr(hook, "_emit_relay", lambda _text: events.append(("emit",)))
     monkeypatch.setattr(
@@ -3216,53 +3217,60 @@ def _claude_stop_with_delivery(monkeypatch, name, registration_results):
 
 def test_claude_stop_confirms_busy_before_emitting_opted_out_turn(monkeypatch):
     hook, events, payloads = _claude_stop_with_delivery(
-        monkeypatch, "claude_stop_busy_first", [True, True],
+        monkeypatch, "claude_stop_busy_first", [True],
     )
     with pytest.raises(SystemExit) as stopped:
         hook.main()
     assert stopped.value.code == 2
     assert payloads[0]["claude_turn_admission"] == "none"
-    assert events == [("register", True), ("register", False), ("emit",), ("ack",)]
+    assert events == [("register", False), ("pickup",), ("emit",), ("ack",)]
 
 
 @pytest.mark.parametrize("busy_result", [False, None])
 def test_claude_stop_leaves_lease_when_busy_is_unconfirmed(monkeypatch, busy_result):
     hook, events, _payloads = _claude_stop_with_delivery(
-        monkeypatch, "claude_stop_busy_unconfirmed", [True, busy_result, True],
+        monkeypatch, "claude_stop_busy_unconfirmed", [busy_result, busy_result],
     )
+    monkeypatch.setattr(hook, "claude_wake_credentials_usable", lambda: True)
+    monkeypatch.setattr(hook, "claude_scope_move_pending", lambda *_: False)
     hook.main()  # No exit 2: no emit, no ACK; the claim lease returns the delivery.
-    assert events == [("register", True), ("register", False), ("register", True)]
+    assert events == [("register", False), ("pickup",), ("register", False)]
 
 
-@pytest.mark.parametrize("idle_result", [False, None])
-def test_claude_stop_without_confirmed_idle_keeps_legacy_turn(monkeypatch, idle_result):
+@pytest.mark.parametrize("busy_result", [False, None])
+def test_claude_stop_without_native_credentials_keeps_legacy_turn(monkeypatch, busy_result):
     hook, events, payloads = _claude_stop_with_delivery(
-        monkeypatch, "claude_stop_legacy", [idle_result],
+        monkeypatch, "claude_stop_legacy", [busy_result],
     )
+    monkeypatch.setattr(hook, "claude_wake_credentials_usable", lambda: False)
     with pytest.raises(SystemExit) as stopped:
         hook.main()
     assert stopped.value.code == 2
     assert "claude_turn_admission" not in payloads[0]
-    assert events == [("register", True), ("emit",), ("ack",)]
+    assert events == [("register", False), ("pickup",), ("emit",), ("ack",)]
 
 
 def test_claude_stop_without_deliveries_flags_turn_and_ends_idle(monkeypatch):
     hook, events, payloads = _claude_stop_with_delivery(
         monkeypatch, "claude_stop_empty_flagged", [True, True],
     )
-    monkeypatch.setattr(hook, "relay_request", lambda _m, _p, payload, **_k: payloads.append(payload) or _turn_response([]))
+    monkeypatch.setattr(
+        hook, "relay_request",
+        lambda _m, _p, payload, **_k: events.append(("pickup",))
+        or payloads.append(payload) or _turn_response([]),
+    )
     hook.main()
     assert payloads[0]["claude_turn_admission"] == "none"
-    assert events == [("register", True), ("register", True)]
+    assert events == [("register", False), ("pickup",), ("register", True)]
 
 
-def test_claude_stop_output_failure_after_confirmed_busy_ends_idle_without_ack(monkeypatch):
+def test_claude_stop_output_failure_stays_busy_without_ack(monkeypatch):
     hook, events, _payloads = _claude_stop_with_delivery(
-        monkeypatch, "claude_stop_busy_emit_failure", [True, True, True],
+        monkeypatch, "claude_stop_busy_emit_failure", [True],
     )
     monkeypatch.setattr(hook, "_emit_relay", lambda _text: (_ for _ in ()).throw(OSError("closed")))
     hook.main()  # No exit 2 and no ACK; the claim lease returns the delivery.
-    assert events == [("register", True), ("register", False), ("register", True)]
+    assert events == [("register", False), ("pickup",)]
 
 
 def test_claude_turn_admission_rides_every_remap_request(monkeypatch, tmp_path: Path):
@@ -3314,7 +3322,7 @@ def test_claude_stop_invalid_scope_never_claims(monkeypatch):
     )
 
     hook.main()
-    assert registrations == [True, True]
+    assert registrations == [False]
 
 
 def test_claude_stop_does_not_claim_during_recursive_continuation(monkeypatch):
@@ -3374,23 +3382,26 @@ def test_claude_stop_does_not_ack_when_emission_fails(monkeypatch):
     hook.main()
 
     assert acknowledgements == []
-    assert registrations == [True, True]
+    assert registrations == [False]
 
 
 @pytest.mark.parametrize("broken_format", [False, True])
-def test_claude_stop_rearms_after_noncontinuing_probe(monkeypatch, broken_format):
+def test_claude_stop_rearms_only_after_confirmed_empty_pickup(monkeypatch, broken_format):
     hook = _load("claude_stop_rearm_" + str(broken_format), "integrations/claude-code/hooks/stop.py")
     registrations = []
     monkeypatch.setattr(hook, "read_hook_input", lambda: {"cwd": ".", "session_id": "target"})
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(hook, "register_claude_wake", lambda *_args, **kwargs: registrations.append(kwargs["idle"]))
-    monkeypatch.setattr(hook, "relay_request", lambda *_args, **_kwargs: _turn_response())
+    monkeypatch.setattr(
+        hook, "relay_request",
+        lambda *_args, **_kwargs: _turn_response([DELIVERY] if broken_format else []),
+    )
     if broken_format:
         monkeypatch.setattr(hook, "format_relay", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError()))
 
     hook.main()
-    assert registrations == [True, True]
+    assert registrations == ([False] if broken_format else [False, True])
 
 
 def test_claude_stop_emits_unicode_to_utf8_stderr_buffer(monkeypatch):

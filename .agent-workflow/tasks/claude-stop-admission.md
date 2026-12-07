@@ -44,6 +44,8 @@
 
 ## Implementation and evidence
 
+- Follow-up on published `f21eda24`: keep the stock-tested hooks unchanged. Eleven assertions in `tests/test_agent_relay_hooks.py` expect the superseded Stop registration sequence. Update their fixtures and oracles to require busy before pickup, no idle on failed rendering or pickup, no ACK on output failure, and preserved ordinary pickup when native credentials are absent. Preserve the first hosted failures from [run 47817631300](https://github.com/rore/Pallium/actions/runs/47817631300); Linux 3.12 also failed a separate Codex retained-wake test.
+- The corrected Stop selection passed all 15 cases. Runtime bytes are unchanged from `f21eda24`. Windows smoke passed on the first hosted run; both Windows full lanes are still being collected before selecting any follow-up run.
 - Stop keeps the endpoint busy through pickup and publishes idle only after a confirmed empty result or on the existing continuation boundary. The marked busy intent carries the prompt correlation in `intent_id`, so there is no separate marker write or file. Stop retries only the unchanged retained registration, and the server's existing exact-intent comparison fences stale POSTs.
 - Stock Claude Code 2.1.337, exact hook patch `ff59a1b20388f9edbc30298d955a68a5b04b238526e959b720b82e93a7cc7a1a` on `0e704a3d`: refused the first marked registration before the route, with reconciliation held. Both the original and successor reached the fixture provider once, each with one HTTP 200 ACK, durable `delivered/1`, and first successful Stop. Only bootstrap used stdin. The old separate frame write is absent. This pass predates an additional guard against emitting when Stop cannot confirm busy.
 - First pytest invocation did not reach tests because the parent of its disposable `--basetemp` did not exist. After correcting the harness, 16 passed and three existing assertions exposed the former pre-pickup idle sequence or an ambiguous busy emission. Updated sequence assertions and preserved unacknowledged lease custody under ambiguous busy. Affected tests and independent result review are in progress.
@@ -62,3 +64,5 @@ Agent technical review: independent review found that a boolean count could be m
 Reviewed revision: hook diff `4654fb49d0976a331c0b058b2273d993c5fbc83e08a2f372aa046a910d108742` on `0e704a3d`, including the integer-zero correction.
 
 Verification adequacy: focused regressions and the exact stock witness cover the scoped correction. The retained contained witness verifies the OpenCode pause overlay; full hosted qualification is pending.
+
+Agent technical review: independent follow-up review gave GO for the test-only delta against `f21eda24`. It preserves lease custody and no-ACK checks and adds explicit busy-before-pickup and no-idle-after-failure assertions. All 15 selected Stop cases passed.
