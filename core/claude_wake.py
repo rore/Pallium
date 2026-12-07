@@ -207,10 +207,10 @@ def _acquire_intent_lock(path: Path):
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return lock_file
             except OSError:
-                if time.monotonic() >= deadline:
+                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                if time.monotonic() >= deadline:  # never retry past the bound, even after an oversleep
                     lock_file.close()
                     return None
-                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
     except OSError:
         if lock_file is not None:
             try:
