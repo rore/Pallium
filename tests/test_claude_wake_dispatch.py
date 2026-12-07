@@ -2992,7 +2992,10 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
         }
         assert pending["recipient_endpoint_id"] == claimed["recipient_endpoint_id"]
         assert acknowledged_ids == [] and "wake after crash ✓" not in output
-        assert registry.recovery_candidates() == [expected_fence]
+        # The wake notice's own live prompt settled the legacy fence; busy holds until a
+        # confirmed-empty Stop, so the failed pickup never opens a second native wake.
+        assert registry.recovery_candidates() == []
+        assert registry._registrations[("claude-code", PAYLOAD["session_ref"], scope["container_ref"])].state == "busy"
         before_transport = tuple(transport_calls)
         recover_expired_relay_wakes(relay, registry)
         assert tuple(transport_calls) == before_transport
@@ -3029,7 +3032,7 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
         else:
             pytest.fail("Claude recovery exceeded eight explicit natural Stop events")
     assert time.monotonic() < deadline, "Claude recovery exceeded wall-time bound"
-    assert len(transport_calls) == 1  # An accepted wake remains fenced until its exact ACK.
+    assert len(transport_calls) == 1  # Busy holds through failed pickups: no second native wake.
     assert forced == (["prompt", "stop"] if force_claim_refusals else [])
     assert output.count("wake after crash ✓") == 1
     assert acknowledged_ids == [claimed["delivery_id"]]

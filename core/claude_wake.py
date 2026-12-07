@@ -182,8 +182,11 @@ def _safe_session_file(runtime: str, session_ref: str, container_ref: str) -> st
 
 
 def _acquire_intent_lock(path: Path):
-    """Acquire the exact intent's persistent cross-process lock briefly."""
-    deadline = time.monotonic() + 0.1
+    """Acquire the exact intent's persistent cross-process lock briefly.
+
+    The 100 ms budget bounds waiting on a held lock only: a slow file open (cold
+    disk, scanner) must never refuse a registration that was never contended.
+    """
     lock_file = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -192,13 +195,8 @@ def _acquire_intent_lock(path: Path):
         if lock_file.tell() == 0:
             lock_file.write(b"0")
             lock_file.flush()
+        deadline = time.monotonic() + 0.1
         while True:
-            if time.monotonic() >= deadline:
-                try:
-                    lock_file.close()
-                except OSError:
-                    pass
-                return None
             try:
                 lock_file.seek(0)
                 if sys.platform == "win32":
@@ -366,11 +364,18 @@ class ClaudeWakeRegistry:
                 bound_scope_generation = existing.bound_scope_generation
             self._generation += 1
             # Native admission of this reservation's exact frame settles it to busy:
-            # only a later Stop can make it idle again. Untagged/legacy frames stay fenced.
+            # only a later Stop can make it idle again.
             admitted = (
                 frame_id is not None and existing is not None and existing.state == "wake_inflight"
                 and existing.frame_id == frame_id and existing.frame_socket == socket_path
                 and admission_binding == (existing.frame_endpoint, existing.frame_generation)
+            ) or (
+                # An untagged (legacy) frame cannot be matched, and its delivery may expire, so
+                # an ACK may never come. A live native prompt from the session is the same
+                # evidence as the ordinary-pickup ACK legacy rows already accept: settle busy.
+                # Bounded worst case: one extra empty wake turn; claim/ACK keeps payloads exact.
+                existing is not None and existing.state == "wake_inflight" and existing.frame_id is None
+                and not idle and not replayed
             )
             # Reader-first stage: new admissions remain legacy; native transitions
             # preserve any modern ID already loaded from current durable state.
