@@ -62,12 +62,15 @@ def main() -> None:
         ):
             move = claude_scope_move_then_bind_idle(session_id, container_ref)
         legacy = move in (None, "legacy")
-        # Only the woken prompt's own Stop carries its frame (admission + idle in one step).
+        # The woken prompt's own Stop re-admits its exact frame as busy, holds busy
+        # through its own pickup, and arms idle only after that pickup is known empty.
         wake_frame = wake_frame_for_prompt(session_id, payload.get("prompt_id"))
-        frame = {"frame_id": wake_frame} if wake_frame else {}
+        tagged = legacy and wake_frame is not None
+        if tagged:
+            register_claude_wake(session_id, container_ref, idle=False, frame_id=wake_frame)
         # Only a confirmed idle registration may opt out of the server's late
         # busy stamp; otherwise keep the legacy path.
-        idle_confirmed = legacy and register_claude_wake(session_id, container_ref, idle=True, **frame) is True
+        idle_confirmed = legacy and not tagged and register_claude_wake(session_id, container_ref, idle=True) is True
 
         if legacy and payload.get("stop_hook_active") is not True and isinstance(session_id, str) and session_id:
             try:
@@ -76,13 +79,12 @@ def main() -> None:
                     thread_ref=session_id, actor_ref=actor_ref,
                     agent_ref="claude-code", visibility="private",
                 )
-                turn = (
-                    relay_turn(
-                        "claude-code", session_id, container_ref,
-                        max_chars=RELAY_TURN_BUDGET, timeout=0.75, request=relay_request,
-                        claude_turn_admission="none" if idle_confirmed else None,
-                    ) or {}
+                raw_turn = relay_turn(
+                    "claude-code", session_id, container_ref,
+                    max_chars=RELAY_TURN_BUDGET, timeout=0.75, request=relay_request,
+                    claude_turn_admission="none" if idle_confirmed else None,
                 ) if relay_scope else {}
+                turn = raw_turn or {}
                 deliveries = turn.get("deliveries") if isinstance(turn, dict) else []
                 remaining_count = (
                     turn.get("remaining_count") if turn.get("has_more") is True else 0
@@ -101,10 +103,14 @@ def main() -> None:
                         claimed, container_ref=container_ref,
                     )
                     raise SystemExit(2)
+                picked_up_empty = isinstance(raw_turn, dict) and not rendered
             except Exception:
-                pass
-            if legacy:
-                register_claude_wake(session_id, container_ref, idle=True, **frame)
+                picked_up_empty = False
+            # A tagged Stop never arms idle on an indeterminate pickup: busy holds until a later Stop.
+            if legacy and (not tagged or picked_up_empty):
+                register_claude_wake(session_id, container_ref, idle=True)
+        elif tagged:  # stop_hook_active: this Stop makes no pickup of its own
+            register_claude_wake(session_id, container_ref, idle=True)
         requested_source_turn_id = source_turn_key(payload.get("prompt_id"))
         current_message = payload.get("last_assistant_message")
         source_turn_id = None

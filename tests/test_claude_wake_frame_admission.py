@@ -155,9 +155,9 @@ def test_safe_reset_clears_the_frame_and_survives_restart(tmp_path, tags_on, raw
     assert restarted._rehydration_refused is False and restarted._registrations[KEY].state == state
 
 
-def test_malformed_frame_id_is_rejected(tmp_path):
+def test_frame_id_is_rejected_on_idle_or_malformed_registration(tmp_path):
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
-    for idle, frame in ((True, "A" * 32), (False, "A" * 32), (False, "a" * 31), (False, 7)):
+    for idle, frame in ((True, "a" * 32), (False, "A" * 32), (False, "a" * 31), (False, 7)):
         with pytest.raises(ValueError):
             registry.register(**{**PAYLOAD, "idle": idle}, frame_id=frame, intent_id="x")
 
@@ -201,11 +201,12 @@ def test_unbound_attempt_stays_untagged_legacy(tmp_path, tags_on):
 
 
 def _stop(registry, root, frame_id, intent_id, *, live=True):
-    """The woken prompt's own Stop: bound idle carrying its frame (or only its published intent)."""
-    _write_intent(root, {**PAYLOAD, **BOUND, "frame_id": frame_id}, intent_id)
-    if live:
-        return registry.register(**PAYLOAD, **BOUND, frame_id=frame_id, intent_id=intent_id, verify_binding=_verified)
-    return None
+    """The woken prompt's own Stop: re-admits its frame busy, then (after an empty pickup) idle."""
+    if not live:
+        _write_intent(root, {**BUSY, **BOUND, "frame_id": frame_id}, intent_id)
+        return None
+    assert _admit(registry, root, frame_id, intent_id + "-admit")
+    return _bind(registry, root, PAYLOAD, intent_id)
 
 
 @pytest.mark.parametrize("ordering", ["reconcile-first", "stop-overwrites"])
@@ -236,7 +237,7 @@ def test_replayed_stop_frame_is_not_live_evidence_and_wrong_frames_keep_the_fenc
     frame = _hook_frame_id(transport.frames[0])
     assert _stop(registry, tmp_path, "f" * 32, "wrong-stop")
     assert registry._registrations[KEY].state == "wake_inflight"
-    # The Stop's request is lost too: replay settles the fence to busy but never arms a successor.
+    # The Stop's admission is lost too: replay settles the fence to busy but never arms a successor.
     _stop(registry, tmp_path, frame, "lost-stop", live=False)
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
     registry.recover_intents(verify_binding=_verified)
@@ -262,3 +263,49 @@ def test_only_the_woken_prompts_own_stop_gets_its_frame(tmp_path, monkeypatch):
     assert common.wake_frame_for_prompt("s1", "prompt-2") is None
     assert common.wake_frame_for_prompt("s1", None) is None
     assert common.wake_frame_for_prompt("s2", "prompt-1") is None
+
+
+@pytest.mark.parametrize("case", ["empty", "indeterminate", "raises", "delivery", "stop_hook_active", "untagged"])
+def test_woken_stop_holds_busy_through_its_own_pickup(monkeypatch, case):
+    """No idle (so no concurrent successor dispatch) until this Stop's own pickup is known empty."""
+    import sys
+
+    from tests.test_agent_relay_hooks import DELIVERY
+
+    spec = importlib.util.spec_from_file_location("stop_frame_race", Path("integrations/claude-code/hooks/stop.py"))
+    hook = importlib.util.module_from_spec(spec)
+    sys.modules["stop_frame_race"] = hook
+    spec.loader.exec_module(hook)
+    registrations, events = [], []
+    monkeypatch.setattr(hook, "read_hook_input", lambda: {
+        "cwd": ".", "session_id": "target", "prompt_id": "p1",
+        **({"stop_hook_active": True} if case == "stop_hook_active" else {}),
+    })
+    monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
+    monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
+    monkeypatch.setattr(hook, "wake_frame_for_prompt", lambda *_: None if case == "untagged" else "a" * 32)
+    monkeypatch.setattr(hook, "register_claude_wake", lambda *_a, **kw: registrations.append(kw) or True)
+
+    def turn(*_args, **kwargs):
+        events.append(("turn", kwargs.get("claude_turn_admission")))
+        if case == "raises":
+            raise OSError("pickup failed")
+        return {"empty": {"deliveries": []}, "delivery": {"deliveries": [DELIVERY]}}.get(case)
+
+    monkeypatch.setattr(hook, "relay_turn", turn)
+    monkeypatch.setattr(hook, "_emit_relay", lambda _text: events.append(("emit", None)))
+    monkeypatch.setattr(hook, "acknowledge_relay", lambda claimed, **_: events.append(("ack", None)) or claimed)
+    try:
+        hook.main()
+    except SystemExit as stopped:
+        assert case == "delivery" and stopped.code == 2
+    admit, idle = {"idle": False, "frame_id": "a" * 32}, {"idle": True}
+    expected = {
+        "empty": [admit, idle], "indeterminate": [admit], "raises": [admit],
+        "delivery": [admit], "stop_hook_active": [admit, idle], "untagged": [idle, idle],
+    }[case]
+    assert registrations == expected
+    if case == "delivery":
+        assert events == [("turn", None), ("emit", None), ("ack", None)]  # server stamps busy; no idle window
+    if case == "stop_hook_active":
+        assert events == []
