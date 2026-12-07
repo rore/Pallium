@@ -39,7 +39,7 @@
 
 **Approvals:** Approved by user 2026-12-07: "i approve everything needed for fixing reliability, no need to ask again and again"
 
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Implementation and evidence
