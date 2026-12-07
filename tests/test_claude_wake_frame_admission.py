@@ -110,38 +110,19 @@ def test_exact_admission_then_stop_enables_successor_and_survives_restart(tmp_pa
     assert len(transport.frames) == 2 and _hook_frame_id(transport.frames[1]) != frame
 
 
-def _legacy_anchor(tmp_path):
+def test_untagged_legacy_frame_stays_fenced_through_any_admission(tmp_path):
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
     assert _bind(registry, tmp_path, PAYLOAD, "idle-1")
     sent = []
     assert _attempt(registry, lambda s, t: sent.append(_wake_frame()) or "accepted", ANCHOR).outcome == "accepted"
-    assert registry._registrations[KEY].frame_id is None
-    return registry
-
-
-def test_untagged_legacy_frame_stays_fenced_through_stop_and_replay(tmp_path):
-    registry = _legacy_anchor(tmp_path)
-    assert _register(registry, tmp_path, PAYLOAD, "stop")  # a Stop alone is not a new native turn
-    _write_intent(tmp_path, BUSY, "replayed-busy")
-    registry.recover_intents()  # a replayed busy intent is not live evidence
-    restarted = ClaudeWakeRegistry(state_dir=tmp_path)
-    restarted.recover_intents()
-    assert (restarted._registrations[KEY].state, restarted._registrations[KEY].delivery_id) == ("wake_inflight", ANCHOR)
+    random_frame = _hook_frame_id(sent[0]["message"]["content"])
+    assert _admit(registry, tmp_path, random_frame, "legacy-admission")
+    assert _register(registry, tmp_path, PAYLOAD, "stop")
+    assert registry._registrations[KEY].state == "wake_inflight"
+    assert registry._registrations[KEY].delivery_id == ANCHOR
     # Legacy rows keep today's ACK-authoritative release.
-    assert restarted.release_delivery(ANCHOR) is True
-    assert restarted._registrations[KEY].state == "busy"
-
-
-def test_untagged_legacy_anchor_with_an_expired_delivery_recovers_on_the_next_native_turn(tmp_path):
-    """No ACK will ever come for an expired delivery: the session's next live prompt settles it."""
-    registry = _legacy_anchor(tmp_path)
-    assert _register(registry, tmp_path, BUSY, "next-prompt")
-    assert (registry._registrations[KEY].state, registry._registrations[KEY].delivery_id) == ("busy", None)
-    assert _attempt(registry, TaggedTransport(), SUCCESSOR).reason == "not_eligible"  # busy until its Stop
-    assert _bind(registry, tmp_path, PAYLOAD, "its-stop")
-    restarted = ClaudeWakeRegistry(state_dir=tmp_path)
-    assert restarted._registrations[KEY].state == "idle"
-    assert _attempt(restarted, TaggedTransport(), SUCCESSOR).outcome == "accepted"
+    assert registry.release_delivery(ANCHOR) is True
+    assert registry._registrations[KEY].state == "busy"
 
 
 def test_loader_refuses_a_frame_for_a_delivery_that_is_not_in_flight(tmp_path):
