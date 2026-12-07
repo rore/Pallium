@@ -255,8 +255,9 @@ def test_only_the_woken_prompts_own_stop_gets_its_frame(tmp_path, monkeypatch):
     spec.loader.exec_module(hook)
     common = sys.modules[hook.record_wake_frame.__module__]
     monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "sessions")
-    (tmp_path / "sessions").mkdir()
-    common.record_wake_frame("s1", "a" * 32, "prompt-1")
+    # A session lock that can never be acquired (the 100 ms cap expiring) must not drop the record.
+    monkeypatch.setattr(common, "_acquire_session_lock", lambda _sid: None)
+    assert common.record_wake_frame("s1", "a" * 32, "prompt-1") is True
     assert common.wake_frame_for_prompt("s1", "prompt-1") == "a" * 32
     assert common.wake_frame_for_prompt("s1", "prompt-2") is None
     assert common.wake_frame_for_prompt("s1", None) is None

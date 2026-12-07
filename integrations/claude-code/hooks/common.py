@@ -1684,17 +1684,41 @@ def _confirmed_wake_binding(session_ref: object, container_ref: object) -> tuple
     return None
 
 
-def record_wake_frame(session_ref: object, frame_id: str, prompt_id: object) -> None:
-    """Keep the admitted frame for this native prompt so its own Stop can carry it."""
+def record_wake_frame(session_ref: object, frame_id: str, prompt_id: object) -> bool:
+    """Keep the admitted frame for this native prompt so its own Stop can carry it.
+
+    A whole-file atomic replace keyed by prompt_id needs no session lock, so the
+    100 ms session-lock cap can never drop this evidence. Not a .json pin: never swept.
+    """
     sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
-    if sid is not None and isinstance(prompt_id, str) and prompt_id:
-        _update_session_state(sid, lambda state: {**state, "wake_frame": {"frame_id": frame_id, "prompt_id": prompt_id}})
+    if sid is None or not isinstance(prompt_id, str) or not prompt_id:
+        return False
+    temporary = SESSIONS_DIR / f".{sid}.{os.getpid()}.{uuid.uuid4().hex}.wake-frame.tmp"
+    try:
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps({"frame_id": frame_id, "prompt_id": prompt_id}), encoding="utf-8")
+        _replace_atomic_state_file(temporary, SESSIONS_DIR / f"{sid}.wake-frame")
+        return True
+    except (OSError, ValueError) as error:
+        _report_session_state_failure("wake_frame_write", error)
+        return False
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def wake_frame_for_prompt(session_ref: object, prompt_id: object) -> str | None:
     """The frame admitted by this exact native prompt, or None (never reused by another Stop)."""
     sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
-    frame = ((_read_session_state(sid) or {}) if sid is not None else {}).get("wake_frame")
+    frame = None
+    if sid is not None:
+        try:
+            with _open_atomic_state_file(SESSIONS_DIR / f"{sid}.wake-frame") as stream:
+                frame = json.loads(stream.read())
+        except (json.JSONDecodeError, OSError, ValueError):
+            frame = None
     if (
         isinstance(prompt_id, str) and prompt_id and isinstance(frame, dict)
         and frame.get("prompt_id") == prompt_id
