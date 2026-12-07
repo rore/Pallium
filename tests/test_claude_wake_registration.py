@@ -98,9 +98,12 @@ def test_registration_keeps_intent_when_store_unusable_marker_cannot_clear(
     assert registry.recovery_candidates() == []
     assert ClaudeWakeRegistry(state_dir=state_dir).recovery_candidates() == []
 
-def test_registration_setup_expiry_preserves_intent_before_native_acquisition(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("held", [False, True], ids=["slow-open-still-attempts", "held-lock-refuses"])
+def test_registration_lock_budget_bounds_contention_not_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: bool,
 ) -> None:
+    """A slow lock-file open never refuses an uncontended registration; a lock held past
+    the budget still refuses with the exact intent and canonical state untouched."""
     import builtins
     import time
     import core.claude_wake as wake
@@ -134,6 +137,9 @@ def test_registration_setup_expiry_preserves_intent_before_native_acquisition(
 
     def observe_native(*args, **kwargs):
         native_calls.append(args)
+        if held and len(native_calls) == 1:
+            now[0] += .101  # the competing holder outlasts the contention budget
+            raise OSError("lock held")
         return original_native(*args, **kwargs)
 
     with monkeypatch.context() as expiry:
@@ -141,14 +147,20 @@ def test_registration_setup_expiry_preserves_intent_before_native_acquisition(
         expiry.setattr(wake, "open", open_then_expire, raising=False)
         expiry.setattr(native, native_name, observe_native)
         response = http.post("/internal/claude-wake/register", json=opened)
-        assert response.status_code == 409
-        assert response.json()["detail"] == "registration rejected"
         assert opened_locks == [intent.with_suffix(".lock")]
-        assert now[0] == .101 and native_calls == []
-        assert registry._registrations == {} and not registry._canonical.exists()
-        assert intent.read_bytes() == before
+        assert native_calls  # the slow open never skips the first native attempt
+        if held:
+            assert response.status_code == 409
+            assert response.json()["detail"] == "registration rejected"
+            assert len(native_calls) == 1
+            assert registry._registrations == {} and not registry._canonical.exists()
+            assert intent.read_bytes() == before
     assert wake.time is time
-    assert http.post("/internal/claude-wake/register", json=opened).status_code == 204
+    if held:
+        assert http.post("/internal/claude-wake/register", json=opened).status_code == 204
+    else:
+        assert response.status_code == 204
+    assert registry._registrations and not intent.exists()
     assert not intent.exists()
     assert ClaudeWakeRegistry(state_dir=state_dir).recovery_candidates()[0]["state"] == "idle"
 

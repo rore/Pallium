@@ -1010,9 +1010,10 @@ def _acquire_file_lock(lock_path: Path, wait_budget: float):
         _report_session_state_failure("lock_budget_exhausted")
         return None
     deadline = time.monotonic() + wait_budget
+    host_deadline = time.monotonic() + remaining_safe_time()  # the host's hard hook limit
     lock_file = None
     phase = "lock_setup"
-    native_attempted, last_native_error = False, None
+    last_native_error = None
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_file = open(lock_path, "a+b")
@@ -1025,31 +1026,24 @@ def _acquire_file_lock(lock_path: Path, wait_budget: float):
             phase = "lock_close"
             lock_file.close()
             return None
+        # A slow open must not exhaust the lock budget before the lock is ever tried:
+        # make one non-blocking attempt unless the host's hook deadline itself is gone.
+        if time.monotonic() >= host_deadline:
+            _report_session_state_failure("pre_attempt_deadline")
+            phase = "lock_close"
+            lock_file.close()
+            return None
         while True:
-            if time.monotonic() >= deadline:
-                _report_session_state_failure(
-                    "native_wait_exhausted" if native_attempted else "pre_attempt_deadline",
-                    last_native_error,
-                )
-                last_native_error = None
-                try:
-                    phase = "lock_close"
-                    lock_file.close()
-                except OSError as error:
-                    _report_session_state_failure(phase, error)
-                return None
             try:
                 phase = "native_prepare"
                 lock_file.seek(0)
                 if sys.platform == "win32":
                     import msvcrt
                     phase = "native_lock"
-                    native_attempted = True
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
                     phase = "native_lock"
-                    native_attempted = True
                     fcntl.flock(
                         lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
                     )
