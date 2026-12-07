@@ -364,18 +364,11 @@ class ClaudeWakeRegistry:
                 bound_scope_generation = existing.bound_scope_generation
             self._generation += 1
             # Native admission of this reservation's exact frame settles it to busy:
-            # only a later Stop can make it idle again.
+            # only a later Stop can make it idle again. Untagged/legacy frames stay fenced.
             admitted = (
                 frame_id is not None and existing is not None and existing.state == "wake_inflight"
                 and existing.frame_id == frame_id and existing.frame_socket == socket_path
                 and admission_binding == (existing.frame_endpoint, existing.frame_generation)
-            ) or (
-                # An untagged (legacy) frame cannot be matched, and its delivery may expire, so
-                # an ACK may never come. A live native prompt from the session is the same
-                # evidence as the ordinary-pickup ACK legacy rows already accept: settle busy.
-                # Bounded worst case: one extra empty wake turn; claim/ACK keeps payloads exact.
-                existing is not None and existing.state == "wake_inflight" and existing.frame_id is None
-                and not idle and not replayed
             )
             # Reader-first stage: new admissions remain legacy; native transitions
             # preserve any modern ID already loaded from current durable state.

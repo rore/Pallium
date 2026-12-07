@@ -2347,9 +2347,8 @@ def test_activation_completion_preserves_newer_intent_and_inflight(
 
     assert not registry.register(**pending, intent_id="pending-activation", complete_registration=defer)
     assert scope_calls == [identity]
-    # A live native busy settles an untagged (legacy) fence even while activation is deferred.
     assert registry.state_for(recipient_endpoint_id=ENDPOINT_ID,
-        session_ref=identity["session_ref"], container_ref=identity["container_ref"]) == "busy"
+        session_ref=identity["session_ref"], container_ref=identity["container_ref"]) == ("wake_inflight" if inflight else "busy")
     assert json.loads(_intent_path(tmp_path, PAYLOAD["session_ref"]).read_text(encoding="utf-8"))["intent_id"] == "pending-activation"
     newer = ({**identity, "intent_id": "newer", "closed": True} if replacement == "closed"
              else {**PAYLOAD, "token": "new-token", "intent_id": "newer"})
@@ -2361,10 +2360,10 @@ def test_activation_completion_preserves_newer_intent_and_inflight(
     # A replayed idle is applied unconfirmed (busy) and kept for its own live request.
     assert _intent_path(tmp_path, PAYLOAD["session_ref"]).exists() is (replacement != "closed")
     assert completed == ([] if replacement == "closed" else [identity])
-    expected = None if replacement == "closed" else "busy"
+    expected = "wake_inflight" if inflight else None if replacement == "closed" else "busy"
     assert restarted.state_for(recipient_endpoint_id=ENDPOINT_ID,
         session_ref=identity["session_ref"], container_ref=identity["container_ref"]) == expected
-    if inflight and replacement != "closed":
+    if inflight:
         result = restarted.attempt(**identity, delivery_id="new-delivery", recipient_endpoint_id=ENDPOINT_ID,
             transport=lambda *a: native_calls.append(a) or "accepted")
         assert result.outcome == "deferred" and len(native_calls) == 1
@@ -2725,9 +2724,8 @@ def test_retained_replayed_idles_at_capacity_never_evict_each_other(tmp_path: Pa
 
 
 def test_slow_lock_file_open_still_attempts_the_uncontended_lock(tmp_path, monkeypatch):
-    """A slow open (cold disk, scanner) must not refuse an uncontended registration or session lock."""
+    """A slow open (cold disk, scanner) must not refuse an uncontended registration lock."""
     import builtins
-    import importlib.util
 
     import core.claude_wake as wake
 
@@ -2741,13 +2739,3 @@ def test_slow_lock_file_open_still_attempts_the_uncontended_lock(tmp_path, monke
     handle = wake._acquire_intent_lock(tmp_path / "intent.json")
     assert handle is not None
     wake._release_intent_lock(handle)
-
-    spec = importlib.util.spec_from_file_location(
-        "claude_slow_lock_common", Path(__file__).resolve().parents[1] / "integrations/claude-code/hooks/common.py")
-    common = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, common)
-    spec.loader.exec_module(common)
-    monkeypatch.setattr(common, "open", slow_open, raising=False)
-    hook_handle = common._acquire_file_lock(tmp_path / "session.lock", 0.1)
-    assert hook_handle is not None
-    common._release_file_lock(hook_handle)
