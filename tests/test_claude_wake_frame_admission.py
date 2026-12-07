@@ -246,18 +246,108 @@ def test_replayed_stop_frame_is_not_live_evidence_and_wrong_frames_keep_the_fenc
     assert _attempt(registry, transport, SUCCESSOR).outcome == "accepted"
 
 
-def test_only_the_woken_prompts_own_stop_gets_its_frame(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pickup", ["empty", "refused", "malformed", "boolean_count", "continuation"])
+def test_stop_recovers_exact_admission_before_pickup(client, tmp_path, monkeypatch, tags_on, pickup):
     import sys
 
-    spec = importlib.util.spec_from_file_location(
-        "ups_frame_state", Path("integrations/claude-code/hooks/user_prompt_submit.py"))
-    hook = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hook)
-    common = sys.modules[hook.record_wake_frame.__module__]
-    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "sessions")
-    (tmp_path / "sessions").mkdir()
-    common.record_wake_frame("s1", "a" * 32, "prompt-1")
-    assert common.wake_frame_for_prompt("s1", "prompt-1") == "a" * 32
-    assert common.wake_frame_for_prompt("s1", "prompt-2") is None
-    assert common.wake_frame_for_prompt("s1", None) is None
-    assert common.wake_frame_for_prompt("s2", "prompt-1") is None
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.dependencies import build_router
+    from tests.test_claude_code_integration import _load_claude_hook
+
+    storage = client.app.state.pallium_service._storage
+    assert Path(storage._engine.url.database).resolve() == tmp_path / "test.db"
+    assert Path(storage._relay_engine.url.database).resolve() == tmp_path / "test-relay.db"
+    root = tmp_path / "claude-wake"
+    registry = ClaudeWakeRegistry(state_dir=root)
+    app = FastAPI()
+    app.include_router(build_router(
+        client.app.state.pallium_service, relay_storage=storage, claude_wake_registry=registry,
+    ))
+    stop = _load_claude_hook("stop", monkeypatch)
+    common = sys.modules["common"]
+    identity = dict(zip(("runtime", "session_ref", "container_ref"), KEY, strict=True))
+    prompt = "00000000-0000-4000-8000-000000000001"
+    other_prompt = "00000000-0000-4000-8000-000000000002"
+    transport = TaggedTransport()
+    attempts, registrations = [], []
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as http:
+        response = http.post("/relay/turn", json=identity)
+        assert response.status_code == 200
+        session = response.json()["session"]
+        binding = {
+            "bound_endpoint_id": session["endpoint_id"],
+            "bound_scope_generation": session["scope_generation"],
+        }
+        cfg = {**PAYLOAD, **binding}
+        assert _bind(registry, root, PAYLOAD, "bootstrap", binding)
+        assert registry.attempt(
+            **identity, transport=transport, delivery_id=ANCHOR,
+            recipient_endpoint_id=session["endpoint_id"],
+            recipient_scope_generation=session["scope_generation"],
+        ).outcome == "accepted"
+        frame = registry._registrations[KEY].frame_id
+        assert isinstance(frame, str)
+        stale = {**cfg, "intent_id": "earlier-idle"}
+        assert common._write_wake_intent(stale)
+        monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", PAYLOAD["socket_path"])
+        monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", PAYLOAD["token"])
+        monkeypatch.setattr(common, "_confirmed_wake_binding", lambda *_: (
+            session["endpoint_id"], session["scope_generation"],
+        ))
+
+        def registration(payload, *, bound):
+            registrations.append(dict(payload))
+            if len(registrations) == 1:
+                return False  # Lost before the route. The exact intent remains on disk.
+            return http.post("/internal/claude-wake/register", json=payload).status_code == 204
+
+        monkeypatch.setattr(common, "_post_claude_wake_registration", registration)
+        assert not common.register_claude_wake(*KEY[1:], frame_id=frame, prompt_id=prompt)
+        assert not common.register_claude_wake(*KEY[1:], idle=True)
+        assert not common.recover_claude_wake_admission(*KEY[1:], other_prompt)
+        assert not common.recover_claude_wake_admission(KEY[1], "git:example/other", prompt)
+        with monkeypatch.context() as wrong_host:
+            wrong_host.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "/different")
+            assert not common.recover_claude_wake_admission(*KEY[1:], prompt)
+        assert len(registrations) == 1
+        assert http.post("/internal/claude-wake/register", json=stale).status_code == 409
+        assert registry.release_delivery(ANCHOR) is False
+        monkeypatch.setattr(stop, "read_hook_input", lambda: {
+            "session_id": KEY[1], "cwd": str(tmp_path), "prompt_id": prompt,
+            "stop_hook_active": pickup == "continuation",
+        })
+        monkeypatch.setattr(stop, "resolve_container_ref", lambda *_: KEY[2])
+        monkeypatch.setattr(stop, "derive_actor_ref", lambda *_: "fixture")
+        monkeypatch.setattr(stop, "claude_scope_move_pending", lambda *_: False)
+
+        def contested_pickup(*_args, **_kwargs):
+            late = http.post("/internal/claude-wake/register", json=stale)
+            registry.recover_intents(verify_binding=_verified)
+            result = registry.attempt(
+                **identity, transport=transport, delivery_id=SUCCESSOR,
+                recipient_endpoint_id=session["endpoint_id"],
+                recipient_scope_generation=session["scope_generation"],
+            )
+            attempts.append((late.status_code, result.outcome, result.reason))
+            if pickup == "refused":
+                return None
+            if pickup == "malformed":
+                return {"deliveries": "invalid"}
+            if pickup == "boolean_count":
+                return {"deliveries": [], "has_more": False, "remaining_count": False}
+            return http.post("/relay/turn", json={**identity, "claude_turn_admission": "none"}).json()
+
+        monkeypatch.setattr(stop, "relay_turn", contested_pickup)
+        stop.main()
+        assert registrations[:2] == [registrations[0]] * 2
+        assert attempts == ([] if pickup == "continuation" else [(409, "deferred", "not_eligible")])
+        assert len(transport.frames) == 1
+        if pickup in {"refused", "malformed", "boolean_count"}:
+            assert [item["idle"] for item in registrations] == [False, False]
+            assert registry._registrations[KEY].state == "busy"
+        else:
+            assert [item["idle"] for item in registrations] == [False, False, True]
+            assert registry._registrations[KEY].state == "idle"
