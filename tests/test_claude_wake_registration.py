@@ -330,8 +330,11 @@ def test_session_start_and_stop_refresh_before_early_return(monkeypatch: pytest.
     monkeypatch.setattr(stop, "resolve_container_ref", lambda *_args: "git:example/repo")
     monkeypatch.setattr(stop, "derive_actor_ref", lambda *_: "local")
     monkeypatch.setattr(stop, "register_claude_wake", lambda *args, **kwargs: stop_calls.append((args, kwargs)))
+    monkeypatch.setattr(stop, "relay_turn", lambda *_args, **_kwargs: {
+        "deliveries": [], "has_more": False, "remaining_count": 0,
+    })
     stop.main()
-    assert stop_calls == [(('session-1', 'git:example/repo'), {'idle': True})] * 2
+    assert stop_calls == [(('session-1', 'git:example/repo'), {'idle': idle}) for idle in (False, True)]
 
 
 def test_hook_registration_suppresses_credential_on_transport_failure(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -716,8 +719,6 @@ def test_unusable_claude_credentials_revoke_exact_wake(
     session_ref, container_ref = "restricted-✓", "git:example/π"
     other_container = "git:example/other"
     assert client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref}).status_code == 200
-    assert common.register_claude_wake(session_ref, container_ref, idle=True), statuses
-    assert statuses[-1][1] == 204, statuses
     # This valid prerequisite prepares exact revocation; native admission has separate coverage.
     from itertools import count
     native_hook_time, native_registry_time = common.time, wake.time
@@ -728,6 +729,8 @@ def test_unusable_claude_credentials_revoke_exact_wake(
         registry_time.monotonic = count(step=.001).__next__
         registration.setattr(common, "time", hook_time)
         registration.setattr(wake, "time", registry_time)
+        assert common.register_claude_wake(session_ref, container_ref, idle=True), (statuses, stages)
+        assert statuses[-1][1] == 204, (statuses, stages)
         assert common.register_claude_wake(session_ref, other_container, idle=True)
     assert common.time is native_hook_time and wake.time is native_registry_time
     assert statuses[-1][1] == 204, statuses
@@ -1144,6 +1147,9 @@ def test_stop_refreshes_before_every_early_return(case: str, monkeypatch: pytest
     monkeypatch.setattr(stop, "resolve_container_ref", lambda *_args: "git:example/repo")
     monkeypatch.setattr(stop, "derive_actor_ref", lambda *_: "local")
     monkeypatch.setattr(stop, "register_claude_wake", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(stop, "relay_turn", lambda *_args, **_kwargs: {
+        "deliveries": [], "has_more": False, "remaining_count": 0,
+    })
     if case == "none":
         monkeypatch.setattr(stop, "read_turn", lambda _path: None)
     elif case == "empty":
@@ -1151,7 +1157,7 @@ def test_stop_refreshes_before_every_early_return(case: str, monkeypatch: pytest
     elif case == "oversized":
         monkeypatch.setattr(stop, "read_turn", lambda _path: SimpleNamespace(assistant_text="x" * 20_001, tool_calls=[]))
     stop.main()
-    assert calls == [(('session-1', 'git:example/repo'), {'idle': True})] * 2
+    assert calls == [(('session-1', 'git:example/repo'), {'idle': idle}) for idle in (False, True)]
 
 
 
@@ -1268,11 +1274,15 @@ def test_claude_hook_lifecycle_surfaces_registration_turn_and_stop(
         prompt.main()
     monkeypatch.setattr(stop, "read_hook_input", lambda: {"session_id": session_id, "cwd": "."})
     monkeypatch.setattr(stop, "resolve_container_ref", lambda *_: "git:example/repo")
-    monkeypatch.setattr(stop, "register_claude_wake", lambda *args, **kwargs: calls.append(("stop", args)) or True)
+    monkeypatch.setattr(stop, "register_claude_wake", lambda *args, **kwargs: calls.append(("stop", kwargs["idle"])) or True)
+    monkeypatch.setattr(stop, "relay_turn", lambda *_args, **_kwargs: {
+        "deliveries": [], "has_more": False, "remaining_count": 0,
+    })
     monkeypatch.setattr(stop, "read_turn", lambda *_: None)
     stop.main()
     assert [entry[0] for entry in calls] == ["start", "prompt", "stop", "stop"]
     assert calls[1][2] == "/relay/turn"
+    assert calls[2:] == [("stop", False), ("stop", True)]
 def test_explicit_idle_state_is_one_shot_and_scope_bound() -> None:
     registry = ClaudeWakeRegistry()
     registry.register(**{**PAYLOAD, "idle": False})

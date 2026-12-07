@@ -27,7 +27,7 @@ from common import (
     read_hook_input,
     read_turn,
     register_claude_wake,
-    wake_frame_for_prompt,
+    recover_claude_wake_admission,
     source_turn_key,
     relay_request,
     relay_turn,
@@ -52,25 +52,25 @@ def main() -> None:
         transcript_path = payload.get("transcript_path", "")
         container_ref = resolve_container_ref(cwd, session_id, True, False)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
+        has_session = isinstance(session_id, str) and bool(session_id)
+        admitted_busy = has_session and recover_claude_wake_admission(
+            session_id, container_ref, payload.get("prompt_id"),
+        )
         # A credentialed scope move never arms idle before the move is confirmed:
         # metadata-only move, then idle bound to the confirmed endpoint/generation.
         move = None
         if (
-            isinstance(session_id, str) and session_id
+            has_session
             and claude_wake_credentials_usable()
             and claude_scope_move_pending(session_id, container_ref)
         ):
             move = claude_scope_move_then_bind_idle(session_id, container_ref)
         legacy = move in (None, "legacy")
-        # Only the woken prompt's own Stop carries its frame (admission + idle in one step).
-        wake_frame = wake_frame_for_prompt(session_id, payload.get("prompt_id"))
-        frame = {"frame_id": wake_frame} if wake_frame else {}
-        # Only a confirmed idle registration may opt out of the server's late
-        # busy stamp; otherwise keep the legacy path.
-        idle_confirmed = legacy and register_claude_wake(session_id, container_ref, idle=True, **frame) is True
-
-        if legacy and payload.get("stop_hook_active") is not True and isinstance(session_id, str) and session_id:
+        if legacy and has_session and payload.get("stop_hook_active") is True:
+            register_claude_wake(session_id, container_ref, idle=True)
+        elif legacy and has_session:
             try:
+                busy_confirmed = admitted_busy or register_claude_wake(session_id, container_ref, idle=False) is True
                 relay_scope = format_injection(
                     [], container_ref, budget_chars=RELAY_OUTPUT_BUDGET,
                     thread_ref=session_id, actor_ref=actor_ref,
@@ -80,31 +80,32 @@ def main() -> None:
                     relay_turn(
                         "claude-code", session_id, container_ref,
                         max_chars=RELAY_TURN_BUDGET, timeout=0.75, request=relay_request,
-                        claude_turn_admission="none" if idle_confirmed else None,
-                    ) or {}
-                ) if relay_scope else {}
-                deliveries = turn.get("deliveries") if isinstance(turn, dict) else []
-                remaining_count = (
-                    turn.get("remaining_count") if turn.get("has_more") is True else 0
-                )
-                rendered, claimed = format_relay(
-                    deliveries or [], budget_chars=RELAY_OUTPUT_BUDGET, remaining_count=remaining_count,
-                )
-                # A flagged turn left the registration idle. If busy cannot be
-                # confirmed, skip emit and ACK; the claim lease returns the work.
-                if rendered and (
-                    not idle_confirmed
-                    or register_claude_wake(session_id, container_ref, idle=False) is True
-                ):
-                    _emit_relay("\n\n".join((rendered, relay_scope)))
-                    acknowledge_relay(
-                        claimed, container_ref=container_ref,
+                        claude_turn_admission="none" if busy_confirmed else None,
                     )
-                    raise SystemExit(2)
+                ) if relay_scope else None
+                deliveries = turn.get("deliveries") if isinstance(turn, dict) and "error" not in turn else None
+                if isinstance(deliveries, list):
+                    remaining_count = turn.get("remaining_count")
+                    if (
+                        not deliveries and turn.get("has_more") is False
+                        and type(remaining_count) is int and remaining_count == 0
+                    ):
+                        register_claude_wake(session_id, container_ref, idle=True)
+                    elif deliveries:
+                        rendered, claimed = format_relay(
+                            deliveries, budget_chars=RELAY_OUTPUT_BUDGET,
+                            remaining_count=remaining_count if turn.get("has_more") is True else 0,
+                        )
+                        if rendered and (
+                            busy_confirmed
+                            or not claude_wake_credentials_usable()
+                            or register_claude_wake(session_id, container_ref, idle=False) is True
+                        ):
+                            _emit_relay("\n\n".join((rendered, relay_scope)))
+                            acknowledge_relay(claimed, container_ref=container_ref)
+                            raise SystemExit(2)
             except Exception:
                 pass
-            if legacy:
-                register_claude_wake(session_id, container_ref, idle=True, **frame)
         requested_source_turn_id = source_turn_key(payload.get("prompt_id"))
         current_message = payload.get("last_assistant_message")
         source_turn_id = None
