@@ -773,6 +773,9 @@ def create_router(
             detail = str(exc)
             if detail.startswith("association_limit:"):
                 detail = {"code": "association_limit", "message": detail.partition(":")[2].strip()}
+            elif detail.startswith("opencode_flight_unresolved:"):
+                detail = {"code": "opencode_flight_unresolved", "retryable": True,
+                          "message": detail.partition(":")[2].strip()}
             return HTTPException(status_code=409, detail=detail)
         if isinstance(exc, RelayUnavailableError):
             return HTTPException(status_code=501, detail=str(exc))

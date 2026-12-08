@@ -972,3 +972,131 @@ def test_claim_response_loss_reuses_token_but_not_after_expiry(client, monkeypat
     assert result.status_code == 200 and result.json()["deliveries"] == []
     status = client.get("/relay/messages/" + sent["message_id"], params=SCOPE).json()
     assert status["deliveries"][0]["state"] == "expired"
+
+
+# Negotiated ownership (test-only until qualified): a capability proves the owner, and submit
+# authority is recorded before native issuance so only an issued flight fences move/close/rebind.
+OTHER_OWNER = "opencode-owner-fedcba9876543210fedcba9876543210"
+
+
+@pytest.fixture
+def negotiated(monkeypatch):
+    import storage.sqlite_relay as sqlite_relay
+
+    monkeypatch.setattr(sqlite_relay, "OPENCODE_NEGOTIATED_MODE_ENABLED", True)
+
+
+def _negotiate(client, base):
+    response = _wake(client, base, "negotiate")
+    assert response.status_code == 200, response.text
+    return {**base, "capability": response.json()["capability"]}
+
+
+def _move(client, base):
+    return client.post("/relay/turn", json={"runtime": "opencode", "session_ref": base["session_ref"],
+        "container_ref": "git:example.test/team/moved", "previous_container_ref": SCOPE["container_ref"],
+        "previous_endpoint_id": base["endpoint_id"], "previous_scope_generation": base["scope_generation"]})
+
+
+def _close(client, base):
+    return client.post("/relay/sessions/close", json={**SCOPE, "runtime": "opencode", "session_ref": base["session_ref"]})
+
+
+def _binding(client, base):
+    """Read-only binding view (an ordinary turn would pick up the mail)."""
+    rows = client.get("/relay/sessions", params={**SCOPE, "runtime": "opencode", "include_inactive": True}).json()
+    row = next(row for row in rows if row["endpoint_id"] == base["endpoint_id"])
+    return {key: row[key] for key in ("endpoint_id", "container_ref", "scope_generation", "closed_at")}
+
+
+def test_negotiation_is_off_by_default(client):
+    base = _setup(client)
+    assert _wake(client, base, "negotiate").status_code == 501
+
+
+def test_negotiated_owner_requires_its_capability_and_blocks_legacy_downgrade(client, negotiated):
+    base = _setup(client)
+    owner = _negotiate(client, base)
+    assert _wake(client, base, "poll").status_code == 409  # owner_id alone is not proof
+    assert _wake(client, {**base, "capability": "x" * 43}, "poll").status_code == 409
+    assert _wake(client, owner, "poll").status_code == 200
+    assert _wake(client, base, "enroll").status_code == 409  # no legacy downgrade
+    assert _wake(client, {**base, "owner_id": OTHER_OWNER}, "enroll").status_code == 409
+    store = client.app.state.pallium_service._storage
+    import sqlite3
+    with sqlite3.connect(store._relay_engine.url.database) as db:
+        stored, = db.execute("SELECT capability_hash FROM relay_opencode_wakes").fetchone()
+    assert stored and owner["capability"] not in stored
+
+
+def test_negotiation_requires_a_quiescent_endpoint(client, negotiated):
+    base = _setup(client)
+    _send(client, base)
+    assert _wake(client, base, "poll").json()["wake"] is not None
+    assert _wake(client, base, "negotiate").status_code == 409
+
+
+@pytest.mark.parametrize("change", ["move", "close"])
+def test_unissued_reservation_never_wedges_the_chat(client, negotiated, change):
+    owner = _negotiate(client, _setup(client))
+    _send(client, owner)
+    assert _wake(client, owner, "poll").json()["wake"] is not None
+    assert (_move if change == "move" else _close)(client, owner).status_code == 200
+
+
+@pytest.mark.parametrize("change", ["move", "close", "takeover"])
+def test_issued_flight_refuses_changes_without_mutation_until_exact_settlement(client, negotiated, change):
+    owner = _negotiate(client, _setup(client))
+    _send(client, owner)
+    wake = _wake(client, owner, "poll").json()["wake"]
+    snap = {**_snapshot(owner, wake), "capability": owner["capability"]}
+    assert _wake(client, owner, "issue", **_snapshot(owner, wake)).status_code == 200
+    before = _binding(client, owner)
+    if change == "takeover":
+        assert _wake(client, owner, "detach").status_code == 200
+        refused = _wake(client, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate")
+    else:
+        refused = (_move if change == "move" else _close)(client, owner)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "opencode_flight_unresolved"
+    assert refused.json()["detail"]["retryable"] is True
+    assert _binding(client, owner) == before
+    owner = _negotiate(client, owner)  # the same owner reconnects with its capability
+    snap["capability"] = owner["capability"]
+    delivery = _wake(client, owner, "context", **{k: snap[k] for k in ("generation", "delivery_id", "native_input_id")}).json()["deliveries"][0]
+    assert client.post("/relay/deliveries/ack", json={**SCOPE,
+        "delivery_id": delivery["delivery_id"], "claim_token": delivery["claim_token"]}).status_code == 200
+    if change != "takeover":
+        assert (_move if change == "move" else _close)(client, owner).status_code == 409  # ACK alone is not drain
+    assert _wake(client, owner, "terminal", **_snapshot(owner, wake), terminal_message_id="msg_terminal_x").status_code == 200
+    assert _wake(client, owner, "poll").json()["wake"] is None
+    if change == "takeover":
+        assert _wake(client, owner, "detach").status_code == 200
+        assert _wake(client, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate").status_code == 200
+        assert _wake(client, owner, "poll").status_code == 409  # the old capability is revoked
+    else:
+        assert (_move if change == "move" else _close)(client, owner).status_code == 200
+
+
+def test_issue_is_only_for_negotiated_owners(client):
+    base = _setup(client)
+    _send(client, base)
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert _wake(client, base, "issue", **_snapshot(base, wake)).status_code == 409
+    assert _move(client, base).status_code == 200  # legacy behavior is unchanged
+
+
+def test_existing_opencode_wake_rows_upgrade_to_legacy_mode(tmp_path):
+    import sqlite3
+    from sqlalchemy import create_engine
+
+    from storage.sqlite_schema import SQLiteSchemaMixin
+
+    path = tmp_path / "relay.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE relay_codex_wake_reservations (recipient_endpoint_id VARCHAR PRIMARY KEY, retry_not_before FLOAT)")
+        db.execute("CREATE TABLE relay_opencode_wakes (endpoint_id VARCHAR PRIMARY KEY, generation INTEGER)")
+        db.execute("INSERT INTO relay_opencode_wakes VALUES ('relay-session-0', 3)")
+    SQLiteSchemaMixin._ensure_relay_wake_columns(create_engine(f"sqlite:///{path}"))
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT mode, capability_hash, issued FROM relay_opencode_wakes").fetchall() == [("legacy", None, 0)]

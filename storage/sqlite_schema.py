@@ -569,6 +569,11 @@ class RelayOpenCodeWakeRecord(Base):
     payload_chars = Column(Integer, nullable=True)
     failures = Column(Integer, nullable=False, default=0)
     retry_not_before = Column(DateTime(timezone=True), nullable=True)
+    # Negotiated ownership: the owner proves itself with a capability (stored hashed), and
+    # `issued` records submit authority before native issuance. Legacy rows keep lease rules.
+    mode = Column(String, nullable=False, default="legacy", server_default="legacy")
+    capability_hash = Column(String, nullable=True)
+    issued = Column(Integer, nullable=False, default=0, server_default="0")
 
 
 class RelayCodexWakeReservationRecord(Base):
@@ -1243,6 +1248,14 @@ class SQLiteSchemaMixin:
                 connection.execute(text(
                     "ALTER TABLE relay_codex_wake_reservations ADD COLUMN retry_not_before FLOAT"
                 ))
+            opencode = {row[1] for row in connection.execute(text("PRAGMA table_info(relay_opencode_wakes)"))}
+            for name, sql in {
+                "mode": "ALTER TABLE relay_opencode_wakes ADD COLUMN mode VARCHAR NOT NULL DEFAULT 'legacy'",
+                "capability_hash": "ALTER TABLE relay_opencode_wakes ADD COLUMN capability_hash VARCHAR",
+                "issued": "ALTER TABLE relay_opencode_wakes ADD COLUMN issued INTEGER NOT NULL DEFAULT 0",
+            }.items():
+                if opencode and name not in opencode:
+                    connection.execute(text(sql))
 
     @staticmethod
     def _ensure_relay_delivery_columns(engine) -> None:

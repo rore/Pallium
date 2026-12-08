@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 import json
 import re
 import sqlite3
@@ -26,6 +27,7 @@ from core.relay import (
     RELAY_TRACE_MAX_SEQUENCE,
     RelayConflictError,
     RelayNotFoundError,
+    RelayUnavailableError,
 )
 from redaction import redact_sensitive
 from core.errors import ImmediateTransactionBusyError, _relay_opencode_verb
@@ -50,6 +52,8 @@ from storage.sqlite_schema import (
 )
 
 
+# ponytail: test-only switch until negotiated OpenCode ownership qualifies; no runtime knob.
+OPENCODE_NEGOTIATED_MODE_ENABLED = False
 _REPAIR_ENDPOINT_RE = re.compile(r"^relay-session-[0-9a-f]{32}$")
 _REPAIR_DELIVERY_RE = re.compile(r"^relay-delivery-[0-9a-f]{32}$")
 _TRACE_ATTEMPT_RE = re.compile(r"^relay-activation-[0-9a-f]{32}$")
@@ -384,6 +388,10 @@ class SQLiteRelayMixin:
             or wake.scope_generation != request["scope_generation"]
         ):
             raise RelayConflictError("OpenCode registration is missing or stale")
+        if not enrollment and wake.mode == "negotiated" and not self._opencode_capability_matches(
+            wake, request.get("capability"),
+        ):
+            raise RelayConflictError("OpenCode registration is missing or stale")
         if request.get("generation") is not None and (
             wake is None or wake.generation != request["generation"]
             or wake.delivery_id != request["delivery_id"]
@@ -393,9 +401,26 @@ class SQLiteRelayMixin:
         return session, wake
 
     @staticmethod
+    def _refuse_unresolved_opencode_flight(wake):
+        # A negotiated owner recorded submit authority for a native input. Stock OpenCode cannot
+        # revoke it, so move, close and rebind wait until the exact flight settles. Legacy rows
+        # and unissued reservations never block.
+        if wake is not None and wake.mode == "negotiated" and wake.issued:
+            raise RelayConflictError(
+                "opencode_flight_unresolved: an OpenCode wake is in flight for this session; retry later"
+            )
+
+    @staticmethod
+    def _opencode_capability_matches(wake, capability):
+        return isinstance(capability, str) and wake.capability_hash is not None and hmac.compare_digest(
+            hashlib.sha256(capability.encode()).hexdigest(), wake.capability_hash,
+        )
+
+    @staticmethod
     def _invalidate_opencode_wake(wake):
         if wake is not None:
             wake.generation += 1
+            wake.issued = 0
             wake.delivery_id = None
             wake.claim_attempts = None
             wake.payload_chars = None
@@ -406,14 +431,14 @@ class SQLiteRelayMixin:
         self, *, operation, session_ref, container_ref, endpoint_id, scope_generation,
         native_location, owner_id, generation=None, delivery_id=None,
         native_input_id=None, terminal_message_id=None, max_chars=2300, max_messages=1,
-        require_unclaimed=False, now=None,
+        require_unclaimed=False, capability=None, now=None,
     ) -> dict[str, Any]:
         request = dict(
             session_ref=session_ref, container_ref=container_ref, endpoint_id=endpoint_id,
             scope_generation=scope_generation, native_location=native_location,
             owner_id=owner_id, generation=generation, delivery_id=delivery_id,
             native_input_id=native_input_id,
-            require_unclaimed=require_unclaimed,
+            require_unclaimed=require_unclaimed, capability=capability,
         )
         current = _now(now)
         if operation == "context":
@@ -450,9 +475,16 @@ class SQLiteRelayMixin:
 
             observe("body_setup")
             observe("binding")
-            session, wake = self._opencode_binding(db, request, current, enrollment=operation == "enroll")
+            session, wake = self._opencode_binding(
+                db, request, current, enrollment=operation in {"enroll", "negotiate"},
+            )
             observe("state_update")
+            minted = None
+            if operation == "negotiate":
+                minted = self._negotiate_opencode_owner(wake, request, current)
             if operation == "enroll":
+                if wake is not None and wake.mode == "negotiated":
+                    raise RelayConflictError("OpenCode endpoint has a negotiated owner; legacy enrollment cannot replace it")
                 if wake is None:
                     wake = RelayOpenCodeWakeRecord(
                         endpoint_id=session.id, scope_generation=scope_generation,
@@ -472,8 +504,13 @@ class SQLiteRelayMixin:
                 wake.owner_expires_at = current + timedelta(seconds=15)
                 session.last_seen_at = current
             elif operation == "detach":
-                wake.owner_id = None
+                if wake.mode != "negotiated":  # a negotiated owner keeps its identity and capability
+                    wake.owner_id = None
                 wake.owner_expires_at = current
+            elif operation == "issue":
+                if wake.mode != "negotiated" or wake.delivery_id is None or wake.terminal:
+                    raise RelayConflictError("OpenCode submit authority requires a negotiated owner and an open anchor")
+                wake.issued = 1
             elif operation == "admitted":
                 wake.admitted = 1
             elif operation == "terminal":
@@ -493,10 +530,10 @@ class SQLiteRelayMixin:
                 if wake.delivery_id and wake.terminal:
                     if not eligible and (anchor is None or anchor.state != "claimed" or not message or _now(message.expires_at) <= current):
                         wake.delivery_id = None
-                        wake.failures = 0
+                        wake.failures = wake.issued = 0
                     elif eligible and wake.failures < 20 and _now(wake.retry_not_before) <= current:
                         wake.generation += 1
-                        wake.admitted = wake.terminal = 0
+                        wake.admitted = wake.terminal = wake.issued = 0
                         wake.claim_attempts = wake.payload_chars = None
                         wake.failures += 1
                         wake.retry_not_before = None
@@ -523,11 +560,42 @@ class SQLiteRelayMixin:
                         wake.claim_attempts = wake.payload_chars = None
                         wake.retry_not_before = None
             observe("response")
-            return {
+            result = {
                 "session": self._relay_session_view(db, session, current, RELAY_RECENT_SECONDS),
                 "wake": self._opencode_wake_view(wake), "deliveries": [],
                 "restored": False, "has_more": False, "remaining_count": 0,
             }
+            if minted is not None:
+                result["capability"] = minted
+            return result
+
+    def _negotiate_opencode_owner(self, wake, request, current):
+        """Opt in, reconnect, or take over a quiescent negotiated endpoint; return a fresh capability."""
+        if not OPENCODE_NEGOTIATED_MODE_ENABLED:
+            raise RelayUnavailableError("OpenCode negotiated ownership is not enabled")
+        if wake is None or wake.scope_generation != request["scope_generation"] or (
+            wake.native_location != request["native_location"]
+        ):
+            raise RelayConflictError("OpenCode registration is missing or stale")
+        live = _now(wake.owner_expires_at) > current
+        if wake.mode != "negotiated":
+            # Opt-in only by the live legacy owner with nothing reserved or admitted.
+            if wake.owner_id != request["owner_id"] or not live or wake.delivery_id is not None or wake.admitted:
+                raise RelayConflictError("OpenCode negotiation requires the live owner of a quiescent endpoint")
+        elif not (
+            wake.owner_id == request["owner_id"]
+            and self._opencode_capability_matches(wake, request.get("capability"))
+        ):
+            if live:
+                raise RelayConflictError("OpenCode endpoint already has a live native owner")
+            self._refuse_unresolved_opencode_flight(wake)
+            self._invalidate_opencode_wake(wake)  # nothing was issued: the reservation is safe to drop
+        token = secrets.token_urlsafe(32)
+        wake.mode = "negotiated"
+        wake.owner_id = request["owner_id"]
+        wake.capability_hash = hashlib.sha256(token.encode()).hexdigest()
+        wake.owner_expires_at = current + timedelta(seconds=15)
+        return token
 
     def relay_opencode_wake_active(self, endpoint_id: str, *, now=None) -> bool:
         current = _now(now)
@@ -1801,6 +1869,8 @@ class SQLiteRelayMixin:
                         raise RelayConflictError("Relay transition source is not active")
                     if generation != previous_scope_generation:
                         raise RelayConflictError("stale Relay scope generation")
+                    if runtime == "opencode":
+                        self._refuse_unresolved_opencode_flight(db.get(RelayOpenCodeWakeRecord, source.id))
                     source.container_ref = container_ref
                     generation = previous_scope_generation + 1
                     if generation_row is None:
@@ -2412,10 +2482,11 @@ class SQLiteRelayMixin:
             )
             if row is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
+            wake = db.get(RelayOpenCodeWakeRecord, row.id) if runtime == "opencode" else None
+            self._refuse_unresolved_opencode_flight(wake)
             row.state = "closed"
             row.closed_at = current
             if runtime == "opencode":
-                wake = db.get(RelayOpenCodeWakeRecord, row.id)
                 self._invalidate_opencode_wake(wake)
                 if wake is not None:
                     wake.owner_id = None
