@@ -186,6 +186,9 @@ class RelayService:
         if not all(callable(getattr(store, name, None)) for name in required):
             raise RelayUnavailableError("relay is not supported by the configured storage")
         self._store = store
+        from core.opencode_wake_hub import OpenCodeWakeHub
+
+        self.opencode_wake_hub = OpenCodeWakeHub()  # in-memory OpenCode wake hints; no DB while idle
 
     @staticmethod
     def _scope(container_ref: str) -> str:
@@ -635,7 +638,7 @@ class RelayService:
             )
         recipient_runtime, recipient_kind, recipient_value = parse_selector(recipient)
         raw_payload, stored_payload = _stored_payload(payload)
-        return self._store.relay_send(
+        return self._hint_opencode(self._store.relay_send(
             message_id=_opaque(message_id, "message_id", maximum=128) if message_id else f"relay-msg-{uuid.uuid4().hex}",
             sender_runtime=validate_runtime(sender_runtime),
             sender_session_ref=_opaque(sender_session_ref, "sender_session_ref"),
@@ -650,7 +653,18 @@ class RelayService:
             expiry_supplied=expiry_supplied,
             in_reply_to=None if in_reply_to is None else _opaque(in_reply_to, "in_reply_to", maximum=128),
             now=now,
-        )
+        ))
+
+    def _hint_opencode(self, result: dict[str, Any]) -> dict[str, Any]:
+        """After commit, hint the owners of OpenCode recipients (in memory, no I/O)."""
+        try:
+            self.opencode_wake_hub.notify(
+                d["recipient_endpoint_id"] for d in result.get("deliveries") or ()
+                if d.get("recipient_runtime") == "opencode" and d.get("state") == "pending"
+            )
+        except Exception:
+            pass  # a lost hint is recovered by the due-mail sweep
+        return result
 
     def reply(
         self,
@@ -675,7 +689,7 @@ class RelayService:
         delivery = _opaque(delivery_id, "delivery_id", maximum=128)
         raw_payload, stored_payload = _stored_payload(payload)
         reply_id = "relay-reply-" + hashlib.sha256(delivery.encode("utf-8")).hexdigest()
-        return self._store.relay_reply_atomic(
+        return self._hint_opencode(self._store.relay_reply_atomic(
             delivery_id=delivery,
             receipt=_opaque(receipt, "receipt", maximum=64) if receipt is not None else None,
             reply_message_id=reply_id,
@@ -685,7 +699,7 @@ class RelayService:
             expires_in_seconds=expires_in_seconds,
             expiry_supplied=expiry_supplied,
             now=now,
-        )
+        ))
 
     def pending_candidate(
         self,
@@ -740,6 +754,10 @@ class RelayService:
             ):
                 raise ValueError(f"invalid {name}")
         result = self._store.relay_opencode_wake(**request)
+        if request["operation"] == "enroll":
+            result["wait_token"] = self.opencode_wake_hub.enrolled(request["owner_id"], request["endpoint_id"])
+        elif request["operation"] == "detach":
+            self.opencode_wake_hub.released(request["owner_id"], request["endpoint_id"])
         if request["operation"] == "admitted" and result.get("wake", {}).get("admitted"):
             self.record_trace_event({
                 "attempt_id": "relay-activation-" + hashlib.sha256(
@@ -752,8 +770,14 @@ class RelayService:
             })
         return result
 
+    def opencode_sweep_due(self) -> int:
+        """Re-hint owners of due OpenCode mail; covers lost hints and service restarts."""
+        due = self._store.relay_opencode_due_endpoints()
+        self.opencode_wake_hub.notify(due)
+        return len(due)
+
     def opencode_wake_active(self, endpoint_id: str) -> bool:
-        return self._store.relay_opencode_wake_active(endpoint_id)
+        return self._store.relay_opencode_wake_active(endpoint_id, owner_live=self.opencode_wake_hub.live)
 
     def session_scope_by_endpoint(self, endpoint_id: str) -> dict[str, str]:
         """Resolve an exact Relay endpoint's current scope."""

@@ -377,9 +377,10 @@ class SQLiteRelayMixin:
             raise RelayNotFoundError("OpenCode endpoint not found in the requested scope")
         if session.state != "active" or request["scope_generation"] != (scope.generation if scope else 0):
             raise RelayConflictError("OpenCode endpoint is closed or its scope changed")
+        # The owner ID is the instance's unreturned random identity: the same owner reacquires its
+        # lapsed lease on addressed work. Only another owner is bound by the lease (enroll takeover).
         if not enrollment and (
             wake is None or wake.owner_id != request["owner_id"]
-            or _now(wake.owner_expires_at) <= current
             or wake.native_location != request["native_location"]
             or wake.scope_generation != request["scope_generation"]
         ):
@@ -462,6 +463,7 @@ class SQLiteRelayMixin:
                     )
                     db.add(wake)
                 elif wake.owner_id not in {None, owner_id} and _now(wake.owner_expires_at) > current:
+                    # Only a live lease protects an owner; a quiet chat's lapsed lease may pass to another window.
                     raise RelayConflictError("OpenCode endpoint already has a live native owner")
                 if wake.scope_generation != scope_generation or wake.native_location != native_location:
                     self._invalidate_opencode_wake(wake)
@@ -549,14 +551,31 @@ class SQLiteRelayMixin:
                 "restored": False, "has_more": False, "remaining_count": 0,
             }
 
-    def relay_opencode_wake_active(self, endpoint_id: str, *, now=None) -> bool:
+    def relay_opencode_due_endpoints(self, *, limit: int = 256, now=None) -> list[str]:
+        """Endpoints with due OpenCode mail (one indexed read), for the lost-hint sweep."""
+        current = _now(now)
+        with self._relay_session_factory() as db:
+            rows = db.execute(
+                select(RelayDeliveryRecord.recipient_endpoint_id)
+                .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
+                .where(
+                    RelayDeliveryRecord.recipient_runtime == "opencode",
+                    RelayDeliveryRecord.recipient_endpoint_id.is_not(None),
+                    RelayMessageRecord.expires_at > current,
+                    _wake_pending(current, True),
+                ).distinct().limit(limit)
+            ).scalars().all()
+        return list(rows)
+
+    def relay_opencode_wake_active(self, endpoint_id: str, *, now=None, owner_live=None) -> bool:
         current = _now(now)
         with self._relay_session_factory() as db:
             wake = db.get(RelayOpenCodeWakeRecord, endpoint_id)
             session = db.get(RelaySessionRecord, endpoint_id)
             scope = db.get(RelayEndpointGenerationRecord, endpoint_id)
             return bool(wake and session and session.state == "active" and session.runtime == "opencode"
-                        and wake.owner_id and _now(wake.owner_expires_at) > current
+                        and wake.owner_id and (_now(wake.owner_expires_at) > current
+                                               or (owner_live is not None and owner_live(wake.owner_id)))
                         and wake.scope_generation == (scope.generation if scope else 0))
 
     @staticmethod

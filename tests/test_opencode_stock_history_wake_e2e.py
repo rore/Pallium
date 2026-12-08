@@ -224,6 +224,8 @@ try{
  const {default:production}=await import(process.env.HISTORY_PLUGIN);
  cleanup=await production.setup(ctx);
  await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.status===200));
+ // Wake on send: the instance's held wait returns the hint, then the next timer tick polls.
+ await until(()=>calls.some(c=>c.body?.wait_token&&c.status===200));await turn();
  tick();await until(()=>compacted);
  await until(()=>calls.some(c=>c.body?.operation==='admitted'&&c.status===200));
  await until(()=>logs.some(l=>l.includes('wake deferred'))||waits>0);

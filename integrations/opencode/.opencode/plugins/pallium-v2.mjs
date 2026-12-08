@@ -89,6 +89,8 @@ export default {
     let retirement = 0;
     let freshWitnessEnabled = true;
     let discoveryNeeded = true;
+    let waitToken = null; // authorizes this instance's one wake wait; from enroll
+    let tokenArrived = () => {};
 
     const log = (message) => { try { ctx.app?.log?.({ service: "pallium", level: "warn", message }); } catch {} };
     const state = (id) => {
@@ -257,6 +259,7 @@ export default {
       if (recovery && !recovery.current()) return;
       const request = wakeResponseContext(id, item);
       const response = await wakeRequest(id, item, "enroll", {}, recovery?.onHttpError, recovery?.request);
+      if (typeof response?.wait_token === "string") { waitToken = response.wait_token; tokenArrived(); }
       if (guard && !guard.valid) return;
       if (recovery && !recovery.accept(request, response)) return;
       if (applyWakeResponse(id, item, request, response)) return response;
@@ -615,6 +618,7 @@ export default {
       const witness = item?.witness;
       if (!live(id, item, signal) || item.busy || !item.endpointId) return;
       item.busy = true;
+      item.hinted = false;
       try {
         const initial = scopeCurrent(id, item, signal);
         const ownership = await owned(id, item, signal);
@@ -1283,10 +1287,41 @@ export default {
       finally { discovering = false; }
     };
     void discover();
+    // Idle chats cost Relay nothing: the timer polls only chats with a wake in progress
+    // (Relay returned an assigned delivery). New mail arrives as a hint on the wait below.
     const timer = setInterval(() => {
       void discover();
-      for (const [id, item] of sessions) { void maintainReceipts(id, item); void poll(id); }
+      for (const [id, item] of sessions) { void maintainReceipts(id, item); if (item.wake || item.hinted) void poll(id); }
     }, POLL_MS);
+    const rest = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
+    const waitForMail = async () => {
+      let backoff = POLL_MS;
+      let reenroll = false;
+      while (!disposed) {
+        const token = waitToken;
+        if (!token) {
+          // A service restart forgets wait tokens and owners: one enrollment pass restores both.
+          if (reenroll) {
+            reenroll = false;
+            for (const [id, item] of [...sessions]) if (!disposed && item.endpointId) await enroll(id, item);
+          }
+          if (!waitToken) await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(30000)]);
+          continue;
+        }
+        let unauthorized = false;
+        const result = await pallium.relayRequest("POST", "/relay/opencode/wake/wait",
+          { owner_id: ownerId, wait_token: token, timeout_seconds: 25 }, 30000, abort.signal,
+          (status) => { unauthorized = status === 401; });
+        if (disposed) return;
+        if (unauthorized) { if (waitToken === token) { waitToken = null; reenroll = true; } continue; }
+        if (!Array.isArray(result?.endpoint_ids)) { await rest(backoff); backoff = Math.min(backoff * 2, 30000); continue; }
+        backoff = POLL_MS;
+        for (const endpointId of result.endpoint_ids)
+          // ponytail: the next timer tick polls hinted chats (<= POLL_MS latency, as before); poll on hint if that matters.
+          for (const item of sessions.values()) if (item.endpointId === endpointId) item.hinted = true;
+      }
+    };
+    void waitForMail();
     timer.unref?.();
     return () => {
       if (cleanup) return cleanup;

@@ -38,6 +38,8 @@ from api.schemas import (
     RelayTurnRequest,
     RelayTurnResponse,
     RelayOpenCodeWakeRequest,
+    RelayOpenCodeWaitRequest,
+    RelayOpenCodeWaitResponse,
     RelayOpenCodeWakeResponse,
     CorrectMemoryRequest,
     CorrectMemoryResponse,
@@ -1060,6 +1062,31 @@ def create_router(
     @router.post("/relay/sessions/close", response_model=RelaySessionResponse)
     async def relay_close_session(request: RelaySessionMutationRequest):
         return await _with_relay_activation(await _relay_call("close_session", lambda: _relay().close_session(**request.model_dump())))
+
+    opencode_sweep = {"next": 0.0}
+
+    @router.post("/relay/opencode/wake/wait", response_model=RelayOpenCodeWaitResponse)
+    async def opencode_wake_wait(request: RelayOpenCodeWaitRequest):
+        """Hold one wait per OpenCode instance: no worker, connection or lock while idle."""
+        relay = _relay()
+        hub = relay.opencode_wake_hub
+        if not hub.authorized(request.owner_id, request.wait_token):
+            raise HTTPException(status_code=401, detail="OpenCode wake wait requires a current enrollment")
+        now = time.monotonic()
+        if now >= opencode_sweep["next"]:
+            # ponytail: one service-wide due-mail sweep per 30 s, driven by waits; a lost hint waits up to 30 s.
+            opencode_sweep["next"] = now + 30.0
+            try:
+                await _relay_call("opencode_sweep", relay.opencode_sweep_due)
+            except HTTPException:
+                pass
+        try:
+            ready = await hub.wait(request.owner_id, request.wait_token, request.timeout_seconds)
+        except OverflowError:
+            raise HTTPException(status_code=503, detail="too many OpenCode wake waits", headers={"Retry-After": "5"})
+        if ready is None:
+            raise HTTPException(status_code=401, detail="OpenCode wake wait requires a current enrollment")
+        return {"endpoint_ids": ready}
 
     @router.post("/relay/opencode/wake", response_model=RelayOpenCodeWakeResponse)
     async def opencode_wake(request: RelayOpenCodeWakeRequest, include_activation: str | None = None):

@@ -4,6 +4,8 @@ Set PALLIUM_OPENCODE_STOCK_BINARY to a released OpenCode CLI (2.4.4+, managed `s
 1. Race: the plugin's `issue` is held at the Relay boundary while an ordinary turn claims and
    ACKs the same delivery. Relay then answers "skipped": no native wake input is ever created.
 2. A later unattended delivery wakes the session: one grant, one ACK, a successful first idle.
+3. Wake on send: after a quiet interval longer than the 15 s owner lease (no polls, only the
+   instance's held wait), a send wakes the session with the exact payload, once.
 """
 
 import base64
@@ -49,9 +51,12 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
                 arrived.set()
                 assert release.wait(30), "issue gate not released"
             response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
-            if body:
+            if self.path == "/relay/opencode/wake/wait":
+                ops.append({"op": "wait", "status": response.status_code})
+            elif body:
                 ops.append({"op": body["operation"], "status": response.status_code,
-                            "issue": response.json().get("issue") if response.is_success else None})
+                            "issue": response.json().get("issue") if response.is_success else None,
+                            "text": response.text if body["operation"] == "context" else None})
             data = response.content
             self.send_response(response.status_code)
             self.send_header("Content-Type", "application/json")
@@ -150,7 +155,8 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         session = api("POST", "/api/session", {"location": {"directory": directory}})["data"]["id"]
         assert client.post("/relay/turn", json={"runtime": "opencode", "session_ref": session, **scope}).is_success
         assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).is_success
-        eventually(lambda: any(o["op"] == "poll" and o["status"] == 200 for o in ops))
+        # Wake on send: the instance enrolls and holds one wait; an idle chat is not polled.
+        eventually(lambda: any(o["op"] == "enroll" and o["status"] == 200 for o in ops) and any(o["op"] == "wait" for o in ops))
 
         def send(payload):
             response = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
@@ -202,6 +208,26 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         assert eventually(first_idle, 60)["outcome"] == "succeeded"
         assert delivery(second)["attempts"] == 1
         eventually(lambda: any(o["op"] == "terminal" and o["status"] == 200 for o in ops[mark:]), 30)
+
+        # Phase 3: quiet past the 15 s lease, then a send wakes the chat with the exact payload, once.
+        time.sleep(3)  # let terminal follow-up settle
+        mark = len(ops)
+        time.sleep(20)
+        assert {o["op"] for o in ops[mark:]} <= {"wait"}, "idle chat ran Relay wake operations: " + json.dumps(ops[mark:])
+        mark = len(ops)
+        third = send("QUIET_THIRD_ü")
+        eventually(lambda: delivery(third)["state"] == "delivered", 60)
+        assert [o["issue"] for o in ops[mark:] if o["op"] == "issue"] == ["granted"]
+        contexts = [json.dumps(json.loads(o["text"]), ensure_ascii=False) for o in ops[mark:] if o["op"] == "context" and o["text"]]
+        assert any("QUIET_THIRD_ü" in text for text in contexts), "the wake context carried the exact payload"
+        inputs = wake_inputs()
+        assert len(inputs) == 2 and inputs[1]["metadata"]["delivery_id"] == third["deliveries"][0]["delivery_id"]
+        rows = history()
+        start = next(i for i, m in enumerate(rows) if m.get("id") == inputs[1]["id"])
+        assert [m for m in rows[start + 1:] if m.get("type") == "user"] == [], "no extra nudge prompt"
+        third_idle = eventually(lambda: next((m for m in history()[start + 1:] if m.get("type") == "idle"), None), 60)
+        assert third_idle["outcome"] == "succeeded"
+        assert delivery(third)["attempts"] == 1
     finally:
         if host.poll() is None:
             host.kill()
