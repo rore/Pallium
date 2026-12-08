@@ -7,6 +7,21 @@ import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 const profile = mkdtempSync(path.join(tmpdir(), "pallium-caller-"));
+// Relay grants each wake's pre-submit "issue" unless a test's fake Relay answers it explicitly.
+{
+  let installed = globalThis.fetch;
+  const grant = (fetch) => typeof fetch !== "function" ? fetch : async (url, init) => {
+    const response = await fetch(url, init);
+    let body;
+    try { body = init?.body ? JSON.parse(init.body) : null; } catch { body = null; }
+    if (body?.operation !== "issue" || !response?.ok || typeof response.text !== "function") return response;
+    const raw = await response.text();
+    const value = raw ? JSON.parse(raw) : null;
+    const granted = value && typeof value === "object" && !("issue" in value) ? { ...value, issue: "granted" } : value;
+    return { ...response, ok: true, text: async () => JSON.stringify(granted), json: async () => granted };
+  };
+  Object.defineProperty(globalThis, "fetch", { configurable: true, get: () => installed, set: (fn) => { installed = grant(fn); } });
+}
 const previousEnv = Object.fromEntries(["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PALLIUM_HOOK_ACTOR_REF"].map((key) => [key, process.env[key]]));
 for (const key of Object.keys(previousEnv)) process.env[key] = key === "PALLIUM_HOOK_ACTOR_REF" ? "fixture-actor" : profile;
 after(() => { for (const [key, value] of Object.entries(previousEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } rmSync(profile, { recursive: true, force: true }); });
@@ -4799,5 +4814,25 @@ for (const count of [0, 1, 9]) {
       globalThis.fetch = async () => jsonResponse({});
       try { await Promise.all([disposing, again]); } finally { globalThis.fetch = oldFetch; await f.close(); }
     }
+  });
+}
+
+
+for (const [answer, prompts] of [["granted", 1], ["legacy", 1], ["skipped", 0], [null, 0], [422, 0]]) {
+  test(`wake submits only on Relay's pre-submit grant: ${answer}`, async () => {
+    const f = await callerFixture({ wake: snapshot(), fetch: async (path, body) => {
+      if (path === "/relay/opencode/wake" && body.operation === "issue" && answer === 422)
+        return { ok: false, status: 422, text: async () => JSON.stringify({ detail: [] }), body: { cancel: async () => {} } };
+    }, response: async (route, body) => {
+      if (route === "/relay/opencode/wake" && body.operation === "issue")
+        return answer === null ? null : { session: relaySession, wake: snapshot(), deliveries: [], issue: answer };
+    } });
+    try {
+      await f.tick();
+      await pause();
+      assert.equal(f.native.prompt.length, prompts);
+      const issue = f.calls.filter((c) => c.body.operation === "issue");
+      assert.ok(issue.length >= 1 && issue[0].body.native_input_id === nativeID);
+    } finally { await f.close(); }
   });
 }
