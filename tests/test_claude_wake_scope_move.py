@@ -317,6 +317,17 @@ def test_late_claim_on_a_typed_prompt_keeps_the_short_budget(harness, monkeypatc
     assert h.deliveries()[0][:2] == ("claimed", 1), "late answer: committed claim, payload not emitted"
 
 
+def test_slow_move_answer_still_arms_bound_idle(harness) -> None:
+    """A moving Stop whose metadata-only move answers after 0.75 s still arms bound idle."""
+    h = harness
+    h.send()
+    h.lose = ["slow"]
+    h.cwd[0] = B
+    h.run_stop()
+    assert len(h.turns) == 1 and _state(h.registry) == "idle"
+    _wake_and_emit_once(h)
+
+
 def test_intermediate_intent_is_left_to_the_natural_turn(harness) -> None:
     h = harness
     h.send()
