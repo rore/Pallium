@@ -37,19 +37,26 @@ def _reap_pending_windows_writes(win32event, win32file) -> None:
 WAKE_NOTICE = "Pallium Relay wake notice: new messages available."
 
 
-def _wake_frame() -> dict:
-    """One peer frame; the msg_id marker makes content unique so the native duplicate filter keeps it."""
-    msg_id = uuid.uuid4().hex
+def _wake_frame(frame_id: str | None = None) -> dict:
+    """One peer frame; the msg_id marker makes content unique so the native duplicate filter keeps it.
+
+    A registry-derived frame_id lets the prompt hook prove native admission of this exact frame.
+    """
+    msg_id = frame_id or uuid.uuid4().hex
     content = f"{WAKE_NOTICE} [pallium-wake:v1:{msg_id}]"
     return {"msgV": 1, "msg_id": msg_id, "type": "user", "message": {"role": "user", "content": content}, "priority": "next", "from": "pallium-relay"}
 
 
-def claude_wake_transport(socket_path: str, token: str) -> ActivationAttemptResult:
+def claude_wake_transport(socket_path: str, token: str, *, frame_id: str | None = None) -> ActivationAttemptResult:
     """Write auth and one peer frame, preserving pre/post-frame certainty."""
-    return _windows_transport(socket_path, token) if os.name == "nt" else _posix_transport(socket_path, token)
+    return (_windows_transport(socket_path, token, frame_id) if os.name == "nt"
+            else _posix_transport(socket_path, token, frame_id))
 
 
-def _posix_transport(socket_path: str, token: str) -> ActivationAttemptResult:
+claude_wake_transport.accepts_frame_id = True
+
+
+def _posix_transport(socket_path: str, token: str, frame_id: str | None = None) -> ActivationAttemptResult:
     sock = None
     frame_started = False
     try:
@@ -57,7 +64,7 @@ def _posix_transport(socket_path: str, token: str) -> ActivationAttemptResult:
         sock.settimeout(2.0)
         sock.connect(socket_path)
         sock.sendall((json.dumps({"type": "auth", "token": token}) + "\n").encode("utf-8"))
-        frame = _wake_frame()
+        frame = _wake_frame(frame_id)
         frame_started = True
         sock.sendall((json.dumps(frame) + "\n").encode("utf-8"))
         return ActivationAttemptResult(
@@ -83,7 +90,7 @@ def _posix_transport(socket_path: str, token: str) -> ActivationAttemptResult:
                 pass
 
 
-def _windows_transport(socket_path: str, token: str) -> ActivationAttemptResult:
+def _windows_transport(socket_path: str, token: str, frame_id: str | None = None) -> ActivationAttemptResult:
     try:
         import pywintypes
         import win32event
@@ -98,7 +105,7 @@ def _windows_transport(socket_path: str, token: str) -> ActivationAttemptResult:
         auth = (json.dumps({"type": "auth", "token": token}) + "\n").encode("utf-8")
         if not _windows_write(handle, auth, pywintypes, win32event, win32file, winerror):
             return ActivationAttemptResult("deferred", "auth_write_failed", native_retry_safe=True)
-        frame = _wake_frame()
+        frame = _wake_frame(frame_id)
         frame_started = True
         if not _windows_write(handle, (json.dumps(frame) + "\n").encode("utf-8"), pywintypes, win32event, win32file, winerror):
             return ActivationAttemptResult(

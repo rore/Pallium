@@ -3205,7 +3205,8 @@ def _claude_stop_with_delivery(monkeypatch, name, registration_results):
     )
     monkeypatch.setattr(
         hook, "relay_request",
-        lambda _m, _p, payload, **_k: payloads.append(payload) or _turn_response([DELIVERY]),
+        lambda _m, _p, payload, **_k: events.append(("pickup",))
+        or payloads.append(payload) or _turn_response([DELIVERY]),
     )
     monkeypatch.setattr(hook, "_emit_relay", lambda _text: events.append(("emit",)))
     monkeypatch.setattr(
@@ -3216,53 +3217,60 @@ def _claude_stop_with_delivery(monkeypatch, name, registration_results):
 
 def test_claude_stop_confirms_busy_before_emitting_opted_out_turn(monkeypatch):
     hook, events, payloads = _claude_stop_with_delivery(
-        monkeypatch, "claude_stop_busy_first", [True, True],
+        monkeypatch, "claude_stop_busy_first", [True],
     )
     with pytest.raises(SystemExit) as stopped:
         hook.main()
     assert stopped.value.code == 2
     assert payloads[0]["claude_turn_admission"] == "none"
-    assert events == [("register", True), ("register", False), ("emit",), ("ack",)]
+    assert events == [("register", False), ("pickup",), ("emit",), ("ack",)]
 
 
 @pytest.mark.parametrize("busy_result", [False, None])
 def test_claude_stop_leaves_lease_when_busy_is_unconfirmed(monkeypatch, busy_result):
     hook, events, _payloads = _claude_stop_with_delivery(
-        monkeypatch, "claude_stop_busy_unconfirmed", [True, busy_result, True],
+        monkeypatch, "claude_stop_busy_unconfirmed", [busy_result, busy_result],
     )
+    monkeypatch.setattr(hook, "claude_wake_credentials_usable", lambda: True)
+    monkeypatch.setattr(hook, "claude_scope_move_pending", lambda *_: False)
     hook.main()  # No exit 2: no emit, no ACK; the claim lease returns the delivery.
-    assert events == [("register", True), ("register", False), ("register", True)]
+    assert events == [("register", False), ("pickup",), ("register", False)]
 
 
-@pytest.mark.parametrize("idle_result", [False, None])
-def test_claude_stop_without_confirmed_idle_keeps_legacy_turn(monkeypatch, idle_result):
+@pytest.mark.parametrize("busy_result", [False, None])
+def test_claude_stop_without_native_credentials_keeps_legacy_turn(monkeypatch, busy_result):
     hook, events, payloads = _claude_stop_with_delivery(
-        monkeypatch, "claude_stop_legacy", [idle_result],
+        monkeypatch, "claude_stop_legacy", [busy_result],
     )
+    monkeypatch.setattr(hook, "claude_wake_credentials_usable", lambda: False)
     with pytest.raises(SystemExit) as stopped:
         hook.main()
     assert stopped.value.code == 2
     assert "claude_turn_admission" not in payloads[0]
-    assert events == [("register", True), ("emit",), ("ack",)]
+    assert events == [("register", False), ("pickup",), ("emit",), ("ack",)]
 
 
 def test_claude_stop_without_deliveries_flags_turn_and_ends_idle(monkeypatch):
     hook, events, payloads = _claude_stop_with_delivery(
         monkeypatch, "claude_stop_empty_flagged", [True, True],
     )
-    monkeypatch.setattr(hook, "relay_request", lambda _m, _p, payload, **_k: payloads.append(payload) or _turn_response([]))
+    monkeypatch.setattr(
+        hook, "relay_request",
+        lambda _m, _p, payload, **_k: events.append(("pickup",))
+        or payloads.append(payload) or _turn_response([]),
+    )
     hook.main()
     assert payloads[0]["claude_turn_admission"] == "none"
-    assert events == [("register", True), ("register", True)]
+    assert events == [("register", False), ("pickup",), ("register", True)]
 
 
-def test_claude_stop_output_failure_after_confirmed_busy_ends_idle_without_ack(monkeypatch):
+def test_claude_stop_output_failure_stays_busy_without_ack(monkeypatch):
     hook, events, _payloads = _claude_stop_with_delivery(
-        monkeypatch, "claude_stop_busy_emit_failure", [True, True, True],
+        monkeypatch, "claude_stop_busy_emit_failure", [True],
     )
     monkeypatch.setattr(hook, "_emit_relay", lambda _text: (_ for _ in ()).throw(OSError("closed")))
     hook.main()  # No exit 2 and no ACK; the claim lease returns the delivery.
-    assert events == [("register", True), ("register", False), ("register", True)]
+    assert events == [("register", False), ("pickup",)]
 
 
 def test_claude_turn_admission_rides_every_remap_request(monkeypatch, tmp_path: Path):
@@ -3314,7 +3322,7 @@ def test_claude_stop_invalid_scope_never_claims(monkeypatch):
     )
 
     hook.main()
-    assert registrations == [True, True]
+    assert registrations == [False]
 
 
 def test_claude_stop_does_not_claim_during_recursive_continuation(monkeypatch):
@@ -3374,23 +3382,26 @@ def test_claude_stop_does_not_ack_when_emission_fails(monkeypatch):
     hook.main()
 
     assert acknowledgements == []
-    assert registrations == [True, True]
+    assert registrations == [False]
 
 
 @pytest.mark.parametrize("broken_format", [False, True])
-def test_claude_stop_rearms_after_noncontinuing_probe(monkeypatch, broken_format):
+def test_claude_stop_rearms_only_after_confirmed_empty_pickup(monkeypatch, broken_format):
     hook = _load("claude_stop_rearm_" + str(broken_format), "integrations/claude-code/hooks/stop.py")
     registrations = []
     monkeypatch.setattr(hook, "read_hook_input", lambda: {"cwd": ".", "session_id": "target"})
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(hook, "register_claude_wake", lambda *_args, **kwargs: registrations.append(kwargs["idle"]))
-    monkeypatch.setattr(hook, "relay_request", lambda *_args, **_kwargs: _turn_response())
+    monkeypatch.setattr(
+        hook, "relay_request",
+        lambda *_args, **_kwargs: _turn_response([DELIVERY] if broken_format else []),
+    )
     if broken_format:
         monkeypatch.setattr(hook, "format_relay", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError()))
 
     hook.main()
-    assert registrations == [True, True]
+    assert registrations == ([False] if broken_format else [False, True])
 
 
 def test_claude_stop_emits_unicode_to_utf8_stderr_buffer(monkeypatch):
@@ -5388,7 +5399,92 @@ def test_claude_session_start_compact_keeps_idle_wake_eligibility(client, monkey
         server.server_close()
         thread.join(timeout=2)
 
-def test_claude_mid_turn_compact_stays_busy_until_stop_then_wakes(client, monkeypatch, tmp_path):
+@pytest.fixture
+def claude_registration_readback(monkeypatch):
+    import threading
+    from threading import Event
+
+    import core.claude_wake as wake
+
+    completed = Event()
+    observations = []
+
+    def respond(handler, raw, status, body, started, *, drop_reply=False):
+        is_registration = handler.path == "/internal/claude-wake/register"
+        dropped = is_registration and status == 204 and drop_reply
+        reply = "dropped" if dropped else "sent"
+        try:
+            if dropped:
+                handler.close_connection = True
+            else:
+                handler.send_response(status)
+                handler.send_header("Content-Type", "application/json")
+                handler.end_headers()
+                handler.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError) as exc:
+            if not is_registration:
+                raise
+            reply = type(exc).__name__
+        finally:
+            if is_registration:
+                observations.append((json.loads(raw)["intent_id"], status, time.monotonic() - started, reply))
+                completed.set()
+
+    def register(invoke, registry, key, *, idle, socket_path, token, drop_reply=False):
+        completed.clear()
+        count = len(observations)
+        previous = registry._registrations.get(key)
+        original_lock, original_register = wake._acquire_intent_lock, registry.register
+        target = registry._intent_path(*key)
+        lock_observations = []
+        handler = threading.local()  # only the live HTTP registration, never a reconciler replay
+
+        def observe_register(*args, **kwargs):
+            handler.live = kwargs.get("replayed") is not True
+            try:
+                return original_register(*args, **kwargs)
+            finally:
+                handler.live = False
+
+        def observe_lock(path):
+            started = time.monotonic()
+            handle = original_lock(path)
+            if path == target and getattr(handler, "live", False):
+                lock_observations.append((handle is not None, time.monotonic() - started))
+            return handle
+
+        with monkeypatch.context() as observed:
+            observed.setattr(wake, "_acquire_intent_lock", observe_lock)
+            observed.setattr(registry, "register", observe_register)
+            result = invoke()
+            assert completed.wait(5), ("registration POST did not finish", result, lock_observations)
+        assert len(observations) == count + 1, observations[count:]
+        intent_id, status, elapsed, reply = observations[-1]
+        evidence = (status, elapsed, reply, result, lock_observations)
+        assert intent_id and status == 204, evidence
+        with registry._lock:
+            applied = registry._registrations[key]
+            assert previous is None or applied.generation > previous.generation, evidence
+            assert (applied.state, applied.idle) == ("idle" if idle else "busy", idle), evidence
+            assert applied.socket_path == socket_path and applied.token == token
+            assert not registry._intent_path(*key).exists(), evidence
+            persisted, = [
+                row for row in json.loads(registry._canonical.read_bytes())["registrations"]
+                if (row["runtime"], row["session_ref"], row["container_ref"]) == key
+            ]
+            assert (persisted["generation"], persisted["state"], persisted["idle"]) == (
+                applied.generation, applied.state, idle,
+            ), evidence
+            assert persisted["socket_path"] == socket_path and persisted["token"] == token
+        if drop_reply:
+            assert result == "False" and reply == "dropped", evidence
+
+    return respond, register
+
+
+def test_claude_mid_turn_compact_stays_busy_until_stop_then_wakes(
+    client, monkeypatch, tmp_path, claude_registration_readback,
+):
     """Mid-turn compact keeps busy; Stop's idle registration (not compact) enables the wake."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -5398,9 +5494,11 @@ def test_claude_mid_turn_compact_stays_busy_until_stop_then_wakes(client, monkey
 
     loopback = TestClient(client.app, client=("127.0.0.1", 50000))
     events, registrations, wakes = [], [], []
+    respond, check_registration = claude_registration_readback
 
     class HTTP(BaseHTTPRequestHandler):
         def do_POST(self):
+            started = time.monotonic()
             raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             events.append(self.path)
             if self.path == "/query":
@@ -5410,10 +5508,7 @@ def test_claude_mid_turn_compact_stays_busy_until_stop_then_wakes(client, monkey
                 status, body = response.status_code, response.content
                 if self.path == "/internal/claude-wake/register":
                     registrations.append((status, json.loads(raw)["idle"]))
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(body)
+            respond(self, raw, status, body, started)
 
         def log_message(self, *_args):
             pass
@@ -5460,7 +5555,8 @@ def test_claude_mid_turn_compact_stays_busy_until_stop_then_wakes(client, monkey
                      {"runtime": "claude-code", "session_ref": "target", **scope}):
             assert client.post("/relay/turn", json=turn).status_code == 200
         # A turn is running: the real hook registration marks the session busy.
-        assert hook_python(register, container_ref, "busy") == "True"
+        check_registration(lambda: hook_python(register, container_ref, "busy"), registry, key,
+                           idle=False, socket_path=socket_path, token=token)
         before = registry._registrations[key]
 
         registrations.clear()
@@ -5512,7 +5608,8 @@ def test_claude_mid_turn_compact_stays_busy_until_stop_then_wakes(client, monkey
         during_pickup = pickup("mid-turn compact payload") + (delivery(during_message),)
 
         # The turn ends: Stop's own idle registration makes later work wakeable.
-        assert hook_python(register, container_ref, "idle") == "True"
+        check_registration(lambda: hook_python(register, container_ref, "idle"), registry, key,
+                           idle=True, socket_path=socket_path, token=token)
         later_message, later_delivery = send("after stop payload")
         deadline = time.monotonic() + 5
         while not wakes and time.monotonic() < deadline:
@@ -5537,8 +5634,13 @@ def test_claude_mid_turn_compact_stays_busy_until_stop_then_wakes(client, monkey
     assert released_view == ("busy", None, ("delivered", 1))
 
 
-@pytest.mark.parametrize("state", ["inflight", "pending_close", "pending_replacement", "refused", "lock_held"])
-def test_claude_session_start_compact_leaves_registry_state_untouched(client, monkeypatch, tmp_path, state):
+@pytest.mark.parametrize(("state", "drop_reply"), [
+    ("inflight", False), ("pending_close", False), ("pending_replacement", False),
+    ("refused", False), ("lock_held", False), ("pending_close", True),
+], ids=["inflight", "pending_close", "pending_replacement", "refused", "lock_held", "lost_registration_reply"])
+def test_claude_session_start_compact_leaves_registry_state_untouched(
+    client, monkeypatch, tmp_path, state, drop_reply, claude_registration_readback,
+):
     """Compact sends no registry request, so fences, intents, refusal and locks stay exact."""
     from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -5549,9 +5651,11 @@ def test_claude_session_start_compact_leaves_registry_state_untouched(client, mo
 
     loopback = TestClient(client.app, client=("127.0.0.1", 50000))
     events = []
+    respond, check_registration = claude_registration_readback
 
     class HTTP(BaseHTTPRequestHandler):
         def do_POST(self):
+            started = time.monotonic()
             raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             events.append(self.path)
             if self.path == "/query":
@@ -5559,10 +5663,7 @@ def test_claude_session_start_compact_leaves_registry_state_untouched(client, mo
             else:
                 response = loopback.post(self.path, content=raw, headers={"Content-Type": "application/json"})
                 status, body = response.status_code, response.content
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(body)
+            respond(self, raw, status, body, started, drop_reply=drop_reply)
 
         def log_message(self, *_args):
             pass
@@ -5604,10 +5705,14 @@ def test_claude_session_start_compact_leaves_registry_state_untouched(client, mo
             "import sys, common; print(common.resolve_container_ref(sys.argv[1], 'target', True, False))", str(project),
         )
         key = ("claude-code", "target", container_ref)
-        assert hook_python(
-            "import sys, common; common.start_hook_deadline(8); print(common.register_claude_wake('target', sys.argv[1], idle=True))",
-            container_ref,
-        ) == "True"
+        check_registration(
+            lambda: hook_python(
+                "import sys, common; common.start_hook_deadline(8); print(common.register_claude_wake('target', sys.argv[1], idle=True))",
+                container_ref,
+            ),
+            registry, key, idle=True, socket_path=env["CLAUDE_CODE_MESSAGING_SOCKET"],
+            token=env["CLAUDE_CODE_MESSAGING_TOKEN"], drop_reply=drop_reply,
+        )
         identity = {"runtime": "claude-code", "session_ref": "target", "container_ref": container_ref}
         intent_path = registry._intent_path(*key)
         if state == "inflight":
@@ -5673,7 +5778,9 @@ def test_claude_session_start_compact_leaves_registry_state_untouched(client, mo
 
 
 @pytest.mark.parametrize("failure", ["unreachable", "uncertain"])
-def test_claude_failed_wake_recovers_by_ordinary_pickup_then_wakes_again(client, monkeypatch, tmp_path, failure):
+def test_claude_failed_wake_recovers_by_ordinary_pickup_then_wakes_again(
+    client, monkeypatch, tmp_path, failure, claude_registration_readback,
+):
     """A stale credential's failed wake keeps custody; pickup ACKs once and wake resumes."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -5684,16 +5791,15 @@ def test_claude_failed_wake_recovers_by_ordinary_pickup_then_wakes_again(client,
 
     loopback = TestClient(client.app, client=("127.0.0.1", 50000))
     events, wakes = [], []
+    respond, check_registration = claude_registration_readback
 
     class HTTP(BaseHTTPRequestHandler):
         def do_POST(self):
+            started = time.monotonic()
             raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             events.append(self.path)
             response = loopback.post(self.path, content=raw, headers={"Content-Type": "application/json"})
-            self.send_response(response.status_code)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(response.content)
+            respond(self, raw, response.status_code, response.content, started)
 
         def log_message(self, *_args):
             pass
@@ -5753,7 +5859,8 @@ def test_claude_failed_wake_recovers_by_ordinary_pickup_then_wakes_again(client,
         for turn in ({"runtime": "codex", "session_ref": "sender", **scope},
                      {"runtime": "claude-code", "session_ref": "target", **scope}):
             assert client.post("/relay/turn", json=turn).status_code == 200
-        assert hook_python(register_idle, container_ref) == "True"
+        check_registration(lambda: hook_python(register_idle, container_ref), registry, key,
+                           idle=True, socket_path=socket_path, token=token)
 
         def send(text):
             sent = client.post("/relay/messages", json={
@@ -5800,7 +5907,8 @@ def test_claude_failed_wake_recovers_by_ordinary_pickup_then_wakes_again(client,
         after_ack_view = (after_ack.state, after_ack.delivery_id, delivery(message_id))
 
         # Stop's normal idle registration, then a distinct later delivery wakes.
-        assert hook_python(register_idle, container_ref) == "True"
+        check_registration(lambda: hook_python(register_idle, container_ref), registry, key,
+                           idle=True, socket_path=socket_path, token=token)
         later_message, later_delivery = send("later wake payload")
         assert wait_for(lambda: len(wakes) == 2)
         later = registry._registrations[key]

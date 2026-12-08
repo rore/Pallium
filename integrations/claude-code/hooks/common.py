@@ -1631,6 +1631,13 @@ def _write_wake_intent(payload: dict[str, object]) -> bool:
             if payload.get("closed") is True and "expected_admission_id" in payload and target.exists():
                 # Preserve every pending intent; reconciliation arbitrates the captured admission.
                 return False
+            if payload.get("closed") is not True and target.exists():
+                existing = _read_wake_intent(target)
+                if existing is None:
+                    return False
+                if existing.get("idle") is False and existing.get("frame_id") is not None:
+                    # Let the service settle this native admission before replacing it.
+                    return existing == payload
             temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
             if os.name != "nt":
                 try:
@@ -1651,19 +1658,39 @@ def _write_wake_intent(payload: dict[str, object]) -> bool:
         return False
 
 
+def _read_wake_intent(path: Path) -> dict[str, object] | None:
+    try:
+        with _open_atomic_state_file(path) as stream:
+            intent = json.loads(stream.read(_CREDENTIAL_BODY_MAX_BYTES + 1))
+    except (OSError, ValueError):
+        return None
+    return intent if isinstance(intent, dict) else None
+
+
+def _wake_frame_intent_id(frame_id: str, prompt_id: str) -> str:
+    return hashlib.sha256(f"pallium-claude-wake-v1:{frame_id}:{prompt_id}".encode()).hexdigest()
+
+
 def register_claude_wake(
     session_ref: object,
     container_ref: object,
     *,
-    idle: bool = False
+    idle: bool = False,
+    frame_id: str | None = None,
+    prompt_id: object = None,
 ) -> bool:
     """Write ahead the credential handoff; ambiguous HTTP leaves that intent intact.
 
     An idle for the confirmed scope of a binding-aware listener carries that exact
     endpoint/generation, so a return trip (B -> C -> B) refreshes an older binding.
     """
-    bound = _confirmed_wake_binding(session_ref, container_ref) if idle is True else None
-    return _register_claude_wake(session_ref, container_ref, idle=idle, bound=bound)
+    # A wake admission carries the confirmed binding so it can only settle that exact authority.
+    bound = _confirmed_wake_binding(session_ref, container_ref) if idle is True or frame_id is not None else None
+    prompt_key = source_turn_key(prompt_id)
+    intent_id = _wake_frame_intent_id(frame_id, prompt_key) if frame_id and prompt_key else None
+    return _register_claude_wake(
+        session_ref, container_ref, idle=idle, bound=bound, frame_id=frame_id, intent_id=intent_id,
+    )
 
 
 def _confirmed_wake_binding(session_ref: object, container_ref: object) -> tuple[str, int] | None:
@@ -1680,6 +1707,29 @@ def _confirmed_wake_binding(session_ref: object, container_ref: object) -> tuple
     ):
         return endpoint_id, generation
     return None
+
+
+def recover_claude_wake_admission(session_ref: str, container_ref: str, prompt_id: object) -> bool:
+    """Retry only this prompt's original, durably published busy admission."""
+    prompt_key = source_turn_key(prompt_id)
+    if not prompt_key or CLAUDE_WAKE_INTENTS_DIR is None or not claude_wake_credentials_usable():
+        return False
+    intent = _read_wake_intent(_wake_intent_path("claude-code", session_ref, container_ref))
+    if intent is None:
+        return False
+    frame_id = intent.get("frame_id")
+    bound = _confirmed_wake_binding(session_ref, container_ref)
+    if not (isinstance(frame_id, str) and re.fullmatch(r"[0-9a-f]{32}", frame_id) and bound):
+        return False
+    if intent == {
+        "runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref,
+        "socket_path": os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"),
+        "token": os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN"), "idle": False,
+        "intent_id": _wake_frame_intent_id(frame_id, prompt_key), "frame_id": frame_id,
+        "bound_endpoint_id": bound[0], "bound_scope_generation": bound[1],
+    }:
+        return _post_claude_wake_registration(intent, bound=True)
+    return False
 
 
 def register_claude_wake_bound(
@@ -1702,6 +1752,8 @@ def _register_claude_wake(
     *,
     idle: bool,
     bound: tuple[str, int] | None = None,
+    frame_id: str | None = None,
+    intent_id: str | None = None,
 ) -> bool:
     socket_path = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
     token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
@@ -1718,26 +1770,31 @@ def _register_claude_wake(
         "socket_path": socket_path,
         "token": token,
         "idle": idle,
-        "intent_id": uuid.uuid4().hex,
+        "intent_id": intent_id or uuid.uuid4().hex,
     }
     if bound is not None:
         body_data["bound_endpoint_id"], body_data["bound_scope_generation"] = bound
-    body = json.dumps(body_data).encode("utf-8")
-    if len(body) > _CREDENTIAL_BODY_MAX_BYTES:
+    if frame_id is not None:
+        body_data["frame_id"] = frame_id  # native admission of this exact wake frame
+    if len(json.dumps(body_data).encode("utf-8")) > _CREDENTIAL_BODY_MAX_BYTES:
         close_claude_wake(session_ref, container_ref, credential_loss=True)
         return False
     if not _write_wake_intent(body_data):
         return False
+    return _post_claude_wake_registration(body_data, bound=bound is not None)
+
+
+def _post_claude_wake_registration(payload: dict[str, object], *, bound: bool) -> bool:
     request = urllib.request.Request(
         f"{PALLIUM_BASE_URL}{CLAUDE_WAKE_REGISTER_PATH}",
-        data=body,
+        data=json.dumps(payload).encode("utf-8"),
         method="POST",
         headers={"Content-Type": "application/json"},
     )
     request_timeout = _bounded_timeout(_CREDENTIAL_HTTP_TIMEOUT)
     if request_timeout <= 0:
         return False
-    request_deadline = HookDeadline(time.monotonic() + request_timeout) if bound is not None else None
+    request_deadline = HookDeadline(time.monotonic() + request_timeout) if bound else None
     try:
         opener = _build_opener(
             urllib.request.ProxyHandler({}),
