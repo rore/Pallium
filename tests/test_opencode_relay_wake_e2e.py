@@ -992,6 +992,8 @@ def negotiated(monkeypatch):
     host["revokes"] = []  # every native side effect Relay asked for
 
     def revoke(owner_id, pid, binding, native_input_id, host_key):
+        if host_key != host.get("store", "host-key"):
+            return None  # the real call compares the pinned store before invoking anything
         host["revokes"].append({**binding, "native_input_id": native_input_id, "host_key": host_key})
         if host.get("during_revoke"):
             host.pop("during_revoke")()
@@ -1377,3 +1379,37 @@ def test_a_stale_resolve_cannot_settle_or_touch_the_successor_flight(client, neg
     _send(client, owner, payload="next")
     successor = _wake(client, owner, "poll").json()["wake"]
     assert successor["generation"] > wake["generation"] and successor["issued"] is False
+
+
+def test_a_fresh_activation_in_the_same_host_discovers_and_resolves_the_lost_owners_flight(client, negotiated):
+    owner, wake = _issued(client)
+    assert _wake(client, owner, "detach").status_code == 200  # the old activation was disposed
+    fresh = {**owner, "owner_id": OTHER_OWNER, "capability": None}
+    assert _wake(client, fresh, "enroll").status_code == 409  # discovery: the row is negotiated
+    blocked = _wake(client, fresh, "negotiate", host_pid=HOST_PID)
+    assert blocked.json()["detail"]["code"] == "opencode_flight_unresolved"
+    negotiated["receipt"] = ("host-key", "revoked")
+    resolved = _wake(client, fresh, "resolve", host_pid=HOST_PID)  # Relay's own flight, no snapshot needed
+    assert resolved.status_code == 200, resolved.text
+    assert negotiated["revokes"][-1]["generation"] == wake["generation"]
+    assert _wake(client, fresh, "negotiate", host_pid=HOST_PID).status_code == 200
+
+
+def test_a_restarted_host_cannot_resolve_or_take_over_an_issued_flight(client, negotiated):
+    owner, wake = _issued(client)
+    assert _wake(client, owner, "detach").status_code == 200
+    negotiated["key"] = negotiated["store"] = "restarted-host"  # a new host process and store identity
+    fresh = {**owner, "owner_id": OTHER_OWNER, "capability": None}
+    assert _wake(client, fresh, "negotiate", host_pid=HOST_PID).json()["detail"]["code"] == "opencode_flight_unresolved"
+    negotiated["receipt"] = ("restarted-host", "revoked")
+    held = _wake(client, fresh, "resolve", host_pid=HOST_PID)
+    assert held.json()["detail"]["code"] == "opencode_receipt_unproven"
+    assert negotiated["revokes"] == []  # nothing was asked of the new host
+    assert _move(client, owner).status_code == 409
+
+
+def test_an_owner_that_lost_its_negotiate_response_reconnects_with_host_proof(client, negotiated):
+    owner = _negotiate(client, _setup(client))
+    again = _wake(client, {**owner, "capability": None}, "negotiate", host_pid=HOST_PID)
+    assert again.status_code == 200 and again.json()["capability"] != owner["capability"]
+    assert _wake(client, owner, "poll").status_code == 409  # the lost capability is rotated away

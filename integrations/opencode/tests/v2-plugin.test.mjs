@@ -4828,7 +4828,7 @@ test("V2 registers a per-activation owner RPC so the host can prove it is live",
 });
 
 // Negotiated ownership: the host must offer guarded submission and durable receipts.
-const negotiatedRun = async ({ negotiate = 200, claim = "ok" } = {}) => {
+const negotiatedRun = async ({ negotiate = 200, claim = "ok", enroll = 200, negotiations = null } = {}) => {
   const oldFetch = globalThis.fetch;
   const ops = [], messages = [], native = { claims: [], prompts: [], released: 0, plain: 0 };
   const wake = { generation: 1, delivery_id: deliveryID, native_input_id: nativeID, native_location: location,
@@ -4838,7 +4838,12 @@ const negotiatedRun = async ({ negotiate = 200, claim = "ok" } = {}) => {
     if (u.pathname === "/relay/sessions") return { ok: true, text: async () => JSON.stringify([relaySession]) };
     if (u.pathname !== "/relay/opencode/wake") return { ok: true, text: async () => "{}" };
     ops.push(body);
-    if (body.operation === "negotiate" && negotiate !== 200) return { ok: false, status: negotiate, text: async () => "{}" };
+    const answer = body.operation === "negotiate" ? (negotiations ? negotiations.shift() ?? 200 : negotiate)
+      : body.operation === "enroll" ? enroll : 200;
+    if (answer !== 200) {
+      const detail = typeof answer === "string" ? { detail: { code: answer } } : {};
+      return { ok: false, status: typeof answer === "string" ? 409 : answer, text: async () => JSON.stringify(detail) };
+    }
     if (body.operation === "issue") wake.issued = true;
     if (body.operation === "admitted") wake.admitted = true;
     if (body.operation === "terminal") wake.terminal = true;
@@ -4906,4 +4911,20 @@ test("V2 stays on the legacy path while Relay has negotiated ownership off", asy
   assert.equal(native.claims.length, 0);
   assert.equal(native.plain, 1);
   assert.ok(ops.every((o) => o.capability === undefined));
+});
+
+
+test("V2 restart entry: a negotiated row is discovered, a lost owner's flight is resolved, then the activation negotiates", async () => {
+  const { ops, native } = await negotiatedRun({ enroll: 409, negotiations: ["opencode_flight_unresolved", 200] });
+  const names = ops.map((o) => o.operation);
+  const resolve = ops.find((o) => o.operation === "resolve");
+  assert.ok(resolve && resolve.host_pid === process.pid && resolve.generation === undefined);  // Relay's own flight
+  assert.ok(names.indexOf("resolve") < names.lastIndexOf("negotiate"));
+  assert.equal(native.plain, 0);
+});
+
+for (const lost of [500, "opencode_live_owner"]) test(`V2 stays negotiated after a ${lost === 500 ? "lost" : "refused"} negotiate response: never the legacy prompt`, async () => {
+  const { ops, native } = await negotiatedRun({ negotiations: [lost, lost, lost, lost, lost, lost] });
+  assert.equal(native.plain, 0);
+  assert.ok(!ops.some((o) => o.operation === "resolve"));  // only a flight_unresolved refusal resolves
 });

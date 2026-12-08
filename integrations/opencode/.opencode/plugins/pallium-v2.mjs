@@ -303,14 +303,31 @@ export default {
       if (!current() || !scope(id) || !item.endpointId || !await owned(id, item, signal, undefined, guard) || !current()) return;
       if (recovery && !recovery.current()) return;
       const request = wakeResponseContext(id, item);
-      // A negotiated activation reconnects with its capability; legacy enrollment cannot replace it.
-      let response = item.capability ? null
+      // Legacy enrollment creates the row or renews a legacy owner. A negotiated row refuses it,
+      // which is how a fresh activation after a restart discovers negotiated ownership.
+      let response = item.ownership === "negotiated" ? null
         : await wakeRequest(id, item, "enroll", {}, recovery?.onHttpError, recovery?.request);
       if (guard && !guard.valid) return;
-      if (guardedHost && (item.capability || response)) {
-        const negotiated = await wakeRequest(id, item, "negotiate", { host_pid: process.pid });
-        if (typeof negotiated?.capability === "string") { item.capability = negotiated.capability; response = negotiated; }
-        else if (item.capability) { item.capability = undefined; return; } // lost: never fall back to legacy
+      if (guardedHost && item.ownership !== "legacy") {
+        let refusal;
+        const negotiate = () => { refusal = undefined; return wakeRequest(id, item, "negotiate", { host_pid: process.pid },
+          (status, error) => { refusal = { status, code: error?.detail?.code }; }); };
+        let negotiated = await negotiate();
+        // A lost owner's issued flight blocks takeover: settle it by the host's receipt, then retry once.
+        if (refusal?.code === "opencode_flight_unresolved" &&
+            await wakeRequest(id, item, "resolve", { host_pid: process.pid })) negotiated = await negotiate();
+        if (typeof negotiated?.capability === "string") {
+          item.capability = negotiated.capability;
+          item.ownership = "negotiated";
+          response = negotiated;
+        } else if (refusal?.status === 501) {
+          item.ownership = "legacy";  // Relay has the feature off: the only way back to legacy
+        } else {
+          // Sticky: a lost negotiate response or a refusal never selects the legacy prompt path.
+          item.ownership = "negotiated";
+          item.capability = undefined;
+          return;
+        }
       }
       if (recovery && !recovery.accept(request, response)) return;
       if (applyWakeResponse(id, item, request, response)) return response;
@@ -641,6 +658,7 @@ export default {
           }
           const input = { sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
             metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } };
+          if (item.ownership === "negotiated" && !item.capability) return;  // never the legacy prompt
           if (item.capability) {
             // Negotiated: Relay grants submit authority once, the host reserves and guards the exact
             // ID, and any uncertainty is settled by the host's durable receipt, never by a retry.

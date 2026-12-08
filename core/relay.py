@@ -797,15 +797,16 @@ class RelayService:
             raise ValueError("OpenCode resolve requires host_pid")
         authorized = self._store.relay_opencode_wake(**request, resolve_phase="authorize")
         grant = authorized.pop("resolve")
-        binding = {key: request[key] for key in (
-            "session_ref", "endpoint_id", "scope_generation", "native_location", "generation", "delivery_id",
-        )}
+        binding = {key: request[key] for key in ("session_ref", "endpoint_id", "scope_generation", "native_location")}
+        # The exact flight is Relay's own, read in the writer, never the caller's guess.
+        flight = {"generation": grant["generation"], "delivery_id": grant["delivery_id"]}
         proof = revoke_input(
-            request["owner_id"], host_pid, {**binding, "resolve_token": grant["token"]},
-            request["native_input_id"], grant["host_key"],
+            request["owner_id"], host_pid, {**binding, **flight, "resolve_token": grant["token"]},
+            grant["native_input_id"], grant["host_key"],
         )
+        settle = {**request, **flight, "native_input_id": grant["native_input_id"]}
         return self._store.relay_opencode_wake(
-            **request, resolve_phase="settle", resolve_token=grant["token"], receipt_proof=proof,
+            **settle, resolve_phase="settle", resolve_token=grant["token"], receipt_proof=proof,
         )
 
     def opencode_wake_active(self, endpoint_id: str) -> bool:

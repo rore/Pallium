@@ -525,7 +525,8 @@ class SQLiteRelayMixin:
                     minted = secrets.token_urlsafe(24)
                     wake.resolve_token_hash = hashlib.sha256(minted.encode()).hexdigest()
                     wake.resolve_owner = request["owner_id"]
-                    resolve_grant = {"token": minted, "host_key": wake.host_key}
+                    resolve_grant = {"token": minted, "host_key": wake.host_key, "generation": wake.generation,
+                                     "delivery_id": wake.delivery_id, "native_input_id": self._opencode_native_id(wake)}
                 elif not (
                     isinstance(token, str) and wake.resolve_owner == request["owner_id"]
                     and wake.resolve_token_hash is not None
@@ -647,10 +648,9 @@ class SQLiteRelayMixin:
             # Opt-in only by the live legacy owner with nothing reserved or admitted.
             if wake.owner_id != request["owner_id"] or not live or wake.delivery_id is not None or wake.admitted:
                 raise RelayConflictError("OpenCode negotiation requires the live owner of a quiescent endpoint")
-        elif not (
-            wake.owner_id == request["owner_id"]
-            and self._opencode_capability_matches(wake, request.get("capability"))
-        ):
+        elif wake.owner_id != request["owner_id"]:
+            # The same owner, proven live in this binding by the host, reconnects even if it lost
+            # its capability (a lost negotiate response). Another owner may only take over.
             if live:
                 raise RelayConflictError("OpenCode endpoint already has a live native owner")
             self._refuse_unresolved_opencode_flight(wake)
