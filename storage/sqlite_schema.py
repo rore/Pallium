@@ -575,6 +575,9 @@ class RelayOpenCodeWakeRecord(Base):
     capability_hash = Column(String, nullable=True)
     issued = Column(Integer, nullable=False, default=0, server_default="0")
     host_key = Column(String, nullable=True)  # the host that proved the negotiated owner live
+    # One outstanding native-resolve authorization for the exact issued flight and activation.
+    resolve_token_hash = Column(String, nullable=True)
+    resolve_owner = Column(String, nullable=True)
 
 
 class RelayCodexWakeReservationRecord(Base):
@@ -1255,6 +1258,8 @@ class SQLiteSchemaMixin:
                 "capability_hash": "ALTER TABLE relay_opencode_wakes ADD COLUMN capability_hash VARCHAR",
                 "issued": "ALTER TABLE relay_opencode_wakes ADD COLUMN issued INTEGER NOT NULL DEFAULT 0",
                 "host_key": "ALTER TABLE relay_opencode_wakes ADD COLUMN host_key VARCHAR",
+                "resolve_token_hash": "ALTER TABLE relay_opencode_wakes ADD COLUMN resolve_token_hash VARCHAR",
+                "resolve_owner": "ALTER TABLE relay_opencode_wakes ADD COLUMN resolve_owner VARCHAR",
             }.items():
                 if opencode and name not in opencode:
                     connection.execute(text(sql))

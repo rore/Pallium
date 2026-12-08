@@ -720,6 +720,7 @@ class RelayService:
         request["native_location"] = _opaque(request["native_location"], "native_location", maximum=4096)
         if request.get("operation") not in {
             "enroll", "poll", "admitted", "terminal", "detach", "context", "negotiate", "issue", "resolve",
+            "verify_resolve",
         }:
             raise ValueError("invalid OpenCode wake operation")
         capability = request.get("capability")
@@ -745,7 +746,11 @@ class RelayService:
             ):
                 raise ValueError(f"invalid {name}")
         host_pid = request.pop("host_pid", None)
-        for proof in ("host_key", "drain_proof", "receipt_proof"):  # set only from the host, never by a caller
+        if request.get("resolve_token") is not None and request["operation"] != "verify_resolve":
+            raise ValueError("resolve_token is supported only for OpenCode verify_resolve")
+        if request["operation"] != "verify_resolve":
+            request.pop("resolve_token", None)
+        for proof in ("host_key", "drain_proof", "receipt_proof", "resolve_phase"):  # set here, never by a caller
             request.pop(proof, None)
         if request["operation"] == "negotiate":
             # Outside any write transaction: one bounded loopback call per opt-in or reconnect.
@@ -756,16 +761,7 @@ class RelayService:
                 prove_live_owner(request["owner_id"], host_pid, binding) if type(host_pid) is int else None
             )
         elif request["operation"] == "resolve":
-            # The host's durable native decision for the exact issued input, asked through a live
-            # activation that proves it holds this binding. Outside any write transaction.
-            from core.opencode_host import revoke_input
-
-            binding = {key: request[key] for key in (
-                "session_ref", "endpoint_id", "scope_generation", "native_location", "native_input_id",
-            )}
-            request["receipt_proof"] = (
-                revoke_input(request["owner_id"], host_pid, binding) if type(host_pid) is int else None
-            )
+            return self._resolve_opencode_flight(request, host_pid)
         elif host_pid is not None:
             raise ValueError("host_pid is supported only for OpenCode negotiate and resolve")
         if request["operation"] == "terminal" and request.get("capability"):
@@ -787,6 +783,30 @@ class RelayService:
                 "native_retry_safe": True, "scope_generation": request["scope_generation"],
             })
         return result
+
+    def _resolve_opencode_flight(self, request: dict[str, Any], host_pid: Any) -> dict[str, Any]:
+        """Validate, then ask the pinned host to decide natively, then recheck and settle.
+
+        The writer first authorizes the exact issued flight for this activation (no side effect
+        unless every check passes). The native call runs outside the writer and only against the
+        pinned host. Settlement rechecks that the same authorization is still current.
+        """
+        from core.opencode_host import revoke_input
+
+        if type(host_pid) is not int:
+            raise ValueError("OpenCode resolve requires host_pid")
+        authorized = self._store.relay_opencode_wake(**request, resolve_phase="authorize")
+        grant = authorized.pop("resolve")
+        binding = {key: request[key] for key in (
+            "session_ref", "endpoint_id", "scope_generation", "native_location", "generation", "delivery_id",
+        )}
+        proof = revoke_input(
+            request["owner_id"], host_pid, {**binding, "resolve_token": grant["token"]},
+            request["native_input_id"], grant["host_key"],
+        )
+        return self._store.relay_opencode_wake(
+            **request, resolve_phase="settle", resolve_token=grant["token"], receipt_proof=proof,
+        )
 
     def opencode_wake_active(self, endpoint_id: str) -> bool:
         return self._store.relay_opencode_wake_active(endpoint_id)

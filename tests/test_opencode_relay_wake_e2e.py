@@ -989,7 +989,15 @@ def negotiated(monkeypatch):
     monkeypatch.setattr(sqlite_relay, "OPENCODE_NEGOTIATED_MODE_ENABLED", True)
     # The host's live-activation answer; real HTTP proof is covered in test_opencode_host.py.
     host = {"key": "host-key", "drained": ("host-key", "msg_terminal_x"), "receipt": None}  # the host's own answers
-    monkeypatch.setattr("core.opencode_host.revoke_input", lambda owner_id, pid, binding: host["receipt"] if pid == HOST_PID else None)
+    host["revokes"] = []  # every native side effect Relay asked for
+
+    def revoke(owner_id, pid, binding, native_input_id, host_key):
+        host["revokes"].append({**binding, "native_input_id": native_input_id, "host_key": host_key})
+        if host.get("during_revoke"):
+            host.pop("during_revoke")()
+        return host["receipt"] if pid == HOST_PID else None
+
+    monkeypatch.setattr("core.opencode_host.revoke_input", revoke)
     monkeypatch.setattr("core.opencode_host.prove_live_owner",
                         lambda owner_id, pid, binding: host["key"] if pid == HOST_PID else None)
     monkeypatch.setattr("core.opencode_host.read_drained", lambda *_args: host["drained"])
@@ -1291,13 +1299,81 @@ def test_a_new_activation_can_resolve_a_lost_owners_flight_then_take_over(client
     assert _wake(client, owner, "detach").status_code == 200  # the original activation is gone
     successor = {**owner, "owner_id": OTHER_OWNER, "capability": None}
     negotiated["receipt"] = ("host-key", "revoked")
-    assert _wake(client, successor, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID).status_code == 200
+    resolved = _wake(client, _snapshot(successor, wake), "resolve", host_pid=HOST_PID)
+    assert resolved.status_code == 200, resolved.text
+    assert negotiated["revokes"][-1]["session_ref"] == owner["session_ref"]  # asked through the successor
     assert _wake(client, successor, "negotiate", host_pid=HOST_PID).status_code == 200
 
 
-def test_resolve_is_only_for_an_issued_negotiated_flight(client, negotiated):
-    owner = _negotiate(client, _setup(client))
-    _send(client, owner)
-    wake = _wake(client, owner, "poll").json()["wake"]
+@pytest.mark.parametrize("case", ["unissued", "wrong_generation", "legacy", "disabled"])
+def test_a_refused_resolve_never_reaches_the_host(client, negotiated, monkeypatch, case):
     negotiated["receipt"] = ("host-key", "revoked")
-    assert _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID).status_code == 409
+    if case == "legacy":
+        base = _setup(client)
+        _send(client, base)
+        wake = _wake(client, base, "poll").json()["wake"]
+        refused = _wake(client, base, "resolve", **_snapshot(base, wake), host_pid=HOST_PID)
+    elif case == "unissued":
+        owner = _negotiate(client, _setup(client))
+        _send(client, owner)
+        wake = _wake(client, owner, "poll").json()["wake"]
+        refused = _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID)
+    else:
+        owner, wake = _issued(client)
+        if case == "disabled":
+            monkeypatch.setattr("storage.sqlite_relay.OPENCODE_NEGOTIATED_MODE_ENABLED", False)
+        else:
+            wake = {**wake, "generation": wake["generation"] + 1}
+        refused = _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID)
+    assert refused.status_code in {409, 501}, refused.text
+    assert negotiated["revokes"] == []  # no native tombstone from a refused request
+
+
+def test_the_native_call_carries_the_exact_flight_and_pinned_store(client, negotiated):
+    owner, wake = _issued(client)
+    negotiated["receipt"] = ("host-key", "revoked")
+    assert _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID).status_code == 200
+    call, = negotiated["revokes"]
+    assert (call["generation"], call["delivery_id"], call["native_input_id"], call["host_key"]) == (
+        wake["generation"], wake["delivery_id"], wake["native_input_id"], "host-key")
+
+
+def test_the_activation_confirms_only_the_current_authorization_for_itself(client, negotiated):
+    owner, wake = _issued(client)
+    seen = {}
+
+    def plugin_checks():
+        token = negotiated["revokes"][-1]["resolve_token"]
+        verify = lambda who, tok: _wake(client, _snapshot({**owner, "owner_id": who, "capability": None}, wake),
+                                        "verify_resolve", resolve_token=tok)
+        seen["own"] = verify(owner["owner_id"], token)
+        seen["other_owner"] = verify(OTHER_OWNER, token).status_code
+        seen["wrong_token"] = verify(owner["owner_id"], "x" * 32).status_code
+
+    negotiated["during_revoke"] = plugin_checks
+    negotiated["receipt"] = ("host-key", "accepted")
+    assert _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID).status_code == 200
+    assert seen["own"].status_code == 200 and seen["own"].json()["resolve_host_key"] == "host-key"
+    assert (seen["other_owner"], seen["wrong_token"]) == (409, 409)
+    # Settlement consumed the authorization: it cannot be confirmed or replayed again.
+    token = negotiated["revokes"][-1]["resolve_token"]
+    assert _wake(client, {**owner, "capability": None}, "verify_resolve", **_snapshot(owner, wake),
+                 resolve_token=token).status_code == 409
+
+
+def test_a_stale_resolve_cannot_settle_or_touch_the_successor_flight(client, negotiated):
+    owner, wake = _issued(client)
+    outcome = {}
+
+    def newer_resolve_wins():
+        negotiated["receipt"] = ("host-key", "revoked")
+        outcome["newer"] = _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID).status_code
+
+    negotiated["during_revoke"] = newer_resolve_wins
+    negotiated["receipt"] = ("host-key", "revoked")
+    stale = _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID)
+    assert outcome["newer"] == 200
+    assert stale.status_code == 409  # its authorization was superseded and then voided
+    _send(client, owner, payload="next")
+    successor = _wake(client, owner, "poll").json()["wake"]
+    assert successor["generation"] > wake["generation"] and successor["issued"] is False

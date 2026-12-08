@@ -958,7 +958,9 @@ class RelaySessionMutationRequest(BaseModel):
 class RelayOpenCodeWakeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    operation: Literal["enroll", "poll", "admitted", "terminal", "detach", "context", "negotiate", "issue", "resolve"]
+    operation: Literal[
+        "enroll", "poll", "admitted", "terminal", "detach", "context", "negotiate", "issue", "resolve", "verify_resolve",
+    ]
     session_ref: str = Field(min_length=1, max_length=255)
     container_ref: str = Field(min_length=1, max_length=512)
     endpoint_id: str = Field(pattern=r"^relay-session-[0-9a-f]{32}$")
@@ -974,6 +976,7 @@ class RelayOpenCodeWakeRequest(BaseModel):
     require_unclaimed: bool | None = Field(default=None, strict=True)
     capability: str | None = Field(default=None, min_length=16, max_length=128)
     host_pid: int | None = Field(default=None, ge=1, le=2**31 - 1, strict=True)  # negotiate and resolve
+    resolve_token: str | None = Field(default=None, min_length=16, max_length=128)  # verify_resolve only
 
     @model_validator(mode="after")
     def validate_wake_snapshot(self):
@@ -984,7 +987,7 @@ class RelayOpenCodeWakeRequest(BaseModel):
         if self.operation != "context" and "max_messages" in self.model_fields_set:
             raise ValueError("max_messages is supported only for OpenCode context")
         snapshot = (self.generation, self.delivery_id, self.native_input_id)
-        needed = self.operation in {"admitted", "terminal", "context", "issue", "resolve"}
+        needed = self.operation in {"admitted", "terminal", "context", "issue", "resolve", "verify_resolve"}
         if needed and any(value is None for value in snapshot):
             raise ValueError("this operation requires the complete native wake snapshot")
         if not needed and any(value is not None for value in snapshot):
@@ -1218,6 +1221,7 @@ class RelayOpenCodeWakeResponse(RelayTurnResponse):
     wake: RelayOpenCodeWakeSnapshot | None
     restored: bool
     capability: str | None = None  # returned once, by negotiate only
+    resolve_host_key: str | None = None  # verify_resolve only: the pinned store identity
 
 
 class RelayMessageResponse(BaseModel):

@@ -89,6 +89,13 @@ export default {
     let retirement = 0;
     let freshWitnessEnabled = true;
     let discoveryNeeded = true;
+    // This host's store identity, computed exactly as Relay pins it (core/opencode_host.py).
+    const storeKey = async () => {
+      const file = path.join(process.env.XDG_STATE_HOME || path.join(homedir(), ".local", "state"), "opencode", "service.json");
+      const service = JSON.parse(await readFile(file, "utf8"));
+      if (service?.pid !== process.pid) throw new Error("not this host");
+      return createHash("sha256").update(JSON.stringify([service.id, service.version, service.pid, service.url])).digest("hex");
+    };
     const heldBinding = (input) => {
       const item = sessions.get(input?.session_ref);
       if (!item || !live(input.session_ref, item) || typeof input.nonce !== "string") return undefined;
@@ -106,12 +113,23 @@ export default {
         methods: { owner: { input: { type: "object" }, output: { type: "object" } },
           revoke: { input: { type: "object" }, output: { type: "object" } } }, events: {} },
       { owner: async (input) => heldBinding(input) ?? {},
-        // The host's own durable decision for the exact input; never inferred from history.
+        // The host's own durable decision for the exact input; never inferred from history. Acts
+        // only on Relay's current one-time authorization for this flight and this activation,
+        // in the store Relay pinned, for the input ID derived here rather than supplied.
         revoke: async (input) => {
           const held = heldBinding(input);
-          if (!held || typeof input.native_input_id !== "string" || typeof ctx.session.revokeInput !== "function") return {};
-          const state = await ctx.session.revokeInput({ sessionID: input.session_ref, inputID: input.native_input_id });
-          return state === "revoked" || state === "accepted" ? { ...held, native_input_id: input.native_input_id, state } : {};
+          if (!held || typeof ctx.session.revokeInput !== "function" || !Number.isSafeInteger(input.generation) ||
+              input.generation < 1 || !/^relay-delivery-[0-9a-f]{32}$/.test(input.delivery_id ?? "") ||
+              typeof input.resolve_token !== "string") return {};
+          const inputID = `msg_pallium_${held.endpoint_id.slice("relay-session-".length)}_${input.generation}`;
+          const store = await storeKey().catch(() => undefined);
+          const verdict = store && await wakeRequest(input.session_ref, sessions.get(input.session_ref), "verify_resolve", {
+            generation: input.generation, delivery_id: input.delivery_id, native_input_id: inputID,
+            resolve_token: input.resolve_token });
+          if (!store || verdict?.resolve_host_key !== store) return {};
+          const state = await ctx.session.revokeInput({ sessionID: input.session_ref, inputID });
+          return state === "revoked" || state === "accepted" ? { ...held, generation: input.generation,
+            delivery_id: input.delivery_id, resolve_token: input.resolve_token, native_input_id: inputID, state } : {};
         } });
     } catch { /* an older host without plugin RPC: negotiation stays unavailable */ }
 

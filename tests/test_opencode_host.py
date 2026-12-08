@@ -36,7 +36,8 @@ def host(tmp_path, monkeypatch):
             output = {} if held != state["held"] else {
                 "owner_id": state["owner"], **held, "nonce": "0" * 32 if state["stale_nonce"] else challenge["nonce"]}
             if output and self.path.endswith("/revoke"):
-                output.update(native_input_id=challenge.get("native_input_id"), state=state["decision"])
+                output.update({k: challenge[k] for k in ("generation", "delivery_id", "resolve_token")},
+                              native_input_id="msg_wake", state=state["decision"])
             body = json.dumps({"output": output}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -162,26 +163,46 @@ def test_a_replayed_answer_is_not_proof(host):
     assert prove_live_owner(OWNER, 4242, BINDING) is None
 
 
-INPUT = {**BINDING, "native_input_id": "msg_wake"}
+FLIGHT = {**BINDING, "generation": 3, "delivery_id": "relay-delivery-" + "a" * 32, "resolve_token": "t" * 32}
 
 
 @pytest.mark.parametrize("decision", ["revoked", "accepted"])
 def test_the_hosts_native_decision_is_returned_with_its_identity(host, decision):
     state, calls, _write = host
     state["decision"] = decision
-    assert revoke_input(OWNER, 4242, INPUT) == (prove_live_owner(OWNER, 4242, BINDING), decision)
-    assert calls[0][0] == "/api/rpc/pallium-wake-0123456789abcdef0123456789abcdef/revoke"
+    key = prove_live_owner(OWNER, 4242, BINDING)
+    assert revoke_input(OWNER, 4242, FLIGHT, "msg_wake", key) == (key, decision)
+    assert calls[-1][0] == "/api/rpc/pallium-wake-0123456789abcdef0123456789abcdef/revoke"
 
 
-@pytest.mark.parametrize("change", ["reserved", None, "stale_nonce", "other_binding", "other_pid"])
+@pytest.mark.parametrize("change", ["reserved", None, "stale_nonce", "other_binding", "other_pid", "other_input"])
 def test_an_undecided_unbound_or_replayed_receipt_is_not_proof(host, change):
     state, _calls, write = host
+    key = prove_live_owner(OWNER, 4242, BINDING)
     if change == "stale_nonce":
         state["stale_nonce"] = True
     elif change == "other_binding":
         state["held"] = {**BINDING, "endpoint_id": "relay-session-" + "c" * 32}
     elif change == "other_pid":
         write(pid=4343)
-    else:
+    elif change != "other_input":
         state["decision"] = change
-    assert revoke_input(OWNER, 4242, INPUT) is None
+    expected_input = "msg_other" if change == "other_input" else "msg_wake"
+    assert revoke_input(OWNER, 4242, FLIGHT, expected_input, key) is None
+
+
+def test_no_native_call_reaches_any_host_but_the_pinned_one(host):
+    _state, calls, _write = host
+    assert revoke_input(OWNER, 4242, FLIGHT, "msg_wake", "another-store") is None
+    assert calls == []
+
+
+def test_store_identity_matches_the_plugins_computation(tmp_path, monkeypatch):
+    """pallium-v2.mjs storeKey(): sha256(JSON.stringify([id, version, pid, url])); value computed with Node."""
+    from core.opencode_host import _host
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    (tmp_path / "opencode").mkdir()
+    (tmp_path / "opencode" / "service.json").write_text(json.dumps({
+        "id": "svc", "version": "2.4.6", "pid": 4242, "password": "p", "url": "http://127.0.0.1:4096/"}), encoding="utf-8")
+    assert _host()[3] == "c6a11b4e138a212d67c71bbc2de0cdd3ea9443df08cab8e91a66ed6d46722c48"
