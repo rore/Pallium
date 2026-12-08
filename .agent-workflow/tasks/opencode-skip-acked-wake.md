@@ -68,4 +68,4 @@ Reviewed revision: `5c2cee0f` on `fix/opencode-skip-acked-wake` against `origin/
 
 Verification adequacy: Adequate. The reviewer reran the focused Python tests (85 passed). It confirmed that the writer serializes ACK and grant in the immediate transaction, `issued` resets at all three flight-creation and rotation sites, and the migration is idempotent. It also confirmed that `issue` costs one writer operation per submitted wake and nothing per poll. It found no new stuck path: a lost grant or a failed post-grant ownership check retries as `legacy`, and only a never-granted, already-ACKed flight is skipped. Nonblocking: the plugin test file grants `issue` by default, so only the explicit matrix exercises the grant path. The reviewer did not rerun the native stock OpenCode outcome; it rests on the implementer's recorded run.
 
-Human result review: pending (PR #466).
+Human result review: approved by user 2026-12-08 on PR #466 at `f584ddd2`: "i approve"
