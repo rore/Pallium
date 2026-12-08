@@ -126,7 +126,8 @@ export default {
     const wakeRequest = (id, item, operation, extra = {}, onHttpError, request) => !live(id, item) || !scope(id) || item.endpointId == null ? null :
       pallium.relayRequest("POST", operation === "poll" ? "/relay/opencode/wake?include_activation=false" : "/relay/opencode/wake",
         { operation, ...base(id, item), ...extra },
-        request?.timeout ?? pallium.HTTP_TIMEOUT_MS, request?.signal ?? item.abort.signal, onHttpError, request?.onHeaders);
+        request?.timeout ?? pallium.HTTP_TIMEOUT_MS, request?.signal ?? item.abort.signal, onHttpError,
+        request?.onHeaders, undefined, request?.onTransportError);
     const remember = (id, item, session, discovery = false) => {
       // Discovery may bootstrap a quiet chat still bound here (listed as dormant past 24 h).
       if (!live(id, item) || session?.runtime !== "opencode" || session.session_ref !== id || session.container_ref !== scope(id) ||
@@ -987,7 +988,7 @@ export default {
         if (!marked) throw new Error("Pallium internal wake input changed");
         guard.bind(); // Same entry deadline; now freeze the restored exact binding.
       }
-      let response, recovery;
+        let response, recovery, pendingRestore;
       if (wake) {
         if (maxChars === 1) throw new Error("Pallium internal wake has no Relay output budget");
         const binding = Object.freeze(base(id, item)), known = Object.freeze({ ...item.wake });
@@ -1013,6 +1014,7 @@ export default {
         // An exact poll can confirm admission after the context hook confirmed the ACK.
         const continuationProof = () => matchingConfirmation() && (confirmed.wake.admitted === true ||
           confirmed.fromAck === true && confirmed.wake.admitted === false && item.wake.admitted === true);
+        const pendingAck = () => matchingConfirmation() && confirmed.fromAck === true && confirmed.wake.admitted === false;
         const unavailable = (seen) => !seen.headers ||
           seen.status === 503 && (!seen.errorSeen || seen.error?.detail?.retryable === true);
         const observe = () => {
@@ -1024,7 +1026,8 @@ export default {
               seen.status = status;
               seen.retryAfter = retryAfter;
               seen.receivedAt = performance.now();
-            } };
+             },
+             onTransportError: () => { seen.transportFailed = true; } };
           return seen;
         };
         let outage = false, enrollmentUsed = false;
@@ -1040,8 +1043,21 @@ export default {
           }
         }
         for (;;) {
+          if (pendingRestore && !pendingAck()) throw new Error("Pallium internal wake continuation recovery refused");
+          const pendingAtSend = !outage && !recovery && pendingAck() && item.wake.admitted === false;
           const seen = observe();
           response = await wait(wakeRequest(id, item, "context", fields, seen.onHttpError, seen.request));
+          if (pendingRestore || pendingAtSend && seen.transportFailed) {
+            // A pre-admission ACK can authorize another context read, never reenrollment.
+            pendingRestore ??= () => pendingAck() && (restoredWakeContext(id, item, user, response, confirmed.attempt) ||
+              item.wake.admitted === false && restoredWakeContext(id, item, user, response, confirmed.attempt, false));
+            if (response && pendingRestore()) break;
+            if (!seen.transportFailed || !pendingAck()) throw new Error("Pallium internal wake continuation recovery refused");
+            await guard.pause();
+            if (!pendingAck() || !await wait(owned(id, item, signal, undefined, guard)) || !pendingAck())
+              throw new Error("Pallium internal wake continuation recovery refused");
+            continue;
+          }
           if (response) {
             const earlyRestore = !outage && !recovery && known.admitted === false && item.wake?.admitted === false &&
               matchingConfirmation() && confirmed.fromAck && confirmed.wake.admitted === false &&
@@ -1144,6 +1160,7 @@ export default {
         if (wake) throw new Error("Pallium internal wake owner retired");
         return;
       }
+      if (pendingRestore && !pendingRestore()) throw new Error("Pallium internal wake continuation recovery refused");
       const deliveries = response?.deliveries || [];
       const claim = item.naturalClaims.get(user.id);
       const continuation = response?.restored || (!wake && claim?.acked);

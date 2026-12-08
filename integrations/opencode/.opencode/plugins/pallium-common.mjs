@@ -531,12 +531,13 @@ export async function palliumRequest(method, reqPath, payload, signal, deadline,
   }
 }
 
-export async function relayRequest(method, reqPath, payload, timeoutMs, signal, onHttpError, onHeaders, deadline) {
+export async function relayRequest(method, reqPath, payload, timeoutMs, signal, onHttpError, onHeaders, deadline, onTransportError) {
   if (signal?.aborted) return null;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener("abort", cancel, { once: true });
   let timer = deadline === undefined ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+  let fetching = false;
   try {
     const isGet = method === "GET";
     const query = isGet ? "?" + new URLSearchParams(payload).toString() : "";
@@ -553,7 +554,9 @@ export async function relayRequest(method, reqPath, payload, timeoutMs, signal, 
       if (!(remaining > 0) || signal?.aborted) return null;
       timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, remaining));
     }
+    fetching = true;
     const resp = await fetch(`${PALLIUM_BASE_URL}${reqPath}${query}`, init);
+    fetching = false;
     // Observe before reading the body: a timeout must not erase Retry-After.
     try { onHeaders?.(resp.status, resp.headers?.get("Retry-After") ?? null); } catch {}
     if (!resp.ok) {
@@ -569,6 +572,9 @@ export async function relayRequest(method, reqPath, payload, timeoutMs, signal, 
     const raw = await resp.text();
     return raw && !controller.signal.aborted ? JSON.parse(raw) : null;
   } catch {
+    if (fetching && !controller.signal.aborted) {
+      try { onTransportError?.(); } catch {}
+    }
     return null;
   } finally {
     clearTimeout(timer);

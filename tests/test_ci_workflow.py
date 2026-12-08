@@ -686,7 +686,7 @@ def test_opencode_primary_provider_actual_first_gate_and_public_oracle() -> None
             waits.append(timeout)
             assert not coalesced or kind == "primary", "auxiliary/invalid request waited on closed primary gate"
             return True
-        namespace.update(coalesced=coalesced, requests=[], primary_requests=[], session="ses_fixture", first_primary=first,
+        namespace.update(coalesced=coalesced, post_ack=False, requests=[], primary_requests=[], session="ses_fixture", first_primary=first,
                          entered=entered, primary_lock=lock, release=SimpleNamespace(wait=wait),
                          tool_emitted=threading.Event(), assistant_outputs=[])
         actual_tag = tag if kind == "primary" else {**{key: tag[key] for key in ("version", "instance", "session")}, "kind": kind}
@@ -719,11 +719,11 @@ def test_opencode_session_list_actual_short_page_contract() -> None:
     assert len(functions) == 2
     seen = []
     page = {"data": []}
-    def urlopen(request, timeout):
+    def open_api(request, timeout):
         assert timeout == 45
         seen.append(request)
         return nullcontext(SimpleNamespace(read=lambda: json.dumps(page).encode()))
-    namespace = {"base64": base64, "json": json, "Request": Request, "urlopen": urlopen,
+    namespace = {"base64": base64, "json": json, "Request": Request, "open_api": open_api,
                  "url": "http://fixture.invalid", "coalesced": True}
     exec(compile(ast.Module(body=functions, type_ignores=[]), "<actual-session-list>", "exec"), namespace)
     api, validate = namespace["api"], namespace["_assert_session_list"]
