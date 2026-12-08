@@ -1804,7 +1804,7 @@ def test_empty_stop_rearms_claude_wake_after_turn_admission(client, monkeypatch,
         assert type(target_turn["scope_generation"]) is int and target_turn["scope_generation"] >= 0
         assert len(registration_events) == 2
         assert registration_events[0]["session"] == registration_events[1]["session"] == "empty-stop"
-        assert registration_events[0]["idle"] is True and registration_events[1]["idle"] is True
+        assert [event["idle"] for event in registration_events] == [False, True]
         assert registration_events[1]["status"] == 204, "post-turn idle rearm registration must be accepted"
         assert registration_events[0]["status"] == 204
         assert registry.state_for(recipient_endpoint_id=target_turn["endpoint_id"], session_ref="empty-stop",
@@ -2476,9 +2476,8 @@ def test_expired_claim_rewakes_once_after_real_app_restart(
             "registration_responses": registration_responses,
             "registration_failures": registration_failures,
         }
-        # A confirmed initial idle makes the delivering Stop confirm busy before emitting.
-        confirmed_idle = registration_responses[0] == ("stop-0", 204)
-        expected_idle = [True, False, True, True] if confirmed_idle else [True, True, True]
+        # The delivering Stop stays busy. Only the subsequent empty pickup rearms idle.
+        expected_idle = [False, False, True]
         assert [registration["idle"] for registration in registrations] == expected_idle, diagnostics
         count = len(expected_idle)
         assert publication_results == [(f"stop-{index}", True) for index in range(count)], diagnostics
@@ -3457,7 +3456,7 @@ def test_flagged_and_unflagged_claude_turns_are_equivalent_over_http(
     assert lifecycle("eq-flagged", {"claude_turn_admission": "none"}) == lifecycle("eq-plain", {})
 
 
-def test_ambiguous_busy_after_newer_idle_leaves_lease_custody(
+def test_ambiguous_stop_busy_leaves_lease_custody_until_newer_idle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """A Stop busy POST landing after the newer idle intent is refused; nothing is emitted or ACKed."""
@@ -3542,18 +3541,29 @@ def test_ambiguous_busy_after_newer_idle_leaves_lease_custody(
 
         emitted, acknowledged = [], []
         monkeypatch.setattr(stop, "register_claude_wake", register)
+        monkeypatch.setattr(stop, "claude_wake_credentials_usable", lambda: True)
         monkeypatch.setattr(stop, "relay_request", relay_request)
         monkeypatch.setattr(stop, "_emit_relay", lambda text: emitted.append(text))
         monkeypatch.setattr(stop, "acknowledge_relay", lambda claimed, **_k: acknowledged.extend(claimed))
 
         stop.main()  # Returns normally, without exit 2.
-        assert [item["idle"] for item in intents] == [True, False, True]
+        assert [item["idle"] for item in intents] == [False, False]
         assert emitted == [] and acknowledged == []
-        assert responses == [("stop-0", 204), ("stop-2", 204)]
+        assert responses == []
+        scope_key = ("claude-code", session, scope["container_ref"])
+        assert registry._registrations.get(scope_key) is None
+
+        # A later host-confirmed Stop is allowed to arm idle.
+        monkeypatch.setattr(stop, "read_hook_input", lambda: {
+            "session_id": session, "cwd": str(tmp_path), "transcript_path": "", "stop_hook_active": True,
+        })
+        stop.main()
+        assert [item["idle"] for item in intents] == [False, False, True]
+        assert responses == [("stop-2", 204)]
 
         assert not post(held[0])  # The late busy loses to the newer idle intent.
-        assert responses[-1] == ("stop-1", 409)
-        scope_key = ("claude-code", session, scope["container_ref"])
+        assert not post(held[1])
+        assert responses[-2:] == [("stop-0", 409), ("stop-1", 409)]
         assert registry._registrations[scope_key].state == "idle"
 
         delivery = relay.message_status(message_id=sent["message_id"], **scope)["deliveries"][0]

@@ -399,7 +399,7 @@ class SQLiteRelayMixin:
             wake.delivery_id = None
             wake.claim_attempts = None
             wake.payload_chars = None
-            wake.admitted = wake.terminal = wake.failures = 0
+            wake.admitted = wake.terminal = wake.failures = wake.issued = 0
             wake.retry_not_before = None
 
     def relay_opencode_wake(
@@ -474,6 +474,25 @@ class SQLiteRelayMixin:
             elif operation == "detach":
                 wake.owner_id = None
                 wake.owner_expires_at = current
+            elif operation == "issue":
+                # Pre-submit, in the writer: order an ordinary ACK against submit authority.
+                # This orders against authorization only, not the stock inbox insertion after it.
+                if wake.admitted or wake.terminal:
+                    raise RelayConflictError("OpenCode wake is already admitted or terminal")
+                if wake.issued != 0:
+                    # Possibly issued (granted before) or unknown (row predates the column): keep
+                    # main's stable-ID submit, which stock OpenCode deduplicates. Never skip it.
+                    issue = "legacy"
+                else:
+                    anchor = db.get(RelayDeliveryRecord, wake.delivery_id)
+                    if anchor is None or anchor.state == "delivered":
+                        # Never issued and already ACKed (or gone): release for the next delivery.
+                        wake.delivery_id = None
+                        wake.failures = 0
+                        issue = "skipped"
+                    else:
+                        wake.issued = 1
+                        issue = "granted"
             elif operation == "admitted":
                 wake.admitted = 1
             elif operation == "terminal":
@@ -496,7 +515,7 @@ class SQLiteRelayMixin:
                         wake.failures = 0
                     elif eligible and wake.failures < 20 and _now(wake.retry_not_before) <= current:
                         wake.generation += 1
-                        wake.admitted = wake.terminal = 0
+                        wake.admitted = wake.terminal = wake.issued = 0
                         wake.claim_attempts = wake.payload_chars = None
                         wake.failures += 1
                         wake.retry_not_before = None
@@ -519,13 +538,14 @@ class SQLiteRelayMixin:
                     if row is not None:
                         wake.generation += 1
                         wake.delivery_id = row[0].id
-                        wake.admitted = wake.terminal = wake.failures = 0
+                        wake.admitted = wake.terminal = wake.failures = wake.issued = 0
                         wake.claim_attempts = wake.payload_chars = None
                         wake.retry_not_before = None
             observe("response")
             return {
                 "session": self._relay_session_view(db, session, current, RELAY_RECENT_SECONDS),
                 "wake": self._opencode_wake_view(wake), "deliveries": [],
+                **({"issue": issue} if operation == "issue" else {}),
                 "restored": False, "has_more": False, "remaining_count": 0,
             }
 
