@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import contextlib
+
 import pytest
+from fastapi.testclient import TestClient
 
 
 SCOPE = {"container_ref": "git:example.test/team/relay"}
@@ -1138,3 +1141,53 @@ def test_unissued_negotiated_endpoint_rebinds_after_move_or_reopen_and_wakes_aga
     wake = _wake(client, rebound, "poll").json()["wake"]
     assert wake is not None and wake["scope_generation"] == rebound["scope_generation"]
     assert _wake(client, rebound, "issue", **_snapshot(rebound, wake)).status_code == 200
+
+
+@contextlib.contextmanager
+def _restarted(test_db_url):
+    """A fresh service process on the same database (no in-memory state carried over)."""
+    from app.config import AppConfig
+    from app.main import create_app
+    from storage.vector_index import VectorIndexConfig
+    from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
+
+    app = create_app(AppConfig(storage_backend="sqlite", sqlite_url=test_db_url, default_use_case="demo_agent_memory",
+        semantic_packages=DEMO_SEMANTIC_PACKAGES, vector_index=VectorIndexConfig(enabled=False)))
+    try:
+        with TestClient(app) as restarted:
+            yield restarted
+    finally:
+        app.state.pallium_service.close()
+
+
+@pytest.mark.parametrize("issued", [True, False])
+def test_negotiated_custody_survives_a_service_restart(client, negotiated, test_db_url, issued):
+    owner = _negotiate(client, _setup(client))
+    _send(client, owner)
+    wake = _wake(client, owner, "poll").json()["wake"]
+    if issued:
+        assert _wake(client, owner, "issue", **_snapshot(owner, wake)).status_code == 200
+    with _restarted(test_db_url) as again:
+        assert _wake(again, {**owner, "capability": None}, "poll").status_code == 409  # owner_id alone
+        assert _wake(again, owner, "detach").status_code == 200  # the restarted host lost its lease
+        if issued:
+            # The original flight is retained: no move or takeover, and authority is not re-granted.
+            assert _move(again, owner).json()["detail"]["code"] == "opencode_flight_unresolved"
+            assert _wake(again, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate").status_code == 409
+            owner = _negotiate(again, owner)  # only the capability holder reconnects
+            view = _wake(again, owner, "poll").json()["wake"]
+            assert (view["generation"], view["delivery_id"], view["issued"]) == (wake["generation"], wake["delivery_id"], True)
+            assert _wake(again, owner, "issue", **_snapshot(owner, wake)).json()["detail"]["code"] == "opencode_already_issued"
+        else:
+            assert _move(again, owner).status_code == 200  # an unissued reservation never wedges
+
+
+def test_opt_in_and_issue_each_take_one_bounded_writer_admission(client, negotiated, relay_admission_clock):
+    base = _setup(client)
+    store = client.app.state.pallium_service._storage
+    with relay_admission_clock(store, expected_admissions=1):
+        owner = _negotiate(client, base)
+    _send(client, owner)
+    wake = _wake(client, owner, "poll").json()["wake"]
+    with relay_admission_clock(store, expected_admissions=1):
+        assert _wake(client, owner, "issue", **_snapshot(owner, wake)).status_code == 200
