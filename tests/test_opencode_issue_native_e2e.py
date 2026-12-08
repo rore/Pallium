@@ -21,7 +21,8 @@ from urllib.request import Request, urlopen
 import pytest
 
 BINARY = os.environ.get("PALLIUM_OPENCODE_STOCK_BINARY")
-pytestmark = pytest.mark.skipif(not BINARY, reason="set PALLIUM_OPENCODE_STOCK_BINARY to a released OpenCode CLI")
+pytestmark = [pytest.mark.slow,
+              pytest.mark.skipif(not BINARY, reason="set PALLIUM_OPENCODE_STOCK_BINARY to a released OpenCode CLI")]
 PLUGINS = Path(__file__).resolve().parents[1] / "integrations" / "opencode" / ".opencode" / "plugins"
 WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before acting.]"
 

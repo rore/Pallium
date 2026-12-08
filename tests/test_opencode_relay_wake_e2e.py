@@ -1025,3 +1025,24 @@ def test_a_flight_from_before_the_issued_column_keeps_legacy_submit_and_is_never
     for _ in range(2):
         assert _wake(client, base, "issue", **_snapshot(base, wake)).json()["issue"] == "legacy"
     assert _wake(client, base, "poll").json()["wake"]["delivery_id"] == wake["delivery_id"]
+
+
+@pytest.mark.parametrize("case", ["admitted", "terminal", "incomplete", "stale", "other_owner"])
+def test_issue_rejections_leave_the_wake_unchanged(client, relay_admission_clock, case):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    snap = _snapshot(base, wake)
+    if case == "admitted":
+        assert _wake(client, base, "admitted", **snap).status_code == 200
+    if case == "terminal":
+        assert _wake(client, base, "terminal", **snap, terminal_message_id="msg_terminal_issue").status_code == 200
+    before = _wake(client, base, "poll").json()["wake"]
+    request = {
+        "incomplete": {k: v for k, v in snap.items() if k != "native_input_id"},
+        "stale": {**snap, "generation": wake["generation"] + 1},
+        "other_owner": {**snap, "owner_id": "opencode-owner-" + "f" * 32},
+    }.get(case, snap)
+    refused = _wake(client, base, "issue", **request)
+    assert refused.status_code == (422 if case == "incomplete" else 409), refused.text
+    assert _wake(client, base, "poll").json()["wake"] == before
