@@ -1209,6 +1209,7 @@ class RelayOpenCodeWakeSnapshot(BaseModel):
     admitted: bool
     terminal: bool
     retry_exhausted: bool
+    issued: bool = False
 
 
 class RelayOpenCodeWakeResponse(RelayTurnResponse):

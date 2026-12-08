@@ -355,6 +355,7 @@ class SQLiteRelayMixin:
             "admitted": bool(wake.admitted),
             "terminal": bool(wake.terminal),
             "retry_exhausted": wake.failures >= 20,
+            "issued": bool(wake.issued),
         }
 
     def _opencode_binding(self, db, request, current, *, enrollment=False):
@@ -510,6 +511,10 @@ class SQLiteRelayMixin:
             elif operation == "issue":
                 if wake.mode != "negotiated" or wake.delivery_id is None or wake.terminal:
                     raise RelayConflictError("OpenCode submit authority requires a negotiated owner and an open anchor")
+                if wake.issued:
+                    # A repeated success would read as new authority. The caller must reconcile the
+                    # exact native input ID by readback instead of submitting again.
+                    raise RelayConflictError("opencode_already_issued: submit authority for this input was already granted")
                 wake.issued = 1
             elif operation == "admitted":
                 wake.admitted = 1
@@ -573,11 +578,17 @@ class SQLiteRelayMixin:
         """Opt in, reconnect, or take over a quiescent negotiated endpoint; return a fresh capability."""
         if not OPENCODE_NEGOTIATED_MODE_ENABLED:
             raise RelayUnavailableError("OpenCode negotiated ownership is not enabled")
-        if wake is None or wake.scope_generation != request["scope_generation"] or (
-            wake.native_location != request["native_location"]
-        ):
+        if wake is None:
             raise RelayConflictError("OpenCode registration is missing or stale")
         live = _now(wake.owner_expires_at) > current
+        if (wake.scope_generation, wake.native_location) != (request["scope_generation"], request["native_location"]):
+            # The endpoint moved or the host relocated: rebind only if no input was issued.
+            if wake.mode != "negotiated":
+                raise RelayConflictError("OpenCode registration is missing or stale")
+            self._refuse_unresolved_opencode_flight(wake)
+            self._invalidate_opencode_wake(wake)
+            wake.scope_generation = request["scope_generation"]
+            wake.native_location = request["native_location"]
         if wake.mode != "negotiated":
             # Opt-in only by the live legacy owner with nothing reserved or admitted.
             if wake.owner_id != request["owner_id"] or not live or wake.delivery_id is not None or wake.admitted:

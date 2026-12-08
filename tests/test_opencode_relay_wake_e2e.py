@@ -1100,3 +1100,41 @@ def test_existing_opencode_wake_rows_upgrade_to_legacy_mode(tmp_path):
     SQLiteSchemaMixin._ensure_relay_wake_columns(create_engine(f"sqlite:///{path}"))
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT mode, capability_hash, issued FROM relay_opencode_wakes").fetchall() == [("legacy", None, 0)]
+
+
+def test_issue_grants_submit_authority_exactly_once(client, negotiated):
+    owner = _negotiate(client, _setup(client))
+    _send(client, owner)
+    wake = _wake(client, owner, "poll").json()["wake"]
+    assert wake["issued"] is False
+    assert _wake(client, owner, "issue", **_snapshot(owner, wake)).status_code == 200
+    repeated = _wake(client, owner, "issue", **_snapshot(owner, wake))
+    assert repeated.status_code == 409 and repeated.json()["detail"]["code"] == "opencode_already_issued"
+    assert repeated.json()["detail"]["retryable"] is False
+    assert _wake(client, owner, "poll").json()["wake"]["issued"] is True  # readback, not new authority
+
+
+@pytest.mark.parametrize("path", ["move", "close-reopen"])
+def test_unissued_negotiated_endpoint_rebinds_after_move_or_reopen_and_wakes_again(client, negotiated, path):
+    owner = _negotiate(client, _setup(client))
+    _send(client, owner)
+    assert _wake(client, owner, "poll").json()["wake"] is not None  # reserved, never issued
+    if path == "move":
+        moved = _move(client, owner)
+        assert moved.status_code == 200, moved.text
+        session = moved.json()["session"]
+        rebound = {**owner, "container_ref": session["container_ref"], "scope_generation": session["scope_generation"]}
+    else:
+        assert _close(client, owner).status_code == 200
+        reopened = _turn(client)["session"]
+        rebound = {**owner, "scope_generation": reopened["scope_generation"]}
+    assert _wake(client, {**rebound, "owner_id": OTHER_OWNER, "capability": None}, "enroll").status_code == 409
+    rebound = _negotiate(client, rebound)  # authenticated rebind by its owner
+    scope = {"container_ref": rebound["container_ref"]}
+    client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope})
+    sent = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
+        "recipient": "opencode:" + rebound["session_ref"], "payload": "after", **scope})
+    assert sent.status_code == 200, sent.text
+    wake = _wake(client, rebound, "poll").json()["wake"]
+    assert wake is not None and wake["scope_generation"] == rebound["scope_generation"]
+    assert _wake(client, rebound, "issue", **_snapshot(rebound, wake)).status_code == 200
