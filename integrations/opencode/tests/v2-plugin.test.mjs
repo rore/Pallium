@@ -4801,3 +4801,25 @@ for (const count of [0, 1, 9]) {
     }
   });
 }
+
+test("V2 registers a per-activation owner RPC so the host can prove it is live", async () => {
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+  const registered = [];
+  const base = (rpc) => ({
+    location: { directory: location }, app: { log() {} }, ...(rpc ? { rpc } : {}),
+    session: { hook: async () => ({ dispose: async () => {} }), get: async ({ sessionID: id }) => ({ id, location: { directory: location } }),
+      context: async () => ({ data: [] }), prompt: async () => ({}), wait: async () => {} },
+    event: { subscribe: async function* ({ signal }) { while (!signal.aborted) await delay(10); } },
+  });
+  try {
+    const dispose = await v2.setup(base({ register: async (definition, handlers) => { registered.push({ definition, handlers }); } }));
+    assert.equal(registered.length, 1);
+    const { owner_id } = await registered[0].handlers.owner({});
+    assert.match(owner_id, /^opencode-owner-[0-9a-f]{32}$/);
+    assert.equal(registered[0].definition.id, "pallium-wake-" + owner_id.slice("opencode-owner-".length));
+    await dispose();
+    const older = await v2.setup(base(undefined));  // a host without plugin RPC still loads
+    await older();
+  } finally { globalThis.fetch = oldFetch; }
+});

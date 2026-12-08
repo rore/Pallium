@@ -89,6 +89,13 @@ export default {
     let retirement = 0;
     let freshWitnessEnabled = true;
     let discoveryNeeded = true;
+    // Lets Pallium ask the host whether this exact activation is live (negotiated ownership).
+    // The host unregisters it when this activation is disposed.
+    try {
+      await ctx.rpc?.register?.({ id: "pallium-wake-" + ownerId.slice("opencode-owner-".length),
+        methods: { owner: { input: { type: "object" }, output: { type: "object" } } }, events: {} },
+      { owner: async () => ({ owner_id: ownerId }) });
+    } catch { /* an older host without plugin RPC: negotiation stays unavailable */ }
 
     const log = (message) => { try { ctx.app?.log?.({ service: "pallium", level: "warn", message }); } catch {} };
     const state = (id) => {

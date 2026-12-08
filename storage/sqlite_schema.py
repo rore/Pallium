@@ -574,6 +574,7 @@ class RelayOpenCodeWakeRecord(Base):
     mode = Column(String, nullable=False, default="legacy", server_default="legacy")
     capability_hash = Column(String, nullable=True)
     issued = Column(Integer, nullable=False, default=0, server_default="0")
+    host_key = Column(String, nullable=True)  # the host that proved the negotiated owner live
 
 
 class RelayCodexWakeReservationRecord(Base):
@@ -1253,6 +1254,7 @@ class SQLiteSchemaMixin:
                 "mode": "ALTER TABLE relay_opencode_wakes ADD COLUMN mode VARCHAR NOT NULL DEFAULT 'legacy'",
                 "capability_hash": "ALTER TABLE relay_opencode_wakes ADD COLUMN capability_hash VARCHAR",
                 "issued": "ALTER TABLE relay_opencode_wakes ADD COLUMN issued INTEGER NOT NULL DEFAULT 0",
+                "host_key": "ALTER TABLE relay_opencode_wakes ADD COLUMN host_key VARCHAR",
             }.items():
                 if opencode and name not in opencode:
                     connection.execute(text(sql))

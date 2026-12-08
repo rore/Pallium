@@ -432,14 +432,14 @@ class SQLiteRelayMixin:
         self, *, operation, session_ref, container_ref, endpoint_id, scope_generation,
         native_location, owner_id, generation=None, delivery_id=None,
         native_input_id=None, terminal_message_id=None, max_chars=2300, max_messages=1,
-        require_unclaimed=False, capability=None, now=None,
+        require_unclaimed=False, capability=None, host_key=None, now=None,
     ) -> dict[str, Any]:
         request = dict(
             session_ref=session_ref, container_ref=container_ref, endpoint_id=endpoint_id,
             scope_generation=scope_generation, native_location=native_location,
             owner_id=owner_id, generation=generation, delivery_id=delivery_id,
             native_input_id=native_input_id,
-            require_unclaimed=require_unclaimed, capability=capability,
+            require_unclaimed=require_unclaimed, capability=capability, host_key=host_key,
         )
         current = _now(now)
         if operation == "context":
@@ -580,6 +580,8 @@ class SQLiteRelayMixin:
             raise RelayUnavailableError("OpenCode negotiated ownership is not enabled")
         if wake is None:
             raise RelayConflictError("OpenCode registration is missing or stale")
+        if not request.get("host_key"):
+            raise RelayConflictError("OpenCode negotiation requires the host to prove this owner is its live activation")
         live = _now(wake.owner_expires_at) > current
         if (wake.scope_generation, wake.native_location) != (request["scope_generation"], request["native_location"]):
             # The endpoint moved or the host relocated: rebind only if no input was issued.
@@ -605,6 +607,7 @@ class SQLiteRelayMixin:
         wake.mode = "negotiated"
         wake.owner_id = request["owner_id"]
         wake.capability_hash = hashlib.sha256(token.encode()).hexdigest()
+        wake.host_key = request["host_key"]
         wake.owner_expires_at = current + timedelta(seconds=15)
         return token
 

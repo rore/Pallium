@@ -744,6 +744,14 @@ class RelayService:
                 value is not None and (type(value) is not int or not minimum <= value <= 2**63 - 1)
             ):
                 raise ValueError(f"invalid {name}")
+        host_pid = request.pop("host_pid", None)
+        if request["operation"] == "negotiate":
+            # Outside any write transaction: one bounded loopback call per opt-in or reconnect.
+            from core.opencode_host import prove_live_owner
+
+            request["host_key"] = prove_live_owner(request["owner_id"], host_pid) if type(host_pid) is int else None
+        elif host_pid is not None:
+            raise ValueError("host_pid is supported only for OpenCode negotiate")
         result = self._store.relay_opencode_wake(**request)
         if request["operation"] == "admitted" and result.get("wake", {}).get("admitted"):
             self.record_trace_event({

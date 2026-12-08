@@ -973,6 +973,7 @@ class RelayOpenCodeWakeRequest(BaseModel):
     max_messages: int = Field(default=1, ge=1, le=3, strict=True)
     require_unclaimed: bool | None = Field(default=None, strict=True)
     capability: str | None = Field(default=None, min_length=16, max_length=128)
+    host_pid: int | None = Field(default=None, ge=1, le=2**31 - 1, strict=True)  # negotiate only
 
     @model_validator(mode="after")
     def validate_wake_snapshot(self):

@@ -987,10 +987,15 @@ def negotiated(monkeypatch):
     import storage.sqlite_relay as sqlite_relay
 
     monkeypatch.setattr(sqlite_relay, "OPENCODE_NEGOTIATED_MODE_ENABLED", True)
+    # The host's live-activation answer; real HTTP proof is covered in test_opencode_host.py.
+    monkeypatch.setattr("core.opencode_host.prove_live_owner", lambda owner_id, pid: "host-key" if pid == HOST_PID else None)
+
+
+HOST_PID = 4242
 
 
 def _negotiate(client, base):
-    response = _wake(client, base, "negotiate")
+    response = _wake(client, base, "negotiate", host_pid=HOST_PID)
     assert response.status_code == 200, response.text
     return {**base, "capability": response.json()["capability"]}
 
@@ -1014,7 +1019,14 @@ def _binding(client, base):
 
 def test_negotiation_is_off_by_default(client):
     base = _setup(client)
-    assert _wake(client, base, "negotiate").status_code == 501
+    assert _wake(client, base, "negotiate", host_pid=HOST_PID).status_code == 501
+
+
+def test_negotiation_requires_the_host_to_prove_the_live_activation(client, negotiated):
+    base = _setup(client)
+    assert _wake(client, base, "negotiate", host_pid=HOST_PID + 1).status_code == 409  # host did not confirm
+    assert _wake(client, base, "negotiate").status_code == 409  # no host to ask
+    assert _wake(client, base, "poll", host_pid=HOST_PID).status_code == 422  # proof input is negotiate-only
 
 
 def test_negotiated_owner_requires_its_capability_and_blocks_legacy_downgrade(client, negotiated):
@@ -1036,7 +1048,7 @@ def test_negotiation_requires_a_quiescent_endpoint(client, negotiated):
     base = _setup(client)
     _send(client, base)
     assert _wake(client, base, "poll").json()["wake"] is not None
-    assert _wake(client, base, "negotiate").status_code == 409
+    assert _wake(client, base, "negotiate", host_pid=HOST_PID).status_code == 409
 
 
 @pytest.mark.parametrize("change", ["move", "close"])
@@ -1057,7 +1069,7 @@ def test_issued_flight_refuses_changes_without_mutation_until_exact_settlement(c
     before = _binding(client, owner)
     if change == "takeover":
         assert _wake(client, owner, "detach").status_code == 200
-        refused = _wake(client, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate")
+        refused = _wake(client, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate", host_pid=HOST_PID)
     else:
         refused = (_move if change == "move" else _close)(client, owner)
     assert refused.status_code == 409, refused.text
@@ -1075,7 +1087,7 @@ def test_issued_flight_refuses_changes_without_mutation_until_exact_settlement(c
     assert _wake(client, owner, "poll").json()["wake"] is None
     if change == "takeover":
         assert _wake(client, owner, "detach").status_code == 200
-        assert _wake(client, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate").status_code == 200
+        assert _wake(client, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate", host_pid=HOST_PID).status_code == 200
         assert _wake(client, owner, "poll").status_code == 409  # the old capability is revoked
     else:
         assert (_move if change == "move" else _close)(client, owner).status_code == 200
@@ -1173,7 +1185,7 @@ def test_negotiated_custody_survives_a_service_restart(client, negotiated, test_
         if issued:
             # The original flight is retained: no move or takeover, and authority is not re-granted.
             assert _move(again, owner).json()["detail"]["code"] == "opencode_flight_unresolved"
-            assert _wake(again, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate").status_code == 409
+            assert _wake(again, {**owner, "owner_id": OTHER_OWNER, "capability": None}, "negotiate", host_pid=HOST_PID).status_code == 409
             owner = _negotiate(again, owner)  # only the capability holder reconnects
             view = _wake(again, owner, "poll").json()["wake"]
             assert (view["generation"], view["delivery_id"], view["issued"]) == (wake["generation"], wake["delivery_id"], True)
