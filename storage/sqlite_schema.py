@@ -854,7 +854,7 @@ class SQLiteSchemaMixin:
         ),
         "idx_relay_deliveries_runtime_due": (
             "CREATE INDEX IF NOT EXISTS idx_relay_deliveries_runtime_due "
-            "ON relay_deliveries(recipient_runtime, state, lease_expires_at)"
+            "ON relay_deliveries(recipient_runtime, state, recipient_endpoint_id, id)"
         ),
         "idx_relay_deliveries_recipient_endpoint": (
             "CREATE INDEX IF NOT EXISTS idx_relay_deliveries_recipient_endpoint "

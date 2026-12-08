@@ -189,6 +189,7 @@ class RelayService:
         from core.opencode_wake_hub import OpenCodeWakeHub
 
         self.opencode_wake_hub = OpenCodeWakeHub()  # in-memory OpenCode wake hints; no DB while idle
+        self._opencode_sweep_cursors: dict[str, tuple[str, str] | None] = {}
 
     @staticmethod
     def _scope(container_ref: str) -> str:
@@ -771,10 +772,18 @@ class RelayService:
         return result
 
     def opencode_sweep_due(self) -> int:
-        """Re-hint owners of due OpenCode mail; covers lost hints and service restarts."""
-        due = self._store.relay_opencode_due_endpoints()
-        self.opencode_wake_hub.notify(due)
-        return len(due)
+        """Re-hint owners of due OpenCode mail (lost hints, restarts): one bounded page per state.
+
+        Keyset cursors continue across sweeps and wrap at the end, so a page of offline or
+        ineligible endpoints cannot starve later recipients.
+        """
+        cursors = self._opencode_sweep_cursors
+        count = 0
+        for state in ("pending", "claimed"):
+            due, cursors[state] = self._store.relay_opencode_due_page(state=state, after=cursors.get(state))
+            self.opencode_wake_hub.notify(due)
+            count += len(due)
+        return count
 
     def opencode_wake_active(self, endpoint_id: str) -> bool:
         return self._store.relay_opencode_wake_active(endpoint_id, owner_live=self.opencode_wake_hub.live)

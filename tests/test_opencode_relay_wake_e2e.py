@@ -253,12 +253,8 @@ def test_first_context_guard_checks_written_state_at_acquisition(client, monkeyp
     @contextmanager
     def decide_at_boundary():
         with begin() as db:
-            if boundary == "message":
-                clock[0] = now + timedelta(seconds=60)
-            if boundary == "owner":
-                # The same owner reacquires a lapsed lease; another owner taking over in between refuses it.
-                from storage.sqlite_schema import RelayOpenCodeWakeRecord
-                db.get(RelayOpenCodeWakeRecord, base["endpoint_id"]).owner_id = "opencode-owner-" + "e" * 32
+            if boundary in {"message", "owner"}:
+                clock[0] = now + timedelta(seconds=60 if boundary == "message" else 45)
             yield db
 
     before = client.get(path, params=SCOPE).json()["deliveries"]

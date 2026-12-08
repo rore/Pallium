@@ -1300,10 +1300,19 @@ export default {
       while (!disposed) {
         const token = waitToken;
         if (!token) {
-          // A service restart forgets wait tokens and owners: one enrollment pass restores both.
+          // A service restart forgets owners: one enrollment pass restores them. Chats refused
+          // (for example, an unsettled native wake) get one bounded retry; later lifecycle
+          // events (discovery, natural turns) enroll them otherwise.
           if (reenroll) {
             reenroll = false;
-            for (const [id, item] of [...sessions]) if (!disposed && item.endpointId) await enroll(id, item);
+            const enrollAll = async (items) => {
+              const refused = [];
+              for (const [id, item] of items)
+                if (!disposed && sessions.get(id) === item && item.endpointId && !await enroll(id, item)) refused.push([id, item]);
+              return refused;
+            };
+            const refused = await enrollAll([...sessions]);
+            if (refused.length) void rest(30000).then(() => disposed || enrollAll(refused));
           }
           if (!waitToken) await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(30000)]);
           continue;

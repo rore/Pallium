@@ -28,11 +28,11 @@
 **Material assumptions:** One API process serves Relay, so the in-memory hub reaches every waiter; if not, the 30 s due-mail sweep still delivers, later. The owner ID is a per-instance random value that Relay never returns; the wait token is issued only to a writer-verified enroll by that owner.
 
 **Plan:**
-1. `OpenCodeWakeHub`: endpoint to enrolled owner, one held wait per owner (cap 256, else 503 Retry-After), coalesced pending hints (32 per answer), wait token stored as a SHA-256 hash.
+1. `OpenCodeWakeHub`: endpoint to enrolled owner, one held wait per owner (cap 256, else 503 Retry-After), coalesced pending hints (32 per answer, 4,096 resident, overflow left to the sweep). Wait tokens are HMAC-derived from a per-process secret (nothing stored). Owners with no wait for 120 s are purged with their bindings and re-enroll on 401.
 2. Relay `send`/`reply`: after commit, hint the owners of pending OpenCode deliveries.
-3. `POST /relay/opencode/wake/wait`: token-authenticated, up to 25 s; one service-wide indexed due-mail sweep every 30 s (`idx_relay_deliveries_runtime_due`).
-4. Storage: the same owner reacquires its lapsed lease on addressed work; another owner may take over only after the lease expires (manager decision: no indefinite protection for a quiet window).
-5. Plugin: the timer polls only chats with a wake in progress or a hint; one wait loop per instance; a 401 (service restart) triggers one enrollment pass.
+3. `POST /relay/opencode/wake/wait`: token-authenticated, up to 25 s; a second wait by the same owner is 409. Every 30 s a background task in the wake-admission lane sweeps one bounded keyset page (256 index rows) each of pending and expired-claim OpenCode deliveries (`idx_relay_deliveries_runtime_due` on runtime, state, endpoint, id), with cursors that continue and wrap.
+4. Storage: legacy lease expiry holds for every operation except `poll`, which reacquires the lapsed 15 s lease for the same exact binding under the writer. Another owner may enroll only after the lease expires, and never while a native wake input may exist unsettled (issued or unknown, anchor not delivered); a moved enrollment with unsettled custody is refused the same way. Both refusals are 409 with no mutation; #466 same-ID semantics unchanged.
+5. Plugin: the timer polls only chats with a wake in progress or a hint; one wait loop per instance; a 401 (service restart or purge) triggers one enrollment pass, and chats refused in it get one retry after 30 s.
 6. Tests: hub unit, route and storage tests, plugin hint and re-enroll test, existing fixtures adapted, isolated scale check, stock witness phase 3.
 
 **Verification plan:**
@@ -40,7 +40,7 @@
 - Stock -> `tests/test_opencode_issue_native_e2e.py` with `PALLIUM_OPENCODE_STOCK_BINARY` (released 2.4.4).
 - Regression -> OpenCode relay wake, issue migration, stock history wake, and the plugin suites.
 
-**Plan review:** Manager decisions 2026-12-08: accept the ownership tradeoff, hint only the enrolled owner, keep the 15 s lease, zero idle SQL, simplify (no takeover protocol).
+**Plan review:** Manager decisions 2026-12-08: accept the ownership tradeoff, hint only the enrolled owner, keep the 15 s lease, zero idle SQL, simplify (no takeover protocol). Manager technical review of a6527387 (relay-reply-34b2ffe0): HOLD with three fixes (legacy expiry and unsettled-custody refusal; bounded keyset sweep in the wake lane; bounded hub state, single credential, no wait replacement, bounded reconnect) and a load check with real wake work; all addressed in the next revision, re-review pending.
 
 **Approvals:** Manager scope decisions as above. No install authority.
 
@@ -49,9 +49,10 @@
 
 ## Evidence (2026-12-08, isolated)
 
-- Scale (1,000 chats, 100 instances): quiet round of 100 held waits ran 1 SQL statement (the sweep). Burst of 100 sends: every owner hinted with its exact endpoint in 2.14 s; a foreground `/relay/turn` took 8 ms.
+- Scale (1,000 chats, 100 instances, one event loop as in the service): a quiet round of 100 held waits ran 4 SQL statements (one sweep: two bounded pages). Burst: 100 sends, every owner hinted with its exact endpoint, then real wakes (poll, issue, context, ACK, admitted, terminal; 16 concurrent) drained in 4.91 s, all delivered/1. Meanwhile 44 foreground cycles (send, turn, ACK, reply): median 55 ms, max 553 ms.
+- Review fixes: `test_unsettled_native_wake_defers_takeover_and_moves_without_mutation[rival|moved]`, `test_a_quiet_chat_can_pass_to_another_window_and_the_old_owner_is_then_refused`, `test_sweep_pages_past_ineligible_endpoints_and_recovers_after_restart` (one-row pages), `test_hub_refuses_a_second_wait_bounds_hints_and_purges_idle_owners`, plugin `idle chats cost Relay nothing until a hint; a lost wait token re-enrolls once`. The due page plans as `SEARCH relay_deliveries USING COVERING INDEX idx_relay_deliveries_runtime_due` (no sort).
+- The original `test_first_context_guard_checks_written_state_at_acquisition[owner]` is restored unchanged (legacy expiry).
 - Stock OpenCode 2.4.4 witness: 3 phases pass (61 s), including 20 s quiet with only wait calls, then exact payload `QUIET_THIRD_ü`, one grant, delivered/1, first idle succeeded, no extra prompt.
-- `tests/test_opencode_relay_wake_e2e.py`, `test_opencode_wake_issued_migration.py`, `test_opencode_wake_on_send.py`: 94 passed. `test_opencode_stock_history_wake_e2e.py`: 56 passed.
+- OpenCode relay wake, issued migration, wake-on-send and stock history suites: 155 passed after the review fixes. Stock witness rerun after the fixes: pass (61 s).
 - Plugin `v2-plugin.test.mjs`: 309 pass; 2 fail identically on the unchanged base ("fresh supersession requires observed producer promotion before admission" and "fences lifecycle and backend changes during settlement").
 - Also failing identically on unchanged main locally: `package includes the lazy field-feedback reference` and `test_capacity_limiter_reserves_released_token_for_waiting_borrower`.
-- Changed test expectation: `test_first_context_guard_checks_written_state_at_acquisition[owner]` now covers takeover by another owner, since the same owner may reacquire a lapsed lease.

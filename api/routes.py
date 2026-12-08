@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import json
@@ -1063,7 +1064,13 @@ def create_router(
     async def relay_close_session(request: RelaySessionMutationRequest):
         return await _with_relay_activation(await _relay_call("close_session", lambda: _relay().close_session(**request.model_dump())))
 
-    opencode_sweep = {"next": 0.0}
+    opencode_sweep = {"next": 0.0, "task": None}
+
+    async def _opencode_sweep():
+        try:
+            await _relay_call("opencode_sweep", _relay().opencode_sweep_due, wake_admission=True)
+        except Exception:
+            pass  # the next sweep retries
 
     @router.post("/relay/opencode/wake/wait", response_model=RelayOpenCodeWaitResponse)
     async def opencode_wake_wait(request: RelayOpenCodeWaitRequest):
@@ -1074,14 +1081,16 @@ def create_router(
             raise HTTPException(status_code=401, detail="OpenCode wake wait requires a current enrollment")
         now = time.monotonic()
         if now >= opencode_sweep["next"]:
-            # ponytail: one service-wide due-mail sweep per 30 s, driven by waits; a lost hint waits up to 30 s.
+            # One service-wide bounded sweep per 30 s, in the background wake lane; a lost hint waits <= 30 s
+            # per page of due endpoints.
             opencode_sweep["next"] = now + 30.0
-            try:
-                await _relay_call("opencode_sweep", relay.opencode_sweep_due)
-            except HTTPException:
-                pass
+            opencode_sweep["task"] = asyncio.create_task(_opencode_sweep())
+        from core.opencode_wake_hub import WaitConflict
+
         try:
             ready = await hub.wait(request.owner_id, request.wait_token, request.timeout_seconds)
+        except WaitConflict:
+            raise HTTPException(status_code=409, detail="OpenCode wake wait already held", headers={"Retry-After": "5"})
         except OverflowError:
             raise HTTPException(status_code=503, detail="too many OpenCode wake waits", headers={"Retry-After": "5"})
         if ready is None:
