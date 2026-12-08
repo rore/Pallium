@@ -6,8 +6,9 @@ Set PALLIUM_OPENCODE_STOCK_BINARY to a released OpenCode CLI (2.4.4+, managed `s
 2. A later unattended delivery wakes the session: one grant, one ACK, a successful first idle.
 3. Wake on send: after a quiet interval longer than the 15 s owner lease (no polls, only the
    instance's held wait), a send wakes the session with the exact payload, once.
-4. Restart: a fresh host on the same data (the old lease may still be live, so the first
-   enrollment may be refused and retried once) wakes the exact chat with no prompt typed.
+4. Restart: after the last wake settles, a fresh host on the same data (the old lease may still
+   be live, so the first enrollment may be refused and retried once) wakes the exact chat with
+   no prompt typed.
 """
 
 import base64
@@ -236,7 +237,8 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         assert third_idle["outcome"] == "succeeded"
         assert delivery(third)["attempts"] == 1
 
-        # Phase 4: restart the host right away (the old instance's lease may still be live).
+        # Phase 4: once that wake settled, restart the host right away (its lease may still be live).
+        eventually(lambda: any(o["op"] == "terminal" and o["status"] == 200 for o in ops[mark:]), 30)
         host.kill()
         host.wait(10)
         mark = len(ops)

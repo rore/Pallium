@@ -482,13 +482,12 @@ class SQLiteRelayMixin:
                 elif wake.owner_id not in {None, owner_id} and _now(wake.owner_expires_at) > current:
                     raise RelayConflictError("OpenCode endpoint already has a live native owner")
                 moved = wake.scope_generation != scope_generation or wake.native_location != native_location
-                if moved:
-                    # Never invalidate a possibly issued, unsettled native wake: defer (no mutation).
+                if moved or wake.owner_id not in {None, owner_id}:
+                    # No handoff or invalidation of a possibly issued, unsettled native wake: defer
+                    # with no mutation; the original owner or ordinary pickup settles it.
                     self._defer_unresolved_opencode_custody(wake)
+                if moved:
                     self._invalidate_opencode_wake(wake)
-                # Same location after the lease lapsed: the next owner inherits the exact delivery and
-                # native input ID and settles them through native-history reconciliation (a host
-                # restart before `terminal` is the common case).
                 wake.scope_generation = scope_generation
                 wake.native_location = native_location
                 wake.owner_id = owner_id
@@ -496,8 +495,7 @@ class SQLiteRelayMixin:
                 wake.owner_expires_at = current + timedelta(seconds=15)
                 session.last_seen_at = current
             elif operation == "detach":
-                # An explicit release keeps the delivery and native input ID; the next owner at this
-                # location inherits them and settles through exact native-history reconciliation.
+                self._defer_unresolved_opencode_custody(wake)
                 wake.owner_id = None
                 wake.owner_expires_at = current
             elif operation == "issue":
@@ -2495,11 +2493,12 @@ class SQLiteRelayMixin:
             )
             if row is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
+            wake = db.get(RelayOpenCodeWakeRecord, row.id) if runtime == "opencode" else None
+            # Invalidating the row cannot fence a stock native prompt already past its final check.
+            self._defer_unresolved_opencode_custody(wake)
             row.state = "closed"
             row.closed_at = current
             if runtime == "opencode":
-                # Close ends the chat: invalidation fences every late wake effect (fail closed).
-                wake = db.get(RelayOpenCodeWakeRecord, row.id)
                 self._invalidate_opencode_wake(wake)
                 if wake is not None:
                     wake.owner_id = None

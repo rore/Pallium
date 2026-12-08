@@ -119,35 +119,42 @@ def test_a_quiet_chat_can_pass_to_another_window_and_the_old_owner_is_then_refus
     assert _wake(client, base, "poll").status_code == 409  # the replaced owner is refused
 
 
-@pytest.mark.parametrize("contender", ["successor", "moved"])
-def test_unsettled_native_wake_is_inherited_exactly_or_defers_a_move(client, monkeypatch, relay_admission_clock, contender):
-    from storage.sqlite_schema import RelayOpenCodeWakeRecord
+@pytest.mark.parametrize("boundary", ["successor", "moved", "detach", "close"])
+def test_a_granted_unsettled_native_wake_defers_every_handoff_without_mutation(client, monkeypatch, relay_admission_clock, boundary):
+    from storage.sqlite_schema import RelayOpenCodeWakeRecord, RelaySessionRecord
 
     base = _setup(client, relay_admission_clock=relay_admission_clock)
     _send(client, base, "unsettled", relay_admission_clock=relay_admission_clock)
     wake = _wake(client, base, "poll").json()["wake"]
-    assert _wake(client, base, "issue", **_snapshot(base, wake)).json()["issue"] == "granted"
-    _lapse(monkeypatch)  # the owner stopped (for example, a host restart before `terminal`)
+    snap = _snapshot(base, wake)
+    assert _wake(client, base, "issue", **snap).json()["issue"] == "granted"
+    if boundary != "detach":  # a lapsed owner cannot detach at all; the guard covers a live one
+        _lapse(monkeypatch)  # the owner went quiet or stopped before `terminal`
     store = client.app.state.pallium_service._storage
 
     def row():
         with store._relay_session_factory() as db:
             r = db.get(RelayOpenCodeWakeRecord, base["endpoint_id"])
-            return (r.owner_id, r.native_location, r.generation, r.delivery_id, r.issued)
+            return (r.owner_id, r.native_location, r.generation, r.delivery_id, r.issued,
+                    db.get(RelaySessionRecord, base["endpoint_id"]).state)
 
     before = row()
-    if contender == "moved":
-        refused = _wake(client, {**base, "native_location": "C:/work/moved.json"}, "enroll")
-        assert refused.status_code == 409 and "custody is unresolved" in refused.text
-        assert row() == before  # same delivery and native input ID
-        return
-    successor = {**base, "owner_id": OTHER}
-    assert _wake(client, successor, "enroll").status_code == 200
-    assert row() == (OTHER, *before[1:])  # only the owner changed
-    inherited = _wake(client, successor, "poll").json()["wake"]
-    assert (inherited["delivery_id"], inherited["native_input_id"]) == (wake["delivery_id"], wake["native_input_id"])
-    # #466: the successor resubmits the same native ID (stock OpenCode keeps the first admission).
-    assert _wake(client, successor, "issue", **_snapshot(successor, inherited)).json()["issue"] == "legacy"
+    refused = {
+        "successor": lambda: _wake(client, {**base, "owner_id": OTHER}, "enroll"),
+        "moved": lambda: _wake(client, {**base, "native_location": "C:/work/moved.json"}, "enroll"),
+        "detach": lambda: _wake(client, base, "detach"),
+        "close": lambda: client.post("/relay/sessions/close", json={
+            "runtime": "opencode", "session_ref": base["session_ref"], **SCOPE}),
+    }[boundary]()
+    assert refused.status_code == 409 and "custody is unresolved" in refused.text
+    assert row() == before  # same owner, delivery and native input ID
+    # The original owner settles it; then the handoff proceeds.
+    assert _wake(client, base, "poll").json()["wake"]["native_input_id"] == wake["native_input_id"]
+    assert _wake(client, base, "admitted", **snap).status_code == 200
+    assert _wake(client, base, "terminal", **snap, terminal_message_id="msg_handoff_terminal").status_code == 200
+    _lapse(monkeypatch, 80)
+    if boundary == "successor":
+        assert _wake(client, {**base, "owner_id": OTHER}, "enroll").status_code == 200
 
 
 def test_wait_requires_a_current_enrollment_token_and_sweeps_due_mail(client, relay_admission_clock):
