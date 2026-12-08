@@ -823,6 +823,7 @@ def test_missing_current_endpoint_column_fails_without_mutation(
     with sqlite3.connect(path) as connection:
         if table == "relay_deliveries" and column == "recipient_endpoint_id":
             connection.execute("DROP INDEX IF EXISTS idx_relay_deliveries_recipient_endpoint")
+            connection.execute("DROP INDEX IF EXISTS idx_relay_deliveries_runtime_due")
         connection.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
     before = path.read_bytes()
     with pytest.raises(RuntimeError, match="column|schema|current"):

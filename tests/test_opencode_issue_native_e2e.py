@@ -4,6 +4,11 @@ Set PALLIUM_OPENCODE_STOCK_BINARY to a released OpenCode CLI (2.4.4+, managed `s
 1. Race: the plugin's `issue` is held at the Relay boundary while an ordinary turn claims and
    ACKs the same delivery. Relay then answers "skipped": no native wake input is ever created.
 2. A later unattended delivery wakes the session: one grant, one ACK, a successful first idle.
+3. Wake on send: after a quiet interval longer than the 15 s owner lease (no polls, only the
+   instance's held wait), a send wakes the session with the exact payload, once.
+4. Restart: after the last wake settles, a fresh host on the same data (the old lease may still
+   be live, so the first enrollment may be refused and retried once) wakes the exact chat with
+   no prompt typed.
 """
 
 import base64
@@ -43,15 +48,22 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         def _relay(self, method):
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0))) if method == "POST" else None
             body = json.loads(raw) if raw and self.path.startswith("/relay/opencode/wake") else {}
+            waiting = None
+            if self.path == "/relay/opencode/wake/wait":  # logged at start: a held wait has no status yet
+                waiting = {"op": "wait", "status": None, "owner": body.get("owner_id"), "at": time.monotonic()}
+                ops.append(waiting)
             if body.get("operation") == "issue" and hold["issue"] is not None:
                 arrived, release = hold["issue"]
                 hold["issue"] = None
                 arrived.set()
                 assert release.wait(30), "issue gate not released"
             response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
-            if body:
-                ops.append({"op": body["operation"], "status": response.status_code,
-                            "issue": response.json().get("issue") if response.is_success else None})
+            if waiting is not None:
+                waiting["status"] = response.status_code
+            elif body:
+                ops.append({"op": body["operation"], "status": response.status_code, "owner": body.get("owner_id"),
+                            "issue": response.json().get("issue") if response.is_success else None,
+                            "text": response.text if body["operation"] == "context" else None})
             data = response.content
             self.send_response(response.status_code)
             self.send_header("Content-Type", "application/json")
@@ -110,10 +122,15 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         **{"XDG_" + k + "_HOME": str(tmp_path / v) for k, v in (
             ("CONFIG", "config"), ("DATA", "data"), ("CACHE", "cache"), ("STATE", "state"))}})
     logs = []
-    host = subprocess.Popen([BINARY, "serve", "--service", "--hostname", "127.0.0.1", "--port", "0"],
-        cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    threading.Thread(target=lambda: logs.extend(host.stdout), daemon=True).start()
+
+    def start_host():
+        started = subprocess.Popen([BINARY, "serve", "--service", "--hostname", "127.0.0.1", "--port", "0"],
+            cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        threading.Thread(target=lambda: logs.extend(started.stdout), daemon=True).start()
+        return started
+
+    host = start_host()
 
     def eventually(check, seconds=40):
         deadline = time.monotonic() + seconds
@@ -150,7 +167,16 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         session = api("POST", "/api/session", {"location": {"directory": directory}})["data"]["id"]
         assert client.post("/relay/turn", json={"runtime": "opencode", "session_ref": session, **scope}).is_success
         assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).is_success
-        eventually(lambda: any(o["op"] == "poll" and o["status"] == 200 for o in ops))
+        def waiter_held(after):
+            """The owner of the latest successful enrollment holds an authorized wait (open > 1 s, or 200)."""
+            enrolled = [o["owner"] for o in ops[after:] if o["op"] == "enroll" and o["status"] == 200]
+            return bool(enrolled) and any(
+                o["op"] == "wait" and o["owner"] == enrolled[-1]
+                and (o["status"] == 200 or o["status"] is None and time.monotonic() - o["at"] > 1)
+                for o in ops[after:])
+
+        # Wake on send: the instance enrolls and holds one wait; an idle chat is not polled.
+        eventually(lambda: waiter_held(0))
 
         def send(payload):
             response = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
@@ -202,6 +228,50 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         assert eventually(first_idle, 60)["outcome"] == "succeeded"
         assert delivery(second)["attempts"] == 1
         eventually(lambda: any(o["op"] == "terminal" and o["status"] == 200 for o in ops[mark:]), 30)
+
+        # Phase 3: quiet past the 15 s lease, then a send wakes the chat with the exact payload, once.
+        time.sleep(3)  # let terminal follow-up settle
+        mark = len(ops)
+        time.sleep(20)
+        assert {o["op"] for o in ops[mark:]} <= {"wait"}, "idle chat ran Relay wake operations: " + json.dumps(ops[mark:])
+        mark = len(ops)
+        third = send("QUIET_THIRD_ü")
+        eventually(lambda: delivery(third)["state"] == "delivered", 60)
+        assert [o["issue"] for o in ops[mark:] if o["op"] == "issue"] == ["granted"]
+        contexts = [json.dumps(json.loads(o["text"]), ensure_ascii=False) for o in ops[mark:] if o["op"] == "context" and o["text"]]
+        assert any("QUIET_THIRD_ü" in text for text in contexts), "the wake context carried the exact payload"
+        inputs = wake_inputs()
+        assert len(inputs) == 2 and inputs[1]["metadata"]["delivery_id"] == third["deliveries"][0]["delivery_id"]
+        rows = history()
+        start = next(i for i, m in enumerate(rows) if m.get("id") == inputs[1]["id"])
+        assert [m for m in rows[start + 1:] if m.get("type") == "user"] == [], "no extra nudge prompt"
+        third_idle = eventually(lambda: next((m for m in history()[start + 1:] if m.get("type") == "idle"), None), 60)
+        assert third_idle["outcome"] == "succeeded"
+        assert delivery(third)["attempts"] == 1
+
+        # Phase 4: once that wake settled, restart the host right away (its lease may still be live).
+        eventually(lambda: any(o["op"] == "terminal" and o["status"] == 200 for o in ops[mark:]), 30)
+        host.kill()
+        host.wait(10)
+        mark = len(ops)
+        host = start_host()
+        service = eventually(managed, 60)
+        url = service["url"].rstrip("/")
+        auth = base64.b64encode(("opencode:" + service["password"]).encode()).decode()
+        # Opening the project boots its plugins (OpenCode loads a directory's instance lazily); no prompt.
+        eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
+                               for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
+        eventually(lambda: waiter_held(mark), 90)  # the restarted instance's own wait, not the old host's
+        fourth = send("RESTART_FOURTH")
+        eventually(lambda: delivery(fourth)["state"] == "delivered", 60)
+        inputs = wake_inputs()
+        assert len(inputs) == 3 and inputs[2]["metadata"]["delivery_id"] == fourth["deliveries"][0]["delivery_id"]
+        rows = history()
+        start = next(i for i, m in enumerate(rows) if m.get("id") == inputs[2]["id"])
+        assert [m for m in rows[start + 1:] if m.get("type") == "user"] == [], "no prompt typed or nudged"
+        assert eventually(lambda: next((m for m in history()[start + 1:] if m.get("type") == "idle"), None), 60)["outcome"] == "succeeded"
+        assert delivery(fourth)["attempts"] == 1
+        print("restart enrollments:", [o["status"] for o in ops[mark:] if o["op"] == "enroll"])
     finally:
         if host.poll() is None:
             host.kill()

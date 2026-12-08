@@ -743,11 +743,27 @@ async function callerFixture(options = {}) {
   let eventRetired = false;
   let interval;
   let listed = 0;
+  const waits = [];
+  let hint = null;
   globalThis.setInterval = (fn) => { interval = fn; return { unref() {} }; };
   globalThis.clearInterval = () => {};
   globalThis.fetch = async (url, init) => {
     const { pathname: path, search: query } = new URL(url);
     const body = init?.body ? JSON.parse(init.body) : {};
+    if (path === "/relay/opencode/wake/wait") {
+      // Held until tick() (time passes; mail may have arrived for this chat) or close.
+      waits.push(body);
+      if (options.waitStatus) {
+        const status = options.waitStatus(waits.length);
+        if (status) return { ok: false, status, text: async () => "{}", body: { cancel: async () => {} } };
+      }
+      const endpointIds = await new Promise((resolve) => {
+        hint = resolve;
+        init?.signal?.addEventListener("abort", () => resolve(null), { once: true });
+      });
+      if (endpointIds === null) return { ok: false, body: { cancel: async () => {} } };
+      return { ok: true, text: async () => JSON.stringify({ endpoint_ids: endpointIds }) };
+    }
     calls.push({ path, query, body, signal: init?.signal });
     if (body.operation) trace.push(body.operation);
     const intercepted = options.fetch ? await options.fetch(path, body, init) : undefined;
@@ -762,9 +778,11 @@ async function callerFixture(options = {}) {
       return { ok: true, text: async () => JSON.stringify([relaySession]) };
     }
     const result = options.response ? await options.response(path, body, calls) : undefined;
-    const value = result === undefined ? path === "/relay/opencode/wake"
+    let value = result === undefined ? path === "/relay/opencode/wake"
       ? { session: relaySession, wake: options.wake ?? null, deliveries: [] }
       : path === "/relay/turn" ? { session: relaySession, deliveries: [] } : {} : result;
+    if (path === "/relay/opencode/wake" && body.operation === "enroll" && value?.session && !("wait_token" in value))
+      value = { ...value, wait_token: "fixture-wait-token" };
     if (value === null) return { ok: false, body: { cancel: async () => {} } };
     return { ok: true, text: async () => JSON.stringify(value) };
   };
@@ -825,7 +843,15 @@ async function callerFixture(options = {}) {
   return {
     calls, trace, native, hooks, history, retired, dispose, listed: () => listed, eventRetired: () => eventRetired,
     emit: async (event) => { events.push(event); eventReady?.(); await pause(); },
-    tick: async () => { interval(); await pause(); },
+    waits,
+    timer: async () => { interval(); await pause(); }, // time passes, no hint
+    tick: async () => {
+      const resolve = hint; hint = null;
+      resolve?.([relaySession.endpoint_id]);
+      // Let the hint land without timers (some tests mock setTimeout).
+      if (resolve) for (let n = 0; n < 12; n++) await new Promise(setImmediate);
+      interval(); await pause();
+    },
     close: async () => {
       try { await dispose(); } finally {
         globalThis.fetch = previousFetch;
@@ -835,6 +861,52 @@ async function callerFixture(options = {}) {
     },
   };
 }
+
+test("idle chats cost Relay nothing until a hint; a lost wait token re-enrolls once", async () => {
+  const f = await callerFixture({ waitStatus: (n) => n === 2 ? 401 : 0 });
+  const count = (operation) => f.calls.filter((c) => c.body.operation === operation).length;
+  try {
+    await until(() => count("enroll") === 1 && f.waits.length === 1, "enroll, then one held wait");
+    assert.equal(f.waits[0].wait_token, "fixture-wait-token");
+    const polls = count("poll");
+    for (let n = 0; n < 3; n++) await f.timer();
+    assert.equal(count("poll"), polls, "no per-chat poll while idle");
+    await f.tick();
+    await until(() => count("poll") === polls + 1, "a hint polls that chat on the next tick");
+    // Wait 2 answers 401 (service restarted): one enrollment pass, then waiting resumes.
+    await until(() => count("enroll") === 2 && f.waits.length === 3, "re-enroll once and wait again");
+    for (let n = 0; n < 3; n++) await f.timer();
+    assert.equal(count("enroll"), 2);
+  } finally { await f.close(); }
+});
+
+for (const [refusal, retried] of [["OpenCode wake custody is unresolved", false], ["OpenCode endpoint already has a live native owner", true]]) {
+  test(`a refused enrollment is ${retried ? "retried once the old lease can lapse" : "not retried while custody is deferred"}: ${refusal}`, async () => {
+    const previousTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => previousTimeout(fn, ms >= 30000 ? 5 : ms, ...args);  // fast-forward backoffs
+    const f = await callerFixture({ fetch: (path, body) => path === "/relay/opencode/wake" && body.operation === "enroll"
+      ? { ok: false, status: 409, text: async () => JSON.stringify({ detail: refusal }), body: { cancel: async () => {} } }
+      : undefined });
+    const enrolls = () => f.calls.filter((c) => c.body.operation === "enroll").length;
+    try {
+      await until(() => enrolls() >= 1, "startup enrollment");
+      if (retried) await until(() => enrolls() >= 2, "one bounded retry");
+      else {
+        await new Promise((resolve) => previousTimeout(resolve, 300));  // many fast-forwarded backoff rounds
+        assert.equal(enrolls(), 1, "the intentional defer waits for a natural lifecycle event");
+      }
+    } finally { globalThis.setTimeout = previousTimeout; await f.close(); }
+  });
+}
+
+test("discovery bootstraps a quiet chat still bound here (listed dormant past 24 h)", async () => {
+  const f = await callerFixture({ list: [[{ ...relaySession, state: "dormant" }]] });
+  try {
+    await until(() => f.calls.some((c) => c.body.operation === "enroll"), "a dormant bound chat enrolls");
+    const listing = f.calls.find((c) => c.path === "/relay/sessions");
+    assert.equal(new URLSearchParams(listing.query).get("native_location"), location);
+  } finally { await f.close(); }
+});
 
 test("Git discovery yields to unrelated caller work while child waits", async () => {
   const directory = mkdtempSync(path.join(profile, "git-yield-界-"));
