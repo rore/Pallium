@@ -1077,6 +1077,13 @@ def create_router(
             "opencode_wake", lambda: _relay().opencode_wake(**request_data),
             wake_admission=wake_admission,
         )
+        if request.operation == "resolve":
+            import anyio
+
+            grant = result.pop("resolve")
+            # The host call holds no Relay worker: the activation calls back into Relay meanwhile.
+            proof = await anyio.to_thread.run_sync(lambda: _relay().opencode_resolve_native(grant))
+            return await _relay_call("opencode_wake", lambda: _relay().opencode_resolve_settle(grant, proof))
         if wake_admission and include_activation == "false":
             return result
         return await _with_relay_activation(result, wake_admission=wake_admission)

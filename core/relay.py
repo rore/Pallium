@@ -761,7 +761,12 @@ class RelayService:
                 prove_live_owner(request["owner_id"], host_pid, binding) if type(host_pid) is int else None
             )
         elif request["operation"] == "resolve":
-            return self._resolve_opencode_flight(request, host_pid)
+            if type(host_pid) is not int:
+                raise ValueError("OpenCode resolve requires host_pid")
+            # Step 1 of 3, in the writer: validate everything, then authorize this exact flight.
+            authorized = self._store.relay_opencode_wake(**request, resolve_phase="authorize")
+            authorized["resolve"].update(request=request, host_pid=host_pid)
+            return authorized
         elif host_pid is not None:
             raise ValueError("host_pid is supported only for OpenCode negotiate and resolve")
         if request["operation"] == "terminal" and request.get("capability"):
@@ -784,27 +789,28 @@ class RelayService:
             })
         return result
 
-    def _resolve_opencode_flight(self, request: dict[str, Any], host_pid: Any) -> dict[str, Any]:
-        """Validate, then ask the pinned host to decide natively, then recheck and settle.
+    @staticmethod
+    def opencode_resolve_native(grant: dict[str, Any]):
+        """Step 2 of 3, holding no Relay worker: ask only the pinned host to decide natively.
 
-        The writer first authorizes the exact issued flight for this activation (no side effect
-        unless every check passes). The native call runs outside the writer and only against the
-        pinned host. Settlement rechecks that the same authorization is still current.
+        The activation confirms the authorization with Relay (verify_resolve) during this call,
+        so a Relay worker held here could starve that request under load.
         """
         from core.opencode_host import revoke_input
 
-        if type(host_pid) is not int:
-            raise ValueError("OpenCode resolve requires host_pid")
-        authorized = self._store.relay_opencode_wake(**request, resolve_phase="authorize")
-        grant = authorized.pop("resolve")
+        request = grant["request"]
         binding = {key: request[key] for key in ("session_ref", "endpoint_id", "scope_generation", "native_location")}
         # The exact flight is Relay's own, read in the writer, never the caller's guess.
         flight = {"generation": grant["generation"], "delivery_id": grant["delivery_id"]}
-        proof = revoke_input(
-            request["owner_id"], host_pid, {**binding, **flight, "resolve_token": grant["token"]},
+        return revoke_input(
+            request["owner_id"], grant["host_pid"], {**binding, **flight, "resolve_token": grant["token"]},
             grant["native_input_id"], grant["host_key"],
         )
-        settle = {**request, **flight, "native_input_id": grant["native_input_id"]}
+
+    def opencode_resolve_settle(self, grant: dict[str, Any], proof) -> dict[str, Any]:
+        """Step 3 of 3, in the writer: recheck the same authorization, then settle."""
+        settle = {**grant["request"], "generation": grant["generation"], "delivery_id": grant["delivery_id"],
+                  "native_input_id": grant["native_input_id"]}
         return self._store.relay_opencode_wake(
             **settle, resolve_phase="settle", resolve_token=grant["token"], receipt_proof=proof,
         )

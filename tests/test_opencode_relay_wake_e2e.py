@@ -1413,3 +1413,47 @@ def test_an_owner_that_lost_its_negotiate_response_reconnects_with_host_proof(cl
     again = _wake(client, {**owner, "capability": None}, "negotiate", host_pid=HOST_PID)
     assert again.status_code == 200 and again.json()["capability"] != owner["capability"]
     assert _wake(client, owner, "poll").status_code == 409  # the lost capability is rotated away
+
+
+def test_resolve_round_trip_completes_while_relay_workers_are_saturated(client, negotiated, monkeypatch):
+    """3 of the 4 Relay workers are held; resolve's nested verify_resolve must still get through."""
+    import threading
+    import time as clock
+
+    from core.relay import RelayService
+
+    owner, wake = _issued(client)
+    held, release = threading.Semaphore(0), threading.Event()
+    original = RelayService.list_sessions
+
+    def blocking_list(self, *args, **kwargs):
+        if threading.current_thread().name != "MainThread" and kwargs.get("runtime") == "hold":
+            held.release()
+            release.wait(30)
+        return original(self, *args, **{k: v for k, v in kwargs.items() if k != "runtime"})
+
+    monkeypatch.setattr(RelayService, "list_sessions", blocking_list)
+    holders = [threading.Thread(target=lambda: client.get("/relay/sessions", params={**SCOPE, "runtime": "hold"}))
+               for _ in range(3)]
+    for holder in holders:
+        holder.start()
+    try:
+        for _ in holders:
+            assert held.acquire(timeout=10), "could not saturate the Relay workers"
+        verified = {}
+
+        def plugin_confirms():  # the activation's real HTTP call back into Relay, mid-resolve
+            token = negotiated["revokes"][-1]["resolve_token"]
+            verified["status"] = _wake(client, _snapshot({**owner, "capability": None}, wake), "verify_resolve",
+                                       resolve_token=token).status_code
+
+        negotiated["during_revoke"] = plugin_confirms
+        negotiated["receipt"] = ("host-key", "revoked")
+        started = clock.monotonic()
+        resolved = _wake(client, owner, "resolve", host_pid=HOST_PID)
+        assert resolved.status_code == 200, resolved.text
+        assert verified["status"] == 200 and clock.monotonic() - started < 2  # no starvation wait
+    finally:
+        release.set()
+        for holder in holders:
+            holder.join(10)
