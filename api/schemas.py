@@ -958,7 +958,7 @@ class RelaySessionMutationRequest(BaseModel):
 class RelayOpenCodeWakeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    operation: Literal["enroll", "poll", "admitted", "terminal", "detach", "context"]
+    operation: Literal["enroll", "poll", "admitted", "terminal", "detach", "context", "issue"]
     session_ref: str = Field(min_length=1, max_length=255)
     container_ref: str = Field(min_length=1, max_length=512)
     endpoint_id: str = Field(pattern=r"^relay-session-[0-9a-f]{32}$")
@@ -982,7 +982,7 @@ class RelayOpenCodeWakeRequest(BaseModel):
         if self.operation != "context" and "max_messages" in self.model_fields_set:
             raise ValueError("max_messages is supported only for OpenCode context")
         snapshot = (self.generation, self.delivery_id, self.native_input_id)
-        needed = self.operation in {"admitted", "terminal", "context"}
+        needed = self.operation in {"admitted", "terminal", "context", "issue"}
         if needed and any(value is None for value in snapshot):
             raise ValueError("this operation requires the complete native wake snapshot")
         if not needed and any(value is not None for value in snapshot):
@@ -1214,6 +1214,7 @@ class RelayOpenCodeWakeResponse(RelayTurnResponse):
     session: RelaySessionResponse
     wake: RelayOpenCodeWakeSnapshot | None
     restored: bool
+    issue: Literal["granted", "skipped", "legacy"] | None = None
 
 
 class RelayMessageResponse(BaseModel):

@@ -46,7 +46,7 @@ _IDE_TAG_RE = re.compile(
 
 _LEGACY_WAKE_NOTICE = "Pallium Relay wake notice: new messages available."
 # Must match app/claude_wake_transport.py _wake_frame(); a cross-check test guards drift.
-_WAKE_NOTICE_RE = re.compile(r"Pallium Relay wake notice: new messages available\. \[pallium-wake:v1:[0-9a-f]{32}\]")
+_WAKE_NOTICE_RE = re.compile(r"Pallium Relay wake notice: new messages available\. \[pallium-wake:v1:([0-9a-f]{32})\]")
 
 def _strip_ide_context(text: str) -> str:
     return _IDE_TAG_RE.sub("", text).strip()
@@ -62,7 +62,14 @@ def main() -> None:
         container_ref = resolve_container_ref(cwd, session_id if has_session else None, True, False)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
         if has_session:
-            register_claude_wake(session_id, container_ref, idle=False)
+            wake_frame = _WAKE_NOTICE_RE.fullmatch(prompt) if isinstance(prompt, str) else None
+            if wake_frame:
+                register_claude_wake(
+                    session_id, container_ref, idle=False, frame_id=wake_frame.group(1),
+                    prompt_id=payload.get("prompt_id"),
+                )
+            else:
+                register_claude_wake(session_id, container_ref, idle=False)
         pending_closes, close_generation = get_pending_relay_close_batch(
             session_id if has_session else None
         )

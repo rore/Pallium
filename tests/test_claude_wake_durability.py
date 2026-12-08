@@ -2721,3 +2721,48 @@ def test_retained_replayed_idles_at_capacity_never_evict_each_other(tmp_path: Pa
     for _ in range(3):
         registry.recover_intents(complete_registration=activate)
     assert (len(writes), len(calls)) == (1, 1)  # No eviction cycle: zero writes and activations.
+
+
+def test_slow_lock_file_open_still_attempts_the_uncontended_lock(tmp_path, monkeypatch):
+    """A slow open (cold disk, scanner) must not refuse an uncontended registration lock."""
+    import builtins
+
+    import core.claude_wake as wake
+
+    real_open = builtins.open
+
+    def slow_open(*args, **kwargs):
+        time.sleep(0.18)
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(wake, "open", slow_open, raising=False)
+    handle = wake._acquire_intent_lock(tmp_path / "intent.json")
+    assert handle is not None
+    wake._release_intent_lock(handle)
+
+
+def test_contended_lock_never_retries_past_its_bound_after_an_oversleep(tmp_path, monkeypatch):
+    """The first try after setup is unconditional; no retry may run after the 100 ms bound."""
+    import core.claude_wake as wake
+
+    now = [0.0]
+    clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0], "sleep": lambda _s: now.__setitem__(0, 0.110)})
+    attempts = []
+    if sys.platform == "win32":
+        import msvcrt as native
+        name = "locking"
+    else:
+        import fcntl as native
+        name = "flock"
+    real = getattr(native, name)
+
+    def busy_then_free(*args):
+        attempts.append(now[0])
+        if len(attempts) == 1:
+            raise OSError("held")
+        return real(*args)
+
+    monkeypatch.setattr(wake, "time", clock)
+    monkeypatch.setattr(native, name, busy_then_free)
+    assert wake._acquire_intent_lock(tmp_path / "intent.json") is None
+    assert attempts == [0.0]

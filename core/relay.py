@@ -718,7 +718,7 @@ class RelayService:
         request["container_ref"] = self._scope(request["container_ref"])
         request["session_ref"] = _opaque(request["session_ref"], "session_ref")
         request["native_location"] = _opaque(request["native_location"], "native_location", maximum=4096)
-        if request.get("operation") not in {"enroll", "poll", "admitted", "terminal", "detach", "context"}:
+        if request.get("operation") not in {"enroll", "poll", "admitted", "terminal", "detach", "context", "issue"}:
             raise ValueError("invalid OpenCode wake operation")
         if "require_unclaimed" in request and (
             request["operation"] != "context" or request["require_unclaimed"] is not True
