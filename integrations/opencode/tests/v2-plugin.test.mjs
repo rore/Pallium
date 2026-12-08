@@ -4826,3 +4826,84 @@ test("V2 registers a per-activation owner RPC so the host can prove it is live",
     await older();
   } finally { globalThis.fetch = oldFetch; }
 });
+
+// Negotiated ownership: the host must offer guarded submission and durable receipts.
+const negotiatedRun = async ({ negotiate = 200, claim = "ok" } = {}) => {
+  const oldFetch = globalThis.fetch;
+  const ops = [], messages = [], native = { claims: [], prompts: [], released: 0, plain: 0 };
+  const wake = { generation: 1, delivery_id: deliveryID, native_input_id: nativeID, native_location: location,
+    scope_generation: 0, admitted: false, terminal: false, issued: false, retry_exhausted: false };
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(url), body = init?.body ? JSON.parse(init.body) : {};
+    if (u.pathname === "/relay/sessions") return { ok: true, text: async () => JSON.stringify([relaySession]) };
+    if (u.pathname !== "/relay/opencode/wake") return { ok: true, text: async () => "{}" };
+    ops.push(body);
+    if (body.operation === "negotiate" && negotiate !== 200) return { ok: false, status: negotiate, text: async () => "{}" };
+    if (body.operation === "issue") wake.issued = true;
+    if (body.operation === "admitted") wake.admitted = true;
+    if (body.operation === "terminal") wake.terminal = true;
+    const done = body.operation === "resolve" || wake.terminal;
+    return { ok: true, text: async () => JSON.stringify({ session: relaySession, wake: done ? null : { ...wake },
+      deliveries: [], restored: false, has_more: false, remaining_count: 0,
+      ...(body.operation === "negotiate" ? { capability: "c".repeat(43) } : {}) }) };
+  };
+  const record = ({ id, text, metadata }) => { messages.push({ type: "user", id, text, metadata }); return { id }; };
+  const ctx = {
+    location: { directory: location }, app: { log() {} }, rpc: { register: async () => {} },
+    session: {
+      hook: async () => ({ dispose: async () => {} }),
+      get: async ({ sessionID: id }) => ({ id, location: { directory: location } }),
+      context: async () => ({ data: messages }),
+      prompt: async (input) => { native.plain++; return record(input); },
+      wait: async () => { messages.push({ type: "idle", id: "msg_terminal123", outcome: "succeeded" }); },
+      claimPrompt: async (input) => {
+        native.claims.push(input);
+        if (claim === "none") return undefined;
+        return { prompt: async (prompt) => { native.prompts.push(prompt); if (claim === "throws") throw new Error("lost"); return record(prompt); },
+          release: async () => { native.released++; } };
+      },
+      revokeInput: async () => "revoked", inputReceipt: async () => undefined,
+    },
+    event: { subscribe: async function* ({ signal }) { while (!signal.aborted) await delay(10); } },
+  };
+  try {
+    const dispose = await v2.setup(ctx);
+    await delay(2700);
+    await dispose();
+  } finally { globalThis.fetch = oldFetch; }
+  return { ops, native };
+};
+
+test("V2 negotiated wake: issue once, guarded exact submission, capability on every later call", async () => {
+  const { ops, native } = await negotiatedRun();
+  const names = ops.map((o) => o.operation);
+  const negotiate = ops.find((o) => o.operation === "negotiate");
+  assert.equal(negotiate.host_pid, process.pid);
+  assert.equal(names.filter((n) => n === "issue").length, 1);
+  assert.ok(names.indexOf("issue") > names.indexOf("negotiate"));
+  assert.deepEqual(native.claims, [{ sessionID, inputID: nativeID }]);
+  assert.equal(native.prompts.length, 1);
+  assert.equal(native.plain, 0);  // never the unguarded path
+  assert.equal(native.released, 1);
+  assert.ok(ops.slice(names.indexOf("negotiate") + 1).every((o) => o.capability === "c".repeat(43)));
+  assert.ok(names.includes("terminal"));
+});
+
+for (const claim of ["throws", "none"]) test(`V2 negotiated wake resolves through the host receipt when submission is ${claim === "none" ? "refused" : "uncertain"}`, async () => {
+  const { ops, native } = await negotiatedRun({ claim });
+  const resolve = ops.filter((o) => o.operation === "resolve");
+  assert.equal(resolve.length, 1);
+  assert.deepEqual([resolve[0].generation, resolve[0].delivery_id, resolve[0].native_input_id, resolve[0].host_pid],
+    [1, deliveryID, nativeID, process.pid]);
+  assert.equal(ops.filter((o) => o.operation === "issue").length, 1);  // never re-issued
+  assert.equal(native.plain, 0);  // and never retried unguarded
+});
+
+test("V2 stays on the legacy path while Relay has negotiated ownership off", async () => {
+  const { ops, native } = await negotiatedRun({ negotiate: 501 });
+  const names = ops.map((o) => o.operation);
+  assert.ok(!names.includes("issue") && !names.includes("resolve"));
+  assert.equal(native.claims.length, 0);
+  assert.equal(native.plain, 1);
+  assert.ok(ops.every((o) => o.capability === undefined));
+});

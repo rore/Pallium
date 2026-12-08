@@ -163,7 +163,11 @@ export default {
     const base = (id, item) => ({
       session_ref: id, container_ref: scope(id), endpoint_id: item.endpointId,
       scope_generation: item.scopeGeneration, native_location: cwd, owner_id: ownerId,
+      ...(item.capability ? { capability: item.capability } : {}),
     });
+    // Negotiated ownership needs the host's guarded submission and durable receipts. Relay
+    // answers 501 while the feature is off, which keeps this activation on the legacy path.
+    const guardedHost = typeof ctx.session.claimPrompt === "function" && typeof ctx.session.revokeInput === "function";
     const wakeRequest = (id, item, operation, extra = {}, onHttpError, request) => !live(id, item) || !scope(id) || item.endpointId == null ? null :
       pallium.relayRequest("POST", operation === "poll" ? "/relay/opencode/wake?include_activation=false" : "/relay/opencode/wake",
         { operation, ...base(id, item), ...extra },
@@ -299,8 +303,15 @@ export default {
       if (!current() || !scope(id) || !item.endpointId || !await owned(id, item, signal, undefined, guard) || !current()) return;
       if (recovery && !recovery.current()) return;
       const request = wakeResponseContext(id, item);
-      const response = await wakeRequest(id, item, "enroll", {}, recovery?.onHttpError, recovery?.request);
+      // A negotiated activation reconnects with its capability; legacy enrollment cannot replace it.
+      let response = item.capability ? null
+        : await wakeRequest(id, item, "enroll", {}, recovery?.onHttpError, recovery?.request);
       if (guard && !guard.valid) return;
+      if (guardedHost && (item.capability || response)) {
+        const negotiated = await wakeRequest(id, item, "negotiate", { host_pid: process.pid });
+        if (typeof negotiated?.capability === "string") { item.capability = negotiated.capability; response = negotiated; }
+        else if (item.capability) { item.capability = undefined; return; } // lost: never fall back to legacy
+      }
       if (recovery && !recovery.accept(request, response)) return;
       if (applyWakeResponse(id, item, request, response)) return response;
     };
@@ -628,9 +639,21 @@ export default {
             else await settleStockHistory(id, item, wake, current, fields);
             return; // Never replay a missing admitted input.
           }
-          // The stable native ID makes a lost prompt response safe to retry.
-          await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
-            metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
+          const input = { sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
+            metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } };
+          if (item.capability) {
+            // Negotiated: Relay grants submit authority once, the host reserves and guards the exact
+            // ID, and any uncertainty is settled by the host's durable receipt, never by a retry.
+            const resolve = () => wakeRequest(id, item, "resolve", { ...fields, host_pid: process.pid });
+            if (wake.issued || !(await wakeRequest(id, item, "issue", fields))?.wake?.issued) { await resolve(); return; }
+            const right = await ctx.session.claimPrompt({ sessionID: id, inputID: fields.native_input_id });
+            if (!right) { await resolve(); return; }
+            try { await right.prompt(input); } catch { await right.release().catch(() => {}); await resolve(); return; }
+            await right.release().catch(() => {});
+          } else {
+            // The stable native ID makes a lost prompt response safe to retry.
+            await ctx.session.prompt(input);
+          }
         }
         if (!await owned(id, item, signal) || !current()) return;
         if (!observed(rows(await ctx.session.context({ sessionID: id })))) return;
