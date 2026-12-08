@@ -298,6 +298,25 @@ def test_both_move_responses_lost_arms_nothing_and_natural_turn_delivers(harness
     assert h.deliveries() == [("delivered", 1, A)]
 
 
+def test_slow_claim_on_a_marked_wake_turn_still_emits_the_payload(harness) -> None:
+    """A marked wake turn whose claim answers after 0.75 s still emits the exact payload."""
+    h = harness
+    h.send()
+    h.lose = ["slow"]
+    assert h.natural_prompt().count("D-payload") == 1
+    assert h.deliveries() == [("delivered", 1, A)]
+
+
+def test_late_claim_on_a_typed_prompt_keeps_the_short_budget(harness, monkeypatch) -> None:
+    h = harness
+    monkeypatch.setattr(h.prompt, "read_hook_input", lambda: {
+        "session_id": SID, "cwd": ".", "prompt": "an ordinary typed prompt"})
+    h.send()
+    h.lose = ["slow"]
+    assert "D-payload" not in h.natural_prompt()
+    assert h.deliveries()[0][:2] == ("claimed", 1), "late answer: committed claim, payload not emitted"
+
+
 def test_slow_move_answer_still_arms_bound_idle(harness) -> None:
     """A moving Stop whose metadata-only move answers after 0.75 s still arms bound idle."""
     h = harness
