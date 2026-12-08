@@ -1080,7 +1080,8 @@ def create_router(
         if not hub.authorized(request.owner_id, request.wait_token):
             raise HTTPException(status_code=401, detail="OpenCode wake wait requires a current enrollment")
         now = time.monotonic()
-        if now >= opencode_sweep["next"]:
+        prior = opencode_sweep["task"]
+        if now >= opencode_sweep["next"] and (prior is None or prior.done()):  # never two sweeps at once
             # One service-wide bounded sweep per 30 s, in the background wake lane; a lost hint waits <= 30 s
             # per page of due endpoints.
             opencode_sweep["next"] = now + 30.0
@@ -1117,6 +1118,7 @@ def create_router(
         runtime: str | None = Query(default=None, max_length=32),
         session_ref: str | None = Query(default=None, max_length=255),
         include_inactive: bool = False,
+        native_location: str | None = Query(default=None, min_length=1, max_length=4096),
     ):
         return await _with_relay_activation(await _relay_call(
             "list_sessions",
@@ -1125,6 +1127,7 @@ def create_router(
                 runtime=runtime,
                 session_ref=session_ref,
                 include_inactive=include_inactive,
+                native_location=native_location,
             )
         ))
 

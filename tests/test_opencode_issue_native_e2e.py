@@ -6,6 +6,8 @@ Set PALLIUM_OPENCODE_STOCK_BINARY to a released OpenCode CLI (2.4.4+, managed `s
 2. A later unattended delivery wakes the session: one grant, one ACK, a successful first idle.
 3. Wake on send: after a quiet interval longer than the 15 s owner lease (no polls, only the
    instance's held wait), a send wakes the session with the exact payload, once.
+4. Restart: a fresh host on the same data (the old lease may still be live, so the first
+   enrollment may be refused and retried once) wakes the exact chat with no prompt typed.
 """
 
 import base64
@@ -115,10 +117,15 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         **{"XDG_" + k + "_HOME": str(tmp_path / v) for k, v in (
             ("CONFIG", "config"), ("DATA", "data"), ("CACHE", "cache"), ("STATE", "state"))}})
     logs = []
-    host = subprocess.Popen([BINARY, "serve", "--service", "--hostname", "127.0.0.1", "--port", "0"],
-        cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
-    threading.Thread(target=lambda: logs.extend(host.stdout), daemon=True).start()
+
+    def start_host():
+        started = subprocess.Popen([BINARY, "serve", "--service", "--hostname", "127.0.0.1", "--port", "0"],
+            cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        threading.Thread(target=lambda: logs.extend(started.stdout), daemon=True).start()
+        return started
+
+    host = start_host()
 
     def eventually(check, seconds=40):
         deadline = time.monotonic() + seconds
@@ -228,6 +235,30 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         third_idle = eventually(lambda: next((m for m in history()[start + 1:] if m.get("type") == "idle"), None), 60)
         assert third_idle["outcome"] == "succeeded"
         assert delivery(third)["attempts"] == 1
+
+        # Phase 4: restart the host right away (the old instance's lease may still be live).
+        host.kill()
+        host.wait(10)
+        mark = len(ops)
+        host = start_host()
+        service = eventually(managed, 60)
+        url = service["url"].rstrip("/")
+        auth = base64.b64encode(("opencode:" + service["password"]).encode()).decode()
+        # Opening the project boots its plugins (OpenCode loads a directory's instance lazily); no prompt.
+        eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
+                               for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
+        eventually(lambda: any(o["op"] == "enroll" and o["status"] == 200 for o in ops[mark:])
+                   and any(o["op"] == "wait" for o in ops[mark:]), 90)
+        fourth = send("RESTART_FOURTH")
+        eventually(lambda: delivery(fourth)["state"] == "delivered", 60)
+        inputs = wake_inputs()
+        assert len(inputs) == 3 and inputs[2]["metadata"]["delivery_id"] == fourth["deliveries"][0]["delivery_id"]
+        rows = history()
+        start = next(i for i, m in enumerate(rows) if m.get("id") == inputs[2]["id"])
+        assert [m for m in rows[start + 1:] if m.get("type") == "user"] == [], "no prompt typed or nudged"
+        assert eventually(lambda: next((m for m in history()[start + 1:] if m.get("type") == "idle"), None), 60)["outcome"] == "succeeded"
+        assert delivery(fourth)["attempts"] == 1
+        print("restart enrollments:", [o["status"] for o in ops[mark:] if o["op"] == "enroll"])
     finally:
         if host.poll() is None:
             host.kill()

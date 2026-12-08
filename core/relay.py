@@ -557,10 +557,15 @@ class RelayService:
         runtime: str | None = None,
         session_ref: str | None = None,
         include_inactive: bool = False,
+        native_location: str | None = None,
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         container = self._scope(container_ref)
         validated_runtime = None if runtime is None else validate_runtime(runtime)
+        if native_location is not None:
+            if validated_runtime != "opencode":
+                raise ValueError("native_location is supported only for OpenCode")
+            native_location = _opaque(native_location, "native_location", maximum=4096)
         validated_session_ref = (
             None if session_ref is None else _opaque(session_ref, "session_ref")
         )
@@ -572,6 +577,7 @@ class RelayService:
             session_ref=validated_session_ref,
             include_inactive=include_inactive,
             recent_seconds=RELAY_RECENT_SECONDS,
+            native_location=native_location,
             now=now,
         )
 

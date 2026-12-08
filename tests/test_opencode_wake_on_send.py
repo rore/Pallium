@@ -119,15 +119,15 @@ def test_a_quiet_chat_can_pass_to_another_window_and_the_old_owner_is_then_refus
     assert _wake(client, base, "poll").status_code == 409  # the replaced owner is refused
 
 
-@pytest.mark.parametrize("contender", ["rival", "moved"])
-def test_unsettled_native_wake_defers_takeover_and_moves_without_mutation(client, monkeypatch, relay_admission_clock, contender):
+@pytest.mark.parametrize("contender", ["successor", "moved"])
+def test_unsettled_native_wake_is_inherited_exactly_or_defers_a_move(client, monkeypatch, relay_admission_clock, contender):
     from storage.sqlite_schema import RelayOpenCodeWakeRecord
 
     base = _setup(client, relay_admission_clock=relay_admission_clock)
     _send(client, base, "unsettled", relay_admission_clock=relay_admission_clock)
     wake = _wake(client, base, "poll").json()["wake"]
     assert _wake(client, base, "issue", **_snapshot(base, wake)).json()["issue"] == "granted"
-    _lapse(monkeypatch)
+    _lapse(monkeypatch)  # the owner stopped (for example, a host restart before `terminal`)
     store = client.app.state.pallium_service._storage
 
     def row():
@@ -136,12 +136,18 @@ def test_unsettled_native_wake_defers_takeover_and_moves_without_mutation(client
             return (r.owner_id, r.native_location, r.generation, r.delivery_id, r.issued)
 
     before = row()
-    other = {**base, "owner_id": OTHER} if contender == "rival" else {**base, "native_location": "C:/work/moved.json"}
-    refused = _wake(client, other, "enroll")
-    assert refused.status_code == 409 and "custody is unresolved" in refused.text
-    assert row() == before  # same delivery, same native input ID, same owner
-    again = _wake(client, base, "poll").json()["wake"]  # the original owner still reacquires it exactly
-    assert (again["delivery_id"], again["native_input_id"]) == (wake["delivery_id"], wake["native_input_id"])
+    if contender == "moved":
+        refused = _wake(client, {**base, "native_location": "C:/work/moved.json"}, "enroll")
+        assert refused.status_code == 409 and "custody is unresolved" in refused.text
+        assert row() == before  # same delivery and native input ID
+        return
+    successor = {**base, "owner_id": OTHER}
+    assert _wake(client, successor, "enroll").status_code == 200
+    assert row() == (OTHER, *before[1:])  # only the owner changed
+    inherited = _wake(client, successor, "poll").json()["wake"]
+    assert (inherited["delivery_id"], inherited["native_input_id"]) == (wake["delivery_id"], wake["native_input_id"])
+    # #466: the successor resubmits the same native ID (stock OpenCode keeps the first admission).
+    assert _wake(client, successor, "issue", **_snapshot(successor, inherited)).json()["issue"] == "legacy"
 
 
 def test_wait_requires_a_current_enrollment_token_and_sweeps_due_mail(client, relay_admission_clock):
@@ -306,3 +312,45 @@ def test_sweep_pages_past_ineligible_endpoints_and_recovers_after_restart(client
     # One-row pages: the fixed first page holds an offline endpoint, yet the cursor reaches the target.
     assert sweeps_until_hinted(RelayService(store)) is not None
     assert sweeps_until_hinted(RelayService(store)) is not None  # a restarted service (fresh hub and cursors)
+
+
+def test_public_scope_move_defers_while_a_granted_wake_is_unsettled(client, relay_admission_clock):
+    from storage.sqlite_schema import RelayOpenCodeWakeRecord
+
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, "in flight", relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    snap = _snapshot(base, wake)
+    assert _wake(client, base, "issue", **snap).json()["issue"] == "granted"
+    store = client.app.state.pallium_service._storage
+
+    def row():
+        with store._relay_session_factory() as db:
+            r = db.get(RelayOpenCodeWakeRecord, base["endpoint_id"])
+            return (r.owner_id, r.scope_generation, r.generation, r.delivery_id, r.issued)
+
+    move = {"runtime": "opencode", "session_ref": base["session_ref"], "container_ref": "git:example.test/moved",
+            "previous_container_ref": SCOPE["container_ref"], "previous_endpoint_id": base["endpoint_id"],
+            "previous_scope_generation": base["scope_generation"]}
+    before = row()
+    deferred = client.post("/relay/turn", json=move)
+    assert deferred.status_code == 409 and "custody is unresolved" in deferred.text
+    assert row() == before  # same scope, delivery and native input ID
+    assert _wake(client, base, "admitted", **snap).status_code == 200
+    assert _wake(client, base, "terminal", **snap, terminal_message_id="msg_move_terminal").status_code == 200
+    assert client.post("/relay/turn", json=move).status_code == 200  # settled: the move proceeds
+
+
+def test_discovery_lists_a_quiet_chat_still_bound_to_this_location(client, monkeypatch, relay_admission_clock):
+    from storage import sqlite_relay
+
+    base = _setup(client, relay_admission_clock=relay_admission_clock)  # enrolled at C:/work/session.json
+    other = _setup(client, "unbound", relay_admission_clock=relay_admission_clock, enroll=False)
+    real_now = sqlite_relay._now
+    later = datetime.now(timezone.utc) + timedelta(days=3)  # quiet for longer than the 24 h recent window
+    monkeypatch.setattr(sqlite_relay, "_now", lambda value=None: real_now(value) if value is not None else later)
+    query = {**SCOPE, "runtime": "opencode"}
+    assert client.get("/relay/sessions", params=query).json() == []
+    listed = client.get("/relay/sessions", params={**query, "native_location": base["native_location"]}).json()
+    assert [row["endpoint_id"] for row in listed] == [base["endpoint_id"]]
+    assert other["endpoint_id"] not in {row["endpoint_id"] for row in listed}

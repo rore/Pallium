@@ -1259,6 +1259,19 @@ export default {
       }
     })();
     let discovering = false;
+    const rest = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
+    // Enroll chats; a refused enrollment (an old instance's live lease after a restart, or an
+    // unsettled native wake) gets one retry after the 15 s lease can lapse. Later lifecycle
+    // events (natural turns, scope changes) enroll it otherwise. No per-chat loop.
+    const enrollEach = async (items) => {
+      const refused = [];
+      for (const [id, item] of items)
+        if (!disposed && sessions.get(id) === item && item.endpointId && !await enroll(id, item)) refused.push([id, item]);
+      return refused;
+    };
+    const retryRefusedOnce = (refused) => {
+      if (refused.length) void rest(30000).then(() => disposed || enrollEach(refused));
+    };
     const discover = async () => {
       if (disposed || !discoveryNeeded || discovering) return;
       discovering = true;
@@ -1267,10 +1280,11 @@ export default {
         const container = await pallium.deriveContainerRef(cwd, abort.signal);
         if (disposed || started !== retirement) return;
         const listed = await pallium.relayRequest("GET", "/relay/sessions", {
-          runtime: "opencode", container_ref: container, include_inactive: false,
+          runtime: "opencode", container_ref: container, include_inactive: false, native_location: cwd,
         }, pallium.HTTP_TIMEOUT_MS, abort.signal);
         if (disposed || started !== retirement || !Array.isArray(listed)) return;
         discoveryNeeded = listed.length === 0;
+        const refused = [];
         for (const session of listed) {
           if (disposed || started !== retirement) { discoveryNeeded = true; return; }
           if (!session?.session_ref) continue;
@@ -1281,8 +1295,10 @@ export default {
           const pinned = pallium.getPinnedContainer(session.session_ref);
           if (pinned && pinned !== container || item.containerRef && item.containerRef !== container) continue;
           item.containerRef = container;
-          if (remember(session.session_ref, item, session)) await enroll(session.session_ref, item);
+          if (remember(session.session_ref, item, session) && !await enroll(session.session_ref, item))
+            refused.push([session.session_ref, item]);
         }
+        retryRefusedOnce(refused);
       } catch (error) { if (!disposed) log(`V2 discovery deferred: ${String(error)}`); }
       finally { discovering = false; }
     };
@@ -1293,26 +1309,16 @@ export default {
       void discover();
       for (const [id, item] of sessions) { void maintainReceipts(id, item); if (item.wake || item.hinted) void poll(id); }
     }, POLL_MS);
-    const rest = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
     const waitForMail = async () => {
       let backoff = POLL_MS;
       let reenroll = false;
       while (!disposed) {
         const token = waitToken;
         if (!token) {
-          // A service restart forgets owners: one enrollment pass restores them. Chats refused
-          // (for example, an unsettled native wake) get one bounded retry; later lifecycle
-          // events (discovery, natural turns) enroll them otherwise.
+          // A service restart forgets owners: one enrollment pass restores them.
           if (reenroll) {
             reenroll = false;
-            const enrollAll = async (items) => {
-              const refused = [];
-              for (const [id, item] of items)
-                if (!disposed && sessions.get(id) === item && item.endpointId && !await enroll(id, item)) refused.push([id, item]);
-              return refused;
-            };
-            const refused = await enrollAll([...sessions]);
-            if (refused.length) void rest(30000).then(() => disposed || enrollAll(refused));
+            retryRefusedOnce(await enrollEach([...sessions]));
           }
           if (!waitToken) await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(30000)]);
           continue;
