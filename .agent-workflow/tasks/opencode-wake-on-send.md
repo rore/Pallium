@@ -58,6 +58,7 @@
 - Plugin `v2-plugin.test.mjs`: 309 pass; 2 fail identically on the unchanged base ("fresh supersession requires observed producer promotion before admission" and "fences lifecycle and backend changes during settlement").
 - Also failing identically on unchanged main locally: `package includes the lazy field-feedback reference` and `test_capacity_limiter_reserves_released_token_for_waiting_borrower`.
 - First hosted `b59ea91b` run: Linux 3.12 stopped on Hermes dispatch setup, and Windows smoke stopped on a Codex marker-lock timeout. Linux 3.13 reached the controlled OpenCode history fixture, which could tick before the plugin consumed the wait response body. The fixture now drives the existing timer until the first wake occurs, keeping the same native, ACK and terminal assertions.
+- The [first release-branch run](https://github.com/rore/Pallium/actions/runs/48144783166) passed Windows smoke. Both Linux jobs stopped on the missing-column fixture: it must drop the new due index before removing the indexed endpoint column. With that fixture setup corrected, all four cases passed and still assert startup refusal without mutation.
 
 ## Result review
 
