@@ -69,23 +69,48 @@ def _call(base: str, password: str, route: str, body: bytes | None = None):
     return json.loads(data)
 
 
-def prove_live_owner(owner_id: str, host_pid: int, binding: dict) -> str | None:
-    """Return the host identity key if host `host_pid` has `owner_id` live holding `binding`.
+def _challenge(owner_id: str, host_pid: int, method: str, binding: dict):
+    """Ask host `host_pid`'s live activation `owner_id` about `binding` with a fresh nonce.
 
-    `binding` is the exact session_ref, endpoint_id, scope_generation and native_location.
-    A fresh nonce must come back with it, so a recorded answer cannot be replayed.
+    `binding` holds the exact session_ref, endpoint_id, scope_generation and native_location
+    (plus the input ID for a receipt). The answer must echo all of it, so an activation holding
+    another binding, or a replayed answer, is not proof. Returns (host_key, output) or None.
+    """
+    host = _host()
+    if host is None or host[2] != host_pid:
+        return None
+    base, password, _pid, key = host
+    challenge = {"nonce": secrets.token_hex(16), **binding}
+    rpc = RPC_PREFIX + owner_id.removeprefix("opencode-owner-")
+    output = _call(base, password, f"/api/rpc/{rpc}/{method}", json.dumps({"input": challenge}).encode()).get("output")
+    if not isinstance(output, dict) or output.get("owner_id") != owner_id:
+        return None
+    if any(output.get(name) != value for name, value in challenge.items()):
+        return None
+    return key, output
+
+
+def prove_live_owner(owner_id: str, host_pid: int, binding: dict) -> str | None:
+    """Return the host identity key if host `host_pid` has `owner_id` live holding `binding`."""
+    try:
+        answer = _challenge(owner_id, host_pid, "owner", binding)
+        return answer[0] if answer and set(answer[1]) == {"owner_id", "nonce", *binding} else None
+    except Exception:  # any read, parse, transport or shape failure means "not proven"
+        return None
+
+
+def revoke_input(owner_id: str, host_pid: int, binding: dict) -> tuple[str, str] | None:
+    """Have the host natively revoke the exact input in `binding` and return (host_key, decision).
+
+    The decision is the host's durable receipt: "revoked" (never admittable) or "accepted"
+    (admitted first). Anything else, including no answer, leaves the flight held.
     """
     try:
-        host = _host()
-        if host is None or host[2] != host_pid:
+        answer = _challenge(owner_id, host_pid, "revoke", binding)
+        if answer is None or answer[1].get("state") not in {"revoked", "accepted"}:
             return None
-        base, password, _pid, key = host
-        rpc = RPC_PREFIX + owner_id.removeprefix("opencode-owner-")
-        expected = {"owner_id": owner_id, "nonce": secrets.token_hex(16), **binding}
-        challenge = {k: v for k, v in expected.items() if k != "owner_id"}
-        output = _call(base, password, f"/api/rpc/{rpc}/owner", json.dumps({"input": challenge}).encode()).get("output")
-        return key if output == expected else None
-    except Exception:  # any read, parse, transport or shape failure means "not proven"
+        return answer[0], answer[1]["state"]
+    except Exception:
         return None
 
 

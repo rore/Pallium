@@ -4819,6 +4819,8 @@ test("V2 registers a per-activation owner RPC so the host can prove it is live",
     // Only a binding this activation holds is answered, so a foreign session gets nothing.
     assert.deepEqual(await registered[0].handlers.owner({ nonce: "n", session_ref: "ses_unknown",
       endpoint_id: endpointID, scope_generation: 0, native_location: location }), {});
+    assert.deepEqual(await registered[0].handlers.revoke({ nonce: "n", session_ref: "ses_unknown", endpoint_id: endpointID,
+      scope_generation: 0, native_location: location, native_input_id: "msg_x" }), {});
     await dispose();
     const older = await v2.setup(base(undefined));  // a host without plugin RPC still loads
     await older();

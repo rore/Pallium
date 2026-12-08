@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from core.opencode_host import WAKE_TEXT, prove_live_owner, read_drained
+from core.opencode_host import WAKE_TEXT, prove_live_owner, read_drained, revoke_input
 
 OWNER = "opencode-owner-0123456789abcdef0123456789abcdef"
 BINDING = {"session_ref": "ses_1", "endpoint_id": "relay-session-" + "b" * 32,
@@ -16,7 +16,8 @@ BINDING = {"session_ref": "ses_1", "endpoint_id": "relay-session-" + "b" * 32,
 def host(tmp_path, monkeypatch):
     """A loopback stand-in for the managed OpenCode host and its service.json."""
     calls = []
-    state = {"owner": OWNER, "redirect": None, "history": [], "held": dict(BINDING), "stale_nonce": False}
+    state = {"owner": OWNER, "redirect": None, "history": [], "held": dict(BINDING), "stale_nonce": False,
+             "decision": "revoked"}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -34,6 +35,8 @@ def host(tmp_path, monkeypatch):
             held = {key: challenge.get(key) for key in BINDING}
             output = {} if held != state["held"] else {
                 "owner_id": state["owner"], **held, "nonce": "0" * 32 if state["stale_nonce"] else challenge["nonce"]}
+            if output and self.path.endswith("/revoke"):
+                output.update(native_input_id=challenge.get("native_input_id"), state=state["decision"])
             body = json.dumps({"output": output}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -157,3 +160,28 @@ def test_a_replayed_answer_is_not_proof(host):
     state, _calls, _write = host
     state["stale_nonce"] = True
     assert prove_live_owner(OWNER, 4242, BINDING) is None
+
+
+INPUT = {**BINDING, "native_input_id": "msg_wake"}
+
+
+@pytest.mark.parametrize("decision", ["revoked", "accepted"])
+def test_the_hosts_native_decision_is_returned_with_its_identity(host, decision):
+    state, calls, _write = host
+    state["decision"] = decision
+    assert revoke_input(OWNER, 4242, INPUT) == (prove_live_owner(OWNER, 4242, BINDING), decision)
+    assert calls[0][0] == "/api/rpc/pallium-wake-0123456789abcdef0123456789abcdef/revoke"
+
+
+@pytest.mark.parametrize("change", ["reserved", None, "stale_nonce", "other_binding", "other_pid"])
+def test_an_undecided_unbound_or_replayed_receipt_is_not_proof(host, change):
+    state, _calls, write = host
+    if change == "stale_nonce":
+        state["stale_nonce"] = True
+    elif change == "other_binding":
+        state["held"] = {**BINDING, "endpoint_id": "relay-session-" + "c" * 32}
+    elif change == "other_pid":
+        write(pid=4343)
+    else:
+        state["decision"] = change
+    assert revoke_input(OWNER, 4242, INPUT) is None

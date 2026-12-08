@@ -988,7 +988,8 @@ def negotiated(monkeypatch):
 
     monkeypatch.setattr(sqlite_relay, "OPENCODE_NEGOTIATED_MODE_ENABLED", True)
     # The host's live-activation answer; real HTTP proof is covered in test_opencode_host.py.
-    host = {"key": "host-key", "drained": ("host-key", "msg_terminal_x")}  # the host's own answers
+    host = {"key": "host-key", "drained": ("host-key", "msg_terminal_x"), "receipt": None}  # the host's own answers
+    monkeypatch.setattr("core.opencode_host.revoke_input", lambda owner_id, pid, binding: host["receipt"] if pid == HOST_PID else None)
     monkeypatch.setattr("core.opencode_host.prove_live_owner",
                         lambda owner_id, pid, binding: host["key"] if pid == HOST_PID else None)
     monkeypatch.setattr("core.opencode_host.read_drained", lambda *_args: host["drained"])
@@ -1242,3 +1243,61 @@ def test_reconnect_cannot_move_an_issued_flight_to_another_host(client, negotiat
     refused = _wake(client, owner, "negotiate", host_pid=HOST_PID)
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "opencode_flight_unresolved"
     assert _wake(client, owner, "poll").status_code == 200  # the original capability still holds the flight
+
+
+def _issued(client):
+    owner = _negotiate(client, _setup(client))
+    _send(client, owner)
+    wake = _wake(client, owner, "poll").json()["wake"]
+    assert _wake(client, owner, "issue", **_snapshot(owner, wake)).status_code == 200
+    return owner, wake
+
+
+def test_a_natively_revoked_input_ends_the_flight_and_keeps_ordinary_delivery(client, negotiated):
+    owner, wake = _issued(client)
+    negotiated["receipt"] = ("host-key", "revoked")
+    resolved = _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID)
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["wake"] is None
+    # The message was never admitted natively, so it is still ordinary mail for the session.
+    assert [d["payload"] for d in _turn(client, owner["session_ref"])["deliveries"]] == ["hello"]
+    assert _move(client, owner).status_code == 200
+
+
+def test_a_natively_accepted_input_still_needs_the_exact_drain(client, negotiated):
+    owner, wake = _issued(client)
+    negotiated["receipt"] = ("host-key", "accepted")
+    resolved = _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID)
+    assert resolved.status_code == 200 and resolved.json()["wake"]["admitted"] is True
+    assert resolved.json()["wake"]["issued"] is True
+    assert _move(client, owner).status_code == 409
+
+
+@pytest.mark.parametrize("receipt", [None, ("other-host", "revoked")])
+def test_no_or_foreign_host_decision_keeps_the_flight_held(client, negotiated, receipt):
+    owner, wake = _issued(client)
+    negotiated["receipt"] = receipt
+    refused = _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "opencode_receipt_unproven"
+    assert refused.json()["detail"]["retryable"] is True
+    assert _move(client, owner).status_code == 409
+    forged = _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID,
+                   receipt_proof=["host-key", "revoked"])
+    assert forged.status_code == 422  # a caller cannot supply the host's decision
+
+
+def test_a_new_activation_can_resolve_a_lost_owners_flight_then_take_over(client, negotiated):
+    owner, wake = _issued(client)
+    assert _wake(client, owner, "detach").status_code == 200  # the original activation is gone
+    successor = {**owner, "owner_id": OTHER_OWNER, "capability": None}
+    negotiated["receipt"] = ("host-key", "revoked")
+    assert _wake(client, successor, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID).status_code == 200
+    assert _wake(client, successor, "negotiate", host_pid=HOST_PID).status_code == 200
+
+
+def test_resolve_is_only_for_an_issued_negotiated_flight(client, negotiated):
+    owner = _negotiate(client, _setup(client))
+    _send(client, owner)
+    wake = _wake(client, owner, "poll").json()["wake"]
+    negotiated["receipt"] = ("host-key", "revoked")
+    assert _wake(client, owner, "resolve", **_snapshot(owner, wake), host_pid=HOST_PID).status_code == 409

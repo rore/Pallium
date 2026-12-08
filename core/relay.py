@@ -719,7 +719,7 @@ class RelayService:
         request["session_ref"] = _opaque(request["session_ref"], "session_ref")
         request["native_location"] = _opaque(request["native_location"], "native_location", maximum=4096)
         if request.get("operation") not in {
-            "enroll", "poll", "admitted", "terminal", "detach", "context", "negotiate", "issue",
+            "enroll", "poll", "admitted", "terminal", "detach", "context", "negotiate", "issue", "resolve",
         }:
             raise ValueError("invalid OpenCode wake operation")
         capability = request.get("capability")
@@ -745,7 +745,7 @@ class RelayService:
             ):
                 raise ValueError(f"invalid {name}")
         host_pid = request.pop("host_pid", None)
-        for proof in ("host_key", "drain_proof"):  # set only from the host below, never by a caller
+        for proof in ("host_key", "drain_proof", "receipt_proof"):  # set only from the host, never by a caller
             request.pop(proof, None)
         if request["operation"] == "negotiate":
             # Outside any write transaction: one bounded loopback call per opt-in or reconnect.
@@ -755,8 +755,19 @@ class RelayService:
             request["host_key"] = (
                 prove_live_owner(request["owner_id"], host_pid, binding) if type(host_pid) is int else None
             )
+        elif request["operation"] == "resolve":
+            # The host's durable native decision for the exact issued input, asked through a live
+            # activation that proves it holds this binding. Outside any write transaction.
+            from core.opencode_host import revoke_input
+
+            binding = {key: request[key] for key in (
+                "session_ref", "endpoint_id", "scope_generation", "native_location", "native_input_id",
+            )}
+            request["receipt_proof"] = (
+                revoke_input(request["owner_id"], host_pid, binding) if type(host_pid) is int else None
+            )
         elif host_pid is not None:
-            raise ValueError("host_pid is supported only for OpenCode negotiate")
+            raise ValueError("host_pid is supported only for OpenCode negotiate and resolve")
         if request["operation"] == "terminal" and request.get("capability"):
             # Negotiated owners only (legacy callers send no capability): read the host's history.
             from core.opencode_host import read_drained

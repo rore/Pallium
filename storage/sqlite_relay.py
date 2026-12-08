@@ -432,7 +432,7 @@ class SQLiteRelayMixin:
         self, *, operation, session_ref, container_ref, endpoint_id, scope_generation,
         native_location, owner_id, generation=None, delivery_id=None,
         native_input_id=None, terminal_message_id=None, max_chars=2300, max_messages=1,
-        require_unclaimed=False, capability=None, host_key=None, drain_proof=None, now=None,
+        require_unclaimed=False, capability=None, host_key=None, drain_proof=None, receipt_proof=None, now=None,
     ) -> dict[str, Any]:
         request = dict(
             session_ref=session_ref, container_ref=container_ref, endpoint_id=endpoint_id,
@@ -440,7 +440,7 @@ class SQLiteRelayMixin:
             owner_id=owner_id, generation=generation, delivery_id=delivery_id,
             native_input_id=native_input_id,
             require_unclaimed=require_unclaimed, capability=capability, host_key=host_key,
-            drain_proof=drain_proof,
+            drain_proof=drain_proof, receipt_proof=receipt_proof,
         )
         current = _now(now)
         if operation == "context":
@@ -478,7 +478,8 @@ class SQLiteRelayMixin:
             observe("body_setup")
             observe("binding")
             session, wake = self._opencode_binding(
-                db, request, current, enrollment=operation in {"enroll", "negotiate"},
+                # resolve may come from a new activation after the owner was lost: the host proves it.
+                db, request, current, enrollment=operation in {"enroll", "negotiate", "resolve"},
             )
             observe("state_update")
             minted = None
@@ -509,6 +510,18 @@ class SQLiteRelayMixin:
                 if wake.mode != "negotiated":  # a negotiated owner keeps its identity and capability
                     wake.owner_id = None
                 wake.owner_expires_at = current
+            elif operation == "resolve":
+                proof = request.get("receipt_proof")
+                if wake is None or wake.mode != "negotiated" or not wake.issued or wake.delivery_id is None:
+                    raise RelayConflictError("OpenCode resolve requires an issued negotiated flight")
+                if not proof or proof[0] != wake.host_key:
+                    raise RelayConflictError("opencode_receipt_unproven: the original host has not decided this input")
+                if proof[1] == "revoked":
+                    # Never admitted and never admittable: the flight ends here. The delivery keeps its
+                    # ordinary state and lease, so ordinary pickup or a later wake still reaches it.
+                    self._invalidate_opencode_wake(wake)
+                else:
+                    wake.admitted = 1  # accepted: custody stays until the exact drain settles it
             elif operation == "issue":
                 if wake.mode != "negotiated" or wake.delivery_id is None or wake.terminal:
                     raise RelayConflictError("OpenCode submit authority requires a negotiated owner and an open anchor")
