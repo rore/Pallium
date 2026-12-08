@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -68,16 +69,22 @@ def _call(base: str, password: str, route: str, body: bytes | None = None):
     return json.loads(data)
 
 
-def prove_live_owner(owner_id: str, host_pid: int) -> str | None:
-    """Return the host identity key if host `host_pid` has `owner_id` live, else None."""
+def prove_live_owner(owner_id: str, host_pid: int, binding: dict) -> str | None:
+    """Return the host identity key if host `host_pid` has `owner_id` live holding `binding`.
+
+    `binding` is the exact session_ref, endpoint_id, scope_generation and native_location.
+    A fresh nonce must come back with it, so a recorded answer cannot be replayed.
+    """
     try:
         host = _host()
         if host is None or host[2] != host_pid:
             return None
         base, password, _pid, key = host
         rpc = RPC_PREFIX + owner_id.removeprefix("opencode-owner-")
-        output = _call(base, password, f"/api/rpc/{rpc}/owner", b'{"input":{}}').get("output")
-        return key if isinstance(output, dict) and output.get("owner_id") == owner_id else None
+        expected = {"owner_id": owner_id, "nonce": secrets.token_hex(16), **binding}
+        challenge = {k: v for k, v in expected.items() if k != "owner_id"}
+        output = _call(base, password, f"/api/rpc/{rpc}/owner", json.dumps({"input": challenge}).encode()).get("output")
+        return key if output == expected else None
     except Exception:  # any read, parse, transport or shape failure means "not proven"
         return None
 

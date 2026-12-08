@@ -8,13 +8,15 @@ import pytest
 from core.opencode_host import WAKE_TEXT, prove_live_owner, read_drained
 
 OWNER = "opencode-owner-0123456789abcdef0123456789abcdef"
+BINDING = {"session_ref": "ses_1", "endpoint_id": "relay-session-" + "b" * 32,
+           "scope_generation": 0, "native_location": "C:/work"}
 
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     """A loopback stand-in for the managed OpenCode host and its service.json."""
     calls = []
-    state = {"owner": OWNER, "redirect": None, "history": []}
+    state = {"owner": OWNER, "redirect": None, "history": [], "held": dict(BINDING), "stale_nonce": False}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -28,7 +30,11 @@ def host(tmp_path, monkeypatch):
                 self.send_response(401)
                 self.end_headers()
                 return
-            body = json.dumps({"output": {"owner_id": state["owner"]}}).encode()
+            challenge = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
+            held = {key: challenge.get(key) for key in BINDING}
+            output = {} if held != state["held"] else {
+                "owner_id": state["owner"], **held, "nonce": "0" * 32 if state["stale_nonce"] else challenge["nonce"]}
+            body = json.dumps({"output": output}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -67,7 +73,7 @@ def host(tmp_path, monkeypatch):
 
 def test_host_confirms_its_live_owner(host):
     _state, calls, _write = host
-    key = prove_live_owner(OWNER, 4242)
+    key = prove_live_owner(OWNER, 4242, BINDING)
     assert key and len(key) == 64
     assert calls == [("/api/rpc/pallium-wake-0123456789abcdef0123456789abcdef/owner", "Basic b3BlbmNvZGU6c2VjcmV0")]
 
@@ -75,7 +81,7 @@ def test_host_confirms_its_live_owner(host):
 def test_a_different_live_owner_is_not_proof(host):
     state, _calls, _write = host
     state["owner"] = "opencode-owner-fedcba9876543210fedcba9876543210"
-    assert prove_live_owner(OWNER, 4242) is None
+    assert prove_live_owner(OWNER, 4242, BINDING) is None
 
 
 @pytest.mark.parametrize("overrides", [
@@ -87,19 +93,19 @@ def test_a_different_live_owner_is_not_proof(host):
 def test_unpinned_or_unauthenticated_hosts_are_not_proof(host, overrides):
     _state, _calls, write = host
     write(**overrides)
-    assert prove_live_owner(OWNER, 4242) is None
+    assert prove_live_owner(OWNER, 4242, BINDING) is None
 
 
 def test_redirects_are_never_followed(host):
     state, calls, _write = host
     state["redirect"] = "http://127.0.0.1:1/elsewhere"
-    assert prove_live_owner(OWNER, 4242) is None
+    assert prove_live_owner(OWNER, 4242, BINDING) is None
     assert len(calls) == 1
 
 
 def test_missing_service_file_is_not_proof(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    assert prove_live_owner(OWNER, os.getpid()) is None
+    assert prove_live_owner(OWNER, os.getpid(), BINDING) is None
 
 
 DELIVERY = "relay-delivery-" + "a" * 32
@@ -114,7 +120,7 @@ def _drained(host, *history):
 
 
 def test_first_successful_idle_after_the_exact_wake_input_is_drain(host):
-    key = prove_live_owner(OWNER, 4242)
+    key = prove_live_owner(OWNER, 4242, BINDING)
     assert _drained(host, {"type": "user", "id": "msg_before"}, WAKE, {"type": "assistant", "id": "msg_a"},
                     {"type": "idle", "id": "msg_idle", "outcome": "succeeded"}) == (key, "msg_idle")
 
@@ -134,6 +140,20 @@ def test_anything_short_of_exact_successful_drain_is_not_proof(host, history):
 
 def test_a_restarted_host_has_a_different_identity(host):
     _state, _calls, write = host
-    before = prove_live_owner(OWNER, 4242)
+    before = prove_live_owner(OWNER, 4242, BINDING)
     write(pid=4343)
     assert _drained(host, WAKE, {"type": "idle", "id": "msg_idle", "outcome": "succeeded"})[0] != before
+
+
+def test_a_live_activation_holding_another_binding_is_not_proof(host):
+    state, _calls, _write = host
+    state["held"] = {**BINDING, "native_location": "C:/elsewhere"}
+    assert prove_live_owner(OWNER, 4242, BINDING) is None
+    state["held"] = {**BINDING, "scope_generation": 1}
+    assert prove_live_owner(OWNER, 4242, BINDING) is None
+
+
+def test_a_replayed_answer_is_not_proof(host):
+    state, _calls, _write = host
+    state["stale_nonce"] = True
+    assert prove_live_owner(OWNER, 4242, BINDING) is None

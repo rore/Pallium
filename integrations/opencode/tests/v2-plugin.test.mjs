@@ -4815,9 +4815,10 @@ test("V2 registers a per-activation owner RPC so the host can prove it is live",
   try {
     const dispose = await v2.setup(base({ register: async (definition, handlers) => { registered.push({ definition, handlers }); } }));
     assert.equal(registered.length, 1);
-    const { owner_id } = await registered[0].handlers.owner({});
-    assert.match(owner_id, /^opencode-owner-[0-9a-f]{32}$/);
-    assert.equal(registered[0].definition.id, "pallium-wake-" + owner_id.slice("opencode-owner-".length));
+    assert.match(registered[0].definition.id, /^pallium-wake-[0-9a-f]{32}$/);
+    // Only a binding this activation holds is answered, so a foreign session gets nothing.
+    assert.deepEqual(await registered[0].handlers.owner({ nonce: "n", session_ref: "ses_unknown",
+      endpoint_id: endpointID, scope_generation: 0, native_location: location }), {});
     await dispose();
     const older = await v2.setup(base(undefined));  // a host without plugin RPC still loads
     await older();

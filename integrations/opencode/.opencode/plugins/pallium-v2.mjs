@@ -89,12 +89,21 @@ export default {
     let retirement = 0;
     let freshWitnessEnabled = true;
     let discoveryNeeded = true;
-    // Lets Pallium ask the host whether this exact activation is live (negotiated ownership).
-    // The host unregisters it when this activation is disposed.
+    // Lets Pallium ask the host whether this exact activation is live and owns the exact
+    // session binding (negotiated ownership). The host unregisters it on dispose. The fresh
+    // nonce is echoed only for a binding this activation holds, so answers cannot be replayed.
     try {
       await ctx.rpc?.register?.({ id: "pallium-wake-" + ownerId.slice("opencode-owner-".length),
         methods: { owner: { input: { type: "object" }, output: { type: "object" } } }, events: {} },
-      { owner: async () => ({ owner_id: ownerId }) });
+      { owner: async (input) => {
+        const item = sessions.get(input?.session_ref);
+        if (!item || !live(input.session_ref, item) || typeof input.nonce !== "string") return {};
+        const held = base(input.session_ref, item);
+        return ["endpoint_id", "scope_generation", "native_location"].every((key) => held[key] === input[key])
+          ? { owner_id: ownerId, nonce: input.nonce, session_ref: input.session_ref, endpoint_id: held.endpoint_id,
+            scope_generation: held.scope_generation, native_location: held.native_location }
+          : {};
+      } });
     } catch { /* an older host without plugin RPC: negotiation stays unavailable */ }
 
     const log = (message) => { try { ctx.app?.log?.({ service: "pallium", level: "warn", message }); } catch {} };

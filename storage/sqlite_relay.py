@@ -611,6 +611,12 @@ class SQLiteRelayMixin:
                 raise RelayConflictError("OpenCode endpoint already has a live native owner")
             self._refuse_unresolved_opencode_flight(wake)
             self._invalidate_opencode_wake(wake)  # nothing was issued: the reservation is safe to drop
+        if wake.issued and wake.host_key != request["host_key"]:
+            # An issued flight stays pinned to the host that may still admit it: no reconnect,
+            # even with the owner's capability, may move custody to another host.
+            raise RelayConflictError(
+                "opencode_flight_unresolved: an OpenCode wake is in flight for this session; retry later"
+            )
         token = secrets.token_urlsafe(32)
         wake.mode = "negotiated"
         wake.owner_id = request["owner_id"]

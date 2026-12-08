@@ -751,7 +751,10 @@ class RelayService:
             # Outside any write transaction: one bounded loopback call per opt-in or reconnect.
             from core.opencode_host import prove_live_owner
 
-            request["host_key"] = prove_live_owner(request["owner_id"], host_pid) if type(host_pid) is int else None
+            binding = {key: request[key] for key in ("session_ref", "endpoint_id", "scope_generation", "native_location")}
+            request["host_key"] = (
+                prove_live_owner(request["owner_id"], host_pid, binding) if type(host_pid) is int else None
+            )
         elif host_pid is not None:
             raise ValueError("host_pid is supported only for OpenCode negotiate")
         if request["operation"] == "terminal" and request.get("capability"):
