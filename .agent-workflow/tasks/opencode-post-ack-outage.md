@@ -96,5 +96,8 @@ The exact `tests/test_ci_workflow.py::test_opencode_primary_provider_actual_firs
 passed in 0.52 s against the corrected fixture in isolation. Both production
 plugin blobs are unchanged. Preserve the first hosted failure. The Windows
 FastAPI/OpenTelemetry failure and the two Codex pre-transaction delays are
-separate from this correction. Hold publication until the next hosted run
-can use the reviewed compatibility change and the acquisition disposition.
+separate from this correction. The next hosted run passed Windows smoke.
+Both Linux lanes reached a second extracted fixture, whose namespace
+still defined `urlopen` after the native helper switched to `open_api`.
+Pass the renamed stub to the extracted helper. The Linux 3.12 run also
+hit a separate Codex setup refusal (`503 relay_busy`).
