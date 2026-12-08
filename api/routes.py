@@ -1082,8 +1082,9 @@ def create_router(
         now = time.monotonic()
         prior = opencode_sweep["task"]
         if now >= opencode_sweep["next"] and (prior is None or prior.done()):  # never two sweeps at once
-            # One service-wide bounded sweep per 30 s, in the background wake lane; a lost hint waits <= 30 s
-            # per page of due endpoints.
+            # Request-driven, no scheduler: a sweep starts on the first wait at least 30 s after the last
+            # one, in the background wake lane, one bounded page per state. With 25 s held waits a lost
+            # hint on the current page is re-sent within about 55 s; later pages follow on later sweeps.
             opencode_sweep["next"] = now + 30.0
             opencode_sweep["task"] = asyncio.create_task(_opencode_sweep())
         from core.opencode_wake_hub import WaitConflict

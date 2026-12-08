@@ -48,16 +48,20 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         def _relay(self, method):
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0))) if method == "POST" else None
             body = json.loads(raw) if raw and self.path.startswith("/relay/opencode/wake") else {}
+            waiting = None
+            if self.path == "/relay/opencode/wake/wait":  # logged at start: a held wait has no status yet
+                waiting = {"op": "wait", "status": None, "owner": body.get("owner_id"), "at": time.monotonic()}
+                ops.append(waiting)
             if body.get("operation") == "issue" and hold["issue"] is not None:
                 arrived, release = hold["issue"]
                 hold["issue"] = None
                 arrived.set()
                 assert release.wait(30), "issue gate not released"
             response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
-            if self.path == "/relay/opencode/wake/wait":
-                ops.append({"op": "wait", "status": response.status_code})
+            if waiting is not None:
+                waiting["status"] = response.status_code
             elif body:
-                ops.append({"op": body["operation"], "status": response.status_code,
+                ops.append({"op": body["operation"], "status": response.status_code, "owner": body.get("owner_id"),
                             "issue": response.json().get("issue") if response.is_success else None,
                             "text": response.text if body["operation"] == "context" else None})
             data = response.content
@@ -163,8 +167,16 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         session = api("POST", "/api/session", {"location": {"directory": directory}})["data"]["id"]
         assert client.post("/relay/turn", json={"runtime": "opencode", "session_ref": session, **scope}).is_success
         assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).is_success
+        def waiter_held(after):
+            """The owner of the latest successful enrollment holds an authorized wait (open > 1 s, or 200)."""
+            enrolled = [o["owner"] for o in ops[after:] if o["op"] == "enroll" and o["status"] == 200]
+            return bool(enrolled) and any(
+                o["op"] == "wait" and o["owner"] == enrolled[-1]
+                and (o["status"] == 200 or o["status"] is None and time.monotonic() - o["at"] > 1)
+                for o in ops[after:])
+
         # Wake on send: the instance enrolls and holds one wait; an idle chat is not polled.
-        eventually(lambda: any(o["op"] == "enroll" and o["status"] == 200 for o in ops) and any(o["op"] == "wait" for o in ops))
+        eventually(lambda: waiter_held(0))
 
         def send(payload):
             response = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
@@ -249,8 +261,7 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         # Opening the project boots its plugins (OpenCode loads a directory's instance lazily); no prompt.
         eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
                                for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
-        eventually(lambda: any(o["op"] == "enroll" and o["status"] == 200 for o in ops[mark:])
-                   and any(o["op"] == "wait" for o in ops[mark:]), 90)
+        eventually(lambda: waiter_held(mark), 90)  # the restarted instance's own wait, not the old host's
         fourth = send("RESTART_FOURTH")
         eventually(lambda: delivery(fourth)["state"] == "delivered", 60)
         inputs = wake_inputs()

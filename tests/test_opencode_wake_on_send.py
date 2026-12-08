@@ -12,6 +12,14 @@ from tests.test_opencode_relay_wake_e2e import SCOPE, _send, _setup, _snapshot, 
 OTHER = "opencode-owner-" + "e" * 32
 
 
+def test_hub_refuses_malformed_tokens_without_raising():
+    hub = OpenCodeWakeHub()
+    token = hub.enrolled("owner-a", "relay-session-a")
+    for bad in ("é" * 64, token.upper(), token[:-1], token + "0", "x" * 64):
+        assert hub.authorized("owner-a", bad) is False
+    assert hub.authorized("owner-a", token)
+
+
 def test_hub_hints_only_the_enrolled_owner_and_requires_its_token():
     hub = OpenCodeWakeHub()
     token = hub.enrolled("owner-a", "relay-session-a")
@@ -112,9 +120,11 @@ def test_a_quiet_chat_can_pass_to_another_window_and_the_old_owner_is_then_refus
     assert _wake(client, base, "enroll").status_code == 200
     rival = {**base, "owner_id": OTHER}
     assert _wake(client, rival, "enroll").status_code == 409  # a live lease still wins
+    _send(client, base, "quiet", relay_admission_clock=relay_admission_clock)
+    snap = _snapshot(base, _wake(client, base, "poll").json()["wake"])  # a real, current snapshot
     _lapse(monkeypatch)
-    assert _wake(client, base, "issue", generation=1, delivery_id="relay-delivery-" + "0" * 32,
-                 native_input_id="msg_x").status_code == 409  # only poll reacquires a lapsed lease
+    expired = _wake(client, base, "issue", **snap)  # only poll reacquires a lapsed lease
+    assert expired.status_code == 409 and expired.json() == {"detail": "OpenCode registration is missing or stale"}
     assert _wake(client, rival, "enroll").status_code == 200  # lapsed, nothing unsettled: may pass
     assert _wake(client, base, "poll").status_code == 409  # the replaced owner is refused
 
@@ -301,9 +311,10 @@ def test_sweep_pages_past_ineligible_endpoints_and_recovers_after_restart(client
     from core.relay import RelayService
 
     store = client.app.state.pallium_service._storage
-    offline = [_setup(client, f"offline-{n}", relay_admission_clock=relay_admission_clock, enroll=False) for n in range(4)]
-    target = _setup(client, "target", relay_admission_clock=relay_admission_clock, enroll=False)
-    for base in offline + [target]:
+    chats = sorted((_setup(client, f"chat-{n}", relay_admission_clock=relay_admission_clock, enroll=False)
+                    for n in range(5)), key=lambda base: base["endpoint_id"])
+    target = chats[-1]  # last in keyset order: only a continuing cursor reaches it
+    for base in chats:
         _send(client, base, "due", relay_admission_clock=relay_admission_clock)  # nobody waits: hints are lost
     page = store.relay_opencode_due_page
     monkeypatch.setattr(store, "relay_opencode_due_page", lambda **kw: page(**{**kw, "limit": 1}))
@@ -316,9 +327,9 @@ def test_sweep_pages_past_ineligible_endpoints_and_recovers_after_restart(client
                 return n
         return None
 
-    # One-row pages: the fixed first page holds an offline endpoint, yet the cursor reaches the target.
-    assert sweeps_until_hinted(RelayService(store)) is not None
-    assert sweeps_until_hinted(RelayService(store)) is not None  # a restarted service (fresh hub and cursors)
+    # One-row pages: sweeps 1-4 hint unenrolled endpoints (dropped); the fifth reaches the target.
+    assert sweeps_until_hinted(RelayService(store)) == 5
+    assert sweeps_until_hinted(RelayService(store)) == 5  # a restarted service (fresh hub and cursors)
 
 
 def test_public_scope_move_defers_while_a_granted_wake_is_unsettled(client, relay_admission_clock):
@@ -361,3 +372,65 @@ def test_discovery_lists_a_quiet_chat_still_bound_to_this_location(client, monke
     listed = client.get("/relay/sessions", params={**query, "native_location": base["native_location"]}).json()
     assert [row["endpoint_id"] for row in listed] == [base["endpoint_id"]]
     assert other["endpoint_id"] not in {row["endpoint_id"] for row in listed}
+
+
+def test_hub_purge_runs_on_the_notify_path_and_frees_abandoned_hint_slots(monkeypatch):
+    from core import opencode_wake_hub
+
+    hub = OpenCodeWakeHub()
+    monkeypatch.setattr(opencode_wake_hub, "MAX_PENDING", 2)
+    for n in range(2):
+        hub.enrolled("gone", f"relay-session-g{n}")
+    hub.notify(["relay-session-g0", "relay-session-g1"])  # the host exits with a full hint queue
+    hub.enrolled("live", "relay-session-live")
+    hub.notify(["relay-session-live"])
+    assert hub._hints == 2  # full: dropped
+    monkeypatch.setattr(opencode_wake_hub, "PURGE_AFTER_SECONDS", -1.0)
+    hub._next_purge = 0.0
+    hub._seen["live"] = float("inf")  # keep the live owner out of this purge
+    hub.notify(["relay-session-live"])  # no enrollment needed: notify purges, then accepts the hint
+    assert hub._hints == 1 and hub._pending["live"] == {"relay-session-live"}
+
+
+def test_enroll_and_detach_publish_to_the_hub_in_commit_order(client, monkeypatch, relay_admission_clock):
+    from core.relay import RelayService
+
+    store = client.app.state.pallium_service._storage
+    base = _setup(client, relay_admission_clock=relay_admission_clock, enroll=False)
+    service = RelayService(store)
+    request = {key: base[key] for key in ("container_ref", "session_ref", "endpoint_id", "scope_generation",
+                                          "native_location", "owner_id")}
+    service.opencode_wake(operation="enroll", **request)
+    original = store.relay_opencode_wake
+    committed, resume = threading.Event(), threading.Event()
+
+    def slow_detach(**kw):
+        result = original(**kw)
+        if kw["operation"] == "detach":
+            committed.set()
+            resume.wait(5)  # committed, not yet published
+        return result
+
+    monkeypatch.setattr(store, "relay_opencode_wake", slow_detach)
+    detach = threading.Thread(target=lambda: service.opencode_wake(operation="detach", **request))
+    detach.start()
+    assert committed.wait(5)
+    enroll = threading.Thread(target=lambda: service.opencode_wake(operation="enroll", **request))
+    enroll.start()
+    enroll.join(0.3)
+    assert enroll.is_alive()  # the newer enrollment waits for the older publication
+    resume.set()
+    detach.join(5)
+    enroll.join(5)
+    assert service.opencode_wake_hub._owner_of.get(base["endpoint_id"]) == base["owner_id"]
+
+
+def test_hub_wait_purges_before_checking_the_owner(monkeypatch):
+    from core import opencode_wake_hub
+
+    hub = OpenCodeWakeHub()
+    token = hub.enrolled("stale", "relay-session-s")
+    monkeypatch.setattr(opencode_wake_hub, "PURGE_AFTER_SECONDS", -1.0)
+    hub._next_purge = 0.0  # the owner is now purge-eligible, but nothing has purged it yet
+    assert asyncio.run(hub.wait("stale", token, 1)) is None  # refused at once, not parked
+    assert "stale" not in hub._waiting and "stale" not in hub._endpoints

@@ -399,7 +399,10 @@ class SQLiteRelayMixin:
         """A granted native wake input may exist and has not reached terminal.
 
         Only rows that went through the issue grant participate (issued == 1); pre-column rows
-        (NULL) keep legacy behavior. An ACKed or missing anchor does not prove the input drained.
+        (NULL) keep legacy behavior. An ACKed or missing anchor does not prove the input drained,
+        so an ordinary ACK alone does not release ownership. If the granting host is gone before
+        `terminal`, that chat's automatic wake stays deferred and its mail is picked up on the
+        next ordinary turn (accepted rare-case tradeoff; no reconciliation protocol).
         """
         return wake is not None and wake.delivery_id is not None and wake.issued == 1 and not wake.terminal
 
@@ -407,7 +410,7 @@ class SQLiteRelayMixin:
     def _defer_unresolved_opencode_custody(cls, wake) -> None:
         """Shared pre-mutation guard: defer, keep the delivery and native input ID unchanged."""
         if cls._opencode_custody_unresolved(wake):
-            raise RelayConflictError("OpenCode wake custody is unresolved; retry later")
+            raise RelayConflictError("OpenCode wake custody is unresolved")
 
     @staticmethod
     def _invalidate_opencode_wake(wake):

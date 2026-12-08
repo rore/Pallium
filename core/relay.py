@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -190,6 +191,9 @@ class RelayService:
 
         self.opencode_wake_hub = OpenCodeWakeHub()  # in-memory OpenCode wake hints; no DB while idle
         self._opencode_sweep_cursors: dict[str, tuple[str, str] | None] = {}
+        # Enroll and detach publish to the hub in commit order (a delayed publication could
+        # otherwise undo a newer binding). Both are rare lifecycle operations.
+        self._opencode_binding_lock = threading.Lock()
 
     @staticmethod
     def _scope(container_ref: str) -> str:
@@ -760,11 +764,15 @@ class RelayService:
                 value is not None and (type(value) is not int or not minimum <= value <= 2**63 - 1)
             ):
                 raise ValueError(f"invalid {name}")
-        result = self._store.relay_opencode_wake(**request)
-        if request["operation"] == "enroll":
-            result["wait_token"] = self.opencode_wake_hub.enrolled(request["owner_id"], request["endpoint_id"])
-        elif request["operation"] == "detach":
-            self.opencode_wake_hub.released(request["owner_id"], request["endpoint_id"])
+        if request["operation"] in {"enroll", "detach"}:
+            with self._opencode_binding_lock:
+                result = self._store.relay_opencode_wake(**request)
+                if request["operation"] == "enroll":
+                    result["wait_token"] = self.opencode_wake_hub.enrolled(request["owner_id"], request["endpoint_id"])
+                else:
+                    self.opencode_wake_hub.released(request["owner_id"], request["endpoint_id"])
+        else:
+            result = self._store.relay_opencode_wake(**request)
         if request["operation"] == "admitted" and result.get("wake", {}).get("admitted"):
             self.record_trace_event({
                 "attempt_id": "relay-activation-" + hashlib.sha256(

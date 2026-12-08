@@ -872,11 +872,39 @@ test("idle chats cost Relay nothing until a hint; a lost wait token re-enrolls o
     for (let n = 0; n < 3; n++) await f.timer();
     assert.equal(count("poll"), polls, "no per-chat poll while idle");
     await f.tick();
-    assert.equal(count("poll"), polls + 1, "a hint polls that chat on the next tick");
+    await until(() => count("poll") === polls + 1, "a hint polls that chat on the next tick");
     // Wait 2 answers 401 (service restarted): one enrollment pass, then waiting resumes.
     await until(() => count("enroll") === 2 && f.waits.length === 3, "re-enroll once and wait again");
     for (let n = 0; n < 3; n++) await f.timer();
     assert.equal(count("enroll"), 2);
+  } finally { await f.close(); }
+});
+
+for (const [refusal, retried] of [["OpenCode wake custody is unresolved", false], ["OpenCode endpoint already has a live native owner", true]]) {
+  test(`a refused enrollment is ${retried ? "retried once the old lease can lapse" : "not retried while custody is deferred"}: ${refusal}`, async () => {
+    const previousTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => previousTimeout(fn, ms >= 30000 ? 5 : ms, ...args);  // fast-forward backoffs
+    const f = await callerFixture({ fetch: (path, body) => path === "/relay/opencode/wake" && body.operation === "enroll"
+      ? { ok: false, status: 409, text: async () => JSON.stringify({ detail: refusal }), body: { cancel: async () => {} } }
+      : undefined });
+    const enrolls = () => f.calls.filter((c) => c.body.operation === "enroll").length;
+    try {
+      await until(() => enrolls() >= 1, "startup enrollment");
+      if (retried) await until(() => enrolls() >= 2, "one bounded retry");
+      else {
+        await new Promise((resolve) => previousTimeout(resolve, 300));  // many fast-forwarded backoff rounds
+        assert.equal(enrolls(), 1, "the intentional defer waits for a natural lifecycle event");
+      }
+    } finally { globalThis.setTimeout = previousTimeout; await f.close(); }
+  });
+}
+
+test("discovery bootstraps a quiet chat still bound here (listed dormant past 24 h)", async () => {
+  const f = await callerFixture({ list: [[{ ...relaySession, state: "dormant" }]] });
+  try {
+    await until(() => f.calls.some((c) => c.body.operation === "enroll"), "a dormant bound chat enrolls");
+    const listing = f.calls.find((c) => c.path === "/relay/sessions");
+    assert.equal(new URLSearchParams(listing.query).get("native_location"), location);
   } finally { await f.close(); }
 });
 

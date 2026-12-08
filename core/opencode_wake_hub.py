@@ -96,6 +96,7 @@ class OpenCodeWakeHub:
         """Thread-safe, no I/O. Hints go only to each endpoint's enrolled owner."""
         wake = []
         with self._lock:
+            self._purge(time.monotonic())  # throttled: frees slots of owners that went away
             for endpoint_id in endpoint_ids:
                 owner = self._owner_of.get(endpoint_id)
                 if owner is None:
@@ -111,21 +112,32 @@ class OpenCodeWakeHub:
         for loop, event in wake:
             loop.call_soon_threadsafe(event.set)
 
+    def _token_matches(self, owner_id: str, token: str) -> bool:
+        if len(token) != 64 or token.strip("0123456789abcdef"):
+            return False  # only the issued lowercase-hex form (compare_digest rejects non-ASCII str)
+        return hmac.compare_digest(self._token(owner_id), token)
+
     def authorized(self, owner_id: str, token: str) -> bool:
+        if not self._token_matches(owner_id, token):
+            return False
         with self._lock:
-            known = bool(self._endpoints.get(owner_id))
-        return known and hmac.compare_digest(self._token(owner_id), token)
+            self._purge(time.monotonic())
+            return bool(self._endpoints.get(owner_id))
 
     async def wait(self, owner_id: str, token: str, timeout: float) -> list[str] | None:
         """Return hinted endpoint IDs (possibly empty on timeout). None: unknown owner or token.
 
         Raises OverflowError when MAX_WAITS waits are held, WaitConflict when this owner already waits.
         """
-        if not self.authorized(owner_id, token):
+        if not self._token_matches(owner_id, token):
             return None
         loop = asyncio.get_running_loop()
         event = asyncio.Event()
         with self._lock:
+            # Purge, then check, then register under one lock: a purged owner cannot park a wait.
+            self._purge(time.monotonic())
+            if not self._endpoints.get(owner_id):
+                return None
             if owner_id in self._waiting:
                 raise WaitConflict(owner_id)
             if len(self._waiting) >= MAX_WAITS:

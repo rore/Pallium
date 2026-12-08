@@ -127,9 +127,10 @@ export default {
       pallium.relayRequest("POST", operation === "poll" ? "/relay/opencode/wake?include_activation=false" : "/relay/opencode/wake",
         { operation, ...base(id, item), ...extra },
         request?.timeout ?? pallium.HTTP_TIMEOUT_MS, request?.signal ?? item.abort.signal, onHttpError, request?.onHeaders);
-    const remember = (id, item, session) => {
+    const remember = (id, item, session, discovery = false) => {
+      // Discovery may bootstrap a quiet chat still bound here (listed as dormant past 24 h).
       if (!live(id, item) || session?.runtime !== "opencode" || session.session_ref !== id || session.container_ref !== scope(id) ||
-          session.state !== "recent" || session.destination_health !== "active" ||
+          !(session.state === "recent" || discovery && session.state === "dormant") || session.destination_health !== "active" ||
           typeof session.endpoint_id !== "string" || !Number.isInteger(session.scope_generation)) return false;
       if (item.endpointId && (item.endpointId !== session.endpoint_id || item.scopeGeneration !== session.scope_generation)) {
         item.witness = null;
@@ -258,7 +259,12 @@ export default {
       if (!current() || !scope(id) || !item.endpointId || !await owned(id, item, signal, undefined, guard) || !current()) return;
       if (recovery && !recovery.current()) return;
       const request = wakeResponseContext(id, item);
-      const response = await wakeRequest(id, item, "enroll", {}, recovery?.onHttpError, recovery?.request);
+      const response = await wakeRequest(id, item, "enroll", {}, (status, error) => {
+        // The intentional custody defer: not retried until a natural lifecycle event enrolls again.
+        if (status === 409 && error?.detail === "OpenCode wake custody is unresolved") item.custodyDeferred = true;
+        recovery?.onHttpError?.(status, error);
+      }, recovery?.request);
+      if (response) item.custodyDeferred = false;
       if (typeof response?.wait_token === "string") { waitToken = response.wait_token; tokenArrived(); }
       if (guard && !guard.valid) return;
       if (recovery && !recovery.accept(request, response)) return;
@@ -1266,11 +1272,15 @@ export default {
     const enrollEach = async (items) => {
       const refused = [];
       for (const [id, item] of items)
-        if (!disposed && sessions.get(id) === item && item.endpointId && !await enroll(id, item)) refused.push([id, item]);
+        if (!disposed && sessions.get(id) === item && item.endpointId && !item.custodyDeferred &&
+            !await enroll(id, item) && !item.custodyDeferred) refused.push([id, item]);
       return refused;
     };
+    let retryPending = false;
     const retryRefusedOnce = (refused) => {
-      if (refused.length) void rest(30000).then(() => disposed || enrollEach(refused));
+      if (!refused.length) return;
+      retryPending = true;
+      void rest(30000).then(() => disposed || enrollEach(refused)).finally(() => { retryPending = false; });
     };
     const discover = async () => {
       if (disposed || !discoveryNeeded || discovering) return;
@@ -1295,7 +1305,7 @@ export default {
           const pinned = pallium.getPinnedContainer(session.session_ref);
           if (pinned && pinned !== container || item.containerRef && item.containerRef !== container) continue;
           item.containerRef = container;
-          if (remember(session.session_ref, item, session) && !await enroll(session.session_ref, item))
+          if (remember(session.session_ref, item, session, true) && !await enroll(session.session_ref, item))
             refused.push([session.session_ref, item]);
         }
         retryRefusedOnce(refused);
@@ -1312,6 +1322,7 @@ export default {
     const waitForMail = async () => {
       let backoff = POLL_MS;
       let reenroll = false;
+      let tokenless = 30000;
       while (!disposed) {
         const token = waitToken;
         if (!token) {
@@ -1320,9 +1331,15 @@ export default {
             reenroll = false;
             retryRefusedOnce(await enrollEach([...sessions]));
           }
-          if (!waitToken) await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(30000)]);
+          if (!waitToken) {
+            await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(tokenless)]);
+            // Still no token (Relay unreachable, or every enrollment refused): one instance-level
+            // pass, backed off to 5 min. It stops once any chat enrolls; no per-chat queue.
+            if (!waitToken && !disposed && !retryPending) { reenroll = sessions.size > 0; tokenless = Math.min(tokenless * 2, 300000); }
+          }
           continue;
         }
+        tokenless = 30000;
         let unauthorized = false;
         const result = await pallium.relayRequest("POST", "/relay/opencode/wake/wait",
           { owner_id: ownerId, wait_token: token, timeout_seconds: 25 }, 30000, abort.signal,

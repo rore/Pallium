@@ -88,8 +88,9 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, case):
                     "runtime": "opencode", "session_ref": base["session_ref"], **SCOPE})
             else:
                 if case == "terminal-close" and body and body.get("operation") == "terminal":
-                    client.post("/relay/sessions/close", json={
+                    closed = client.post("/relay/sessions/close", json={
                         "runtime": "opencode", "session_ref": base["session_ref"], **SCOPE})
+                    calls.append({"path": "/fixture/close", "body": None, "status": closed.status_code})
                 response = client.request(self.command, self.path, content=raw or None,
                                           headers={"Content-Type": "application/json"})
             calls.append({"path": self.path, "body": body, "status": response.status_code})
@@ -275,7 +276,7 @@ try{
                                               "backend-close", "terminal-close"))
         if case in ("backend-close", "terminal-close"):
             closes = [row for row in calls if row["path"] == "/fixture/close"]
-            assert all(row["status"] == 409 for row in closes)
+            assert closes and all(row["status"] == 409 for row in closes)
         if terminals:
             assert terminals[0]["body"]["terminal_message_id"] == "msg_terminal_history"
     finally:
