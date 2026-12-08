@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import json
@@ -38,6 +39,8 @@ from api.schemas import (
     RelayTurnRequest,
     RelayTurnResponse,
     RelayOpenCodeWakeRequest,
+    RelayOpenCodeWaitRequest,
+    RelayOpenCodeWaitResponse,
     RelayOpenCodeWakeResponse,
     CorrectMemoryRequest,
     CorrectMemoryResponse,
@@ -1061,6 +1064,40 @@ def create_router(
     async def relay_close_session(request: RelaySessionMutationRequest):
         return await _with_relay_activation(await _relay_call("close_session", lambda: _relay().close_session(**request.model_dump())))
 
+    opencode_sweep = {"next": 0.0, "task": None}
+
+    async def _opencode_sweep():
+        try:
+            await _relay_call("opencode_sweep", _relay().opencode_sweep_due, wake_admission=True)
+        except Exception:
+            pass  # the next sweep retries
+
+    @router.post("/relay/opencode/wake/wait", response_model=RelayOpenCodeWaitResponse)
+    async def opencode_wake_wait(request: RelayOpenCodeWaitRequest):
+        """Hold one wait per OpenCode instance: no worker, connection or lock while idle."""
+        relay = _relay()
+        hub = relay.opencode_wake_hub
+        if not hub.authorized(request.owner_id, request.wait_token):
+            raise HTTPException(status_code=401, detail="OpenCode wake wait requires a current enrollment")
+        now = time.monotonic()
+        prior = opencode_sweep["task"]
+        if now >= opencode_sweep["next"] and (prior is None or prior.done()):  # never two sweeps at once
+            # One service-wide bounded sweep per 30 s, in the background wake lane; a lost hint waits <= 30 s
+            # per page of due endpoints.
+            opencode_sweep["next"] = now + 30.0
+            opencode_sweep["task"] = asyncio.create_task(_opencode_sweep())
+        from core.opencode_wake_hub import WaitConflict
+
+        try:
+            ready = await hub.wait(request.owner_id, request.wait_token, request.timeout_seconds)
+        except WaitConflict:
+            raise HTTPException(status_code=409, detail="OpenCode wake wait already held", headers={"Retry-After": "5"})
+        except OverflowError:
+            raise HTTPException(status_code=503, detail="too many OpenCode wake waits", headers={"Retry-After": "5"})
+        if ready is None:
+            raise HTTPException(status_code=401, detail="OpenCode wake wait requires a current enrollment")
+        return {"endpoint_ids": ready}
+
     @router.post("/relay/opencode/wake", response_model=RelayOpenCodeWakeResponse)
     async def opencode_wake(request: RelayOpenCodeWakeRequest, include_activation: str | None = None):
         request_data = request.model_dump()
@@ -1081,6 +1118,7 @@ def create_router(
         runtime: str | None = Query(default=None, max_length=32),
         session_ref: str | None = Query(default=None, max_length=255),
         include_inactive: bool = False,
+        native_location: str | None = Query(default=None, min_length=1, max_length=4096),
     ):
         return await _with_relay_activation(await _relay_call(
             "list_sessions",
@@ -1089,6 +1127,7 @@ def create_router(
                 runtime=runtime,
                 session_ref=session_ref,
                 include_inactive=include_inactive,
+                native_location=native_location,
             )
         ))
 

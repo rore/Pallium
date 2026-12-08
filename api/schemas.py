@@ -1215,6 +1215,17 @@ class RelayOpenCodeWakeResponse(RelayTurnResponse):
     wake: RelayOpenCodeWakeSnapshot | None
     restored: bool
     issue: Literal["granted", "skipped", "legacy"] | None = None
+    wait_token: str | None = None  # enroll only: authorizes this owner's wake wait
+
+
+class RelayOpenCodeWaitRequest(BaseModel):
+    owner_id: str = Field(pattern=r"^opencode-owner-[0-9a-f]{32}$")
+    wait_token: str = Field(min_length=16, max_length=128)
+    timeout_seconds: float = Field(default=25.0, ge=1.0, le=25.0)
+
+
+class RelayOpenCodeWaitResponse(BaseModel):
+    endpoint_ids: list[str]
 
 
 class RelayMessageResponse(BaseModel):

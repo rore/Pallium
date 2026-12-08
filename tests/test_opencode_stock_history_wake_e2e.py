@@ -224,12 +224,16 @@ try{
  const {default:production}=await import(process.env.HISTORY_PLUGIN);
  cleanup=await production.setup(ctx);
  await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.status===200));
- tick();await until(()=>compacted);
+ // A fetch response can be visible before the plugin consumes its hint body.
+ await until(()=>calls.some(c=>c.body?.wait_token&&c.status===200));
+ await until(()=>{tick();return compacted});
  await until(()=>calls.some(c=>c.body?.operation==='admitted'&&c.status===200));
  await until(()=>logs.some(l=>l.includes('wake deferred'))||waits>0);
+ // Reload during a granted, unsettled wake: no handoff; the successor's enrollment is deferred.
  if(mode==='reload'){await cleanup();cleanup=await production.setup(ctx);
-  await until(()=>calls.filter(c=>c.body?.operation==='enroll'&&c.status===200).length===2);}
- const positive=['success','legacy-abort','reload','199','200','failed','interrupted'].includes(mode);
+  await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.status===409));}
+ // Close during a granted, unsettled wake is deferred, so the wake still settles.
+ const positive=['success','legacy-abort','199','200','failed','interrupted','backend-close','terminal-close'].includes(mode);
  // Explicit ticks run actual plugin polls; no ordinary prompt or receipt mutation.
  for(let n=0;n<4&&!terminals().length;n++){
   tick();await new Promise(resolve=>setTimeout(resolve,50));
@@ -267,7 +271,11 @@ try{
         delivered, = client.get("/relay/messages/" + sent["message_id"], params=SCOPE).json()["deliveries"]
         assert (delivered["state"], delivered["attempts"]) == ("delivered", 1)
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
-        assert len(terminals) == int(case in ("success", "legacy-abort", "reload", "199", "200", "failed", "interrupted"))
+        assert len(terminals) == int(case in ("success", "legacy-abort", "199", "200", "failed", "interrupted",
+                                              "backend-close", "terminal-close"))
+        if case in ("backend-close", "terminal-close"):
+            closes = [row for row in calls if row["path"] == "/fixture/close"]
+            assert all(row["status"] == 409 for row in closes)
         if terminals:
             assert terminals[0]["body"]["terminal_message_id"] == "msg_terminal_history"
     finally:

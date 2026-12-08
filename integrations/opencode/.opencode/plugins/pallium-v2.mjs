@@ -89,6 +89,8 @@ export default {
     let retirement = 0;
     let freshWitnessEnabled = true;
     let discoveryNeeded = true;
+    let waitToken = null; // authorizes this instance's one wake wait; from enroll
+    let tokenArrived = () => {};
 
     const log = (message) => { try { ctx.app?.log?.({ service: "pallium", level: "warn", message }); } catch {} };
     const state = (id) => {
@@ -257,6 +259,7 @@ export default {
       if (recovery && !recovery.current()) return;
       const request = wakeResponseContext(id, item);
       const response = await wakeRequest(id, item, "enroll", {}, recovery?.onHttpError, recovery?.request);
+      if (typeof response?.wait_token === "string") { waitToken = response.wait_token; tokenArrived(); }
       if (guard && !guard.valid) return;
       if (recovery && !recovery.accept(request, response)) return;
       if (applyWakeResponse(id, item, request, response)) return response;
@@ -615,6 +618,7 @@ export default {
       const witness = item?.witness;
       if (!live(id, item, signal) || item.busy || !item.endpointId) return;
       item.busy = true;
+      item.hinted = false;
       try {
         const initial = scopeCurrent(id, item, signal);
         const ownership = await owned(id, item, signal);
@@ -1255,6 +1259,19 @@ export default {
       }
     })();
     let discovering = false;
+    const rest = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
+    // Enroll chats; a refused enrollment (an old instance's live lease after a restart, or an
+    // unsettled native wake) gets one retry after the 15 s lease can lapse. Later lifecycle
+    // events (natural turns, scope changes) enroll it otherwise. No per-chat loop.
+    const enrollEach = async (items) => {
+      const refused = [];
+      for (const [id, item] of items)
+        if (!disposed && sessions.get(id) === item && item.endpointId && !await enroll(id, item)) refused.push([id, item]);
+      return refused;
+    };
+    const retryRefusedOnce = (refused) => {
+      if (refused.length) void rest(30000).then(() => disposed || enrollEach(refused));
+    };
     const discover = async () => {
       if (disposed || !discoveryNeeded || discovering) return;
       discovering = true;
@@ -1263,10 +1280,11 @@ export default {
         const container = await pallium.deriveContainerRef(cwd, abort.signal);
         if (disposed || started !== retirement) return;
         const listed = await pallium.relayRequest("GET", "/relay/sessions", {
-          runtime: "opencode", container_ref: container, include_inactive: false,
+          runtime: "opencode", container_ref: container, include_inactive: false, native_location: cwd,
         }, pallium.HTTP_TIMEOUT_MS, abort.signal);
         if (disposed || started !== retirement || !Array.isArray(listed)) return;
         discoveryNeeded = listed.length === 0;
+        const refused = [];
         for (const session of listed) {
           if (disposed || started !== retirement) { discoveryNeeded = true; return; }
           if (!session?.session_ref) continue;
@@ -1277,16 +1295,48 @@ export default {
           const pinned = pallium.getPinnedContainer(session.session_ref);
           if (pinned && pinned !== container || item.containerRef && item.containerRef !== container) continue;
           item.containerRef = container;
-          if (remember(session.session_ref, item, session)) await enroll(session.session_ref, item);
+          if (remember(session.session_ref, item, session) && !await enroll(session.session_ref, item))
+            refused.push([session.session_ref, item]);
         }
+        retryRefusedOnce(refused);
       } catch (error) { if (!disposed) log(`V2 discovery deferred: ${String(error)}`); }
       finally { discovering = false; }
     };
     void discover();
+    // Idle chats cost Relay nothing: the timer polls only chats with a wake in progress
+    // (Relay returned an assigned delivery). New mail arrives as a hint on the wait below.
     const timer = setInterval(() => {
       void discover();
-      for (const [id, item] of sessions) { void maintainReceipts(id, item); void poll(id); }
+      for (const [id, item] of sessions) { void maintainReceipts(id, item); if (item.wake || item.hinted) void poll(id); }
     }, POLL_MS);
+    const waitForMail = async () => {
+      let backoff = POLL_MS;
+      let reenroll = false;
+      while (!disposed) {
+        const token = waitToken;
+        if (!token) {
+          // A service restart forgets owners: one enrollment pass restores them.
+          if (reenroll) {
+            reenroll = false;
+            retryRefusedOnce(await enrollEach([...sessions]));
+          }
+          if (!waitToken) await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(30000)]);
+          continue;
+        }
+        let unauthorized = false;
+        const result = await pallium.relayRequest("POST", "/relay/opencode/wake/wait",
+          { owner_id: ownerId, wait_token: token, timeout_seconds: 25 }, 30000, abort.signal,
+          (status) => { unauthorized = status === 401; });
+        if (disposed) return;
+        if (unauthorized) { if (waitToken === token) { waitToken = null; reenroll = true; } continue; }
+        if (!Array.isArray(result?.endpoint_ids)) { await rest(backoff); backoff = Math.min(backoff * 2, 30000); continue; }
+        backoff = POLL_MS;
+        for (const endpointId of result.endpoint_ids)
+          // ponytail: the next timer tick polls hinted chats (<= POLL_MS latency, as before); poll on hint if that matters.
+          for (const item of sessions.values()) if (item.endpointId === endpointId) item.hinted = true;
+      }
+    };
+    void waitForMail();
     timer.unref?.();
     return () => {
       if (cleanup) return cleanup;
