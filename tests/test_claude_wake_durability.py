@@ -2766,3 +2766,26 @@ def test_contended_lock_never_retries_past_its_bound_after_an_oversleep(tmp_path
     monkeypatch.setattr(native, name, busy_then_free)
     assert wake._acquire_intent_lock(tmp_path / "intent.json") is None
     assert attempts == [0.0]
+
+
+def test_reconciler_does_no_idle_reads_between_signals(tmp_path, monkeypatch):
+    """Scale: idle Claude registrations cost nothing until a send, registration or removal signals."""
+    import app.claude_wake as claude_wake
+
+    runs = []
+    monkeypatch.setattr(claude_wake, "recover_claude_relay_wakes", lambda *_a, **_k: runs.append(time.monotonic()))
+    reconciler = claude_wake.ClaudeWakeReconciler(
+        ClaudeWakeRegistry(state_dir=tmp_path), SimpleNamespace(pending_candidate=lambda **_k: None),
+    )
+    reconciler.start()
+    try:
+        time.sleep(1.5)
+        assert len(runs) == 1, "one startup catch-up, then no per-second re-reads of idle sessions"
+        signalled = time.monotonic()
+        reconciler.signal()
+        deadline = time.monotonic() + 2
+        while len(runs) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(runs) == 2 and runs[1] - signalled < 1
+    finally:
+        reconciler.stop()

@@ -405,7 +405,7 @@ class ClaudeWakeReconciler:
         *,
         claim_recovery: Callable[[], None] | None = None,
         trace_callback: Callable[[dict[str, object]], object] | None = None,
-        interval_seconds: float = 1.0,
+        interval_seconds: float = 30.0,  # safety net only: send, register and remove signal the loop
         claim_interval_seconds: float = _CLAIM_RECOVERY_INTERVAL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
