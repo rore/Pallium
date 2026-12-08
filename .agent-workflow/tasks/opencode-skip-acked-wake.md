@@ -15,7 +15,7 @@
 {"source": "Pallium Relay manager brief and user decision (option A), 2026-12-08", "outcome": "An OpenCode wake that was never submitted is skipped when an ordinary turn already ACKed its delivery, and the next pending delivery gets its own wake.", "scope": "One pre-submit `issue` operation in the Relay writer, a nullable `issued` column on `relay_opencode_wakes`, the plugin's grant check before `session.prompt`, and tests.", "constraints": "Stock OpenCode only, no host patches. Keep main's stable-ID submit for any possibly issued or pre-column flight. Add no new permanent hold and no new polling. The plugin and service ship together.", "completion_criteria": "An ordinary ACK committed before the grant yields `skipped` and no native wake input. The next unattended delivery is granted once, ACKed once and reaches a successful first idle on released stock OpenCode. Possibly issued and legacy flights keep main's behavior."}
 
 **Relationships:**
-{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:fix-opencode-plugin-reliability"}],"pull_requests":[]}
+{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:fix-opencode-plugin-reliability"}],"pull_requests":["https://github.com/rore/Pallium/pull/466"]}
 
 **Risk:** High
 
@@ -62,4 +62,10 @@ Limitations: same-ID resubmission is best effort on stock (reconciliation can re
 
 ## Result review
 
-Pending: independent clean-context review of the committed revision.
+Agent technical review: clean-context non-implementer subagent, 2026-12-08, GO with no blocking findings.
+
+Reviewed revision: `5c2cee0f` on `fix/opencode-skip-acked-wake` against `origin/main`.
+
+Verification adequacy: Adequate. The reviewer reran the focused Python tests (85 passed). It confirmed that the writer serializes ACK and grant in the immediate transaction, `issued` resets at all three flight-creation and rotation sites, and the migration is idempotent. It also confirmed that `issue` costs one writer operation per submitted wake and nothing per poll. It found no new stuck path: a lost grant or a failed post-grant ownership check retries as `legacy`, and only a never-granted, already-ACKed flight is skipped. Nonblocking: the plugin test file grants `issue` by default, so only the explicit matrix exercises the grant path. The reviewer did not rerun the native stock OpenCode outcome; it rests on the implementer's recorded run.
+
+Human result review: pending (PR #466).
