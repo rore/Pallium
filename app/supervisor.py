@@ -193,7 +193,7 @@ def build_snapshot_command(interval_seconds: int) -> list[str]:
     return [sys.executable, "-m", "app.snapshot", "--interval-seconds", str(interval_seconds)]
 
 
-_API_START_TIMEOUT_SECONDS = 120.0
+_API_START_TIMEOUT_SECONDS = 240.0  # cold Windows boots measured 115-200 s; each kill restarts all startup work
 _API_HEALTH_BODY_MAX_BYTES = 64 * 1024
 
 

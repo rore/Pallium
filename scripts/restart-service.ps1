@@ -7,7 +7,7 @@
 #>
 
 param(
-    [double]$ReadinessTimeoutSeconds = 180,
+    [double]$ReadinessTimeoutSeconds = 300,
     [switch]$StopOnly
 )
 
