@@ -989,6 +989,9 @@ def negotiated(monkeypatch):
     monkeypatch.setattr(sqlite_relay, "OPENCODE_NEGOTIATED_MODE_ENABLED", True)
     # The host's live-activation answer; real HTTP proof is covered in test_opencode_host.py.
     monkeypatch.setattr("core.opencode_host.prove_live_owner", lambda owner_id, pid: "host-key" if pid == HOST_PID else None)
+    host = {"drained": ("host-key", "msg_terminal_x")}  # the host's own history readback
+    monkeypatch.setattr("core.opencode_host.read_drained", lambda *_args: host["drained"])
+    return host
 
 
 HOST_PID = 4242
@@ -1203,3 +1206,27 @@ def test_opt_in_and_issue_each_take_one_bounded_writer_admission(client, negotia
     wake = _wake(client, owner, "poll").json()["wake"]
     with relay_admission_clock(store, expected_admissions=1):
         assert _wake(client, owner, "issue", **_snapshot(owner, wake)).status_code == 200
+
+
+@pytest.mark.parametrize("drained", [None, ("other-host", "msg_terminal_x"), ("host-key", "msg_terminal_y")])
+def test_issued_flight_settles_only_on_the_pinned_hosts_exact_drain(client, negotiated, drained):
+    owner = _negotiate(client, _setup(client))
+    _send(client, owner)
+    wake = _wake(client, owner, "poll").json()["wake"]
+    assert _wake(client, owner, "issue", **_snapshot(owner, wake)).status_code == 200
+    delivery = _wake(client, owner, "context", **_snapshot(owner, wake)).json()["deliveries"][0]
+    assert client.post("/relay/deliveries/ack", json={**SCOPE,
+        "delivery_id": delivery["delivery_id"], "claim_token": delivery["claim_token"]}).status_code == 200
+    negotiated["drained"] = drained  # absent, another host (restart), or a different idle
+    refused = _wake(client, owner, "terminal", **_snapshot(owner, wake), terminal_message_id="msg_terminal_x")
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "opencode_drain_unproven"
+    assert refused.json()["detail"]["retryable"] is True
+    assert _wake(client, owner, "poll").json()["wake"]["issued"] is True
+    assert _move(client, owner).status_code == 409  # caller assertion plus ACK is not drain
+    forged = _wake(client, owner, "terminal", **_snapshot(owner, wake), terminal_message_id="msg_terminal_x",
+                   drain_proof=["host-key", "msg_terminal_x"])
+    assert forged.status_code == 422  # a caller cannot supply the host's proof
+    negotiated["drained"] = ("host-key", "msg_terminal_x")
+    assert _wake(client, owner, "terminal", **_snapshot(owner, wake), terminal_message_id="msg_terminal_x").status_code == 200
+    assert _wake(client, owner, "poll").json()["wake"] is None
+    assert _move(client, owner).status_code == 200

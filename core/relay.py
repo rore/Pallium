@@ -745,6 +745,8 @@ class RelayService:
             ):
                 raise ValueError(f"invalid {name}")
         host_pid = request.pop("host_pid", None)
+        for proof in ("host_key", "drain_proof"):  # set only from the host below, never by a caller
+            request.pop(proof, None)
         if request["operation"] == "negotiate":
             # Outside any write transaction: one bounded loopback call per opt-in or reconnect.
             from core.opencode_host import prove_live_owner
@@ -752,6 +754,13 @@ class RelayService:
             request["host_key"] = prove_live_owner(request["owner_id"], host_pid) if type(host_pid) is int else None
         elif host_pid is not None:
             raise ValueError("host_pid is supported only for OpenCode negotiate")
+        if request["operation"] == "terminal" and request.get("capability"):
+            # Negotiated owners only (legacy callers send no capability): read the host's history.
+            from core.opencode_host import read_drained
+
+            request["drain_proof"] = read_drained(
+                request["session_ref"], request["native_input_id"], request["generation"], request["delivery_id"],
+            )
         result = self._store.relay_opencode_wake(**request)
         if request["operation"] == "admitted" and result.get("wake", {}).get("admitted"):
             self.record_trace_event({

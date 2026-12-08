@@ -432,7 +432,7 @@ class SQLiteRelayMixin:
         self, *, operation, session_ref, container_ref, endpoint_id, scope_generation,
         native_location, owner_id, generation=None, delivery_id=None,
         native_input_id=None, terminal_message_id=None, max_chars=2300, max_messages=1,
-        require_unclaimed=False, capability=None, host_key=None, now=None,
+        require_unclaimed=False, capability=None, host_key=None, drain_proof=None, now=None,
     ) -> dict[str, Any]:
         request = dict(
             session_ref=session_ref, container_ref=container_ref, endpoint_id=endpoint_id,
@@ -440,6 +440,7 @@ class SQLiteRelayMixin:
             owner_id=owner_id, generation=generation, delivery_id=delivery_id,
             native_input_id=native_input_id,
             require_unclaimed=require_unclaimed, capability=capability, host_key=host_key,
+            drain_proof=drain_proof,
         )
         current = _now(now)
         if operation == "context":
@@ -521,6 +522,13 @@ class SQLiteRelayMixin:
             elif operation == "terminal":
                 if not terminal_message_id or terminal_message_id == native_input_id:
                     raise RelayConflictError("a distinct correlated native terminal record is required")
+                drain = request.get("drain_proof")
+                if wake.mode == "negotiated" and wake.issued and not (
+                    drain and drain[0] == wake.host_key and drain[1] == terminal_message_id
+                ):
+                    # Only the pinned host's own history (exact input, then its first successful
+                    # idle) settles an issued flight; the caller's terminal ID alone does not.
+                    raise RelayConflictError("opencode_drain_unproven: the host has not shown this wake input finished")
                 if not wake.terminal:
                     wake.terminal = 1
                     wake.retry_not_before = current + timedelta(seconds=min(30, 2 ** min(wake.failures + 1, 5)))

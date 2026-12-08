@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from core.opencode_host import prove_live_owner
+from core.opencode_host import WAKE_TEXT, prove_live_owner, read_drained
 
 OWNER = "opencode-owner-0123456789abcdef0123456789abcdef"
 
@@ -14,7 +14,7 @@ OWNER = "opencode-owner-0123456789abcdef0123456789abcdef"
 def host(tmp_path, monkeypatch):
     """A loopback stand-in for the managed OpenCode host and its service.json."""
     calls = []
-    state = {"owner": OWNER, "redirect": None}
+    state = {"owner": OWNER, "redirect": None, "history": []}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -29,6 +29,18 @@ def host(tmp_path, monkeypatch):
                 self.end_headers()
                 return
             body = json.dumps({"output": {"owner_id": state["owner"]}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            calls.append((self.path, self.headers.get("Authorization")))
+            if self.headers.get("Authorization") != "Basic b3BlbmNvZGU6c2VjcmV0":
+                self.send_response(401)
+                self.end_headers()
+                return
+            body = json.dumps({"data": list(reversed(state["history"])), "cursor": {}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -88,3 +100,40 @@ def test_redirects_are_never_followed(host):
 def test_missing_service_file_is_not_proof(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     assert prove_live_owner(OWNER, os.getpid()) is None
+
+
+DELIVERY = "relay-delivery-" + "a" * 32
+WAKE = {"type": "user", "id": "msg_wake", "text": WAKE_TEXT,
+        "metadata": {"pallium_relay_wake": True, "generation": 3, "delivery_id": DELIVERY}}
+
+
+def _drained(host, *history):
+    state, _calls, _write = host
+    state["history"] = list(history)
+    return read_drained("ses_1", "msg_wake", 3, DELIVERY)
+
+
+def test_first_successful_idle_after_the_exact_wake_input_is_drain(host):
+    key = prove_live_owner(OWNER, 4242)
+    assert _drained(host, {"type": "user", "id": "msg_before"}, WAKE, {"type": "assistant", "id": "msg_a"},
+                    {"type": "idle", "id": "msg_idle", "outcome": "succeeded"}) == (key, "msg_idle")
+
+
+@pytest.mark.parametrize("history", [
+    [{"type": "user", "id": "msg_other"}],  # absent or compacted away
+    [WAKE, {"type": "idle", "id": "msg_idle", "outcome": "failed"}],
+    [WAKE, {"type": "idle", "id": "msg_idle", "outcome": "interrupted"}],
+    [WAKE, {"type": "user", "id": "msg_u"}, {"type": "idle", "id": "msg_idle", "outcome": "succeeded"}],
+    [WAKE, {"type": "assistant", "id": "msg_a"}],  # not finished yet
+    [{**WAKE, "metadata": {**WAKE["metadata"], "generation": 2}}, {"type": "idle", "id": "msg_idle", "outcome": "succeeded"}],
+    [{**WAKE, "text": "user typed this"}, {"type": "idle", "id": "msg_idle", "outcome": "succeeded"}],
+])
+def test_anything_short_of_exact_successful_drain_is_not_proof(host, history):
+    assert _drained(host, *history) is None
+
+
+def test_a_restarted_host_has_a_different_identity(host):
+    _state, _calls, write = host
+    before = prove_live_owner(OWNER, 4242)
+    write(pid=4343)
+    assert _drained(host, WAKE, {"type": "idle", "id": "msg_idle", "outcome": "succeeded"})[0] != before
