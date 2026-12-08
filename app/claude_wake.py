@@ -438,11 +438,14 @@ class ClaudeWakeReconciler:
         self._stop.set()
         self._event.set()
         if self._thread is not None:
-            self._thread.join(timeout=self._interval_seconds + 1)
+            self._thread.join(timeout=2)  # stop() sets the event, so this never waits a full tick
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            self._event.wait(timeout=self._interval_seconds)
+            # Wake by the next claim-recovery deadline too, so signals never defer it past its cadence.
+            until_claim = max(0.0, self._next_claim_recovery - self._clock()) if self._claim_recovery else None
+            self._event.wait(timeout=self._interval_seconds if until_claim is None
+                             else min(self._interval_seconds, until_claim))
             self._event.clear()
             if self._stop.is_set():
                 continue

@@ -2789,3 +2789,28 @@ def test_reconciler_does_no_idle_reads_between_signals(tmp_path, monkeypatch):
         assert len(runs) == 2 and runs[1] - signalled < 1
     finally:
         reconciler.stop()
+
+
+def test_signals_never_defer_claim_recovery_past_its_cadence(tmp_path, monkeypatch):
+    """A signal just before the claim deadline must not push claim recovery out by a full tick."""
+    import app.claude_wake as claude_wake
+
+    monkeypatch.setattr(claude_wake, "recover_claude_relay_wakes", lambda *_a, **_k: None)
+    claims = []
+    reconciler = claude_wake.ClaudeWakeReconciler(
+        ClaudeWakeRegistry(state_dir=tmp_path), SimpleNamespace(pending_candidate=lambda **_k: None),
+        claim_recovery=lambda: claims.append(time.monotonic()),
+        interval_seconds=30.0, claim_interval_seconds=0.4,
+    )
+    reconciler.start()
+    try:
+        deadline = time.monotonic() + 2
+        while not claims and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.3)
+        reconciler.signal()  # just before the next claim deadline
+        while len(claims) < 2 and time.monotonic() < deadline + 1:
+            time.sleep(0.01)
+        assert len(claims) >= 2 and claims[1] - claims[0] < 1.0
+    finally:
+        reconciler.stop()
