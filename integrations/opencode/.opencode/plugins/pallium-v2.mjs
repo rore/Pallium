@@ -585,7 +585,12 @@ export default {
             else await settleStockHistory(id, item, wake, current, fields);
             return; // Never replay a missing admitted input.
           }
-          // The stable native ID makes a lost prompt response safe to retry.
+          // Relay orders an ordinary ACK against this grant: "skipped" means the delivery was
+          // already ACKed and nothing was ever issued. A lost grant retries on the next poll.
+          // Plugin and service ship together: without a grant, nothing is submitted.
+          const grant = await wakeRequest(id, item, "issue", fields);
+          if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
+          if (!await owned(id, item, signal) || !current()) return;
           await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
             metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
         }
