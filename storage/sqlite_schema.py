@@ -569,6 +569,9 @@ class RelayOpenCodeWakeRecord(Base):
     payload_chars = Column(Integer, nullable=True)
     failures = Column(Integer, nullable=False, default=0)
     retry_not_before = Column(DateTime(timezone=True), nullable=True)
+    # Submit authority for the current flight: 0 not granted, 1 granted once. NULL is a flight
+    # from before this column (unknown), which keeps the old submit behavior and is never skipped.
+    issued = Column(Integer, nullable=True)
 
 
 class RelayCodexWakeReservationRecord(Base):
@@ -1243,6 +1246,9 @@ class SQLiteSchemaMixin:
                 connection.execute(text(
                     "ALTER TABLE relay_codex_wake_reservations ADD COLUMN retry_not_before FLOAT"
                 ))
+            opencode = {row[1] for row in connection.execute(text("PRAGMA table_info(relay_opencode_wakes)"))}
+            if opencode and "issued" not in opencode:
+                connection.execute(text("ALTER TABLE relay_opencode_wakes ADD COLUMN issued INTEGER"))
 
     @staticmethod
     def _ensure_relay_delivery_columns(engine) -> None:
