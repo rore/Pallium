@@ -1877,15 +1877,35 @@ def test_relay_deep_link_ui_executes_shipped_javascript() -> None:
     assert "all cases passed" in result.stdout
 
 
-def test_codex_awaiting_set_is_materialized_before_the_session_join(tmp_path: Path) -> None:
+def test_codex_awaiting_set_is_materialized_and_capped_in_sql(tmp_path: Path) -> None:
     """Inlined, SQLite drove this join from every Codex session x every newer trace (285M row
     pairs at ~12k sessions): each dashboard poll held a diagnostic slot for minutes and starved
-    /status. The awaiting set must be computed first, once per summary."""
+    /status. One statement computes the set first, totals it, and returns at most 25 rows."""
     from sqlalchemy import event
 
     app = create_app(_test_config(tmp_path))
+    scope = {"container_ref": "codex-awaiting-cap"}
     with TestClient(app) as client:
-        engine = app.state.pallium_service._storage._relay_engine
+        client.post("/relay/turn", json={"runtime": "codex", "session_ref": "target", **scope}).raise_for_status()
+        client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": "sender", **scope}).raise_for_status()
+        sent = [client.post("/relay/messages", json={
+            "sender_runtime": "claude-code", "sender_session_ref": "sender",
+            "recipient": "codex:target", "payload": f"wake {n}", **scope}).json() for n in range(27)]
+        storage = app.state.pallium_service._storage
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with storage._relay_session_factory() as session:
+            session.execute(text("UPDATE relay_sessions SET last_seen_at=:at WHERE runtime='codex'"),
+                            {"at": now - timedelta(minutes=5)})
+            for n, message in enumerate(sent):
+                delivery_id = session.execute(text("SELECT id FROM relay_deliveries WHERE message_id=:m"),
+                                              {"m": message["message_id"]}).scalar_one()
+                session.add(RelayDeliveryTraceRecord(
+                    id=f"cap-trace-{n}", attempt_id=f"cap-attempt-{n}", delivery_id=delivery_id,
+                    message_id=message["message_id"], stage="completed",
+                    outcome="failed" if n == 26 else "accepted", recorded_at=now - timedelta(seconds=60 - n)))
+            session.commit()
+
+        engine = storage._relay_engine
         awaiting = []
 
         @event.listens_for(engine, "before_cursor_execute")
@@ -1893,10 +1913,14 @@ def test_codex_awaiting_set_is_materialized_before_the_session_join(tmp_path: Pa
             if "awaiting" in statement:
                 awaiting.append((statement, params))
 
-        assert client.get("/dashboard/api/relay/summary").status_code == 200
+        summary = client.get("/dashboard/api/relay/summary").json()["awaiting_recipient_checkin"]
         event.remove(engine, "before_cursor_execute", capture)
+        assert (summary["count"], summary["failure_count"], len(summary["details"])) == (27, 1, 25)
+        assert summary["details_truncated"] is True
+        assert summary["details"][0]["delivery_id"] != summary["details"][-1]["delivery_id"]
         assert len(awaiting) == 1
         statement, params = awaiting[0]
+        assert "LIMIT" in statement.upper()
         with engine.connect() as conn:
             plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params)]
         assert "MATERIALIZE awaiting" in plan
