@@ -1877,6 +1877,31 @@ def test_relay_deep_link_ui_executes_shipped_javascript() -> None:
     assert "all cases passed" in result.stdout
 
 
+def test_codex_awaiting_set_is_materialized_before_the_session_join(tmp_path: Path) -> None:
+    """Inlined, SQLite drove this join from every Codex session x every newer trace (285M row
+    pairs at ~12k sessions): each dashboard poll held a diagnostic slot for minutes and starved
+    /status. The awaiting set must be computed first, once per summary."""
+    from sqlalchemy import event
+
+    app = create_app(_test_config(tmp_path))
+    with TestClient(app) as client:
+        engine = app.state.pallium_service._storage._relay_engine
+        awaiting = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def capture(conn, cursor, statement, params, context, executemany):
+            if "awaiting" in statement:
+                awaiting.append((statement, params))
+
+        assert client.get("/dashboard/api/relay/summary").status_code == 200
+        event.remove(engine, "before_cursor_execute", capture)
+        assert len(awaiting) == 1
+        statement, params = awaiting[0]
+        with engine.connect() as conn:
+            plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params)]
+        assert "MATERIALIZE awaiting" in plan
+
+
 def test_codex_awaiting_recipient_checkin_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

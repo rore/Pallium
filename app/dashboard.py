@@ -798,24 +798,22 @@ def mount_dashboard(
                     > RelaySessionRecord.last_seen_at,
                 )
             )
-            awaiting_subquery = awaiting_query.subquery()
-            awaiting_count = session.scalar(
-                select(func.count()).select_from(awaiting_subquery)
-            ) or 0
-            awaiting_oldest = session.scalar(
-                select(func.min(awaiting_subquery.c.trace_recorded_at))
-            )
-            awaiting_failure_count = session.scalar(
-                select(func.count())
-                .select_from(awaiting_subquery)
-                .where(awaiting_subquery.c.trace_outcome.in_(("failed", "deferred")))
-            ) or 0
-            awaiting_rows = session.execute(
-                awaiting_query.order_by(
-                    RelayDeliveryTraceRecord.recorded_at,
-                    RelayDeliveryRecord.id,
-                ).limit(25)
+            # One pass over the small awaiting set (pending, unattempted Codex deliveries).
+            # MATERIALIZED: inlined, SQLite drives the join from every Codex session x every
+            # newer trace (285M row pairs at ~12k sessions, minutes per dashboard poll).
+            awaiting = awaiting_query.cte("awaiting").prefix_with("MATERIALIZED")
+            awaiting_all = session.execute(
+                select(awaiting).order_by(awaiting.c.trace_recorded_at, awaiting.c.delivery_id)
             ).mappings().all()
+            awaiting_count = len(awaiting_all)
+            awaiting_oldest = min(
+                (row["trace_recorded_at"] for row in awaiting_all if row["trace_recorded_at"] is not None),
+                default=None,
+            )
+            awaiting_failure_count = sum(
+                row["trace_outcome"] in ("failed", "deferred") for row in awaiting_all
+            )
+            awaiting_rows = awaiting_all[:25]
             unknown_count = session.scalar(
                 select(func.count())
                 .select_from(RelayDeliveryRecord)
