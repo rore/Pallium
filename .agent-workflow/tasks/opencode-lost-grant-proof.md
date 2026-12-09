@@ -26,4 +26,27 @@ Evidence (reporting-only stock 2.4.4 witnesses in
   unsettled (`issued == 1`, not terminal). So only the granted plugin instance
   can submit that generation.
 
-Status: revised proof plan under manager review; no runtime change yet.
+Status: technical GO from the Pallium manager on the plan below (relay-reply-11f4f81b). Runtime edits are held for the required human plan approval (SQLite custody).
+
+## Plan (technical GO, awaiting human approval)
+
+- Relay wake view: `unissued = (issued == 0)`. NULL never qualifies.
+- `issue` accepts a strict, issue-only optional `unsubmitted: true`, carried through the HTTP entry
+  point. It is honored only under the exact binding, with `issued == 1`, the wake neither admitted
+  nor terminal, a delivered anchor and no wake claim. Relay then releases the anchor (the skipped
+  path) without marking the wake terminal. Every other case keeps today's `legacy` behavior.
+- Plugin, on the live item only (discarded on retirement or restart):
+  - The proof record exists only for a strictly newer generation.
+  - It is seeded only from an authoritative `unissued: true` snapshot for the exact identity.
+  - The sticky `attempted` flag is set synchronously before the native prompt.
+  - One exclusive item lock covers issue through prompt invocation. A second flight returns while
+    the lock is held, regardless of `wakeBusy` resets.
+- Negative coverage:
+  - first observation already issued;
+  - a stale lower-generation snapshot;
+  - proof in flight, then a rejected poll, then a second flight;
+  - retirement and restart;
+  - server negatives for each condition.
+- Stock acceptance (lost-response repro): no stale native input, no wake model call, no second ACK.
+  The next addressed delivery wakes once and reaches first idle successfully. The accepted control
+  keeps custody.
