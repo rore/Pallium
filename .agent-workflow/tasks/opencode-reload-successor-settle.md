@@ -72,3 +72,9 @@ Limits:
 - The old owner re-issues `legacy` every poll while its wake is queued behind
   a busy model call; stock dedupes the same-ID prompts, but each issue is a
   Relay write. Pre-existing, separate.
+
+## Result review
+
+- Agent technical review: Pallium manager result review over Relay, 2026-12-09, in three rounds (round 1 at 1875a0ec: unhandled proof-read rejection and an assertion that accepted any later enroll; round 2 at 5d32ea4f: the delayed retry bypassed the in-flight guard; round 3 at a0c3e28b: GO).
+- Reviewed revision: a0c3e28b7befcfb8af3f910236dd8aeccb1c733c
+- Verification adequacy: Adequate. The shared guard holds through both idle and delayed enroll calls; its mutation control fails on 5d32ea4f and passes on a0c3e28b, with 11 focused plugin tests passing. The exact stock 2.4.6 proof, handoff and next-idle assertions passed on 5d32ea4f, and the guard change does not alter the tested stock behavior, so they were not rerun. The earlier installed witness stands.
