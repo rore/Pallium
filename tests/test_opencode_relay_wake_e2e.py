@@ -1158,8 +1158,30 @@ def test_marked_issue_at_issued_zero_neither_grants_nor_skips(client, relay_admi
     assert _wake(client, base, "issue", **snap).json()["issue"] == "granted"
 
 
+def test_marked_issue_skips_a_never_granted_settled_anchor_and_fences_a_late_unmarked_issue(
+    client, relay_admission_clock
+):
+    # First unmarked issue never committed, marker outcome unknown to the plugin, ordinary ACK:
+    # issued=0 plus a delivered anchor means no grant exists, so a marked retry takes the
+    # never-issued skip; a delayed unmarked issue for the cleared binding is stale.
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    snap = _snapshot(base, wake)
+    assert wake["unissued"] is True
+    _ordinary_ack(client, relay_admission_clock)
+    marked = _wake(client, base, "issue", **snap, unsubmitted=True)
+    assert marked.status_code == 200 and marked.json()["issue"] == "skipped", marked.text
+    late = _wake(client, base, "issue", **snap)
+    assert late.status_code == 409 and "stale" in late.text, late.text
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    nxt = _wake(client, base, "poll").json()["wake"]
+    assert nxt["generation"] > wake["generation"] and nxt["unissued"] is True
+    assert _wake(client, base, "issue", **_snapshot(base, nxt)).json()["issue"] == "granted"
+
+
 def test_marked_issue_ordering_server_cannot_tell_a_stale_marker(client, relay_admission_clock):
-    # Documents why the plugin's sticky `retiring` rule is the guard: once the anchor is ACKed, a late
+    # Documents why the plugin's owner-lifetime open-marker fence is the guard: once the anchor is ACKed, a late
     # marked issue is skipped whoever sent it.
     base = _setup(client, relay_admission_clock=relay_admission_clock)
     _send(client, base, relay_admission_clock=relay_admission_clock)

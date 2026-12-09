@@ -41,7 +41,8 @@
   - recreation after detach refused or aborted, with the recreated retry answered `unreleased` and no unmarked issue or prompt;
   - definitive clearing, a still-open second marker, and pruning by a newer generation.
   Mutation: with an item-scoped fence, both `unreleased` recreation variants fail. Plugin on the final head: 344 tests, 340 passed. The failures are the known "fresh supersession" pair plus 2 load flakes, which pass 3/3 alone.
-- Stock 2.4.4, 3 passed (on `7aa372b6`; the stock paths are unchanged since):
+- Result review round 3, liveness gap on `e8034e9f`. If the first unmarked issue never commits and the marker's response is lost, the open fence blocks unmarked issues, while Relay answered every marked retry `unreleased` against a settled anchor with issued=0. Corrected at the writer: a marked issue on issued=0 with a delivered or missing anchor now takes the existing never-issued skip. A pending issued=0 anchor stays `unreleased`, and NULL or claimed custody is unchanged. `test_marked_issue_skips_a_never_granted_settled_anchor_and_fences_a_late_unmarked_issue` covers it: ordinary ACK, marked retry skipped, delayed unmarked issue 409 stale, next generation granted. It fails with the branch disabled. Relay wake e2e plus wake-on-send: 125 passed.
+- Initial stock proof (separate from the final plugin results): stock 2.4.4, 3 passed on `7aa372b6`. The stock paths are unchanged since:
   - Lost grant: issue #1 unmarked, the marked retry answered `skipped`. No wake native input, model call or failed idle; one ACK. The next message wakes once and reaches a succeeded first idle.
   - Control: unmarked `granted` then `legacy`, and never `skipped`.
   - Queued admission: unchanged.
@@ -56,9 +57,9 @@ Evidence (reporting-only stock 2.4.4 witnesses in
 
 - Queued-admission control: a wake queued during a busy turn was admitted at
   the next model step (about 0.27 s after enqueue). It delivered once, and the
-  first idle succeeded. Live timing shows the incident wake was not a
-  long-queued first submission. This does not bound queue delay under every
-  condition or on 2.4.6.
+  first idle succeeded. This shows that stock can admit at the next model step.
+  It does not rule out a long-queued first submission in the incident, and it
+  does not bound queue delay under every condition or on 2.4.6.
 - Lost-grant reproduction: the test proxy forwards the first `issue` (Relay
   commits `granted`), then returns 503 to the plugin. The plugin never invokes
   the native prompt; read-only inbox and message polling confirmed no native

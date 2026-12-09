@@ -512,9 +512,14 @@ class SQLiteRelayMixin:
                     # The granted owner (custody blocks any other) proves it never invoked the
                     # native prompt for this generation. A marked issue never authorizes a prompt:
                     # it releases an ordinarily ACKed anchor like "skipped", or changes nothing.
-                    anchor = db.get(RelayDeliveryRecord, wake.delivery_id) if (
-                        wake.issued == 1 and wake.claim_attempts is None) else None
-                    if anchor is not None and anchor.state == "delivered":
+                    anchor = db.get(RelayDeliveryRecord, wake.delivery_id) if wake.issued in (0, 1) else None
+                    if wake.issued == 0 and (anchor is None or anchor.state == "delivered"):
+                        # Never granted and already settled: the existing never-issued skip.
+                        wake.delivery_id = None
+                        wake.failures = 0
+                        issue = "skipped"
+                    elif (wake.issued == 1 and wake.claim_attempts is None
+                          and anchor is not None and anchor.state == "delivered"):
                         wake.delivery_id = None
                         wake.failures = wake.issued = 0
                         issue = "skipped"
