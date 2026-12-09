@@ -3,13 +3,13 @@
 <!-- agent-workflow:start -->
 **Outcome:** On a cold or loaded Windows host, a live API launch that needs up to 240 s to become ready is accepted instead of being killed and restarted from zero.
 **Target:** Supervisor API startup budget (`app/supervisor.py`) and the restart wrapper's readiness wait (`scripts/restart-service.ps1`).
-**Scope:** Raise `_API_START_TIMEOUT_SECONDS` from 120 to 240 s and the wrapper's default `ReadinessTimeoutSeconds` from 180 to 300 s. Update the tests that pin those values and add one regression test.
+**Scope:** Raise _API_START_TIMEOUT_SECONDS from 120 to 240 s and the wrapper's default ReadinessTimeoutSeconds from 180 to 300 s. Update the tests that pin those values and add one regression test.
 **Constraints:** Keep the retry structure, the one kill per unverified launch, the attempt count, and every readiness fence (nonce, stop, child exit) unchanged.
 **Completion criteria:** The supervisor and wrapper tests pass with the new budgets, and the regression test fails at 120 s.
 **Requirement baseline:**
 {"source":"User request after the 2026-12-08 installed outage: check why the service does not start","outcome":"On a cold or loaded Windows host, a live API launch that needs up to 240 s to become ready is accepted instead of being killed and restarted from zero.","scope":"Raise _API_START_TIMEOUT_SECONDS from 120 to 240 s and the wrapper's default ReadinessTimeoutSeconds from 180 to 300 s. Update the tests that pin those values and add one regression test.","constraints":"Keep the retry structure, the one kill per unverified launch, the attempt count, and every readiness fence (nonce, stop, child exit) unchanged.","completion_criteria":"The supervisor and wrapper tests pass with the new budgets, and the regression test fails at 120 s."}
 **Relationships:**
-{"schema_version":1,"sources":null,"pull_requests":null}
+{"schema_version":1,"sources":null,"pull_requests":["https://github.com/rore/Pallium/pull/463"]}
 **Risk:** Elevated
 **Complexity:** Simple
 **Reason:** Service startup path; two constants and their tests.
@@ -19,7 +19,7 @@
 **Verification plan:**
 - Budget and fences → `tests/test_supervisor.py` (100 passed).
 - Wrapper default → `tests/test_restart_service.py`.
-**Plan review:** Not yet reviewed.
+**Plan review:** Pending, independent Pallium manager. No Agent technical review has happened yet.
 **Approvals:** Not required at this risk level.
 **Exceptions:** —
 **State:** Ready for review
