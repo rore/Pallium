@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 
 from core.contracts import ProcessResult
 from core.indexing import (
@@ -13,6 +15,12 @@ from core.vector_index_holder import VectorIndexHolder
 from providers.embedding.base import EmbeddingProvider
 from storage.base import StorageProvider
 from storage.vector_index import VectorIndex
+
+
+# A save rewrites the whole index file; batch them (measured: ~23 GB/day per-item vs ~2.7 GB/day
+# at 30 min). SQLite stays authoritative, and reconcile
+# re-adds any vectors a crash drops before the next save.
+VECTOR_SAVE_INTERVAL_SECONDS = 1800.0
 
 
 class VectorEmbedder:
@@ -34,8 +42,13 @@ class VectorEmbedder:
         *,
         index_holder: VectorIndexHolder,
         enabled: bool | None = None,
+        save_interval_seconds: float = VECTOR_SAVE_INTERVAL_SECONDS,
     ) -> None:
         self._storage = storage
+        self._save_interval = save_interval_seconds
+        self._save_lock = threading.Lock()
+        self._vector_dirty = False
+        self._last_vector_save = time.monotonic()
         self._embedding_provider = embedding_provider
         self._holder = index_holder
         self._enabled = bool(embedding_provider or index_holder.index) if enabled is None else enabled
@@ -156,17 +169,36 @@ class VectorEmbedder:
             return False
 
     def save_vector_index(self) -> None:
-        """Flush the in-memory vector index to disk.
+        """Mark the in-memory index changed; persist it if a save is due.
 
-        No-op when vector_index is None.  Failures are logged and swallowed --
-        reconciliation via rebuild-vector-index recovers missing vectors.
+        Saves happen at most once per save interval (see flush_vector_index).
+        No-op when vector_index is None.
         """
         if self._vector_index is None:
             return
-        try:
-            self._vector_index.save()
-        except Exception:
-            self._logger.warning("Vector index save failed; reconciliation will catch gaps", exc_info=True)
+        self._vector_dirty = True
+        self.flush_vector_index()
+
+    def flush_vector_index(self, *, force: bool = False) -> None:
+        """Write a changed index to disk when due (or now, with force).
+
+        Failures are logged and swallowed -- reconciliation recovers missing vectors.
+        """
+        index = self._vector_index
+        if index is None or not self._vector_dirty:
+            return
+        with self._save_lock:
+            if not self._vector_dirty or (
+                not force and time.monotonic() - self._last_vector_save < self._save_interval
+            ):
+                return
+            self._vector_dirty = False  # Before saving: a concurrent add re-marks it.
+            try:
+                index.save()
+                self._last_vector_save = time.monotonic()
+            except Exception:
+                self._vector_dirty = True
+                self._logger.warning("Vector index save failed; reconciliation will catch gaps", exc_info=True)
 
     def reconcile(self, batch_size: int = 50, *, raise_errors: bool = False) -> int:
         """Find and fix mismatches between SQLite vector entries and usearch index.
@@ -235,7 +267,7 @@ class VectorEmbedder:
                 self._reconcile_after_id = None
 
             if total_changed > 0:
-                self._vector_index.save()
+                self.save_vector_index()
 
             return total_changed
         except Exception:

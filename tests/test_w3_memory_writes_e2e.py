@@ -798,6 +798,7 @@ class TestRetrievalIntegration:
         )
         assert service._vector_embedder.embed_and_persist_vector_entry(old_entry)
         service._vector_embedder.save_vector_index()
+        service.flush_vector_index(force=True)  # saves are batched
         assert Index.saved_ids == {old_entry.id}
         service._vector_embedder._embedding_provider = FailingEmbedding()
 
@@ -814,6 +815,7 @@ class TestRetrievalIntegration:
         assert new_entry.id not in vector_index.known_entry_ids()
         assert storage.count_index_entries_by_type("vector") == 1
         assert vector_index.entry_count() == 0
+        service.flush_vector_index(force=True)
         assert Index.saved_ids == set()
 
         reloaded_index = Index(Index.saved_ids)

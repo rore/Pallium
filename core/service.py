@@ -880,6 +880,10 @@ class PalliumService:
             lease_seconds=lease_seconds,
         )
 
+    def flush_vector_index(self, *, force: bool = False) -> None:
+        """Persist pending vector index changes when a batched save is due."""
+        self._vector_embedder.flush_vector_index(force=force)
+
     def reconcile_vector_index(self, *, raise_errors: bool = False) -> int:
         """Reconcile SQLite ↔ usearch vector index gaps. Returns count of changes."""
         if raise_errors:
@@ -2546,6 +2550,7 @@ class PalliumService:
 
     def close(self) -> None:
         self._audit_executor.shutdown(wait=True, cancel_futures=True)
+        self.flush_vector_index(force=True)  # Batched saves: persist what is pending.
 
     def list_memory_usage_audit(self, query_audit_log_id: str) -> list[dict]:
         """Phase 5: list usage-audit rows for a given query.

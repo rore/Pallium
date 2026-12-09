@@ -51,7 +51,7 @@ from semantic.demo_agent_memory import DemoAgentMemoryPlugin
 from semantic.llm_agent_memory import LLMAgentMemoryPlugin
 from storage.base import StorageProvider
 from storage.sqlite import SQLiteStorageProvider
-from storage.vector_index import VectorIndex, VectorIndexConfig
+from storage.vector_index import VectorIndex, VectorIndexConfig, sweep_stale_temp_files
 
 logger = logging.getLogger(__name__)
 
@@ -584,6 +584,9 @@ def _load_or_create_vector_index(
 
     index_path = Path(config.index_path)
     try:
+        removed = sweep_stale_temp_files(index_path)
+        if removed:
+            logger.info("vector index: removed %d stale save temp files", removed)
         if index_path.exists() and Path(f"{index_path}.meta.json").exists():
             return VectorIndex.load(index_path)
         else:

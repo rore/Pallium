@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
 import threading
@@ -51,6 +52,29 @@ def _atomic_write_json(path: Path, data: dict) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def sweep_stale_temp_files(index_path: Path, *, min_age_seconds: float = 600.0) -> int:
+    """Remove save temp files a killed process left behind (index, idmap or meta).
+
+    Only exact `<name>[.idmap|.meta].<8 hex>.tmp` siblings older than min_age_seconds:
+    a save in progress elsewhere is never that old. Returns the number removed.
+    """
+    pattern = re.compile(rf"^{re.escape(index_path.name)}(?:\.idmap|\.meta)?\.[0-9a-f]{{8}}\.tmp$")
+    cutoff = time.time() - min_age_seconds
+    removed = 0
+    try:
+        candidates = list(index_path.parent.iterdir())
+    except OSError:
+        return 0
+    for candidate in candidates:
+        try:
+            if pattern.match(candidate.name) and candidate.is_file() and candidate.stat().st_mtime < cutoff:
+                candidate.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 class VectorIndex:
