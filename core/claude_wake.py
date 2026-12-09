@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 import json
 import hashlib
+import uuid
 import logging
 import math
 import os
@@ -28,6 +29,10 @@ MAX_CONTAINER_CHARS = 512
 MAX_SOCKET_CHARS = 4096
 MAX_TOKEN_CHARS = 8192
 _ENDPOINT_RE = re.compile(r"^relay-session-[0-9a-f]{32}$")
+_FRAME_ID_RE = re.compile(r"[0-9a-f]{32}")
+# Reader-first rollout: this stage reads and enforces tagged frames but never creates them,
+# so a later tag-writing stage can always roll back to a reader that keeps their fences.
+_WRITE_FRAME_TAGS = True
 logger = logging.getLogger(__name__)
 
 
@@ -139,6 +144,13 @@ class _Registration:
     # Idle authority: the exact Relay endpoint and scope generation this row may wake.
     bound_endpoint_id: str | None = None
     bound_scope_generation: int | None = None
+    # Exact native frame identity and the host endpoint it was written to,
+    # persisted before the write; None = untagged legacy.
+    frame_id: str | None = None
+    frame_socket: str | None = field(default=None, repr=False)
+    # Reservation authority the frame was written under: exact endpoint and scope generation.
+    frame_endpoint: str | None = None
+    frame_generation: int | None = None
 
 
 Transport = Callable[[str, str], object]
@@ -170,8 +182,11 @@ def _safe_session_file(runtime: str, session_ref: str, container_ref: str) -> st
 
 
 def _acquire_intent_lock(path: Path):
-    """Acquire the exact intent's persistent cross-process lock briefly."""
-    deadline = time.monotonic() + 0.1
+    """Acquire the exact intent's persistent cross-process lock briefly.
+
+    The 100 ms budget bounds waiting on a held lock only: a slow file open (cold
+    disk, scanner) must never refuse a registration that was never contended.
+    """
     lock_file = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,13 +195,8 @@ def _acquire_intent_lock(path: Path):
         if lock_file.tell() == 0:
             lock_file.write(b"0")
             lock_file.flush()
+        deadline = time.monotonic() + 0.1
         while True:
-            if time.monotonic() >= deadline:
-                try:
-                    lock_file.close()
-                except OSError:
-                    pass
-                return None
             try:
                 lock_file.seek(0)
                 if sys.platform == "win32":
@@ -197,10 +207,10 @@ def _acquire_intent_lock(path: Path):
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return lock_file
             except OSError:
-                if time.monotonic() >= deadline:
+                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                if time.monotonic() >= deadline:  # never retry past the bound, even after an oversleep
                     lock_file.close()
                     return None
-                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
     except OSError:
         if lock_file is not None:
             try:
@@ -263,6 +273,7 @@ class ClaudeWakeRegistry:
         bound_endpoint_id: str | None = None,
         bound_scope_generation: int | None = None,
         verify_binding: Callable[..., bool | None] | None = None,
+        frame_id: str | None = None,
     ) -> bool | None:
         """Admit safety state, then consume intent only after completion (False defers).
 
@@ -274,9 +285,14 @@ class ClaudeWakeRegistry:
             runtime, session_ref, container_ref, socket_path, token
         ):
             raise ValueError("invalid registration")
+        # A frame on idle is the woken prompt's own Stop: admission and idle in one transition.
+        if frame_id is not None and (not isinstance(frame_id, str) or not _FRAME_ID_RE.fullmatch(frame_id)):
+            raise ValueError("invalid registration")
         if self._state_dir is not None and not _valid(intent_id, 128):
             raise ValueError("invalid registration")
         bound = bound_endpoint_id is not None or bound_scope_generation is not None
+        # Admission proves only the binding the request itself carries, never an inherited one.
+        admission_binding = (bound_endpoint_id, bound_scope_generation) if bound else None
         if bound and not (
             isinstance(bound_endpoint_id, str) and _ENDPOINT_RE.fullmatch(bound_endpoint_id)
             and type(bound_scope_generation) is int and bound_scope_generation >= 0
@@ -297,7 +313,7 @@ class ClaudeWakeRegistry:
             if self._state_dir is not None:
                 intent = self._read_intent_locked(runtime, session_ref, container_ref)
                 # Compare-before-apply: a delayed request can never replace newer state.
-                if intent is None or intent.get("intent_id") != intent_id or not self._intent_matches(intent, runtime, session_ref, container_ref, socket_path, token, idle) or (
+                if intent is None or intent.get("intent_id") != intent_id or not self._intent_matches(intent, runtime, session_ref, container_ref, socket_path, token, idle, frame_id) or (
                     intent.get("bound_endpoint_id") != bound_endpoint_id
                     or intent.get("bound_scope_generation") != bound_scope_generation
                 ):
@@ -347,6 +363,13 @@ class ClaudeWakeRegistry:
                 bound_endpoint_id = existing.bound_endpoint_id
                 bound_scope_generation = existing.bound_scope_generation
             self._generation += 1
+            # Native admission of this reservation's exact frame settles it to busy:
+            # only a later Stop can make it idle again. Untagged/legacy frames stay fenced.
+            admitted = (
+                frame_id is not None and existing is not None and existing.state == "wake_inflight"
+                and existing.frame_id == frame_id and existing.frame_socket == socket_path
+                and admission_binding == (existing.frame_endpoint, existing.frame_generation)
+            )
             # Reader-first stage: new admissions remain legacy; native transitions
             # preserve any modern ID already loaded from current durable state.
             registration = (
@@ -356,7 +379,7 @@ class ClaudeWakeRegistry:
                     expires_at=(float("inf") if self._state_dir else self._clock() + TTL_SECONDS),
                     bound_endpoint_id=bound_endpoint_id, bound_scope_generation=bound_scope_generation,
                 )
-                if existing is not None and existing.state == "wake_inflight"
+                if existing is not None and existing.state == "wake_inflight" and not admitted
                 else _Registration(
                     runtime=runtime, session_ref=session_ref, container_ref=container_ref,
                     socket_path=socket_path, token=token, generation=self._generation,
@@ -481,11 +504,18 @@ class ClaudeWakeRegistry:
                 return ActivationAttemptResult("deferred", "pending_check_failed")
 
             self._generation += 1
+            # Only bound attempts carry an authority the admitting hook can prove.
+            tagged = (_WRITE_FRAME_TAGS and getattr(transport, "accepts_frame_id", False) is True
+                      and type(recipient_scope_generation) is int)
             consumed = replace(
                 registration, generation=self._generation, idle=False,
                 state="wake_inflight", delivery_id=delivery_id,
                 attempted_at=self._wall_clock(),
                 recipient_endpoint_id=recipient_endpoint_id,
+                frame_id=uuid.uuid4().hex if tagged else None,
+                frame_socket=registration.socket_path if tagged else None,
+                frame_endpoint=recipient_endpoint_id if tagged else None,
+                frame_generation=recipient_scope_generation if tagged else None,
             )
             key = (runtime, session_ref, container_ref)
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: consumed}):
@@ -493,7 +523,10 @@ class ClaudeWakeRegistry:
             self._registrations[key] = consumed
 
             try:
-                raw = transport(consumed.socket_path, consumed.token)
+                if tagged:
+                    raw = transport(consumed.socket_path, consumed.token, frame_id=consumed.frame_id)
+                else:
+                    raw = transport(consumed.socket_path, consumed.token)
             except Exception:
                 raw = ActivationAttemptResult("uncertain", "transport_exception", ("submission_attempted",))
             if isinstance(raw, ActivationAttemptResult):
@@ -512,6 +545,7 @@ class ClaudeWakeRegistry:
                 idle=result.destination_health_update is None,
                 state="unreachable" if result.destination_health_update == "unreachable" else "idle",
                 delivery_id=None, attempted_at=None, recipient_endpoint_id=None,
+                frame_id=None, frame_socket=None, frame_endpoint=None, frame_generation=None,
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: updated}):
                 self._rehydration_refused = True
@@ -540,6 +574,9 @@ class ClaudeWakeRegistry:
             if len(matches) != 1:
                 return False
             key, current = matches[0]
+            if current.frame_id is not None:
+                # ACK settles Relay custody only: the tagged frame may still be queued natively.
+                return False
             self._generation += 1
             released = replace(
                 current, generation=self._generation, idle=False, state="busy",
@@ -656,6 +693,7 @@ class ClaudeWakeRegistry:
                                 bound_endpoint_id=intent.get("bound_endpoint_id"),
                                 bound_scope_generation=intent.get("bound_scope_generation"),
                                 verify_binding=verify_binding,
+                                frame_id=intent.get("frame_id"),
                             )
                     except (KeyError, ValueError):
                         applied = False
@@ -876,6 +914,26 @@ class ClaudeWakeRegistry:
                 if registration.recipient_endpoint_id is not None:
                     inflight_endpoints.add(registration.recipient_endpoint_id)
             self._generation = max(self._generation, registration.generation)
+        frames = raw.get("frame_ids", {})
+        if not isinstance(frames, dict) or any(
+            not isinstance(delivery_id, str) or delivery_id not in inflight_deliveries
+            or not isinstance(frame, dict) or set(frame) != {"frame_id", "socket_path", "endpoint_id", "scope_generation"}
+            or not isinstance(frame["frame_id"], str) or not _FRAME_ID_RE.fullmatch(frame["frame_id"])
+            or not _valid(frame["socket_path"], MAX_SOCKET_CHARS)
+            or not isinstance(frame["endpoint_id"], str) or not _ENDPOINT_RE.fullmatch(frame["endpoint_id"])
+            or type(frame["scope_generation"]) is not int or frame["scope_generation"] < 0
+            for delivery_id, frame in frames.items()
+        ):
+            self._rehydration_refused = True
+            self._registrations = {}
+            return
+        for key, registration in loaded.items():
+            if registration.state == "wake_inflight" and registration.delivery_id in frames:
+                frame = frames[registration.delivery_id]
+                loaded[key] = replace(
+                    registration, frame_id=frame["frame_id"], frame_socket=frame["socket_path"],
+                    frame_endpoint=frame["endpoint_id"], frame_generation=frame["scope_generation"],
+                )
         self._registrations = loaded
 
     @staticmethod
@@ -974,10 +1032,10 @@ class ClaudeWakeRegistry:
         return raw if isinstance(raw, dict) else None
 
     @staticmethod
-    def _intent_matches(intent: dict, runtime: str, session_ref: str, container_ref: str, socket_path: str, token: str, idle: bool) -> bool:
+    def _intent_matches(intent: dict, runtime: str, session_ref: str, container_ref: str, socket_path: str, token: str, idle: bool, frame_id: str | None = None) -> bool:
         return all(intent.get(key) == value for key, value in {
             "runtime": runtime, "session_ref": session_ref, "container_ref": container_ref,
-            "socket_path": socket_path, "token": token, "idle": idle,
+            "socket_path": socket_path, "token": token, "idle": idle, "frame_id": frame_id,
         }.items())
 
     def _delete_intent_locked(
@@ -1004,10 +1062,19 @@ class ClaudeWakeRegistry:
             return True
         rows = [asdict(item) for item in registrations.values()]
         for row in rows:
+            for frame_key in ("frame_id", "frame_socket", "frame_endpoint", "frame_generation"):
+                row.pop(frame_key)  # rows keep the strict legacy shape
             for optional in ("admission_id", "bound_endpoint_id", "bound_scope_generation"):
                 if row[optional] is None:
                     row.pop(optional)
         payload = {"version": 1, "registrations": rows}
+        frames = {item.delivery_id: {"frame_id": item.frame_id, "socket_path": item.frame_socket,
+                                     "endpoint_id": item.frame_endpoint, "scope_generation": item.frame_generation}
+                  for item in registrations.values()
+                  if item.frame_id is not None and item.state == "wake_inflight"}
+        if frames:
+            # Older strict readers ignore unknown top-level keys, so rollback still loads.
+            payload["frame_ids"] = frames
         return self._atomic_write(self._canonical, payload)
 
     def _quarantine_or_mark_unusable_locked(self) -> bool:

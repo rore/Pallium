@@ -7,6 +7,21 @@ import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 const profile = mkdtempSync(path.join(tmpdir(), "pallium-caller-"));
+// Relay grants each wake's pre-submit "issue" unless a test's fake Relay answers it explicitly.
+{
+  let installed = globalThis.fetch;
+  const grant = (fetch) => typeof fetch !== "function" ? fetch : async (url, init) => {
+    const response = await fetch(url, init);
+    let body;
+    try { body = init?.body ? JSON.parse(init.body) : null; } catch { body = null; }
+    if (body?.operation !== "issue" || !response?.ok || typeof response.text !== "function") return response;
+    const raw = await response.text();
+    const value = raw ? JSON.parse(raw) : null;
+    const granted = value && typeof value === "object" && !("issue" in value) ? { ...value, issue: "granted" } : value;
+    return { ...response, ok: true, text: async () => JSON.stringify(granted), json: async () => granted };
+  };
+  Object.defineProperty(globalThis, "fetch", { configurable: true, get: () => installed, set: (fn) => { installed = grant(fn); } });
+}
 const previousEnv = Object.fromEntries(["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PALLIUM_HOOK_ACTOR_REF"].map((key) => [key, process.env[key]]));
 for (const key of Object.keys(previousEnv)) process.env[key] = key === "PALLIUM_HOOK_ACTOR_REF" ? "fixture-actor" : profile;
 after(() => { for (const [key, value] of Object.entries(previousEnv)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } rmSync(profile, { recursive: true, force: true }); });
@@ -728,11 +743,27 @@ async function callerFixture(options = {}) {
   let eventRetired = false;
   let interval;
   let listed = 0;
+  const waits = [];
+  let hint = null;
   globalThis.setInterval = (fn) => { interval = fn; return { unref() {} }; };
   globalThis.clearInterval = () => {};
   globalThis.fetch = async (url, init) => {
     const { pathname: path, search: query } = new URL(url);
     const body = init?.body ? JSON.parse(init.body) : {};
+    if (path === "/relay/opencode/wake/wait") {
+      // Held until tick() (time passes; mail may have arrived for this chat) or close.
+      waits.push(body);
+      if (options.waitStatus) {
+        const status = options.waitStatus(waits.length);
+        if (status) return { ok: false, status, text: async () => "{}", body: { cancel: async () => {} } };
+      }
+      const endpointIds = await new Promise((resolve) => {
+        hint = resolve;
+        init?.signal?.addEventListener("abort", () => resolve(null), { once: true });
+      });
+      if (endpointIds === null) return { ok: false, body: { cancel: async () => {} } };
+      return { ok: true, text: async () => JSON.stringify({ endpoint_ids: endpointIds }) };
+    }
     calls.push({ path, query, body, signal: init?.signal });
     if (body.operation) trace.push(body.operation);
     const intercepted = options.fetch ? await options.fetch(path, body, init) : undefined;
@@ -747,9 +778,11 @@ async function callerFixture(options = {}) {
       return { ok: true, text: async () => JSON.stringify([relaySession]) };
     }
     const result = options.response ? await options.response(path, body, calls) : undefined;
-    const value = result === undefined ? path === "/relay/opencode/wake"
+    let value = result === undefined ? path === "/relay/opencode/wake"
       ? { session: relaySession, wake: options.wake ?? null, deliveries: [] }
       : path === "/relay/turn" ? { session: relaySession, deliveries: [] } : {} : result;
+    if (path === "/relay/opencode/wake" && body.operation === "enroll" && value?.session && !("wait_token" in value))
+      value = { ...value, wait_token: "fixture-wait-token" };
     if (value === null) return { ok: false, body: { cancel: async () => {} } };
     return { ok: true, text: async () => JSON.stringify(value) };
   };
@@ -810,7 +843,15 @@ async function callerFixture(options = {}) {
   return {
     calls, trace, native, hooks, history, retired, dispose, listed: () => listed, eventRetired: () => eventRetired,
     emit: async (event) => { events.push(event); eventReady?.(); await pause(); },
-    tick: async () => { interval(); await pause(); },
+    waits,
+    timer: async () => { interval(); await pause(); }, // time passes, no hint
+    tick: async () => {
+      const resolve = hint; hint = null;
+      resolve?.([relaySession.endpoint_id]);
+      // Let the hint land without timers (some tests mock setTimeout).
+      if (resolve) for (let n = 0; n < 12; n++) await new Promise(setImmediate);
+      interval(); await pause();
+    },
     close: async () => {
       try { await dispose(); } finally {
         globalThis.fetch = previousFetch;
@@ -820,6 +861,52 @@ async function callerFixture(options = {}) {
     },
   };
 }
+
+test("idle chats cost Relay nothing until a hint; a lost wait token re-enrolls once", async () => {
+  const f = await callerFixture({ waitStatus: (n) => n === 2 ? 401 : 0 });
+  const count = (operation) => f.calls.filter((c) => c.body.operation === operation).length;
+  try {
+    await until(() => count("enroll") === 1 && f.waits.length === 1, "enroll, then one held wait");
+    assert.equal(f.waits[0].wait_token, "fixture-wait-token");
+    const polls = count("poll");
+    for (let n = 0; n < 3; n++) await f.timer();
+    assert.equal(count("poll"), polls, "no per-chat poll while idle");
+    await f.tick();
+    await until(() => count("poll") === polls + 1, "a hint polls that chat on the next tick");
+    // Wait 2 answers 401 (service restarted): one enrollment pass, then waiting resumes.
+    await until(() => count("enroll") === 2 && f.waits.length === 3, "re-enroll once and wait again");
+    for (let n = 0; n < 3; n++) await f.timer();
+    assert.equal(count("enroll"), 2);
+  } finally { await f.close(); }
+});
+
+for (const [refusal, retried] of [["OpenCode wake custody is unresolved", false], ["OpenCode endpoint already has a live native owner", true]]) {
+  test(`a refused enrollment is ${retried ? "retried once the old lease can lapse" : "not retried while custody is deferred"}: ${refusal}`, async () => {
+    const previousTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => previousTimeout(fn, ms >= 30000 ? 5 : ms, ...args);  // fast-forward backoffs
+    const f = await callerFixture({ fetch: (path, body) => path === "/relay/opencode/wake" && body.operation === "enroll"
+      ? { ok: false, status: 409, text: async () => JSON.stringify({ detail: refusal }), body: { cancel: async () => {} } }
+      : undefined });
+    const enrolls = () => f.calls.filter((c) => c.body.operation === "enroll").length;
+    try {
+      await until(() => enrolls() >= 1, "startup enrollment");
+      if (retried) await until(() => enrolls() >= 2, "one bounded retry");
+      else {
+        await new Promise((resolve) => previousTimeout(resolve, 300));  // many fast-forwarded backoff rounds
+        assert.equal(enrolls(), 1, "the intentional defer waits for a natural lifecycle event");
+      }
+    } finally { globalThis.setTimeout = previousTimeout; await f.close(); }
+  });
+}
+
+test("discovery bootstraps a quiet chat still bound here (listed dormant past 24 h)", async () => {
+  const f = await callerFixture({ list: [[{ ...relaySession, state: "dormant" }]] });
+  try {
+    await until(() => f.calls.some((c) => c.body.operation === "enroll"), "a dormant bound chat enrolls");
+    const listing = f.calls.find((c) => c.path === "/relay/sessions");
+    assert.equal(new URLSearchParams(listing.query).get("native_location"), location);
+  } finally { await f.close(); }
+});
 
 test("Git discovery yields to unrelated caller work while child waits", async () => {
   const directory = mkdtempSync(path.join(profile, "git-yield-界-"));
@@ -1596,6 +1683,79 @@ for (const fault of ["none", "no-ack", "lost-ack", "wrong-attempt", "wrong-gener
       assert.equal(f.enrollments(), 0);
       assert.equal(f.native.prompt.length, 0);
     } finally { await f.close(); }
+  });
+}
+
+for (const fault of ["none", "no-ack", "lost-ack", "busy", "lost-200", "timeout", "deadline", "retired",
+  "stale", "claimed", "wrong-attempt", "wrong-endpoint", "advance", "regression", "advanced-stale"]) {
+  test(`pending admission transport recovery: ${fault}`, async (t) => {
+    const advancing = ["advance", "regression", "advanced-stale"].includes(fault);
+    const immediate = ["no-ack", "lost-ack", "busy", "lost-200", "timeout", "deadline", "retired"].includes(fault);
+    const success = fault === "none" || fault === "advance";
+    const reset = barrier();
+    const f = await contextOutageFixture(t, {
+      admitted: false,
+      confirm: fault === "no-ack" ? "admitted" : fault === "lost-ack" ? "ack-body-lost" : "ack",
+      poll: () => outageResponse({ session: relaySession, wake: snapshot({ admitted: true }) }),
+      reply: async (attempt, _body, init, restored) => {
+        if (attempt === 1) {
+          if (fault === "busy") return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+          if (fault === "lost-200") return { ok: true, status: 200, text: async () => { throw Error("body lost"); } };
+          if (fault === "timeout") await new Promise((_, reject) =>
+            init.signal.addEventListener("abort", () => reject(Error("request aborted")), { once: true }));
+          if (advancing) await reset.wait();
+          throw Error("connection reset");
+        }
+        if (fault === "stale" || fault === "advanced-stale")
+          return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+        const value = restored();
+        if (fault === "claimed") {
+          value.restored = false;
+          value.deliveries = [{ ...delivery, state: "claimed" }];
+        }
+        if (fault === "wrong-attempt") value.deliveries[0].attempts++;
+        if (fault === "wrong-endpoint") value.session = { ...relaySession, endpoint_id: "relay-session-" + "f".repeat(32) };
+        if (fault === "advance") value.wake = snapshot({ admitted: true });
+        return outageResponse(value);
+      },
+    });
+    const user = projectedWake();
+    const outcome = f.run(user).then(() => null, (error) => error);
+    try {
+      await outageUntil(() => f.attempts() === 1);
+      if (advancing) {
+        await reset.entered;
+        const pollCount = () => f.calls.filter((call) => call.body.operation === "poll").length;
+        const before = pollCount();
+        const tick = f.tick();
+        await outageUntil(() => pollCount() > before);
+        await f.advance(20);
+        await tick;
+        reset.release();
+        await outageFlush();
+      }
+      if (fault === "timeout") await f.advance(6000);
+      else if (fault === "deadline") await f.advance(120000);
+      else if (fault === "retired") await f.dispose();
+      else if (!immediate) await f.advance(2500);
+      const error = await outcome;
+      assert.equal(f.attempts(), immediate ? 1 : 2);
+      if (!immediate) {
+        const [, original, retry] = f.calls.filter((call) => call.body.operation === "context");
+        assert.deepEqual(retry.body, original.body);
+      }
+      assert.equal(f.enrollments(), 0);
+      assert.equal(f.acks(), fault === "no-ack" ? 0 : 1);
+      assert.equal(f.native.prompt.length, 0);
+      assert.equal(user.content.length, success ? 2 : 1);
+      if (success) {
+        assert.ifError(error);
+        assert.match(user.content[1].text, /שלום wake payload/);
+        assert.doesNotMatch(user.content[1].text, /claim_token:/);
+      } else {
+        assert.match(error?.message, immediate ? /usable result|interrupted|deadline/ : /continuation recovery refused/);
+      }
+    } finally { reset.release(); await f.close(); await outcome; }
   });
 }
 
@@ -4799,5 +4959,25 @@ for (const count of [0, 1, 9]) {
       globalThis.fetch = async () => jsonResponse({});
       try { await Promise.all([disposing, again]); } finally { globalThis.fetch = oldFetch; await f.close(); }
     }
+  });
+}
+
+
+for (const [answer, prompts] of [["granted", 1], ["legacy", 1], ["skipped", 0], [null, 0], [422, 0]]) {
+  test(`wake submits only on Relay's pre-submit grant: ${answer}`, async () => {
+    const f = await callerFixture({ wake: snapshot(), fetch: async (path, body) => {
+      if (path === "/relay/opencode/wake" && body.operation === "issue" && answer === 422)
+        return { ok: false, status: 422, text: async () => JSON.stringify({ detail: [] }), body: { cancel: async () => {} } };
+    }, response: async (route, body) => {
+      if (route === "/relay/opencode/wake" && body.operation === "issue")
+        return answer === null ? null : { session: relaySession, wake: snapshot(), deliveries: [], issue: answer };
+    } });
+    try {
+      await f.tick();
+      await pause();
+      assert.equal(f.native.prompt.length, prompts);
+      const issue = f.calls.filter((c) => c.body.operation === "issue");
+      assert.ok(issue.length >= 1 && issue[0].body.native_input_id === nativeID);
+    } finally { await f.close(); }
   });
 }

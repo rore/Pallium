@@ -511,18 +511,96 @@ def test_wake_store_drift_and_active_reservation_fail_before_mutation(client, tm
     with pytest.raises(RelayConflictError, match="clean authoritative"):
         _apply(storage, blocked, now)
 
-def test_suppression_preserves_blocking_claude_reservation(client, tmp_path, monkeypatch):
+@pytest.mark.parametrize("tagged", [False, True])
+def test_suppression_preserves_blocking_claude_reservation(client, tmp_path, monkeypatch, tagged):
     storage = client.app.state.pallium_service._storage
     now = datetime.now(timezone.utc)
     _, claude = _clean_wake_stores(tmp_path, monkeypatch)
     _seed(storage, now, runtime="claude-code")
     inflight = {"runtime": "claude-code", "session_ref": "same-session", "container_ref": "git:old-a", "socket_path": "pipe", "token": "secret", "generation": 1, "expires_at": 1.5, "idle": False, "state": "wake_inflight", "delivery_id": DELIVERY_A, "attempted_at": 2.0, "recipient_endpoint_id": SOURCE_A}
-    _write_store(claude / "capabilities.json", {"version": 1, "registrations": [inflight]})
-    before = (claude / "capabilities.json").read_bytes()
+    path = claude / "capabilities.json"
+    snapshot = {"version": 1, "registrations": [inflight]}
+    if tagged:
+        snapshot["frame_ids"] = {DELIVERY_A: {
+            "frame_id": "e" * 32, "socket_path": "original-pipe",
+            "endpoint_id": SOURCE_A, "scope_generation": 0,
+        }}
+    _write_store(path, snapshot)
+    before = path.read_bytes()
+    adopt = _manifest(storage, [
+        {"delivery_id": DELIVERY_A, "disposition": "adopt"},
+        {"delivery_id": DELIVERY_B, "disposition": "suppress"},
+    ])
+    assert [row["status"] for row in adopt["reservation_evidence"]["deliveries"]] == ["blocked", "clean"]
+    with pytest.raises(RelayConflictError, match="clean authoritative"):
+        _apply(storage, adopt, now)
+    with storage._relay_session_factory() as db:
+        assert all(db.get(RelayDeliveryRecord, delivery).state == "pending" for delivery in (DELIVERY_A, DELIVERY_B))
+        assert db.scalar(select(RelayEndpointRepairRecord.manifest_digest)) is None
+    assert path.read_bytes() == before
     manifest = _manifest(storage, [{"delivery_id": DELIVERY_A, "disposition": "suppress"}, {"delivery_id": DELIVERY_B, "disposition": "suppress"}])
 
     assert set(_apply(storage, manifest, now)["suppressed_delivery_ids"]) == {DELIVERY_A, DELIVERY_B}
     assert (claude / "capabilities.json").read_bytes() == before
+
+@pytest.mark.parametrize("case", ["not-map", "orphan", "marker", "socket", "endpoint", "generation", "extra-field"])
+def test_repair_rejects_invalid_tagged_capabilities(client, tmp_path, monkeypatch, case):
+    storage = client.app.state.pallium_service._storage
+    _seed(storage, datetime.now(timezone.utc), runtime="claude-code")
+    _, claude = _clean_wake_stores(tmp_path, monkeypatch)
+    inflight = {
+        "runtime": "claude-code", "session_ref": "same-session", "container_ref": "git:old-a",
+        "socket_path": "pipe", "token": "fixture", "generation": 1, "expires_at": 1.5,
+        "idle": False, "state": "wake_inflight", "delivery_id": DELIVERY_A,
+        "attempted_at": 2.0, "recipient_endpoint_id": SOURCE_A,
+    }
+    frame = {"frame_id": "e" * 32, "socket_path": "pipe", "endpoint_id": SOURCE_A, "scope_generation": 0}
+    invalid_fields = {
+        "marker": {"frame_id": "E" * 32}, "socket": {"socket_path": ""},
+        "endpoint": {"endpoint_id": SOURCE_B}, "generation": {"scope_generation": True},
+        "extra-field": {"unexpected": None},
+    }
+    frames = {DELIVERY_B if case == "orphan" else DELIVERY_A: frame | invalid_fields.get(case, {})}
+    _write_store(claude / "capabilities.json", {
+        "version": 1, "registrations": [inflight], "frame_ids": [] if case == "not-map" else frames,
+    })
+    with pytest.raises(ValueError, match="invalid Claude capability store"):
+        _manifest(storage, [{"delivery_id": DELIVERY_A, "disposition": "adopt"}, {"delivery_id": DELIVERY_B, "disposition": "suppress"}])
+
+
+@pytest.mark.parametrize("idle", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
+def test_repair_accepts_marked_intents_and_blocks_adoption(client, tmp_path, monkeypatch, idle, bound):
+    storage = client.app.state.pallium_service._storage
+    now = datetime.now(timezone.utc)
+    _seed(storage, now, runtime="claude-code")
+    _, claude = _clean_wake_stores(tmp_path, monkeypatch)
+    scope = ["claude-code", "same-session", "git:old-a"]
+    intent_file = claude / "intents" / (_digest(scope) + ".json")
+    intent = {
+        "runtime": scope[0], "session_ref": scope[1], "container_ref": scope[2],
+        "socket_path": "pipe", "token": "fixture", "idle": idle, "intent_id": "marked",
+        "frame_id": "e" * 32,
+    }
+    if bound:
+        intent.update(bound_endpoint_id=SOURCE_A, bound_scope_generation=0)
+    _write_store(intent_file, intent)
+    before = intent_file.read_bytes()
+    dispositions = [{"delivery_id": DELIVERY_A, "disposition": "adopt"}, {"delivery_id": DELIVERY_B, "disposition": "suppress"}]
+    manifest = _manifest(storage, dispositions)
+    assert [row["status"] for row in manifest["reservation_evidence"]["deliveries"]] == ["blocked", "clean"]
+    with pytest.raises(RelayConflictError, match="clean authoritative"):
+        _apply(storage, manifest, now)
+    assert intent_file.read_bytes() == before
+
+    _write_store(intent_file, {**intent, "frame_id": "f" * 32})
+    with pytest.raises(ValueError, match="evidence drifted"):
+        _apply(storage, manifest, now)
+    invalid = {"frame_id": "invalid"} if not bound else {"bound_scope_generation": True}
+    _write_store(intent_file, {**intent, **invalid})
+    with pytest.raises(ValueError, match="invalid intent"):
+        _manifest(storage, dispositions)
+
 
 def test_claude_v1_numeric_fields_optional_endpoint_and_inflight_are_supported(client, tmp_path, monkeypatch):
     storage = client.app.state.pallium_service._storage

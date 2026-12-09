@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 from sqlalchemy.pool import QueuePool
@@ -353,7 +353,7 @@ class SQLiteRelayMixin:
             "retry_exhausted": wake.failures >= 20,
         }
 
-    def _opencode_binding(self, db, request, current, *, enrollment=False):
+    def _opencode_binding(self, db, request, current, *, enrollment=False, reacquire=False):
         binding = db.execute(
             select(RelaySessionRecord, RelayEndpointGenerationRecord, RelayOpenCodeWakeRecord)
             .select_from(RelaySessionRecord)
@@ -377,9 +377,11 @@ class SQLiteRelayMixin:
             raise RelayNotFoundError("OpenCode endpoint not found in the requested scope")
         if session.state != "active" or request["scope_generation"] != (scope.generation if scope else 0):
             raise RelayConflictError("OpenCode endpoint is closed or its scope changed")
+        # A quiet owner renews nothing; its addressed poll reacquires the lapsed 15 s lease for the
+        # same exact binding. Every other operation still needs a live lease.
         if not enrollment and (
             wake is None or wake.owner_id != request["owner_id"]
-            or _now(wake.owner_expires_at) <= current
+            or (not reacquire and _now(wake.owner_expires_at) <= current)
             or wake.native_location != request["native_location"]
             or wake.scope_generation != request["scope_generation"]
         ):
@@ -393,13 +395,31 @@ class SQLiteRelayMixin:
         return session, wake
 
     @staticmethod
+    def _opencode_custody_unresolved(wake) -> bool:
+        """A granted native wake input may exist and has not reached terminal.
+
+        Only rows that went through the issue grant participate (issued == 1); pre-column rows
+        (NULL) keep legacy behavior. An ACKed or missing anchor does not prove the input drained,
+        so an ordinary ACK alone does not release ownership. If the granting host is gone before
+        `terminal`, that chat's automatic wake stays deferred and its mail is picked up on the
+        next ordinary turn (accepted rare-case tradeoff; no reconciliation protocol).
+        """
+        return wake is not None and wake.delivery_id is not None and wake.issued == 1 and not wake.terminal
+
+    @classmethod
+    def _defer_unresolved_opencode_custody(cls, wake) -> None:
+        """Shared pre-mutation guard: defer, keep the delivery and native input ID unchanged."""
+        if cls._opencode_custody_unresolved(wake):
+            raise RelayConflictError("OpenCode wake custody is unresolved")
+
+    @staticmethod
     def _invalidate_opencode_wake(wake):
         if wake is not None:
             wake.generation += 1
             wake.delivery_id = None
             wake.claim_attempts = None
             wake.payload_chars = None
-            wake.admitted = wake.terminal = wake.failures = 0
+            wake.admitted = wake.terminal = wake.failures = wake.issued = 0
             wake.retry_not_before = None
 
     def relay_opencode_wake(
@@ -450,7 +470,8 @@ class SQLiteRelayMixin:
 
             observe("body_setup")
             observe("binding")
-            session, wake = self._opencode_binding(db, request, current, enrollment=operation == "enroll")
+            session, wake = self._opencode_binding(
+                db, request, current, enrollment=operation == "enroll", reacquire=operation == "poll")
             observe("state_update")
             if operation == "enroll":
                 if wake is None:
@@ -463,7 +484,12 @@ class SQLiteRelayMixin:
                     db.add(wake)
                 elif wake.owner_id not in {None, owner_id} and _now(wake.owner_expires_at) > current:
                     raise RelayConflictError("OpenCode endpoint already has a live native owner")
-                if wake.scope_generation != scope_generation or wake.native_location != native_location:
+                moved = wake.scope_generation != scope_generation or wake.native_location != native_location
+                if moved or wake.owner_id not in {None, owner_id}:
+                    # No handoff or invalidation of a possibly issued, unsettled native wake: defer
+                    # with no mutation; the original owner or ordinary pickup settles it.
+                    self._defer_unresolved_opencode_custody(wake)
+                if moved:
                     self._invalidate_opencode_wake(wake)
                 wake.scope_generation = scope_generation
                 wake.native_location = native_location
@@ -472,8 +498,28 @@ class SQLiteRelayMixin:
                 wake.owner_expires_at = current + timedelta(seconds=15)
                 session.last_seen_at = current
             elif operation == "detach":
+                self._defer_unresolved_opencode_custody(wake)
                 wake.owner_id = None
                 wake.owner_expires_at = current
+            elif operation == "issue":
+                # Pre-submit, in the writer: order an ordinary ACK against submit authority.
+                # This orders against authorization only, not the stock inbox insertion after it.
+                if wake.admitted or wake.terminal:
+                    raise RelayConflictError("OpenCode wake is already admitted or terminal")
+                if wake.issued != 0:
+                    # Possibly issued (granted before) or unknown (row predates the column): keep
+                    # main's stable-ID submit, which stock OpenCode deduplicates. Never skip it.
+                    issue = "legacy"
+                else:
+                    anchor = db.get(RelayDeliveryRecord, wake.delivery_id)
+                    if anchor is None or anchor.state == "delivered":
+                        # Never issued and already ACKed (or gone): release for the next delivery.
+                        wake.delivery_id = None
+                        wake.failures = 0
+                        issue = "skipped"
+                    else:
+                        wake.issued = 1
+                        issue = "granted"
             elif operation == "admitted":
                 wake.admitted = 1
             elif operation == "terminal":
@@ -496,7 +542,7 @@ class SQLiteRelayMixin:
                         wake.failures = 0
                     elif eligible and wake.failures < 20 and _now(wake.retry_not_before) <= current:
                         wake.generation += 1
-                        wake.admitted = wake.terminal = 0
+                        wake.admitted = wake.terminal = wake.issued = 0
                         wake.claim_attempts = wake.payload_chars = None
                         wake.failures += 1
                         wake.retry_not_before = None
@@ -519,24 +565,60 @@ class SQLiteRelayMixin:
                     if row is not None:
                         wake.generation += 1
                         wake.delivery_id = row[0].id
-                        wake.admitted = wake.terminal = wake.failures = 0
+                        wake.admitted = wake.terminal = wake.failures = wake.issued = 0
                         wake.claim_attempts = wake.payload_chars = None
                         wake.retry_not_before = None
             observe("response")
             return {
                 "session": self._relay_session_view(db, session, current, RELAY_RECENT_SECONDS),
                 "wake": self._opencode_wake_view(wake), "deliveries": [],
+                **({"issue": issue} if operation == "issue" else {}),
                 "restored": False, "has_more": False, "remaining_count": 0,
             }
 
-    def relay_opencode_wake_active(self, endpoint_id: str, *, now=None) -> bool:
+    def relay_opencode_due_page(self, *, state: str, after=None, limit: int = 256, now=None):
+        """One bounded keyset page of OpenCode deliveries in `state`, for the lost-hint sweep.
+
+        Reads at most `limit` index rows (idx_relay_deliveries_runtime_due) plus their messages by key.
+        Returns (due endpoint IDs, next cursor or None at the end).
+        """
+        if state not in {"pending", "claimed"}:
+            raise ValueError("invalid due state")
+        current = _now(now)
+        with self._relay_session_factory() as db:
+            statement = (
+                select(RelayDeliveryRecord.recipient_endpoint_id, RelayDeliveryRecord.id,
+                       RelayDeliveryRecord.message_id, RelayDeliveryRecord.lease_expires_at)
+                .where(RelayDeliveryRecord.recipient_runtime == "opencode", RelayDeliveryRecord.state == state,
+                       RelayDeliveryRecord.recipient_endpoint_id.is_not(None))
+                .order_by(RelayDeliveryRecord.recipient_endpoint_id, RelayDeliveryRecord.id)
+                .limit(limit)
+            )
+            if after is not None:
+                statement = statement.where(
+                    tuple_(RelayDeliveryRecord.recipient_endpoint_id, RelayDeliveryRecord.id) > tuple_(*after))
+            rows = db.execute(statement).all()
+            live = set(db.execute(select(RelayMessageRecord.id).where(
+                RelayMessageRecord.id.in_({row.message_id for row in rows}),
+                RelayMessageRecord.expires_at > current)).scalars())
+        due = []
+        for row in rows:
+            if row.message_id in live and row.recipient_endpoint_id not in due and (
+                state == "pending" or (row.lease_expires_at is not None and _now(row.lease_expires_at) <= current)
+            ):
+                due.append(row.recipient_endpoint_id)
+        cursor = (rows[-1].recipient_endpoint_id, rows[-1].id) if len(rows) == limit else None
+        return due, cursor
+
+    def relay_opencode_wake_active(self, endpoint_id: str, *, now=None, owner_live=None) -> bool:
         current = _now(now)
         with self._relay_session_factory() as db:
             wake = db.get(RelayOpenCodeWakeRecord, endpoint_id)
             session = db.get(RelaySessionRecord, endpoint_id)
             scope = db.get(RelayEndpointGenerationRecord, endpoint_id)
             return bool(wake and session and session.state == "active" and session.runtime == "opencode"
-                        and wake.owner_id and _now(wake.owner_expires_at) > current
+                        and wake.owner_id and (_now(wake.owner_expires_at) > current
+                                               or (owner_live is not None and owner_live(wake.owner_id)))
                         and wake.scope_generation == (scope.generation if scope else 0))
 
     @staticmethod
@@ -1782,6 +1864,8 @@ class SQLiteRelayMixin:
             if previous_container_ref is not None:
                 if previous_endpoint_id is None or previous_scope_generation is None:
                     raise RelayConflictError("incomplete Relay scope transition")
+                if runtime == "opencode" and container_ref != previous_container_ref:
+                    self._defer_unresolved_opencode_custody(db.get(RelayOpenCodeWakeRecord, previous_endpoint_id))
                 generation_row = db.get(RelayEndpointGenerationRecord, previous_endpoint_id)
                 generation = int(generation_row.generation) if generation_row is not None else 0
                 source = self._relay_session(db, container_ref=previous_container_ref, runtime=runtime, session_ref=session_ref)
@@ -2412,10 +2496,12 @@ class SQLiteRelayMixin:
             )
             if row is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
+            wake = db.get(RelayOpenCodeWakeRecord, row.id) if runtime == "opencode" else None
+            # Invalidating the row cannot fence a stock native prompt already past its final check.
+            self._defer_unresolved_opencode_custody(wake)
             row.state = "closed"
             row.closed_at = current
             if runtime == "opencode":
-                wake = db.get(RelayOpenCodeWakeRecord, row.id)
                 self._invalidate_opencode_wake(wake)
                 if wake is not None:
                     wake.owner_id = None
@@ -2434,6 +2520,7 @@ class SQLiteRelayMixin:
         session_ref: str | None,
         include_inactive: bool,
         recent_seconds: int,
+        native_location: str | None = None,
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         current = _now(now)
@@ -2458,10 +2545,14 @@ class SQLiteRelayMixin:
             if runtime is not None:
                 statement = statement.where(RelaySessionRecord.runtime == runtime)
             if not include_inactive:
-                statement = statement.where(
-                    RelaySessionRecord.state == "active",
-                    RelaySessionRecord.last_seen_at >= cutoff,
-                )
+                recent = RelaySessionRecord.last_seen_at >= cutoff
+                if native_location is not None:
+                    # Wake on send renews nothing while a chat is quiet: an OpenCode chat still bound
+                    # to this native location is listed even when it is no longer recent.
+                    recent = or_(recent, RelaySessionRecord.id.in_(
+                        select(RelayOpenCodeWakeRecord.endpoint_id)
+                        .where(RelayOpenCodeWakeRecord.native_location == native_location)))
+                statement = statement.where(RelaySessionRecord.state == "active", recent)
             rows = db.execute(
                 statement.order_by(RelaySessionRecord.runtime, RelaySessionRecord.last_seen_at.desc())
             ).scalars().all()

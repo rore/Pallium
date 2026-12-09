@@ -976,3 +976,77 @@ def test_claim_response_loss_reuses_token_but_not_after_expiry(client, monkeypat
     assert result.status_code == 200 and result.json()["deliveries"] == []
     status = client.get("/relay/messages/" + sent["message_id"], params=SCOPE).json()
     assert status["deliveries"][0]["state"] == "expired"
+
+
+def _ordinary_ack(client, relay_admission_clock):
+    store = client.app.state.pallium_service._storage
+    with relay_admission_clock(store, expected_admissions=1):
+        delivery, = _turn(client)["deliveries"]
+    assert client.post("/relay/deliveries/ack", json={
+        "delivery_id": delivery["delivery_id"], "claim_token": delivery["claim_token"], **SCOPE}).status_code == 200
+
+
+def test_ordinary_ack_before_issue_skips_the_wake_and_the_next_delivery_wakes(client, relay_admission_clock):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, "first", relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    _ordinary_ack(client, relay_admission_clock)  # races ahead of the plugin's submit
+    skipped = _wake(client, base, "issue", **_snapshot(base, wake))
+    assert skipped.status_code == 200 and skipped.json()["issue"] == "skipped"
+    assert _wake(client, base, "poll").json()["wake"] is None
+    second = _send(client, base, "second", relay_admission_clock=relay_admission_clock).json()
+    nxt = _wake(client, base, "poll").json()["wake"]
+    assert nxt["delivery_id"] == second["deliveries"][0]["delivery_id"] and nxt["generation"] > wake["generation"]
+    assert _wake(client, base, "issue", **_snapshot(base, nxt)).json()["issue"] == "granted"
+    context = _wake(client, base, "context", **_snapshot(base, nxt))
+    claimed, = context.json()["deliveries"]
+    assert client.post("/relay/deliveries/ack", json={
+        "delivery_id": claimed["delivery_id"], "claim_token": claimed["claim_token"], **SCOPE}).status_code == 200
+
+
+def test_a_possibly_issued_flight_keeps_main_submit_and_is_never_skipped(client, relay_admission_clock):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert _wake(client, base, "issue", **_snapshot(base, wake)).json()["issue"] == "granted"
+    _ordinary_ack(client, relay_admission_clock)
+    again = _wake(client, base, "issue", **_snapshot(base, wake))  # a lost grant: same stable-ID submit as main
+    assert again.status_code == 200 and again.json()["issue"] == "legacy"
+    assert _wake(client, base, "poll").json()["wake"]["delivery_id"] == wake["delivery_id"]
+
+
+def test_a_flight_from_before_the_issued_column_keeps_legacy_submit_and_is_never_skipped(client, relay_admission_clock):
+    from storage.sqlite_schema import RelayOpenCodeWakeRecord
+
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    store = client.app.state.pallium_service._storage
+    with store._relay_session_factory() as db:
+        db.get(RelayOpenCodeWakeRecord, base["endpoint_id"]).issued = None  # as migrated
+        db.commit()
+    _ordinary_ack(client, relay_admission_clock)
+    for _ in range(2):
+        assert _wake(client, base, "issue", **_snapshot(base, wake)).json()["issue"] == "legacy"
+    assert _wake(client, base, "poll").json()["wake"]["delivery_id"] == wake["delivery_id"]
+
+
+@pytest.mark.parametrize("case", ["admitted", "terminal", "incomplete", "stale", "other_owner"])
+def test_issue_rejections_leave_the_wake_unchanged(client, relay_admission_clock, case):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    snap = _snapshot(base, wake)
+    if case == "admitted":
+        assert _wake(client, base, "admitted", **snap).status_code == 200
+    if case == "terminal":
+        assert _wake(client, base, "terminal", **snap, terminal_message_id="msg_terminal_issue").status_code == 200
+    before = _wake(client, base, "poll").json()["wake"]
+    request = {
+        "incomplete": {k: v for k, v in snap.items() if k != "native_input_id"},
+        "stale": {**snap, "generation": wake["generation"] + 1},
+        "other_owner": {**snap, "owner_id": "opencode-owner-" + "f" * 32},
+    }.get(case, snap)
+    refused = _wake(client, base, "issue", **request)
+    assert refused.status_code == (422 if case == "incomplete" else 409), refused.text
+    assert _wake(client, base, "poll").json()["wake"] == before

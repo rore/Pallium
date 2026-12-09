@@ -3662,7 +3662,8 @@ def test_actual_codex_hook_keeps_maximum_delivery_with_notice_inside_budget(
     assert maximum["message_id"] in message_ids
     assert later["message_id"] not in message_ids
 
-def test_hook_ack_rearms_next_codex_batch_without_changing_ack_contract(client, monkeypatch) -> None:
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_hook_ack_rearms_next_codex_batch_without_changing_ack_contract(client, monkeypatch, relay_admission_clock) -> None:
     from itertools import count
     from types import SimpleNamespace
     from storage import sqlite_queue
@@ -3688,16 +3689,19 @@ def test_hook_ack_rearms_next_codex_batch_without_changing_ack_contract(client, 
         assert sqlite_queue.time is native_queue_time
         sent = []
         for message_id in ("batch-1", "batch-2"):
-            response = route.post("/relay/messages", json={
-                "sender_runtime": "claude-code",
-                "sender_session_ref": "sender",
-                "recipient": "codex:target",
-                "message_id": message_id,
-                "payload": "x" * 1500,
-                **SCOPE,
-            })
+            # Seed sends only; each audited as one writer admission.
+            with relay_admission_clock(client.app.state.pallium_service._storage, expected_admissions=1):
+                response = route.post("/relay/messages", json={
+                    "sender_runtime": "claude-code",
+                    "sender_session_ref": "sender",
+                    "recipient": "codex:target",
+                    "message_id": message_id,
+                    "payload": "x" * 1500,
+                    **SCOPE,
+                })
             assert response.status_code == 200
             sent.append(response.json())
+        assert sqlite_queue.time is native_queue_time
 
         schedule.reset_mock()
         turn = route.post("/relay/turn", json={

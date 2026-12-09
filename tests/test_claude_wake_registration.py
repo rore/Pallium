@@ -98,9 +98,12 @@ def test_registration_keeps_intent_when_store_unusable_marker_cannot_clear(
     assert registry.recovery_candidates() == []
     assert ClaudeWakeRegistry(state_dir=state_dir).recovery_candidates() == []
 
-def test_registration_setup_expiry_preserves_intent_before_native_acquisition(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("held", [False, True], ids=["slow-open-still-attempts", "held-lock-refuses"])
+def test_registration_lock_budget_bounds_contention_not_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: bool,
 ) -> None:
+    """A slow lock-file open never refuses an uncontended registration; a lock held past
+    the budget still refuses with the exact intent and canonical state untouched."""
     import builtins
     import time
     import core.claude_wake as wake
@@ -134,6 +137,9 @@ def test_registration_setup_expiry_preserves_intent_before_native_acquisition(
 
     def observe_native(*args, **kwargs):
         native_calls.append(args)
+        if held and len(native_calls) == 1:
+            now[0] += .101  # the competing holder outlasts the contention budget
+            raise OSError("lock held")
         return original_native(*args, **kwargs)
 
     with monkeypatch.context() as expiry:
@@ -141,14 +147,20 @@ def test_registration_setup_expiry_preserves_intent_before_native_acquisition(
         expiry.setattr(wake, "open", open_then_expire, raising=False)
         expiry.setattr(native, native_name, observe_native)
         response = http.post("/internal/claude-wake/register", json=opened)
-        assert response.status_code == 409
-        assert response.json()["detail"] == "registration rejected"
         assert opened_locks == [intent.with_suffix(".lock")]
-        assert now[0] == .101 and native_calls == []
-        assert registry._registrations == {} and not registry._canonical.exists()
-        assert intent.read_bytes() == before
+        assert native_calls  # the slow open never skips the first native attempt
+        if held:
+            assert response.status_code == 409
+            assert response.json()["detail"] == "registration rejected"
+            assert len(native_calls) == 1
+            assert registry._registrations == {} and not registry._canonical.exists()
+            assert intent.read_bytes() == before
     assert wake.time is time
-    assert http.post("/internal/claude-wake/register", json=opened).status_code == 204
+    if held:
+        assert http.post("/internal/claude-wake/register", json=opened).status_code == 204
+    else:
+        assert response.status_code == 204
+    assert registry._registrations and not intent.exists()
     assert not intent.exists()
     assert ClaudeWakeRegistry(state_dir=state_dir).recovery_candidates()[0]["state"] == "idle"
 
@@ -330,8 +342,11 @@ def test_session_start_and_stop_refresh_before_early_return(monkeypatch: pytest.
     monkeypatch.setattr(stop, "resolve_container_ref", lambda *_args: "git:example/repo")
     monkeypatch.setattr(stop, "derive_actor_ref", lambda *_: "local")
     monkeypatch.setattr(stop, "register_claude_wake", lambda *args, **kwargs: stop_calls.append((args, kwargs)))
+    monkeypatch.setattr(stop, "relay_turn", lambda *_args, **_kwargs: {
+        "deliveries": [], "has_more": False, "remaining_count": 0,
+    })
     stop.main()
-    assert stop_calls == [(('session-1', 'git:example/repo'), {'idle': True})] * 2
+    assert stop_calls == [(('session-1', 'git:example/repo'), {'idle': idle}) for idle in (False, True)]
 
 
 def test_hook_registration_suppresses_credential_on_transport_failure(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -716,8 +731,6 @@ def test_unusable_claude_credentials_revoke_exact_wake(
     session_ref, container_ref = "restricted-✓", "git:example/π"
     other_container = "git:example/other"
     assert client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref}).status_code == 200
-    assert common.register_claude_wake(session_ref, container_ref, idle=True), statuses
-    assert statuses[-1][1] == 204, statuses
     # This valid prerequisite prepares exact revocation; native admission has separate coverage.
     from itertools import count
     native_hook_time, native_registry_time = common.time, wake.time
@@ -728,6 +741,8 @@ def test_unusable_claude_credentials_revoke_exact_wake(
         registry_time.monotonic = count(step=.001).__next__
         registration.setattr(common, "time", hook_time)
         registration.setattr(wake, "time", registry_time)
+        assert common.register_claude_wake(session_ref, container_ref, idle=True), (statuses, stages)
+        assert statuses[-1][1] == 204, (statuses, stages)
         assert common.register_claude_wake(session_ref, other_container, idle=True)
     assert common.time is native_hook_time and wake.time is native_registry_time
     assert statuses[-1][1] == 204, statuses
@@ -1144,6 +1159,9 @@ def test_stop_refreshes_before_every_early_return(case: str, monkeypatch: pytest
     monkeypatch.setattr(stop, "resolve_container_ref", lambda *_args: "git:example/repo")
     monkeypatch.setattr(stop, "derive_actor_ref", lambda *_: "local")
     monkeypatch.setattr(stop, "register_claude_wake", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(stop, "relay_turn", lambda *_args, **_kwargs: {
+        "deliveries": [], "has_more": False, "remaining_count": 0,
+    })
     if case == "none":
         monkeypatch.setattr(stop, "read_turn", lambda _path: None)
     elif case == "empty":
@@ -1151,7 +1169,7 @@ def test_stop_refreshes_before_every_early_return(case: str, monkeypatch: pytest
     elif case == "oversized":
         monkeypatch.setattr(stop, "read_turn", lambda _path: SimpleNamespace(assistant_text="x" * 20_001, tool_calls=[]))
     stop.main()
-    assert calls == [(('session-1', 'git:example/repo'), {'idle': True})] * 2
+    assert calls == [(('session-1', 'git:example/repo'), {'idle': idle}) for idle in (False, True)]
 
 
 
@@ -1268,11 +1286,15 @@ def test_claude_hook_lifecycle_surfaces_registration_turn_and_stop(
         prompt.main()
     monkeypatch.setattr(stop, "read_hook_input", lambda: {"session_id": session_id, "cwd": "."})
     monkeypatch.setattr(stop, "resolve_container_ref", lambda *_: "git:example/repo")
-    monkeypatch.setattr(stop, "register_claude_wake", lambda *args, **kwargs: calls.append(("stop", args)) or True)
+    monkeypatch.setattr(stop, "register_claude_wake", lambda *args, **kwargs: calls.append(("stop", kwargs["idle"])) or True)
+    monkeypatch.setattr(stop, "relay_turn", lambda *_args, **_kwargs: {
+        "deliveries": [], "has_more": False, "remaining_count": 0,
+    })
     monkeypatch.setattr(stop, "read_turn", lambda *_: None)
     stop.main()
     assert [entry[0] for entry in calls] == ["start", "prompt", "stop", "stop"]
     assert calls[1][2] == "/relay/turn"
+    assert calls[2:] == [("stop", False), ("stop", True)]
 def test_explicit_idle_state_is_one_shot_and_scope_bound() -> None:
     registry = ClaudeWakeRegistry()
     registry.register(**{**PAYLOAD, "idle": False})

@@ -798,24 +798,26 @@ def mount_dashboard(
                     > RelaySessionRecord.last_seen_at,
                 )
             )
-            awaiting_subquery = awaiting_query.subquery()
-            awaiting_count = session.scalar(
-                select(func.count()).select_from(awaiting_subquery)
-            ) or 0
-            awaiting_oldest = session.scalar(
-                select(func.min(awaiting_subquery.c.trace_recorded_at))
-            )
-            awaiting_failure_count = session.scalar(
-                select(func.count())
-                .select_from(awaiting_subquery)
-                .where(awaiting_subquery.c.trace_outcome.in_(("failed", "deferred")))
-            ) or 0
+            # One statement over the awaiting set (pending, unattempted Codex deliveries): window
+            # totals over the whole set, detail rows capped at 25 in SQL. MATERIALIZED: inlined,
+            # SQLite drove the join from every Codex session x every newer trace (285M row pairs
+            # at ~12k sessions; each dashboard poll held a diagnostic slot for minutes).
+            awaiting = awaiting_query.cte("awaiting").prefix_with("MATERIALIZED")
             awaiting_rows = session.execute(
-                awaiting_query.order_by(
-                    RelayDeliveryTraceRecord.recorded_at,
-                    RelayDeliveryRecord.id,
-                ).limit(25)
+                select(
+                    awaiting,
+                    func.count().over().label("total"),
+                    func.min(awaiting.c.trace_recorded_at).over().label("oldest"),
+                    func.sum(case((awaiting.c.trace_outcome.in_(("failed", "deferred")), 1), else_=0))
+                    .over().label("failures"),
+                )
+                .order_by(awaiting.c.trace_recorded_at, awaiting.c.delivery_id)
+                .limit(25)
             ).mappings().all()
+            first = awaiting_rows[0] if awaiting_rows else {}
+            awaiting_count = first.get("total", 0)
+            awaiting_oldest = first.get("oldest")
+            awaiting_failure_count = first.get("failures", 0)
             unknown_count = session.scalar(
                 select(func.count())
                 .select_from(RelayDeliveryRecord)

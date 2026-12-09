@@ -223,6 +223,10 @@ def _valid_text(value: object, maximum: int) -> bool:
     return isinstance(value, str) and 0 < len(value) <= maximum and value.isprintable()
 
 
+def _valid_claude_frame_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
 def _valid_claude_registration(row: object) -> bool:
     required = {
         "runtime", "session_ref", "container_ref", "socket_path", "token",
@@ -269,10 +273,10 @@ def _claude_store(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]] | No
     if not path.exists():
         return {"status": "missing", "sha256": None, "count": 0, "path": str(path.resolve())}, None
     raw = _load_json(path)
-    if not isinstance(raw, dict) or set(raw) != {"version", "registrations"} or raw.get("version") != 1 or not isinstance(raw.get("registrations"), list) or len(raw["registrations"]) > 256:
+    if not isinstance(raw, dict) or set(raw) - {"version", "registrations", "frame_ids"} or raw.get("version") != 1 or not isinstance(raw.get("registrations"), list) or len(raw["registrations"]) > 256:
         raise ValueError("unsupported or invalid Claude capability store")
     keys: set[tuple[str, str, str]] = set()
-    inflight_deliveries: set[str] = set()
+    inflight_deliveries: dict[str, str | None] = {}
     inflight_endpoints: set[str] = set()
     for row in raw["registrations"]:
         if not _valid_claude_registration(row):
@@ -283,9 +287,23 @@ def _claude_store(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]] | No
             raise ValueError("unsupported or invalid Claude capability store")
         keys.add(key)
         if row["state"] == "wake_inflight":
-            inflight_deliveries.add(row["delivery_id"])
+            inflight_deliveries[row["delivery_id"]] = endpoint_id
             if endpoint_id is not None:
                 inflight_endpoints.add(endpoint_id)
+    frames = raw.get("frame_ids", {})
+    if not isinstance(frames, dict) or any(
+        delivery_id not in inflight_deliveries
+        or not isinstance(frame, dict)
+        or set(frame) != {"frame_id", "socket_path", "endpoint_id", "scope_generation"}
+        or not _valid_claude_frame_id(frame["frame_id"])
+        or not _valid_text(frame["socket_path"], 4096)
+        or not isinstance(frame["endpoint_id"], str)
+        or frame["endpoint_id"] != inflight_deliveries[delivery_id]
+        or type(frame["scope_generation"]) is not int
+        or frame["scope_generation"] < 0
+        for delivery_id, frame in frames.items()
+    ):
+        raise ValueError("unsupported or invalid Claude capability store")
     return {"status": "valid", "sha256": _digest(raw), "count": len(raw["registrations"]), "path": str(path.resolve())}, raw["registrations"]
 
 
@@ -340,23 +358,27 @@ def _claude_intents(path: Path) -> tuple[dict[str, Any], set[tuple[str, str, str
             raise ValueError("Claude intent store contains an unsupported entry")
         raw = _load_json(item)
         bound_keys = register_keys | {"bound_endpoint_id", "bound_scope_generation"}
-        if not isinstance(raw, dict) or set(raw) not in (register_keys, bound_keys, close_keys):
+        if not isinstance(raw, dict):
             raise ValueError("Claude intent store contains an invalid intent")
-        if set(raw) == bound_keys:
+        keys = set(raw)
+        if "frame_id" in keys:
+            keys.remove("frame_id")
+            if keys not in (register_keys, bound_keys) or not _valid_claude_frame_id(raw["frame_id"]):
+                raise ValueError("Claude intent store contains an invalid intent")
+        if keys not in (register_keys, bound_keys, close_keys):
+            raise ValueError("Claude intent store contains an invalid intent")
+        if keys == bound_keys:
             if not (
                 isinstance(raw["bound_endpoint_id"], str) and re.fullmatch(r"relay-session-[0-9a-f]{32}", raw["bound_endpoint_id"])
                 and type(raw["bound_scope_generation"]) is int and raw["bound_scope_generation"] >= 0
             ):
                 raise ValueError("Claude intent store contains an invalid intent")
-            raw_register = {key: raw[key] for key in register_keys}
-        else:
-            raw_register = raw
         identity = (raw["runtime"], raw["session_ref"], raw["container_ref"])
         if not all(_valid_text(value, maximum) for value, maximum in zip(identity, (32, 512, 512), strict=True)) or not _valid_text(raw["intent_id"], 128):
             raise ValueError("Claude intent store contains an invalid intent")
-        if set(raw_register) == register_keys and (not _valid_text(raw["socket_path"], 4096) or not _valid_text(raw["token"], 8192) or type(raw["idle"]) is not bool):
+        if keys in (register_keys, bound_keys) and (not _valid_text(raw["socket_path"], 4096) or not _valid_text(raw["token"], 8192) or type(raw["idle"]) is not bool):
             raise ValueError("Claude intent store contains an invalid intent")
-        if set(raw) == close_keys and raw["closed"] is not True:
+        if keys == close_keys and raw["closed"] is not True:
             raise ValueError("Claude intent store contains an invalid intent")
         if item.name != _digest(list(identity)) + ".json" or identity in identities:
             raise ValueError("Claude intent store contains a misplaced or duplicate intent")
