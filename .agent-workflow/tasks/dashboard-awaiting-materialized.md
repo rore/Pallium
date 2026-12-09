@@ -1,7 +1,7 @@
 # Stop the dashboard's Codex awaiting query from starving /status
 
 <!-- agent-workflow:start -->
-**Outcome:** The dashboard relay summary answers in well under a second on a large real store, so dashboard polls no longer hold the diagnostic lane and `/status` and `/debug/queue/health` stay responsive.
+**Outcome:** The dashboard relay summary answers in well under a second on a large real store, so dashboard polls no longer hold the diagnostic lane and /status and /debug/queue/health stay responsive.
 **Target:** `app/dashboard.py`, `dashboard_relay_summary_body`, the Codex "awaiting recipient check-in" block.
 **Scope:** Compute the awaiting set once through a MATERIALIZED CTE. Take the totals from window aggregates and the detail rows with LIMIT 25, in one statement. Add one regression test.
 **Constraints:** Same latest-trace matching, count, oldest and failure semantics, and the same 25-row cutoff in SQL. No new index, no retention change, no limiter change. Diagnostic-lane isolation, a scale test, Codex registration growth and relay WAL size are follow-ups.
@@ -23,7 +23,7 @@
 **Plan review:** Agent technical review: @pallium-manager, relay-reply-cdb5841c. Materialize the set but keep the 25-row cap in SQL, using window aggregates or the existing totals queries. The first candidate `c0c7e685` read the whole set into Python.
 **Approvals:** Approved by user 2026-12-09 08:40 UTC: "review the fix with the manager, then install locally, then merge to main and align local again so it runs main".
 **Exceptions:** —
-**State:** Done
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Evidence
