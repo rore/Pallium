@@ -311,6 +311,15 @@ export default {
     // wake marker, unique in history, then its first idle (recognized outcome) with no user input
     // between. Stock dedupes a same-ID prompt (queued or delivered: no new input or model call),
     // so a delayed former submission adds at most an input-less idle after this one.
+    // A refused successor's retries share one per-chat in-flight guard. Returns null when one
+    // is already in flight, else whether this enroll succeeded.
+    const retryEnroll = async (id, item) => {
+      if (item.enrollRetrying) return null;
+      item.enrollRetrying = true;
+      try { return !!await enroll(id, item); }
+      catch (error) { log(`V2 enroll retry deferred: ${String(error)}`); return false; }
+      finally { item.enrollRetrying = false; }
+    };
     const settledWakeProof = (messages, endpointId) => {
       const prefix = `msg_pallium_${String(endpointId).slice(14)}_`;
       const markers = messages.filter((m) => m?.type === "user" && m.metadata?.pallium_relay_wake === true);
@@ -1350,19 +1359,15 @@ export default {
             void ingestAssistant(id);
             // A refused successor retries when its chat goes idle: the old instance may have stopped and
             // the unsettled wake input drained. A still-live old lease gets one retry after it can lapse.
-            // One retry in flight per chat across these events; a rejection defers only this chat.
+            // One retry in flight per chat across these events and the delayed retry; a
+            // rejection defers only this chat.
             const item = sessions.get(id);
-            if (item?.enrollRefused && !item.enrollRetrying) {
-              item.enrollRetrying = true;
-              void enroll(id, item).then((ok) => {
-                if (ok || !item.enrollRefused || item.enrollRetry || !live(id, item)) return;
-                const retry = item.enrollRetry = rest(16000)
-                  .then(() => live(id, item) && item.enrollRefused && enroll(id, item))
-                  .catch((error) => log(`V2 enroll retry deferred: ${String(error)}`))
-                  .finally(() => { if (item.enrollRetry === retry) item.enrollRetry = null; });
-              }).catch((error) => log(`V2 enroll retry deferred: ${String(error)}`))
-                .finally(() => { item.enrollRetrying = false; });
-            }
+            if (item?.enrollRefused && !item.enrollRetrying) void retryEnroll(id, item).then((ok) => {
+              if (ok !== false || !item.enrollRefused || item.enrollRetry || !live(id, item)) return;
+              const retry = item.enrollRetry = rest(16000)
+                .then(() => live(id, item) && item.enrollRefused && retryEnroll(id, item))
+                .finally(() => { if (item.enrollRetry === retry) item.enrollRetry = null; });
+            });
           } else if (event.type === "session.created") {
             void restore(id);
           }

@@ -932,6 +932,40 @@ test("a refused successor survives a rejected proof read and overlapping idle ev
   } finally { process.off("unhandledRejection", onUnhandled); release(); await f.close(); }
 });
 
+test("the delayed successor retry shares the in-flight guard with idle retries", async () => {
+  const previousTimeout = globalThis.setTimeout;
+  const delayed = [];
+  globalThis.setTimeout = (fn, ms, ...args) => ms === 16000
+    ? (delayed.push(fn), { unref() {} }) : previousTimeout(fn, ms, ...args); // fire the +16 s retry by hand
+  let enrolls = 0, release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const refused = () => ({ ok: false, status: 409, body: { cancel: async () => {} },
+    text: async () => JSON.stringify({ detail: "OpenCode wake custody is unresolved" }) });
+  const f = await callerFixture({ fetch: async (path, body) => {
+    if (path !== "/relay/opencode/wake" || body.operation !== "enroll") return undefined;
+    if (++enrolls === 3) await held; // the delayed retry's enroll stays in flight
+    return refused();
+  } });
+  const count = () => f.calls.filter((c) => c.body.operation === "enroll").length;
+  const idle = { type: "session.idle", data: { sessionID }, location: { directory: location } };
+  try {
+    await until(() => count() === 1, "startup enrollment refused for custody");
+    await f.emit(idle);
+    await until(() => count() === 2 && delayed.length === 1, "the idle retry is refused and schedules one delayed retry");
+    delayed[0]();
+    await until(() => count() === 3, "the delayed retry enrolls");
+    await f.emit(idle);
+    await f.emit({ ...idle, type: "session.execution.succeeded" });
+    await pause();
+    assert.equal(count(), 3, "an idle during the delayed retry never starts a concurrent enroll");
+    assert.equal(delayed.length, 1, "no extra retry is scheduled while one is in flight");
+    release();
+    await pause();
+    await f.emit(idle); // after it settles, the next idle may retry again
+    await until(() => count() === 4, "a later idle retries");
+  } finally { globalThis.setTimeout = previousTimeout; release(); await f.close(); }
+});
+
 test("discovery bootstraps a quiet chat still bound here (listed dormant past 24 h)", async () => {
   const f = await callerFixture({ list: [[{ ...relaySession, state: "dormant" }]] });
   try {
