@@ -9,7 +9,7 @@
 **Requirement baseline:**
 {"source":"User request for a standing repository rule on budget efficiency","outcome":"Pallium agents use the cheapest capable model for each task.","scope":"Add one standing rule to AGENTS.md and track it in this Work Record.","constraints":"Preserve user-selected session settings, permissions, and required review and verification.","completion_criteria":"AGENTS.md directs agents to use lower-cost models for work they can handle as well or better and reserve expensive reasoning for work that needs it."}
 **Relationships:**
-{"schema_version":1,"sources":null,"pull_requests":[]}
+{"schema_version":1,"sources":null,"pull_requests":["https://github.com/rore/Pallium/pull/473"]}
 **Risk:** Elevated
 **Complexity:** Simple
 **Reason:** AGENTS.md is shared agent guidance outside the documentation exemption and has no blue-zone rule.
