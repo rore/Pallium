@@ -18,7 +18,7 @@
 **Plan:** Server: the view adds `unissued`. A marked issue never authorizes a prompt: it releases an ordinarily ACKed anchor like skipped (exact state only) or answers `unreleased` with no change, and the anchor is looked up only for marked issues. Plugin, on the live item only:
 - The proof record exists only for strictly newer generations and is seeded from `unissued === true` of the exact identity.
 - The first issue is unmarked. A marked retry is sent only after an unmarked issue got no response; on `unreleased` the same flight continues unmarked.
-- An unknown marked outcome sets sticky `retiring`: that generation is never authorized or prompted again, because a late commit could release it.
+- While a marked issue may still commit, an owner-lifetime `openMarks` entry for the exact binding blocks unmarked issues and prompts, across item recreation under the same owner. Marked retries stay allowed. The entry clears on a definitive `unreleased` with no other open marker, on `skipped` (exact release), or when a newer scope or generation of the endpoint proves the binding can no longer match.
 - `attempted` is sticky and set before the prompt.
 - An exclusive `issueFence` covers issue through prompt.
 - The record resets on scope change.
@@ -37,7 +37,11 @@
 - Result review round 1, NO-GO on `2f71289a`: a marked issue that timed out locally could commit after a later flight prompted. Corrected in `2078fc2e` and `6f179cd7` (the response schema admits `unreleased`).
 - Relay wake e2e: 107 passed. Covered: strict-True schema, `unreleased` over HTTP, a marked issue at issued 0 that neither grants nor skips, the ordering where the server cannot tell a stale marker, and the claimed-then-ACKed anchor never released.
 - Plugin: 337 tests, 335 passed with the live port blocked. The 2 failures are the "fresh supersession" pair, which also fail on the parent revision. New tests: the counterexample (the unknown marked outcome retires the generation; exactly one unmarked issue; no prompt), a single loss where the genuine wake prompts once, and a first issue that is unmarked. Mutation: without `retiring`, the counterexample test fails.
-- Stock 2.4.4, 3 passed:
+- Result review round 2, hold on `58297c84`: the per-item flag did not survive item recreation after a refused or aborted detach. Corrected in `cf03b9e0` with an owner-lifetime fence. Tests `e4392735` and `c5b0eb3a` cover:
+  - recreation after detach refused or aborted, with the recreated retry answered `unreleased` and no unmarked issue or prompt;
+  - definitive clearing, a still-open second marker, and pruning by a newer generation.
+  Mutation: with an item-scoped fence, both `unreleased` recreation variants fail. Plugin on the final head: 344 tests, 340 passed. The failures are the known "fresh supersession" pair plus 2 load flakes, which pass 3/3 alone.
+- Stock 2.4.4, 3 passed (on `7aa372b6`; the stock paths are unchanged since):
   - Lost grant: issue #1 unmarked, the marked retry answered `skipped`. No wake native input, model call or failed idle; one ACK. The next message wakes once and reaches a succeeded first idle.
   - Control: unmarked `granted` then `legacy`, and never `skipped`.
   - Queued admission: unchanged.
