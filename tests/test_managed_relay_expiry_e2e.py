@@ -1,4 +1,5 @@
 """Managed expiry through the cleaner CLI and the normal Relay HTTP read path."""
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -37,11 +38,17 @@ def _future_turn(client, monkeypatch, cutoff, **options):
         })
 
 
-def _messages(client, count):
+def _messages(client, count, *, relay_admission_clock=None):
+    storage = client.app.state.pallium_service._storage
     for session in ("sender", "target"):
-        response = client.post("/relay/turn", json={
-            "runtime": "codex", "session_ref": session, **SCOPE,
-        })
+        admission = (
+            relay_admission_clock(storage, expected_admissions=1)
+            if relay_admission_clock is not None else nullcontext()
+        )
+        with admission:
+            response = client.post("/relay/turn", json={
+                "runtime": "codex", "session_ref": session, **SCOPE,
+            })
         assert response.status_code == 200, response.text
     messages = []
     for number in range(count):
@@ -51,7 +58,6 @@ def _messages(client, count):
         })
         assert response.status_code == 200, response.text
         messages.append(response.json()["message_id"])
-    storage = client.app.state.pallium_service._storage
     with storage._relay_session_factory.begin() as session:
         session.execute(update(RelayMessageRecord).where(RelayMessageRecord.id.in_(messages)).values(
             expires_at=datetime.max.replace(tzinfo=timezone.utc),
@@ -386,9 +392,11 @@ def test_cleaner_continuous_transient_limit_preserves_committed_progress_and_clo
     assert "controlled-sensitive-error-text" not in output.out + output.err
 
 
-def test_cleaner_expires_claimed_receipt_but_preserves_acknowledged_and_durable_deliveries(client):
+def test_cleaner_expires_claimed_receipt_but_preserves_acknowledged_and_durable_deliveries(
+    client, relay_admission_clock,
+):
     storage = client.app.state.pallium_service._storage
-    messages = _messages(client, 3)
+    messages = _messages(client, 3, relay_admission_clock=relay_admission_clock)
     claimed = client.post("/relay/turn", json={
         "runtime": "codex", "session_ref": "target", "max_messages": 2, **SCOPE,
     })

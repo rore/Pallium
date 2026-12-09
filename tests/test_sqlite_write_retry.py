@@ -143,22 +143,33 @@ def test_ci_acquisition_diagnostic_preserves_http_refusal(monkeypatch, capsys, r
     assert ("relay acquisition failure: " in capsys.readouterr().err) == (ci == "true")
 
 
-@pytest.mark.parametrize(("ci", "platform", "suffix", "enabled"), [
-    ("true", "linux", "[semantic]", True),
-    ("true", "linux", "[native]", False),
-    ("true", "win32", "[semantic]", False),
-    ("false", "linux", "[semantic]", False),
+_CODEX_CLAIM_NODE = (
+    "tests/test_codex_wake.py::"
+    "test_delivery_specific_turn_claims_exact_message_beyond_normal_limit"
+)
+
+
+@pytest.mark.parametrize(("ci", "platform", "version", "nodeid", "enabled"), [
+    pytest.param("true", "linux", (3, 13), _CODEX_CLAIM_NODE, True, id="exact"),
+    pytest.param("true", "linux", (3, 12), _CODEX_CLAIM_NODE, False, id="other-linux-lane"),
+    pytest.param("true", "linux", (3, 13), _CODEX_CLAIM_NODE + "[semantic]", False, id="near-match"),
+    pytest.param(
+        "true", "linux", (3, 13), "tests/test_cross_container_relay_e2e.py::"
+        "test_cross_container_reply_chain_and_bounded_backlog_continuation[semantic]",
+        False, id="former-node",
+    ),
+    pytest.param("true", "win32", (3, 13), _CODEX_CLAIM_NODE, False, id="windows-ci"),
+    pytest.param("false", "linux", (3, 13), _CODEX_CLAIM_NODE, False, id="local-linux"),
 ])
-def test_relay_acquisition_split_gated_to_one_linux_ci_node(monkeypatch, ci, platform, suffix, enabled):
+def test_relay_acquisition_split_gated_to_one_linux_ci_node(monkeypatch, ci, platform, version, nodeid, enabled):
     import sys
     from tests.codex_wake_setup import relay_acquisition_split_enabled
 
-    node = ("tests/test_cross_container_relay_e2e.py::"
-            "test_cross_container_reply_chain_and_bounded_backlog_continuation")
     with monkeypatch.context() as gate:
         gate.setenv("GITHUB_ACTIONS", ci)
         gate.setattr(sys, "platform", platform)
-        observed = relay_acquisition_split_enabled(node + suffix)
+        gate.setattr(sys, "version_info", version)
+        observed = relay_acquisition_split_enabled(nodeid)
     assert observed is enabled
 
 

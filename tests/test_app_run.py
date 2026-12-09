@@ -210,7 +210,9 @@ async def test_production_initializer_propagates_bind_and_ignores_private_enviro
     async with application.router.lifespan_context(application):
         await asyncio.wait_for(ready.wait(), timeout=5)
         assert application.state._initialized_app is inner
-        expected = {} if bind_host is None else {"bind_host": bind_host}
+        expected = {"_production_mcp_owned": True}
+        if bind_host is not None:
+            expected["bind_host"] = bind_host
         if managed_expiry:
             expected["_relay_expiry_database_url"] = "sqlite:///isolated-relay.db"
         assert calls == [expected]

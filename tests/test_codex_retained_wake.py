@@ -1342,7 +1342,9 @@ def _released_without_owner(journey, attempts, expected):
     return False
 
 
-def _observe_transition_attempts(journey, monkeypatch, operation, *, force_refusal=False, forced_attempts=1):
+def _observe_transition_attempts(
+    journey, monkeypatch, operation, *, force_refusal=False, forced_attempts=1, forced_stage=None,
+):
     """Observe one journey's bounded transition; recovery stays explicit in its test."""
     assert operation in {"release", "retry", "retry_target", "begin_native_attempt"}
     relay = journey[1]
@@ -1360,7 +1362,7 @@ def _observe_transition_attempts(journey, monkeypatch, operation, *, force_refus
                 attempt["forced"] = True
                 raise ImmediateTransactionBusyError(
                     "controlled transition refusal",
-                    acquisition_stage={"release": "setup_deadline",
+                    acquisition_stage=forced_stage or {"release": "setup_deadline",
                                        "retry": "late_begin", "retry_target": "late_begin",
                                        "begin_native_attempt": "retry_exhausted"}[operation],
                 )

@@ -97,7 +97,7 @@ def relay_http(client):
 
 
 @contextmanager
-def _remote_mcp(monkeypatch, env, requests=None):
+def _remote_mcp(monkeypatch, env, requests=None, *, application=None):
     """A real loopback Streamable HTTP listener serving production create_server."""
     import uvicorn
     from app.mcp.server import create_server
@@ -110,9 +110,12 @@ def _remote_mcp(monkeypatch, env, requests=None):
             if key.startswith(("PALLIUM_", "CODEX_", "CLAUDE_", "OPENCODE_")):
                 patch.setenv(key, value)
         before = dict(os.environ)
-        mcp = create_server(host="127.0.0.1")
-        mcp.settings.json_response = True
-        production = mcp.streamable_http_app()
+        if application is None:
+            mcp = create_server(host="127.0.0.1")
+            mcp.settings.json_response = True
+            production = mcp.streamable_http_app()
+        else:
+            production = application()
 
         async def observed(scope, receive, send):
             raw = bytearray()

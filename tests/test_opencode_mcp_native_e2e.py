@@ -1,4 +1,4 @@
-"""Opt-in official 2.2.7 witness; no plugin, shared service or external provider."""
+"""Opt-in released OpenCode witnesses; no plugin, shared service or external provider."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import pytest
 
@@ -40,11 +41,17 @@ def _stop_process(process):
             process.wait(timeout=5)
 
 
-@pytest.mark.parametrize("codemode", [False, True], ids=["direct", "code-mode"])
-def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypatch, codemode):
-    binary = os.environ.get("PALLIUM_OPENCODE_V2_BINARY")
+@pytest.mark.parametrize(("codemode", "startup"), [
+    pytest.param(False, False, id="direct"),
+    pytest.param(True, False, id="code-mode"),
+    pytest.param(True, True, id="startup-code-mode"),
+])
+def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypatch, codemode, startup):
+    binary_var = "PALLIUM_OPENCODE_STARTUP_BINARY" if startup else "PALLIUM_OPENCODE_V2_BINARY"
+    expected_version = "2.4.3" if startup else "2.2.7"
+    binary = os.environ.get(binary_var)
     if not binary or not Path(binary).is_file():
-        pytest.skip("set PALLIUM_OPENCODE_V2_BINARY to official 2.2.7; native acceptance remains unqualified")
+        pytest.skip(f"set {binary_var} to official {expected_version}; native acceptance remains unqualified")
     # Never let repo/parent policies or plugin discovery enter this native profile.
     scratch = tmp_path.resolve()
     assert not scratch.is_relative_to(Path("C:/Dev/rore").resolve()), "use an external --basetemp"
@@ -74,7 +81,7 @@ def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypa
         return result.stdout.strip()
 
     version = cli("--version")
-    assert version == "opencode v2.2.7", f"native acceptance is release-specific, got {version!r}"
+    assert version == f"opencode v{expected_version}", f"native acceptance is release-specific, got {version!r}"
     # This command does not discover/start a service or open the database.
     paths = {name: cli("debug", "paths", name)
              for name in ("db", "home", "data", "config", "cache", "state", "tmp")}
@@ -140,9 +147,28 @@ def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypa
     process = None
     logs = []
     base, backend_calls, _ = relay_http
+    release_startup = threading.Event()
+    application = None
+    if startup:
+        from app import main
+        from tests.test_health import _no_vector_config
+
+        build = main.create_app
+        app_config = _no_vector_config(f"sqlite:///{scratch / 'startup.db'}")
+
+        def held_build(**kwargs):
+            assert release_startup.wait(75), "stock OpenCode never released the startup fixture"
+            return build(app_config, **kwargs)
+
+        monkeypatch.setattr(main, "create_app", held_build)
+        application = main.app
     try:
         with ExitStack() as resources:
-            mcp_url = resources.enter_context(_remote_mcp(monkeypatch, _environment(base), mcp_requests))
+            mcp_url = resources.enter_context(_remote_mcp(
+                monkeypatch, _environment(base, PALLIUM_HOME=str(scratch / "pallium")), mcp_requests,
+                application=application,
+            ))
+            resources.callback(release_startup.set)
             config = {
                 "$schema": "https://opencode.ai/config.json", "model": "mock/mock-model",
                 "update": "disable", "share": "disabled", "snapshots": False, "plugins": [],
@@ -155,6 +181,9 @@ def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypa
                 "mcp": {"servers": {"pallium": {"type": "remote", "url": mcp_url,
                                                "oauth": False, "codemode": codemode}}},
             }
+            if startup:
+                config["providers"]["mock"].update(name="Isolated provider", env=["FIXTURE_MODEL_KEY"])
+                env["FIXTURE_MODEL_KEY"] = "local-only"
             config_path = scratch / "config/opencode.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
             process = subprocess.Popen([binary, "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"],
@@ -188,6 +217,8 @@ def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypa
 
             def api(method, path, body=None):
                 auth = base64.b64encode(b"opencode:isolated-mcp-test").decode()
+                if startup and path in ("/api/plugin", "/api/provider", "/api/mcp"):
+                    path += "?" + urlencode({"location[directory]": workspace.as_posix()})
                 request = Request(url + path, method=method,
                     data=None if body is None else json.dumps(body).encode(),
                     headers={"Authorization": "Basic " + auth, "Content-Type": "application/json",
@@ -198,7 +229,7 @@ def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypa
 
             # Fail before any prompt if the released binary ignores isolation settings.
             info = api("GET", "/api/info")
-            assert info["version"] == "2.2.7" and info["pid"] == process.pid, info
+            assert info["version"] == expected_version and info["pid"] == process.pid, info
             entries = api("GET", "/api/config")
             assert entries and all(Path(entry["path"]).resolve().is_relative_to(scratch)
                                    for entry in entries if "path" in entry), entries
@@ -210,9 +241,17 @@ def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypa
             assert all(plugin["source"]["type"] == "builtin" for plugin in plugins), plugins
             # Catalog listing settles provider initialization; an immediate exact
             # lookup can return 404 while the location's built-ins are starting.
-            actual_providers = api("GET", "/api/provider")["data"]
-            assert [entry["id"] for entry in actual_providers] == ["mock"], actual_providers
-            actual_provider = actual_providers[0]
+            deadline = time.monotonic() + 5
+            while True:
+                actual_providers = api("GET", "/api/provider")["data"]
+                local_providers = [entry for entry in actual_providers if entry["id"] == "mock"]
+                if local_providers or time.monotonic() >= deadline:
+                    break
+                time.sleep(.05)
+            assert len(local_providers) == 1, (actual_providers, documents)
+            if not startup:
+                assert actual_providers == local_providers
+            actual_provider = local_providers[0]
             assert actual_provider["package"] == config["providers"]["mock"]["package"]
             assert actual_provider["settings"]["baseURL"] == config["providers"]["mock"]["settings"]["baseURL"]
             assert not provider_requests, "preflight must happen before any model request"
@@ -231,11 +270,35 @@ def test_released_227_remote_mcp_identity(client, relay_http, tmp_path, monkeypa
                 "title": "Isolated MCP witness"})["data"]
             session_id = created["id"]
             endpoint = _register(client, session_id)["endpoint_id"]
+            if startup:
+                health_url = mcp_url.removesuffix("/mcp") + "/health"
+                with pytest.raises(HTTPError) as held:
+                    urlopen(health_url, timeout=5)
+                with held.value as response:
+                    assert response.code == 503 and json.load(response)["initialized"] is False
+                assert any(call.get("method") == "tools/list" for call in mcp_requests)
+                assert not provider_requests
+                release_startup.set()
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        with urlopen(health_url, timeout=5) as response:
+                            assert json.load(response)["initialized"] is True
+                        break
+                    except HTTPError as error:
+                        with error:
+                            assert error.code == 503
+                        time.sleep(.05)
+                else:
+                    pytest.fail("production server did not initialize after release")
+                assert sum(call.get("method") == "initialize" for call in mcp_requests) == 1
             api("POST", f"/api/session/{session_id}/prompt", {"text": "Check the isolated fixture.", "delivery": "queue"})
             api("POST", f"/api/experimental/session/{session_id}/wait")
             assert not provider_errors, provider_errors
             assert emitted.is_set(), "native host did not expose the expected tool surface"
             calls = [request["params"] for request in mcp_requests if request.get("method") == "tools/call"]
+            if startup:
+                assert sum(call.get("method") == "initialize" for call in mcp_requests) == 1
             assert {call["name"] for call in calls} == {"pallium_relay_address", "pallium_relay_attach_work_ref"}, calls
             assert all(call.get("_meta", {}).get("ai.opencode/sessionID") == session_id for call in calls), calls
             assert all(not {"session_ref", "thread_ref", "runtime"} & set(call.get("arguments", {})) for call in calls)
