@@ -972,6 +972,7 @@ class RelayOpenCodeWakeRequest(BaseModel):
     max_chars: int = Field(default=2300, ge=1, le=2400, strict=True)
     max_messages: int = Field(default=1, ge=1, le=3, strict=True)
     require_unclaimed: bool | None = Field(default=None, strict=True)
+    unsubmitted: bool | None = Field(default=None, strict=True)
 
     @model_validator(mode="after")
     def validate_wake_snapshot(self):
@@ -979,6 +980,10 @@ class RelayOpenCodeWakeRequest(BaseModel):
             self.operation != "context" or self.require_unclaimed is not True
         ):
             raise ValueError("require_unclaimed must be true and is supported only for OpenCode context")
+        if "unsubmitted" in self.model_fields_set and (
+            self.operation != "issue" or self.unsubmitted is not True
+        ):
+            raise ValueError("unsubmitted must be true and is supported only for OpenCode issue")
         if self.operation != "context" and "max_messages" in self.model_fields_set:
             raise ValueError("max_messages is supported only for OpenCode context")
         snapshot = (self.generation, self.delivery_id, self.native_input_id)
@@ -996,6 +1001,8 @@ class RelayOpenCodeWakeRequest(BaseModel):
         data = serialize(self)
         if "require_unclaimed" not in self.model_fields_set:
             data.pop("require_unclaimed", None)
+        if "unsubmitted" not in self.model_fields_set:
+            data.pop("unsubmitted", None)
         return data
 
 
@@ -1208,13 +1215,14 @@ class RelayOpenCodeWakeSnapshot(BaseModel):
     admitted: bool
     terminal: bool
     retry_exhausted: bool
+    unissued: bool
 
 
 class RelayOpenCodeWakeResponse(RelayTurnResponse):
     session: RelaySessionResponse
     wake: RelayOpenCodeWakeSnapshot | None
     restored: bool
-    issue: Literal["granted", "skipped", "legacy"] | None = None
+    issue: Literal["granted", "skipped", "legacy", "unreleased"] | None = None
     wait_token: str | None = None  # enroll only: authorizes this owner's wake wait
 
 
