@@ -15,7 +15,7 @@
 **Reason:** It changes when Relay releases a wake anchor (SQLite wake custody) and the plugin's concurrency around native submission.
 **Discovery:** See "Investigation" below: a stock lost-response reproduction shows grant, no native input, ordinary ACK, `legacy` re-submit and the incident's failed idle. Relay already defers owner change, detach and close while a granted wake is unsettled. A rejected poll response can reset `wakeBusy` while a flight runs, so `wakeBusy` is not an issue-through-prompt fence.
 **Material assumptions:** Only `runWake` invokes the native wake prompt, and it checks `current()` synchronously before that call, so a retired item cannot enter it. Wake generations only increase. If either stops holding, the proof is unsound.
-**Plan:** Server: the view adds `unissued`. A marked issue never authorizes a prompt: it releases an ordinarily ACKed anchor like skipped (exact state only) or answers `unreleased` with no change, and the anchor is looked up only for marked issues. Plugin, on the live item only:
+**Plan:** Server: the view adds `unissued`. A marked issue never authorizes a prompt: it releases a settled anchor (issued 1 with no wake claim, or issued 0 because no grant committed) like skipped, or answers `unreleased` with no change, and the anchor is looked up only for marked issues. Plugin, on the live item only:
 - The proof record exists only for strictly newer generations and is seeded from `unissued === true` of the exact identity.
 - The first issue is unmarked. A marked retry is sent only after an unmarked issue got no response; on `unreleased` the same flight continues unmarked.
 - While a marked issue may still commit, an owner-lifetime `openMarks` entry for the exact binding blocks unmarked issues and prompts, across item recreation under the same owner. Marked retries stay allowed. The entry clears on a definitive `unreleased` with no other open marker, on `skipped` (exact release), or when a newer scope or generation of the endpoint proves the binding can no longer match.
@@ -36,7 +36,7 @@
 
 - Result review round 1, NO-GO on `2f71289a`: a marked issue that timed out locally could commit after a later flight prompted. Corrected in `2078fc2e` and `6f179cd7` (the response schema admits `unreleased`).
 - Relay wake e2e: 107 passed. Covered: strict-True schema, `unreleased` over HTTP, a marked issue at issued 0 that neither grants nor skips, the ordering where the server cannot tell a stale marker, and the claimed-then-ACKed anchor never released.
-- Plugin: 337 tests, 335 passed with the live port blocked. The 2 failures are the "fresh supersession" pair, which also fail on the parent revision. New tests: the counterexample (the unknown marked outcome retires the generation; exactly one unmarked issue; no prompt), a single loss where the genuine wake prompts once, and a first issue that is unmarked. Mutation: without `retiring`, the counterexample test fails.
+- Plugin (at `7aa372b6`): 337 tests, 335 passed with the live port blocked. The final-head counts are below. The 2 failures are the "fresh supersession" pair, which also fail on the parent revision. New tests: the counterexample (the unknown marked outcome retires the generation; exactly one unmarked issue; no prompt), a single loss where the genuine wake prompts once, and a first issue that is unmarked. Mutation: without `retiring`, the counterexample test fails.
 - Result review round 2, hold on `58297c84`: the per-item flag did not survive item recreation after a refused or aborted detach. Corrected in `cf03b9e0` with an owner-lifetime fence. Tests `e4392735` and `c5b0eb3a` cover:
   - recreation after detach refused or aborted, with the recreated retry answered `unreleased` and no unmarked issue or prompt;
   - definitive clearing, a still-open second marker, and pruning by a newer generation.
@@ -71,31 +71,16 @@ Evidence (reporting-only stock 2.4.4 witnesses in
   unsettled (`issued == 1`, not terminal). So only the granted plugin instance
   can submit that generation.
 
-Status: technical GO from the Pallium manager on the plan below (relay-reply-11f4f81b). Runtime edits are held for the required human plan approval (SQLite custody).
-
-## Plan notes
-
-- Relay wake view: `unissued = (issued == 0)`. NULL never qualifies.
-- `issue` accepts a strict, issue-only optional `unsubmitted: true`, carried through the HTTP entry
-  point. It is honored only under the exact binding, with `issued == 1`, the wake neither admitted
-  nor terminal, a delivered anchor and no wake claim. Relay then releases the anchor (the skipped
-  path) without marking the wake terminal. Every other case keeps today's `legacy` behavior.
-- Plugin, on the live item only (discarded on retirement or restart):
-  - The proof record exists only for a strictly newer generation.
-  - It is seeded only from an authoritative `unissued: true` snapshot for the exact identity.
-  - The sticky `attempted` flag is set synchronously before the native prompt.
-  - One exclusive item lock covers issue through prompt invocation. A second flight returns while
-    the lock is held, regardless of `wakeBusy` resets.
-- Negative coverage:
-  - first observation already issued;
-  - a stale lower-generation snapshot;
-  - proof in flight, then a rejected poll, then a second flight;
-  - retirement and restart;
-  - server negatives for each condition.
-- Stock acceptance (lost-response repro): no stale native input, no wake model call, no second ACK.
-  The next addressed delivery wakes once and reaches first idle successfully. The accepted control
-  keeps custody.
+Status: plan review history. Round 1 rejected a timed grace, round 2 rejected an instance-level ledger, and round 3 gave a technical GO with an exclusive per-item fence (relay-reply-11f4f81b). Result review rounds then added the marked-never-authorizes rule, the owner-lifetime open-marker fence and the never-granted settled skip. The current design is the **Plan** field above.
 
 ## Result review
 
-Agent technical review: pending, independent Pallium manager.
+Agent technical review: independent Pallium manager, relay-reply-2a07c8b0 (2026-12-09). Technical result GO:
+- For an exact issued=0 binding, a settled anchor can be released because no grant committed, and a delayed issue against that released identity is stale.
+- The pending, NULL and wake-claimed controls keep custody.
+- The owner-lifetime fence stops a timed-out marked request from racing a later unmarked prompt after item recreation.
+Reviewed revision: `0e94e5c2ec36cf22a2f7d467845889513e545709`
+Verification adequacy:
+- The 125 focused Relay passes, the final plugin ordering controls and the earlier stock witness (`7aa372b6`) together cover the delta. Stock was not rerun on the final head.
+- Remaining limitation: an accepted or ambiguous native admission (the prompt was invoked, or a marker outcome is unknown) keeps the existing custody path. It can still fail once visibly, or wait for a natural turn.
+- Human result review and the required PR checkpoints still apply.
