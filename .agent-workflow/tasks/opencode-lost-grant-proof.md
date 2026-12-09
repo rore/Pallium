@@ -84,7 +84,17 @@ Status: plan review history. Round 1 rejected a timed grace, round 2 rejected an
 
 ## Result review
 
-Agent technical review: pending, independent Pallium manager, on the replacement head.
+Agent technical review: independent Pallium manager, technical result review of 2026-12-09 on the reviewed revision below. GO:
+- The runtime and tests match the tested tree.
+- The writer orders the marked issue's settlement check and its authorization atomically.
+- A prompt requires no unresolved marker, even after the ownership await.
+- The final stock control asserts the native wake input plus a same-generation unmarked `legacy` retry.
+Reviewed revision: `e9ee1beaf871415a66aeb46ef512406e9013d5f0`
+Verification adequacy: The focused Relay suites (126 passed) and stock 2.4.4 (3 of 3 on the final tests) are adequate.
+- Existing window, not closed: after any authorization (first grant or marked), an ordinary ACK can still commit before stock admits the native prompt. This PR does not add global ACK fencing.
+- Accepted or ambiguous native admission keeps the existing custody path.
+- Hosted run on the reviewed revision: Python 3.13, Windows smoke, select and redline passed. Python 3.12 had 4623 passed and 1 failed: `tests/test_hermes_mcp.py::test_hook_mcp_reply_message_contract_e2e[mcp-2401]`, a `relay_busy` 503. That test is off the OpenCode wake path and belongs to the pre-existing `relay_busy` flake class; it was not rerun.
+- Human result review and the PR review checkpoints still apply.
 
 ### Earlier result review (original PR, superseded by round 4)
 
