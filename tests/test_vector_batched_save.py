@@ -216,3 +216,38 @@ def test_saves_stop_after_a_publication_failed_past_the_file_swap(tmp_path, monk
     embedder.flush_vector_index(force=True)
     embedder.save_vector_index()
     assert old.saves == 0  # The new files on the live path are left for the restart to load.
+
+
+def test_restart_audit_heals_a_stale_and_an_unsaved_entry_at_equal_counts(test_db_url, tmp_path):
+    """Crash after a SQLite row was removed and a new one added, before the batched save."""
+    import pytest
+    pytest.importorskip("usearch")
+    from core.indexing import build_index_entry
+    from storage.sqlite import SQLiteStorageProvider
+    from storage.vector_index import VectorIndex
+    from tests.test_source_item_embedding import FakeEmbeddingProvider
+
+    storage, embedding = SQLiteStorageProvider(test_db_url), FakeEmbeddingProvider()
+    path = tmp_path / "vector_index"
+    saved = VectorIndex.create_empty(path, dimensions=embedding.dimensions(), model_name=embedding.model_name())
+    saved.add("stale-entry", [0.1] * embedding.dimensions())  # Persisted; its SQLite row is gone.
+    saved.save()
+    fresh = build_index_entry(target_kind="source_item", target_id="fresh", index_type="vector",
+                              text_view="A new vector whose save was still batched", text_view_name="source_content.embedding")
+    storage.create_index_entry(fresh)  # Its vector was only in memory when the process died.
+
+    reopened = VectorIndex.load(path)
+    assert reopened.entry_count() == storage.count_index_entries_by_type("vector") == 1
+    embedder = VectorEmbedder(storage, embedding, index_holder=VectorIndexHolder(reopened))
+    cycles = 0
+    while embedder.reconcile(batch_size=50) or cycles == 0:
+        cycles += 1
+        assert cycles < 10
+    assert reopened.known_entry_ids() == {fresh.id}
+    # The audit runs once per start: afterwards equal counts short-circuit again.
+    reopened.add("another-stale", [0.1] * embedding.dimensions())
+    storage.create_index_entry(build_index_entry(target_kind="source_item", target_id="f2", index_type="vector",
+                               text_view="Another new vector entry for the steady state", text_view_name="source_content.embedding"))
+    reopened.remove(fresh.id)
+    reopened.add(fresh.id, [0.1] * embedding.dimensions())
+    assert embedder.reconcile(batch_size=50) == 0  # 2 == 2: no scan every cycle.

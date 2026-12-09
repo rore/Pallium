@@ -48,6 +48,9 @@ class VectorEmbedder:
         self._save_interval = save_interval_seconds
         self._save_lock = threading.Lock()
         self._dirty_index: VectorIndex | None = None
+        # Batched saves can lose recent changes in a crash, leaving equal counts with different
+        # IDs. Until one paged pass in each direction completes after start, ignore equal counts.
+        self._audit_stale_done = self._audit_forward_done = False
         self._last_save_attempt = time.monotonic()
         self._embedding_provider = embedding_provider
         self._holder = index_holder
@@ -229,7 +232,7 @@ class VectorEmbedder:
         try:
             sqlite_count = self._storage.count_index_entries_by_type("vector")
             index_count = self._vector_index.entry_count()
-            if sqlite_count == index_count:
+            if sqlite_count == index_count and self._audit_stale_done and self._audit_forward_done:
                 self._reconcile_after_id = None
                 self._reconcile_stale_after_id = None
                 return 0
@@ -260,6 +263,9 @@ class VectorEmbedder:
                     self._reconcile_stale_after_id = stale_batch_ids[-1]
                 else:
                     self._reconcile_stale_after_id = None
+                    self._audit_stale_done = True
+            else:
+                self._audit_stale_done = True
 
             sqlite_batch = self._storage.list_index_entries_by_type_page(
                 "vector",
@@ -280,8 +286,11 @@ class VectorEmbedder:
                     )
                     total_changed += 1
                 self._reconcile_after_id = sqlite_batch[-1].id
+                if len(sqlite_batch) < batch_size:
+                    self._audit_forward_done = True
             else:
                 self._reconcile_after_id = None
+                self._audit_forward_done = True
 
             if total_changed > 0:
                 self.mark_vector_index_changed()
