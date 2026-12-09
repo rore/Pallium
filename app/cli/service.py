@@ -28,7 +28,7 @@ from pathlib import Path
 _DEFAULT_PORT = 19836
 _SERVICE_NAME = "pallium.service"
 _SERVICE_HOME_MARKER = ".pallium-service-home"
-_SERVICE_READINESS_TIMEOUT_SECONDS = 120.0
+_SERVICE_READINESS_TIMEOUT_SECONDS = 300.0  # covers the supervisor's 240 s cold-start budget; matches restart-service.ps1
 
 # Seeded into a fresh service config when the dev config has no [observability]
 # section, so `pallium service install` arms the historical-lookup reuse funnel
@@ -773,7 +773,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
         return 0
 
     print(" TIMEOUT", file=sys.stderr)
-    print("  Service did not become ready within 120s.", file=sys.stderr)
+    print(f"  Service did not become ready within {_SERVICE_READINESS_TIMEOUT_SECONDS:.0f}s.", file=sys.stderr)
     print("  Check logs at:", home / "logs", file=sys.stderr)
     return 1
 

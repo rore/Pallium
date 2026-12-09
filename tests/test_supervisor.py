@@ -1381,7 +1381,7 @@ def test_startup_budget_preserves_real_probe_fencing(monkeypatch, caplog, scenar
         sleep_fn=lambda _delay: None, wait_for_api_fn=wait, stop=stop,
         token_fn=lambda: nonce,
     )
-    assert budgets == [120.0] * (1 if scenario in {"slow_ready", "stopped"} else 5)
+    assert budgets == [240.0] * (1 if scenario in {"slow_ready", "stopped"} else 5)
     assert nonce not in caplog.text
     if scenario == "slow_ready":
         assert result is process
@@ -1394,7 +1394,7 @@ def test_startup_budget_preserves_real_probe_fencing(monkeypatch, caplog, scenar
         assert len(spawned) == (5 if scenario == "dead" else 1)
         assert len(killed) == (0 if scenario == "dead" else len(spawned))
         if scenario in {"timeout", "foreign"}:
-            assert durations == [120.0] * 5
+            assert durations == [240.0] * 5
 
 
 @pytest.fixture
@@ -1794,3 +1794,10 @@ def test_managed_supervisor_recovery_refuses_invalid_pairs_before_children(
         for suffix in ("-wal", "-shm", ".restore.tmp"):
             assert not Path(f"{path}{suffix}").exists()
     assert {path.name: path.read_bytes() for path in snapshots.iterdir()} == snapshot_bytes
+
+
+def test_api_start_budget_covers_a_cold_host_startup():
+    """2026-12-08 incident: cold-boot launches needed ~115-200 s, so a 120 s budget killed
+    three live, progressing launches in a row and nearly exhausted every attempt."""
+    from app.supervisor import _API_START_TIMEOUT_SECONDS
+    assert _API_START_TIMEOUT_SECONDS >= 240
