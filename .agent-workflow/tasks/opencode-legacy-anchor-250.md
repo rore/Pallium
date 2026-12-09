@@ -9,7 +9,7 @@
 **Requirement baseline:**
 {"source": "2026-12-09 Pallium manager request after the installed stock runtime moved to 2.5.0", "outcome": "An OpenCode chat on stock 2.5.0 recovers an admitted, unsettled wake the same way as on 2.4.4 and 2.4.6, including when the wake input is older than the latest 200-message page.", "scope": "Add 2.5.0 to both measured-host sets in the OpenCode v2 plugin's `settleStockHistory` (in-page and outside-page proofs), with version controls in the controlled-host test. No other behavior change.", "constraints": "Stock OpenCode only; no host patches, server change or live action. Versions not measured keep holding.", "completion_criteria": "On an isolated stock 2.5.0 copy, the stock history oracle matches 2.4.6 and the old-anchor witness settles by the outside-page proof with the next delivery waking exactly once; controlled-host cases settle on 2.5.0 (outside and in page) and hold on 2.5.1."}
 **Relationships:**
-{"schema_version": 1, "sources": null, "pull_requests": []}
+{"schema_version": 1, "sources": null, "pull_requests": ["https://github.com/rore/Pallium/pull/478"]}
 **Risk:** Elevated
 **Complexity:** Simple
 **Reason:** It enables an existing, approved wake-custody proof on a newly measured host version; a host whose history contract differed could settle a wake that is still pending.
