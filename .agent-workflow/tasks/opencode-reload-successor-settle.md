@@ -23,16 +23,18 @@
 - Relay proof rules and schema strictness → `tests/test_opencode_wake_on_send.py`.
 - Stock 2.4.4 reload acceptance and the same-ID resubmission fact → `tests/test_opencode_queued_stale_wake_e2e.py`.
 - Existing wake suites and the plugin suite stay green → `tests/test_opencode_relay_wake_e2e.py`, `integrations/opencode/tests/v2-plugin.test.mjs`.
-**Plan review:** Pending: Pallium manager technical review of the strict proof and its limits.
+**Plan review:** Agent technical review: independent Pallium manager, technical plan review of 2026-12-09. The strict exact-input/first-idle proof and the bounded event-driven retry were accepted as the right shape, conditional on the same-ID probe on the installed OpenCode version, which was then run (see Evidence). Result review is still required.
 **Approvals:** Approved by user 2026-12-09 14:28 UTC: "Yes, install now (Recommended)" (install before review of the reload fix)
 **Exceptions:** —
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Evidence
 
 - Stock 2.4.4 reload reproduction `test_plugin_reload_after_grant_keeps_waking`, on main: the second addressed message stays pending and never wakes (1 wake row, delivery pending). With the candidate, strict proof, passing: the successor is refused while the old instance stays live during the held model call; after release the original input drains to a succeeded idle; the idle retry is still refused by the live lease; the 16 s retry is refused for custody, then accepted with proof. The second message is granted, its context returns 200, the idle succeeds and it reaches terminal: exactly one new wake input, delivery delivered.
 - Stock 2.4.4 `test_same_id_native_prompt_resubmission_report`: a same-ID prompt while queued returns the existing item (one inbox row). After delivery and its idle, it creates no new input and no model call, and adds one idle with no input before it.
+- Stock 2.4.6 (the installed OpenCode version) same-ID probe: identical to 2.4.4. There is one inbox row while queued, and after the first idle no new input or model request, only one input-less idle.
+- Installed witness (with the owner's approval to install before review): after a service restart and one location refresh, the reloaded plugin settled the stranded wake through the proof path, because the owner changed while that generation was unsettled. Native history shows that generation's marker once, followed by its idle (succeeded) with no user input between. The next addressed delivery then woke the chat without a user turn. Its marker appears once, its first idle succeeded, and it reached admitted and terminal.
 - Relay: `test_a_successor_settles_a_drained_granted_wake_only_with_exact_native_proof` and `test_enroll_settlement_proof_must_be_complete` pass. Earlier candidate runs: wake suites 126 passed; plugin suite 345 of 347 (the known "fresh supersession" pair).
 
 ## Investigation
