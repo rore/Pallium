@@ -15,6 +15,10 @@ class VectorIndexHolder:
     def __init__(self, index: VectorIndex | None = None) -> None:
         self._lock = threading.Lock()
         self._index = index
+        # Held while a rebuild publishes new files and swaps, and while an index is saved.
+        self.publish_lock = threading.Lock()
+        # Set when a publication failed after touching the live files; saves stop until restart.
+        self.publication_uncertain = False
 
     @property
     def index(self) -> VectorIndex | None:

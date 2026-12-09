@@ -559,7 +559,7 @@ class PalliumService:
             vector_entry = self._vector_embedder.build_source_item_vector_entry(existing_source_item)
             if vector_entry is not None and existing_source_item.processing_status != "pending":
                 if self._vector_embedder.embed_and_persist_vector_entry(vector_entry):
-                    self._vector_embedder.save_vector_index()
+                    self._vector_embedder.mark_vector_index_changed()
             return self._build_ingest_result(existing_source_item)
         # Equivalent start retries may use a fresh source ID, but the existing
         # user row remains the single immutable representative of this turn.
@@ -717,7 +717,7 @@ class PalliumService:
         vector_entry = self._vector_embedder.build_source_item_vector_entry(source_item)
         if vector_entry is not None and processing_status != "pending":
             if self._vector_embedder.embed_and_persist_vector_entry(vector_entry):
-                self._vector_embedder.save_vector_index()
+                self._vector_embedder.mark_vector_index_changed()
 
         return self._build_ingest_result(self._storage.get_source_item(source_item.id))
 
@@ -879,6 +879,10 @@ class PalliumService:
             worker_id=worker_id,
             lease_seconds=lease_seconds,
         )
+
+    def flush_vector_index(self, *, force: bool = False) -> None:
+        """Persist pending vector index changes when a batched save is due."""
+        self._vector_embedder.flush_vector_index(force=force)
 
     def reconcile_vector_index(self, *, raise_errors: bool = False) -> int:
         """Reconcile SQLite ↔ usearch vector index gaps. Returns count of changes."""
@@ -2546,6 +2550,7 @@ class PalliumService:
 
     def close(self) -> None:
         self._audit_executor.shutdown(wait=True, cancel_futures=True)
+        self.flush_vector_index(force=True)  # Batched saves: persist what is pending.
 
     def list_memory_usage_audit(self, query_audit_log_id: str) -> list[dict]:
         """Phase 5: list usage-audit rows for a given query.

@@ -431,10 +431,16 @@ class RebuildCoordinator:
             self._checkpoint.save(self._state_path)
             return
 
-        self._atomic_swap_files(shadow_index_path)
-
-        new_index = VectorIndex.load(self._index_path)
-        old_index = self._index_holder.swap(new_index)
+        with self._index_holder.publish_lock:  # No live-index save may land between these.
+            try:
+                self._atomic_swap_files(shadow_index_path)
+                new_index = VectorIndex.load(self._index_path)
+                old_index = self._index_holder.swap(new_index)
+            except BaseException:
+                # The live files may already be the new index while the holder is not:
+                # no save may overwrite them. A restart reloads and reconciles them.
+                self._index_holder.publication_uncertain = True
+                raise
 
         if self._on_swap_callback is not None:
             self._on_swap_callback()
