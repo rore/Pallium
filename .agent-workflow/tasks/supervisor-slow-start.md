@@ -3,11 +3,13 @@
 <!-- agent-workflow:start -->
 **Outcome:** On a cold or loaded Windows host, a live API launch that needs up to 240 s to become ready is accepted instead of being killed and restarted from zero.
 **Target:** Supervisor API startup budget (`app/supervisor.py`) and the restart wrapper's readiness wait (`scripts/restart-service.ps1`).
-**Scope:** Raise _API_START_TIMEOUT_SECONDS from 120 to 240 s and the wrapper's default ReadinessTimeoutSeconds from 180 to 300 s. Update the tests that pin those values and add one regression test.
+**Scope:** Raise _API_START_TIMEOUT_SECONDS from 120 to 240 s and the wrapper's default ReadinessTimeoutSeconds from 180 to 300 s. Update the tests that pin those values and add one regression test. Also raise the CLI readiness wait (install/start/restart, `_SERVICE_READINESS_TIMEOUT_SECONDS`) to 300 s and derive the install timeout message from it.
 **Constraints:** Keep the retry structure, the one kill per unverified launch, the attempt count, and every readiness fence (nonce, stop, child exit) unchanged.
 **Completion criteria:** The supervisor and wrapper tests pass with the new budgets, and the regression test fails at 120 s.
 **Requirement baseline:**
 {"source":"User request after the 2026-12-08 installed outage: check why the service does not start","outcome":"On a cold or loaded Windows host, a live API launch that needs up to 240 s to become ready is accepted instead of being killed and restarted from zero.","scope":"Raise _API_START_TIMEOUT_SECONDS from 120 to 240 s and the wrapper's default ReadinessTimeoutSeconds from 180 to 300 s. Update the tests that pin those values and add one regression test.","constraints":"Keep the retry structure, the one kill per unverified launch, the attempt count, and every readiness fence (nonce, stop, child exit) unchanged.","completion_criteria":"The supervisor and wrapper tests pass with the new budgets, and the regression test fails at 120 s."}
+**Behavior changes:**
+[{"target": "task-context.scope", "classification": "requirement-change", "before": "Raise _API_START_TIMEOUT_SECONDS from 120 to 240 s and the wrapper's default ReadinessTimeoutSeconds from 180 to 300 s. Update the tests that pin those values and add one regression test.", "after": "Raise _API_START_TIMEOUT_SECONDS from 120 to 240 s and the wrapper's default ReadinessTimeoutSeconds from 180 to 300 s. Update the tests that pin those values and add one regression test. Also raise the CLI readiness wait (install/start/restart, `_SERVICE_READINESS_TIMEOUT_SECONDS`) to 300 s and derive the install timeout message from it.", "reason": "The CLI readiness wait (120 s) was shorter than the supervisor's 240 s cold-start budget, so install/start/restart could report failure while the service was still starting.", "impact": "CLI install/start/restart wait up to 300 s for readiness; the install timeout message now shows the constant.", "alternatives": "Leave the CLI wait at 120 s; rejected because it gives up before a permitted cold start can finish.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Approved by user 2026-12-09 09:19 UTC", "verbatim": "ok"}}]
 **Relationships:**
 {"schema_version":1,"sources":null,"pull_requests":["https://github.com/rore/Pallium/pull/463"]}
 **Risk:** Elevated
@@ -19,8 +21,12 @@
 **Verification plan:**
 - Budget and fences → `tests/test_supervisor.py` (100 passed).
 - Wrapper default → `tests/test_restart_service.py`.
-**Plan review:** Pending, independent Pallium manager. No Agent technical review has happened yet.
+**Plan review:** Agent technical review: independent Pallium manager, relay-reply-df900d67 and relay-reply-6cef8d88 (2026-12-09), retrospective clean-context review of the two-budget change, plus a GO on the CLI extension plan. The evidence proves fencing and budgets, not readiness within 240 s on every host.
 **Approvals:** Not required at this risk level.
 **Exceptions:** —
 **State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: pending, independent Pallium manager, on the new head

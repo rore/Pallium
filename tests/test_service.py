@@ -629,6 +629,27 @@ class TestServiceReadiness:
         assert not _wait_for_service(21987, timeout=3.0)
         assert clock[0] == 103.0
 
+    def test_wait_for_service_default_budget_covers_a_cold_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        clock = [0.0]
+        monkeypatch.setattr("app.cli.service.time.monotonic", lambda: clock[0])
+        monkeypatch.setattr(
+            "app.cli.service.time.sleep",
+            lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        )
+
+        def ready_after_200s(_port, *, timeout):
+            assert 0 < timeout <= 3.0
+            clock[0] += timeout
+            return clock[0] >= 200.0
+
+        monkeypatch.setattr("app.cli.service._service_ready", ready_after_200s)
+
+        assert _wait_for_service(21987)
+        clock[0] = 0.0
+        assert not _wait_for_service(21987, timeout=120.0)
+
 
 class TestLinuxServiceLifecycle:
     @pytest.fixture(autouse=True)
