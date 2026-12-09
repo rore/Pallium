@@ -1077,7 +1077,7 @@ def test_unsubmitted_proof_releases_an_acked_anchor_and_the_next_delivery_wakes(
 
 
 @pytest.mark.parametrize("case", ["marker_absent", "anchor_pending", "claimed", "issued_null"])
-def test_unsubmitted_is_legacy_unless_every_proof_condition_holds(client, relay_admission_clock, case):
+def test_unsubmitted_never_authorizes_unless_every_release_condition_holds(client, relay_admission_clock, case):
     from storage.sqlite_schema import RelayOpenCodeWakeRecord
 
     base = _setup(client, relay_admission_clock=relay_admission_clock)
@@ -1099,7 +1099,8 @@ def test_unsubmitted_is_legacy_unless_every_proof_condition_holds(client, relay_
             _ordinary_ack(client, relay_admission_clock)
     extra = {} if case == "marker_absent" else {"unsubmitted": True}
     result = _wake(client, base, "issue", **snap, **extra)
-    assert result.status_code == 200 and result.json()["issue"] == "legacy", result.text
+    expected = "legacy" if case == "marker_absent" else "unreleased"
+    assert result.status_code == 200 and result.json()["issue"] == expected, result.text
     _anchor_unchanged(client, base, wake)
 
 
@@ -1112,7 +1113,8 @@ def test_claimed_then_acked_anchor_is_never_released_by_the_marker(client, relay
     claimed, = _wake(client, base, "context", **snap).json()["deliveries"]
     assert client.post("/relay/deliveries/ack", json={
         "delivery_id": claimed["delivery_id"], "claim_token": claimed["claim_token"], **SCOPE}).status_code == 200
-    assert _wake(client, base, "issue", **snap, unsubmitted=True).json()["issue"] == "legacy"
+    assert _wake(client, base, "issue", **snap, unsubmitted=True).json()["issue"] == "unreleased"
+    _anchor_unchanged(client, base, wake)
 
 
 @pytest.mark.parametrize("bad", [False, "true", 1, None])
@@ -1143,3 +1145,28 @@ def test_unsubmitted_with_a_stale_generation_is_rejected_as_today(client, relay_
     stale = {**_snapshot(base, wake), "generation": wake["generation"] + 1}
     assert _wake(client, base, "issue", **stale, unsubmitted=True).status_code == 409
     _anchor_unchanged(client, base, wake)
+
+
+def test_marked_issue_at_issued_zero_neither_grants_nor_skips(client, relay_admission_clock):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    snap = _snapshot(base, wake)
+    marked = _wake(client, base, "issue", **snap, unsubmitted=True)
+    assert marked.status_code == 200 and marked.json()["issue"] == "unreleased", marked.text
+    assert _wake(client, base, "poll").json()["wake"]["unissued"] is True
+    assert _wake(client, base, "issue", **snap).json()["issue"] == "granted"
+
+
+def test_marked_issue_ordering_server_cannot_tell_a_stale_marker(client, relay_admission_clock):
+    # Documents why the plugin's sticky `retiring` rule is the guard: once the anchor is ACKed, a late
+    # marked issue is skipped whoever sent it.
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    snap = _snapshot(base, wake)
+    assert _wake(client, base, "issue", **snap).json()["issue"] == "granted"
+    assert _wake(client, base, "issue", **snap, unsubmitted=True).json()["issue"] == "unreleased"  # anchor pending
+    assert _wake(client, base, "issue", **snap).json()["issue"] == "legacy"  # unmarked authorizes
+    _ordinary_ack(client, relay_admission_clock)
+    assert _wake(client, base, "issue", **snap, unsubmitted=True).json()["issue"] == "skipped"

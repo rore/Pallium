@@ -366,6 +366,7 @@ def _scenario(client, tmp_path, legacy, control=False):
             print("ACK by:", fault["ack_by"], "; pre-ACK leaks:", seen["leaks"], "polls before ack:", seen["polls"])
             assert (f1.get("gen"), nid) == (f2.get("gen"), f2.get("nid")) and nid, (f1, f2)
             assert f2["issue"] == "skipped", f2
+            assert not issues[0]["unsubmitted"] and issues[1]["unsubmitted"] is True, issues  # #1 unmarked, retry #2 marked
             assert not seen["leaks"], seen["leaks"]
             assert not any(nid in k for k in seen["inbox"]), "wake input reached session_inbox"
             assert nid not in seen["msg"] and not wake_rows(), "wake native input exists"

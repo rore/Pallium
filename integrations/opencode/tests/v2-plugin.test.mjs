@@ -4993,7 +4993,7 @@ const lostGrantFixture = async ({ wake, issue, ...rest }) => {
       if (route === "/relay/opencode/wake" && body.operation === "poll")
         return { session: state.session, wake: state.wake, deliveries: [] };
       if (route === "/relay/opencode/wake" && body.operation === "issue")
-        return { session: relaySession, wake: state.wake, deliveries: [], issue: body.unsubmitted && !state.wake.unissued ? "skipped" : "granted" };
+        return { session: relaySession, wake: state.wake, deliveries: [], issue: body.unsubmitted ? (state.wake.unissued ? "unreleased" : "skipped") : (state.legacyNext ? "legacy" : "granted") };
     } });
   f.state = state;
   f.issues = () => f.calls.filter((c) => c.body.operation === "issue").map((c) => c.body);
@@ -5001,18 +5001,53 @@ const lostGrantFixture = async ({ wake, issue, ...rest }) => {
 };
 const lostResponse = () => ({ ok: false, status: 503, text: async () => "{}", body: { cancel: async () => {} } });
 
-test("lost grant with an authoritative unissued seed retries with unsubmitted and never prompts", async () => {
+test("lost first issue: the marked retry is answered skipped and never prompts", async () => {
   let n = 0;
   const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => ++n === 1 ? lostResponse() : undefined });
   try {
     await f.tick();
     assert.equal(f.issues().length, 1);
-    // The first issue may carry the marker: Relay honors it only for issued == 1, so it grants.
+    assert.ok(!("unsubmitted" in f.issues()[0]), "the first issue is unmarked");
     f.state.wake = snapshot({ unissued: false }); // Relay granted, an ordinary turn ACKed it
     await f.tick();
     assert.equal(f.issues().length, 2);
     assert.equal(f.issues()[1].unsubmitted, true);
     assert.equal(f.native.prompt.length, 0);
+  } finally { await f.close(); }
+});
+
+test("an unknown marked outcome retires the generation: no unmarked issue and no prompt, even after a late skipped", async () => {
+  // Marked retry A may commit server-side after the plugin lost it; an unmarked issue would then be legacy.
+  let lost = 0;
+  const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: (body) =>
+    (!body.unsubmitted && ++lost === 1) || (body.unsubmitted && ++lost === 2) ? lostResponse() : undefined });
+  try {
+    f.state.legacyNext = true; // any unmarked issue after the first would be answered legacy
+    await f.tick(); // unmarked #1 lost
+    await f.tick(); // marked A lost: retiring
+    await f.tick(); // marked B answered unreleased: the flight must not continue with an unmarked issue
+    f.state.wake = snapshot({ unissued: false }); // A committed late and an ordinary turn ACKed it
+    await f.tick(); // marked C answered skipped
+    await f.tick();
+    await pause();
+    assert.equal(f.issues().filter((b) => !b.unsubmitted).length, 1, "only the first issue is ever unmarked");
+    assert.ok(f.issues().filter((b) => b.unsubmitted).length >= 3);
+    assert.equal(f.native.prompt.length, 0);
+  } finally { await f.close(); }
+});
+
+test("a single lost grant does not lose the genuine wake: unreleased then unmarked legacy prompts once", async () => {
+  let n = 0;
+  const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => ++n === 1 ? lostResponse() : undefined });
+  try {
+    await f.tick();
+    // marked retry answers unreleased (default for an unissued wake); the unmarked issue answers legacy.
+    f.state.legacyNext = true;
+    await f.tick();
+    await pause();
+    const bodies = f.issues();
+    assert.deepEqual(bodies.map((b) => b.unsubmitted === true), [false, true, false]);
+    assert.equal(f.native.prompt.length, 1);
   } finally { await f.close(); }
 });
 
