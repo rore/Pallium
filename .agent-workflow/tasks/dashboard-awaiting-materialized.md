@@ -23,7 +23,7 @@
 **Plan review:** Agent technical review: @pallium-manager, relay-reply-cdb5841c. Materialize the set but keep the 25-row cap in SQL, using window aggregates or the existing totals queries. The first candidate `c0c7e685` read the whole set into Python.
 **Approvals:** Approved by user 2026-12-09 08:40 UTC: "review the fix with the manager, then install locally, then merge to main and align local again so it runs main".
 **Exceptions:** —
-**State:** Ready for review
+**State:** Done
 <!-- agent-workflow:end -->
 
 ## Evidence
@@ -32,3 +32,9 @@
 - `tests/test_dashboard.py` and `tests/test_relay_wake_health.py`: 172 passed.
 - Read-only copies of the live stores, replaying the exact statements of the revision: the awaiting statement takes 0.079 s, its plan includes `MATERIALIZE awaiting`, and it returns the 3 live awaiting rows with total 3. The whole relay summary takes 0.515 to 0.548 s for 28 statements. Before, the ordered query was aborted at 20 s.
 - Audit of every GET `/dashboard/api` route plus `/status` and queue health, replayed on the copies: all under 0.52 s. An AST scan found no per-row queries; the only loop is the fixed 3-runtime count. SQL was recorded on an empty store, and the app was not run on live copies, to keep wake machinery away from real pending deliveries.
+
+## Result review
+
+Agent technical review: independent Pallium manager, relay-reply-e23f96ad (2026-12-09). GO on the runtime in `579a1d51`. The filter and latest-trace join are unchanged, the window aggregates cover the complete set before LIMIT 25, and empty results keep the old defaults. The test-only additions in `315af549` were reviewed.
+Reviewed revision: `315af549` (runtime identical to `579a1d51`)
+Verification adequacy: The exact revised replay (awaiting 79 ms, summary 515 ms) and the focused suites (172 passed) support the fix. Live install evidence and hosted CI follow.
