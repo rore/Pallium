@@ -26,7 +26,7 @@
 - Relay positive and negatives, schema strictness, view, stale generation → `tests/test_opencode_relay_wake_e2e.py`, `tests/test_opencode_wake_on_send.py`.
 - Plugin seed, already-issued first observation, sticky attempted, stale generation, rejected-poll overlap, restart → `integrations/opencode/tests/v2-plugin.test.mjs`.
 - Stock 2.4.4 acceptance and controls → `tests/test_opencode_queued_stale_wake_e2e.py`.
-**Plan review:** Agent technical review: @pallium-manager, relay-reply-11f4f81b (2026-12-09). Technical GO on the proof plan with one exclusive per-item fence from issue through prompt; earlier rounds rejected a timed grace and an instance-level ledger.
+**Plan review:** Agent technical review: independent Pallium manager, technical plan review of 2026-12-09. Technical GO on the proof plan with one exclusive per-item fence from issue through prompt; earlier rounds rejected a timed grace and an instance-level ledger.
 **Approvals:** Approved by user 2026-12-09 10:12 UTC: "approved both"
 **Exceptions:** —
 **State:** Ready for review
@@ -71,11 +71,11 @@ Evidence (reporting-only stock 2.4.4 witnesses in
   unsettled (`issued == 1`, not terminal). So only the granted plugin instance
   can submit that generation.
 
-Status: plan review history. Round 1 rejected a timed grace, round 2 rejected an instance-level ledger, and round 3 gave a technical GO with an exclusive per-item fence (relay-reply-11f4f81b). Result review rounds then added the marked-never-authorizes rule, the owner-lifetime open-marker fence and the never-granted settled skip. The current design is the **Plan** field above.
+Status: plan review history. Round 1 rejected a timed grace, round 2 rejected an instance-level ledger, and round 3 gave a technical GO with an exclusive per-item fence (2026-12-09). Result review rounds then added the marked-never-authorizes rule, the owner-lifetime open-marker fence and the never-granted settled skip. The current design is the **Plan** field above.
 
 ## Result review
 
-Agent technical review: independent Pallium manager, relay-reply-2a07c8b0 (2026-12-09). Technical result GO:
+Agent technical review: independent Pallium manager, technical result review of 2026-12-09 on the reviewed revision below. Technical result GO:
 - For an exact issued=0 binding, a settled anchor can be released because no grant committed, and a delayed issue against that released identity is stale.
 - The pending, NULL and wake-claimed controls keep custody.
 - The owner-lifetime fence stops a timed-out marked request from racing a later unmarked prompt after item recreation.
