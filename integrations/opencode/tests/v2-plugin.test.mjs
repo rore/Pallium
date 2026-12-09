@@ -4981,3 +4981,106 @@ for (const [answer, prompts] of [["granted", 1], ["legacy", 1], ["skipped", 0], 
     } finally { await f.close(); }
   });
 }
+
+// Lost-grant proof: a mutable poll wake plus a scriptable issue answer.
+const lostGrantFixture = async ({ wake, issue, ...rest }) => {
+  const state = { wake, session: relaySession };
+  const f = await callerFixture({ ...rest,
+    fetch: async (path, body, init) => {
+      if (path === "/relay/opencode/wake" && body.operation === "issue") return issue(body, init);
+    },
+    response: async (route, body) => {
+      if (route === "/relay/opencode/wake" && body.operation === "poll")
+        return { session: state.session, wake: state.wake, deliveries: [] };
+      if (route === "/relay/opencode/wake" && body.operation === "issue")
+        return { session: relaySession, wake: state.wake, deliveries: [], issue: body.unsubmitted && !state.wake.unissued ? "skipped" : "granted" };
+    } });
+  f.state = state;
+  f.issues = () => f.calls.filter((c) => c.body.operation === "issue").map((c) => c.body);
+  return f;
+};
+const lostResponse = () => ({ ok: false, status: 503, text: async () => "{}", body: { cancel: async () => {} } });
+
+test("lost grant with an authoritative unissued seed retries with unsubmitted and never prompts", async () => {
+  let n = 0;
+  const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => ++n === 1 ? lostResponse() : undefined });
+  try {
+    await f.tick();
+    assert.equal(f.issues().length, 1);
+    // The first issue may carry the marker: Relay honors it only for issued == 1, so it grants.
+    f.state.wake = snapshot({ unissued: false }); // Relay granted, an ordinary turn ACKed it
+    await f.tick();
+    assert.equal(f.issues().length, 2);
+    assert.equal(f.issues()[1].unsubmitted, true);
+    assert.equal(f.native.prompt.length, 0);
+  } finally { await f.close(); }
+});
+
+test("a first observation that is already issued never carries unsubmitted", async () => {
+  let n = 0;
+  const f = await lostGrantFixture({ wake: snapshot({ unissued: false }), issue: () => ++n === 1 ? lostResponse() : undefined });
+  try {
+    await f.tick();
+    await f.tick();
+    assert.equal(f.issues().length, 2);
+    assert.ok(f.issues().every((body) => !("unsubmitted" in body)));
+  } finally { await f.close(); }
+});
+
+test("attempted is sticky: after the native prompt was invoked no later issue is marked", async () => {
+  const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => undefined,
+    context: () => ({ data: [] }) }); // the input never appears, so the flight ends after the prompt
+  try {
+    await f.tick();
+    assert.equal(f.native.prompt.length, 1);
+    f.state.wake = snapshot({ unissued: true });
+    await f.tick();
+    await f.tick();
+    assert.ok(f.issues().length >= 2);
+    assert.ok(f.issues().slice(1).every((body) => !("unsubmitted" in body)), "the first issue precedes the prompt");
+  } finally { await f.close(); }
+});
+
+test("a stale lower generation creates no proof and sends no marked issue", async () => {
+  const f = await lostGrantFixture({ wake: snapshot({ generation: 2, unissued: false }),
+    issue: () => lostResponse() });
+  try {
+    await f.tick();
+    f.state.wake = snapshot({ generation: 1, unissued: true });
+    await f.tick();
+    await f.tick();
+    assert.ok(f.issues().length >= 1);
+    assert.ok(f.issues().every((body) => !("unsubmitted" in body)));
+    assert.ok(f.issues().every((body) => body.generation === 2), "the lower generation is never issued");
+  } finally { await f.close(); }
+});
+
+test("a rejected poll resetting wakeBusy cannot start a second issue while the fence is held", async () => {
+  const gate = barrier();
+  const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: async () => { await gate.wait(); } });
+  try {
+    await f.tick();
+    assert.equal(f.issues().length, 1, "the first flight holds its issue pending");
+    f.state.session = { ...relaySession, state: "stale" }; // rejected poll response resets wakeBusy
+    await f.tick();
+    f.state.session = relaySession;
+    await f.tick();
+    await f.tick();
+    assert.equal(f.issues().length, 1, "the fence blocks a second flight");
+    gate.release();
+    await pause();
+    assert.equal(f.issues().length, 1);
+    assert.equal(f.native.prompt.length <= 1, true);
+  } finally { gate.release(); await f.close(); }
+});
+
+test("a restarted plugin instance seeds from the row's issued state and sends no marker", async () => {
+  const first = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => lostResponse() });
+  try { await first.tick(); assert.equal(first.issues().length, 1); } finally { await first.close(); }
+  const second = await lostGrantFixture({ wake: snapshot({ unissued: false }), issue: () => lostResponse() });
+  try {
+    await second.tick();
+    assert.ok(second.issues().length >= 1);
+    assert.ok(second.issues().every((body) => !("unsubmitted" in body)));
+  } finally { await second.close(); }
+});

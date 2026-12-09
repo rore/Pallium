@@ -30,11 +30,18 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
 
 def test_legacy_retry_after_lost_grant(client, tmp_path):
     """First issue commits server-side but the plugin gets a 503; the ordinary turn ACKs; the retried issue is delayed
-    until the delivery is delivered, then forwarded unchanged."""
+    until the delivery is delivered, then forwarded unchanged. Relay answers it `skipped`: no wake is ever submitted,
+    and a second Relay message wakes the idle chat exactly once."""
     _scenario(client, tmp_path, legacy=True)
 
 
-def _scenario(client, tmp_path, legacy):
+def test_lost_grant_after_prompt_keeps_custody(client, tmp_path):
+    """Control: issue #1 is delivered intact (the wake prompt is invoked); a later retry must carry no `unsubmitted`
+    marker and Relay must never answer `skipped` for that generation."""
+    _scenario(client, tmp_path, legacy=False, control=True)
+
+
+def _scenario(client, tmp_path, legacy, control=False):
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -47,6 +54,8 @@ def _scenario(client, tmp_path, legacy):
     prov = {"hold": threading.Event(), "held": threading.Event(), "requests": []}
     seen = {"inbox": set(), "msg": {}, "acked": False, "leaks": [], "polls": 0}
     fault = {"n": 0, "first": None, "second": None, "ack_by": None}
+    issues = []  # every issue op as the app saw it: marker present, app answer
+    acks = []  # successful ordinary ACK responses
 
     def note(label):
         timeline.append((time.monotonic(), time.time(), label))
@@ -62,7 +71,7 @@ def _scenario(client, tmp_path, legacy):
             if self.path == "/relay/opencode/wake/wait":
                 waiting = {"op": "wait", "status": None, "owner": body.get("owner_id"), "at": time.monotonic()}
                 ops.append(waiting)
-            is_issue = legacy and body.get("operation") == "issue"
+            is_issue = legacy and not control and body.get("operation") == "issue"
             if is_issue:
                 fault["n"] += 1
                 nth = fault["n"]
@@ -74,6 +83,11 @@ def _scenario(client, tmp_path, legacy):
                         time.sleep(.05)
                     note("issue #2 released to app (acked=%s)" % seen["acked"])
             response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
+            if self.path == "/relay/deliveries/ack" and response.is_success:
+                acks.append(response.json())
+            if body.get("operation") == "issue":
+                issues.append({"gen": body.get("generation"), "unsubmitted": body.get("unsubmitted"),
+                               "status": response.status_code, "issue": response.json().get("issue") if response.is_success else None})
             if waiting is not None:
                 waiting["status"] = response.status_code
             elif body:
@@ -299,8 +313,9 @@ def _scenario(client, tmp_path, legacy):
                 time.sleep(.05)
             note("non-forwarding check before release: leaks=%s polls=%d" % (seen["leaks"], seen["polls"]))
         else:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and not any(o["op"] == "issue" for o in ops):
+            # Control: wait for a retried issue as well (the plugin retries on later polls) before releasing.
+            deadline = time.monotonic() + (15 if not control else 12)
+            while time.monotonic() < deadline and len(issues) < (2 if control else 1):
                 time.sleep(.1)
         note("RELEASE model hold (issue seen=%s)" % any(o["op"] == "issue" for o in ops))
         prov["hold"].set()
@@ -326,31 +341,69 @@ def _scenario(client, tmp_path, legacy):
             idles = [m for m in seen["msg"].values() if m.get("type") == "idle"]
             wake = [m for m in seen["msg"].values() if "wake" in str(m.get("data")).lower() and m.get("type") == "user"]
             if legacy:
-                return bool(fault["second"]) and bool(after_wake(idles)) and seen["acked"]
+                return bool(fault["second"]) and seen["acked"]
             return bool(wake) and len(idles) >= 2 and seen["acked"]
         end = time.monotonic() + 60
         while time.monotonic() < end and not done():
             time.sleep(.2)
-        time.sleep(3)
-        stop.set()
+        time.sleep(4)  # settle: a leaked wake or a failed idle would show up here
         print("\n=== TIMELINE (ms from send; model requests: %s) ===" % prov["requests"])
         for mono, wall, label in sorted(timeline):
             print(f"{(mono - t0) * 1000:9.0f} ms  wall={time.strftime('%H:%M:%S', time.localtime(wall))}.{int(wall * 1000) % 1000:03d}  {label}")
+        print("issues:", issues, "acks:", len(acks))
+        wake_rows = lambda: [m for m in seen["msg"].values() if "[Pallium Relay wake" in str(m.get("data"))]
+        idle_outcomes = lambda: [str(m.get("data")).replace(" ", "") for m in seen["msg"].values() if m.get("type") == "idle"]
+        if control:
+            assert issues and issues[0]["issue"] == "granted", issues
+            assert all(i["issue"] != "skipped" for i in issues), issues
+            assert all(not i["unsubmitted"] for i in issues[1:]), "a retry after the prompt carried the marker: %s" % issues
+            print("control: %d issue request(s); retries marked: 0; skipped answers: 0" % len(issues))
         if legacy:
             f1, f2 = fault["first"] or {}, fault["second"] or {}
             nid = f1.get("nid")
-            idles = sorted(after_wake([m for m in seen["msg"].values() if m.get("type") == "idle"]),
-                           key=lambda m: m["time_created"])
-            idle_data = str(idles[0].get("data")) if idles else None
-            ids_match = bool(f1) and (f1.get("gen"), f1.get("nid")) == (f2.get("gen"), f2.get("nid"))
-            legacy2 = f2.get("issue") == "legacy"
             print("first grant:", f1)
-            print("second issue:", f2, "ids_match=", ids_match)
+            print("second issue:", f2)
             print("ACK by:", fault["ack_by"], "; pre-ACK leaks:", seen["leaks"], "polls before ack:", seen["polls"])
-            print("first idle after wake input:", idle_data)
-            reproduced = legacy2 and ids_match and not seen["leaks"] and bool(idle_data and "no matching delivery" in idle_data)
-            print(f"REPRODUCED={str(reproduced).lower()}")
-        print("=== END TIMELINE; context ops:",
+            assert (f1.get("gen"), nid) == (f2.get("gen"), f2.get("nid")) and nid, (f1, f2)
+            assert f2["issue"] == "skipped", f2
+            assert not seen["leaks"], seen["leaks"]
+            assert not any(nid in k for k in seen["inbox"]), "wake input reached session_inbox"
+            assert nid not in seen["msg"] and not wake_rows(), "wake native input exists"
+            assert "wake" not in prov["requests"], prov["requests"]
+            assert not any('"outcome":"failed"' in d or "no matching delivery" in d for d in idle_outcomes()), idle_outcomes()
+            assert len(acks) == 1 and acks[0]["state"] == "delivered" and not acks[0]["already_delivered"], acks
+            print("PHASE 1 OK: issue#2=skipped, no wake input/inbox/model request, no failed idle, one ACK")
+            # Phase 2: a second Relay message must wake the idle chat exactly once.
+            seen["acked2"] = False
+            before_idles = set(k for k, m in seen["msg"].items() if m.get("type") == "idle")
+            t2 = time.monotonic()
+            note("SEND second relay message")
+            second = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
+                "recipient": "opencode:" + session, "payload": "SECOND_WAKE_PAYLOAD", **scope})
+            assert second.status_code == 200, second.text
+
+            def wake_idle():
+                rows = wake_rows()
+                if not rows:
+                    return None
+                at = min(r["time_created"] for r in rows)
+                found = [m for k, m in seen["msg"].items() if m.get("type") == "idle" and k not in before_idles
+                         and m["time_created"] >= at]
+                return found or None
+
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline and not wake_idle():
+                time.sleep(.2)
+            time.sleep(3)
+            first_idle = sorted(wake_idle() or [], key=lambda m: m["time_created"])
+            status = client.get("/relay/messages/" + second.json()["message_id"], params=scope).json()["deliveries"][0]
+            print("second wake rows:", len(wake_rows()), "first idle:", str(first_idle[0].get("data")) if first_idle else None,
+                  "delivery:", status["state"], "ms after send:", int((time.monotonic() - t2) * 1000))
+            assert len(wake_rows()) == 1, "second message must wake exactly once: %s" % wake_rows()
+            assert first_idle and '"outcome":"succeeded"' in str(first_idle[0].get("data")).replace(" ", ""), first_idle
+            assert status["state"] == "delivered", status
+        stop.set()
+        print("=== END; context ops:",
               [(o["status"], (o["text"] or "")[:200]) for o in ops if o["op"] == "context"])
     finally:
         stop.set()

@@ -1050,3 +1050,96 @@ def test_issue_rejections_leave_the_wake_unchanged(client, relay_admission_clock
     refused = _wake(client, base, "issue", **request)
     assert refused.status_code == (422 if case == "incomplete" else 409), refused.text
     assert _wake(client, base, "poll").json()["wake"] == before
+
+
+def _anchor_unchanged(client, base, wake):
+    again = _wake(client, base, "poll").json()["wake"]
+    assert (again["delivery_id"], again["generation"]) == (wake["delivery_id"], wake["generation"])
+    return again
+
+
+def test_unsubmitted_proof_releases_an_acked_anchor_and_the_next_delivery_wakes(client, relay_admission_clock):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, "first", relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert wake["unissued"] is True
+    assert _wake(client, base, "issue", **_snapshot(base, wake)).json()["issue"] == "granted"
+    assert _wake(client, base, "poll").json()["wake"]["unissued"] is False
+    _ordinary_ack(client, relay_admission_clock)
+    skipped = _wake(client, base, "issue", **_snapshot(base, wake), unsubmitted=True)
+    assert skipped.status_code == 200 and skipped.json()["issue"] == "skipped"
+    assert _wake(client, base, "poll").json()["wake"] is None
+    second = _send(client, base, "second", relay_admission_clock=relay_admission_clock).json()
+    nxt = _wake(client, base, "poll").json()["wake"]
+    assert nxt["delivery_id"] == second["deliveries"][0]["delivery_id"] and nxt["generation"] > wake["generation"]
+    assert nxt["unissued"] is True
+    assert _wake(client, base, "issue", **_snapshot(base, nxt)).json()["issue"] == "granted"
+
+
+@pytest.mark.parametrize("case", ["marker_absent", "anchor_pending", "claimed", "issued_null"])
+def test_unsubmitted_is_legacy_unless_every_proof_condition_holds(client, relay_admission_clock, case):
+    from storage.sqlite_schema import RelayOpenCodeWakeRecord
+
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    snap = _snapshot(base, wake)
+    if case == "issued_null":
+        store = client.app.state.pallium_service._storage
+        with store._relay_session_factory() as db:
+            db.get(RelayOpenCodeWakeRecord, base["endpoint_id"]).issued = None
+            db.commit()
+        _ordinary_ack(client, relay_admission_clock)
+    else:
+        assert _wake(client, base, "issue", **snap).json()["issue"] == "granted"
+        if case == "claimed":
+            assert _wake(client, base, "context", **snap).status_code == 200  # wake-claimed
+            # delivery stays claimed (not acked): anchor is not delivered either way
+        elif case != "anchor_pending":
+            _ordinary_ack(client, relay_admission_clock)
+    extra = {} if case == "marker_absent" else {"unsubmitted": True}
+    result = _wake(client, base, "issue", **snap, **extra)
+    assert result.status_code == 200 and result.json()["issue"] == "legacy", result.text
+    _anchor_unchanged(client, base, wake)
+
+
+def test_claimed_then_acked_anchor_is_never_released_by_the_marker(client, relay_admission_clock):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    snap = _snapshot(base, wake)
+    assert _wake(client, base, "issue", **snap).json()["issue"] == "granted"
+    claimed, = _wake(client, base, "context", **snap).json()["deliveries"]
+    assert client.post("/relay/deliveries/ack", json={
+        "delivery_id": claimed["delivery_id"], "claim_token": claimed["claim_token"], **SCOPE}).status_code == 200
+    assert _wake(client, base, "issue", **snap, unsubmitted=True).json()["issue"] == "legacy"
+
+
+@pytest.mark.parametrize("bad", [False, "true", 1, None])
+def test_unsubmitted_schema_requires_strict_true(client, relay_admission_clock, bad):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert _wake(client, base, "issue", **_snapshot(base, wake), unsubmitted=bad).status_code == 422
+
+
+@pytest.mark.parametrize("operation", ["poll", "context", "admitted", "terminal", "enroll"])
+def test_unsubmitted_on_a_non_issue_operation_is_422(client, relay_admission_clock, operation):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    extra = {} if operation in ("poll", "enroll") else _snapshot(base, wake)
+    if operation == "terminal":
+        extra["terminal_message_id"] = "msg_x"
+    assert _wake(client, base, operation, **extra, unsubmitted=True).status_code == 422
+
+
+def test_unsubmitted_with_a_stale_generation_is_rejected_as_today(client, relay_admission_clock):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert _wake(client, base, "issue", **_snapshot(base, wake)).json()["issue"] == "granted"
+    _ordinary_ack(client, relay_admission_clock)
+    stale = {**_snapshot(base, wake), "generation": wake["generation"] + 1}
+    assert _wake(client, base, "issue", **stale, unsubmitted=True).status_code == 409
+    _anchor_unchanged(client, base, wake)
