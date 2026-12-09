@@ -1877,6 +1877,62 @@ def test_relay_deep_link_ui_executes_shipped_javascript() -> None:
     assert "all cases passed" in result.stdout
 
 
+def test_codex_awaiting_set_is_materialized_and_capped_in_sql(tmp_path: Path) -> None:
+    """Inlined, SQLite drove this join from every Codex session x every newer trace (285M row
+    pairs at ~12k sessions): each dashboard poll held a diagnostic slot for minutes and starved
+    /status. One statement computes the set first, totals it, and returns at most 25 rows."""
+    from sqlalchemy import event
+
+    app = create_app(_test_config(tmp_path))
+    scope = {"container_ref": "codex-awaiting-cap"}
+    with TestClient(app) as client:
+        empty = client.get("/dashboard/api/relay/summary").json()["awaiting_recipient_checkin"]
+        assert (empty["count"], empty["failure_count"], empty["oldest_age_seconds"], empty["details"]) == (0, 0, None, [])
+        assert empty["details_truncated"] is False
+        client.post("/relay/turn", json={"runtime": "codex", "session_ref": "target", **scope}).raise_for_status()
+        client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": "sender", **scope}).raise_for_status()
+        sent = [client.post("/relay/messages", json={
+            "sender_runtime": "claude-code", "sender_session_ref": "sender",
+            "recipient": "codex:target", "payload": f"wake {n}", **scope}).json() for n in range(27)]
+        storage = app.state.pallium_service._storage
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        with storage._relay_session_factory() as session:
+            session.execute(text("UPDATE relay_sessions SET last_seen_at=:at WHERE runtime='codex'"),
+                            {"at": now - timedelta(minutes=5)})
+            delivery_ids = []
+            for n, message in enumerate(sent):
+                delivery_id = session.execute(text("SELECT id FROM relay_deliveries WHERE message_id=:m"),
+                                              {"m": message["message_id"]}).scalar_one()
+                delivery_ids.append(delivery_id)
+                session.add(RelayDeliveryTraceRecord(
+                    id=f"cap-trace-{n}", attempt_id=f"cap-attempt-{n}", delivery_id=delivery_id,
+                    message_id=message["message_id"], stage="completed",
+                    outcome="failed" if n == 26 else "accepted", recorded_at=now - timedelta(seconds=60 - n)))
+            session.commit()
+
+        engine = storage._relay_engine
+        awaiting = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def capture(conn, cursor, statement, params, context, executemany):
+            if "awaiting" in statement:
+                awaiting.append((statement, params))
+
+        summary = client.get("/dashboard/api/relay/summary").json()["awaiting_recipient_checkin"]
+        event.remove(engine, "before_cursor_execute", capture)
+        # Totals span all 27; the only failure is the newest trace, outside the 25 details.
+        assert (summary["count"], summary["failure_count"], summary["details_truncated"]) == (27, 1, True)
+        assert 60 <= summary["oldest_age_seconds"] < 120  # the oldest trace, not the oldest detail row
+        assert [row["delivery_id"] for row in summary["details"]] == delivery_ids[:25]  # oldest trace first
+        assert all(row["trace_outcome"] == "accepted" for row in summary["details"])
+        assert len(awaiting) == 1
+        statement, params = awaiting[0]
+        assert "LIMIT" in statement.upper()
+        with engine.connect() as conn:
+            plan = [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params)]
+        assert "MATERIALIZE awaiting" in plan
+
+
 def test_codex_awaiting_recipient_checkin_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
