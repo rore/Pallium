@@ -492,6 +492,10 @@ export default {
       finally { if (!notReady && item.witness === proof) item.witness = null; }
     };
     let stockOwnerKey;
+    // Stock hosts whose history contract was measured: the in-page proof needs a newest-first
+    // contiguous page; the outside-page proof also needs an exact read that returns only
+    // delivered history (404 for queued, missing or reverted-away messages).
+    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6"]), OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6"]);
     const settleStockHistory = async (id, item, wake, current, fields) => {
       if (!wake.admitted || wake.terminal || !/^ses_[A-Za-z0-9_-]{1,508}$/.test(id)) return;
       const binding = { ...base(id, item) }, pin = pallium.getPinnedContainer(id);
@@ -506,7 +510,7 @@ export default {
           const service = JSON.parse(text);
           if (typeof service?.url !== "string") throw new Error();
           const url = new URL(service.url);
-          if (service.pid !== process.pid || service.version !== "2.4.3" ||
+          if (service.pid !== process.pid || !IN_PAGE_HOSTS.has(service.version) ||
               typeof service.id !== "string" || !service.id || service.id.length > 512 ||
               typeof service.password !== "string" || !service.password || service.password.length > 4096 ||
               url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname) ||
@@ -568,6 +572,7 @@ export default {
           // A later poll must not adopt a registration rejected during a proof.
           if (stockOwnerKey !== undefined && stockOwnerKey !== owner.key) throw new Error();
           stockOwnerKey = owner.key;
+          const readPage = async () => {
           const page = await get(`/api/session/${encodeURIComponent(id)}/message?limit=200&order=desc`);
           if (!Array.isArray(page?.data) || !page.data.length || page.data.length > 200 ||
               !page.cursor || ["previous", "next"].some((key) => typeof page.cursor[key] !== "string" ||
@@ -576,13 +581,31 @@ export default {
                 "user", "synthetic", "system", "skill", "shell", "assistant", "compaction", "idle"].includes(m.type) ||
                 !validInput(m.id)) ||
               new Set(page.data.map((m) => m.id)).size !== page.data.length) throw new Error();
-          // Never walk cursors or filter away an interfering user/idle. Both bounds must be in this page.
-          const messages = [...page.data].reverse();
+          return [...page.data].reverse();
+          };
+          const exactAnchor = (m) => m?.type === "user" && m.id === fields.native_input_id && m.text === WAKE_TEXT &&
+            m.metadata?.pallium_relay_wake === true && m.metadata.generation === fields.generation &&
+            m.metadata.delivery_id === fields.delivery_id;
+          // Never walk cursors or filter away an interfering user/idle.
+          let messages = await readPage();
           const index = messages.findIndex((m) => m.id === fields.native_input_id);
+          if (index < 0) {
+            // Outside the page: the exact read (delivered history only) precedes a full newest page that
+            // excludes the input, so every idle on that page ended a run after the input was delivered.
+            // This proves the input drained; its own first idle is not identified.
+            if (!OUTSIDE_PAGE_HOSTS.has(owner.service.version)) throw new Error();
+            const exact = await get(`/api/session/${encodeURIComponent(id)}/message/${encodeURIComponent(fields.native_input_id)}`);
+            if (!exactAnchor(exact?.data)) throw new Error();
+            messages = await readPage();
+            if (messages.length !== 200 || messages.some((m) => m.id === fields.native_input_id)) throw new Error();
+            const idle = messages.findIndex((m) => m.type === "idle");
+            if (idle < 0 || !["succeeded", "failed", "interrupted"].includes(messages[idle].outcome)) throw new Error();
+            return { id: messages[idle].id, outcome: messages[idle].outcome,
+              prefix: JSON.stringify([exact.data, ...messages.slice(0, idle + 1)]) };
+          }
+          // Both bounds in this page: the input and its own first idle.
           const anchor = messages[index];
-          if (anchor?.type !== "user" || anchor.text !== WAKE_TEXT || anchor.metadata?.pallium_relay_wake !== true ||
-              anchor.metadata.generation !== fields.generation || anchor.metadata.delivery_id !== fields.delivery_id)
-            throw new Error();
+          if (!exactAnchor(anchor)) throw new Error();
           const following = messages.slice(index + 1), end = following.findIndex((m) => m.type === "idle");
           if (end < 0 || following.slice(0, end).some((m) => m.type === "user") ||
               !["succeeded", "failed", "interrupted"].includes(following[end].outcome)) throw new Error();

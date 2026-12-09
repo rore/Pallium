@@ -53,7 +53,13 @@ def test_same_id_native_prompt_resubmission_report(client, tmp_path):
     _scenario(client, tmp_path, legacy=False, probe=True)
 
 
-def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False):
+def test_legacy_admitted_anchor_outside_page_settles(client, tmp_path):
+    """An admitted wake left unsettled, aged past the latest full page and absent from the context view,
+    settles by the outside-page proof; the next delivery then wakes the chat exactly once."""
+    _scenario(client, tmp_path, legacy=False, anchor=True)
+
+
+def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False, anchor=False):
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -79,6 +85,15 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         def _relay(self, method):
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0))) if method == "POST" else None
             body = json.loads(raw) if raw and self.path.startswith("/relay/opencode/wake") else {}
+            if anchor and body.get("operation") == "terminal" and not fault.get("terminal_open"):
+                ops.append({"op": "terminal-refused", "status": 503, "owner": body.get("owner_id"), "at": time.monotonic()})
+                data = json.dumps({"detail": {"code": "relay_busy", "retryable": True}}).encode()
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             waiting = None
             if self.path == "/relay/opencode/wake/wait":
                 waiting = {"op": "wait", "status": None, "owner": body.get("owner_id"), "at": time.monotonic()}
@@ -106,7 +121,7 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 ops.append({"op": body["operation"], "status": response.status_code, "owner": body.get("owner_id"),
                             "issue": response.json().get("issue") if response.is_success else None,
                             "text": response.text if body["operation"] in ("context", "enroll") else None, "at": time.monotonic(),
-                            "body": body if body["operation"] == "enroll" else None})
+                            "body": body if body["operation"] in ("enroll", "terminal") else None})
                 note(f"relay op {body['operation']} status={response.status_code}" + (
                     f" issue={ops[-1]['issue']}" if body["operation"] == "issue" else ""))
                 if is_issue and nth <= 2:
@@ -184,7 +199,25 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         threading.Thread(target=server.serve_forever, daemon=True).start()
     for name in ("pallium-v2.mjs", "pallium-common.mjs"):
         shutil.copy2(PLUGINS / name, tmp_path / "plugin" / name)
-    (tmp_path / "plugin" / "index.js").write_text("export { default } from './pallium-v2.mjs';\n", encoding="utf-8")
+    hide = tmp_path / "hide_from_context"
+    (tmp_path / "plugin" / "index.js").write_text("export { default } from './pallium-v2.mjs';\n" if not anchor else (
+        # Test-only view: production's context no longer showed the old input. Everything else is the stock host.
+        "import base from './pallium-v2.mjs';\nimport { existsSync, readFileSync } from 'node:fs';\n"
+        f"const flag = {json.dumps(str(hide))};\n"
+        "const view = (session) => new Proxy(session, { get(target, key) {\n"
+        "  const value = target[key];\n"
+        "  if (key !== 'context') return typeof value === 'function' ? value.bind(target) : value;\n"
+        "  return async (...args) => {\n"
+        "    const result = await value.apply(target, args);\n"
+        "    if (!existsSync(flag)) return result;\n"
+        "    const hidden = readFileSync(flag, 'utf8'), list = Array.isArray(result?.data) ? result.data : result;\n"
+        "    const kept = list.filter((m) => m?.id !== hidden);\n"
+        "    return Array.isArray(result?.data) ? { ...result, data: kept } : kept;\n"
+        "  };\n} });\n"
+        "export default { ...base, setup: (ctx) => base.setup(new Proxy(ctx, { get(target, key) {\n"
+        "  const value = target[key];\n"
+        "  return key === 'session' ? view(value) : typeof value === 'function' ? value.bind(target) : value;\n"
+        "} })) };\n"), encoding="utf-8")
     (tmp_path / "plugin" / "package.json").write_text('{"type":"module","main":"index.js"}', encoding="utf-8")
     (tmp_path / "config" / "opencode.json").write_text(json.dumps({
         "model": "mock/mock-model", "update": "disable", "share": "disabled", "snapshots": False,
@@ -253,6 +286,95 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 and (o["status"] == 200 or o["status"] is None and time.monotonic() - o["at"] > 1) for o in ops)
 
         eventually(waiter_held)
+
+        if anchor:
+            prov["hold"].set()  # Ordinary turns run straight through.
+
+            def history():
+                out, page = [], api("GET", f"/api/session/{session}/message?limit=200&order=asc")
+                while True:
+                    out += page["data"]
+                    nxt = page["cursor"].get("next")
+                    if not nxt or not page["data"]:
+                        return out
+                    page = api("GET", f"/api/session/{session}/message?" + urlencode({"limit": 200, "cursor": nxt}))
+
+            def idle_now():
+                inbox = api("GET", f"/api/session/{session}/inbox")
+                items = inbox.get("data", []) if isinstance(inbox, dict) else inbox
+                last = api("GET", f"/api/session/{session}/message?limit=1&order=desc")["data"]
+                return not items and last and last[0]["type"] == "idle"
+
+            def wake_inputs():
+                return [m for m in history() if m["type"] == "user" and (m.get("metadata") or {}).get("pallium_relay_wake")]
+
+            def first_idle_after(native_id):
+                rows = history()
+                at = next(i for i, m in enumerate(rows) if m["id"] == native_id)
+                nxt = next(m for m in rows[at + 1:] if m["type"] in ("user", "idle"))
+                assert nxt["type"] == "idle", f"user input between {native_id} and its idle"
+                return nxt
+
+            first = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
+                "recipient": "opencode:" + session, "payload": "OLD_ANCHOR_PAYLOAD", **scope})
+            assert first.status_code == 200, first.text
+            eventually(lambda: any(o["op"] == "terminal-refused" for o in ops), 60)
+            nid = issues[0]["nid"]
+            eventually(idle_now, 30)
+            turns = 0
+            while True:  # Age the admitted input past the latest full page with ordinary turns.
+                newest = api("GET", f"/api/session/{session}/message?limit=200&order=desc")["data"]
+                if len(newest) == 200 and nid not in [m["id"] for m in newest]:
+                    break
+                assert turns < 150, "could not age the anchor"
+                api("POST", f"/api/session/{session}/prompt", {"text": f"ordinary {turns}", "delivery": "queue"})
+                turns += 1
+                eventually(idle_now, 30)
+            first_status = client.get("/relay/messages/" + first.json()["message_id"], params=scope).json()["deliveries"][0]
+            assert (first_status["state"], first_status["attempts"]) == ("delivered", 1), first_status
+            # Production precondition: a pre-column row (issued NULL) held by an instance that never saw the wake.
+            # Test database only; the old instance keeps its own fresh witness, so it is replaced by a reload.
+            con = sqlite3.connect(str(tmp_path / "test-relay.db"), timeout=10)
+            try:
+                rows = con.execute("select endpoint_id, generation, delivery_id, admitted, terminal, issued from relay_opencode_wakes").fetchall()
+                changed = con.execute("update relay_opencode_wakes set issued = null where generation = ? and delivery_id = ? "
+                                      "and admitted = 1 and terminal = 0", (issues[0]["gen"], first_status["delivery_id"])).rowcount
+                assert changed == 1, (rows, issues[0]["gen"], first_status["delivery_id"], sorted(x.name for x in tmp_path.glob("*.db*")))
+                con.commit()
+            finally:
+                con.close()
+            hide.write_text(nid, encoding="utf-8")
+            first_owner = next(o["owner"] for o in reversed(ops) if o["op"] == "admitted")
+            api("DELETE", "/api/debug/location?" + urlencode({"location[directory]": directory}))
+            eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
+                for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
+            successor = eventually(lambda: next((o["owner"] for o in ops if o["op"] == "enroll" and o["status"] == 200
+                                                 and o["owner"] != first_owner), None), 60)
+            fault["terminal_open"] = True
+            opened = time.monotonic()
+            settled = eventually(lambda: [o for o in ops if o["op"] == "terminal" and o["status"] == 200], 60)
+            assert settled[0]["owner"] == successor, (settled[0]["owner"], successor)
+            rows = history()
+            ids = [m["id"] for m in rows]
+            proof = settled[0]["body"]
+            assert (proof["native_input_id"], proof["generation"], proof["delivery_id"]) == (
+                nid, issues[0]["gen"], first_status["delivery_id"]), proof
+            terminal_row = rows[ids.index(proof["terminal_message_id"])]
+            assert terminal_row["type"] == "idle" and ids.index(terminal_row["id"]) > ids.index(nid), terminal_row
+            print(f"anchor aged by {turns} ordinary turns ({len(rows)} messages); settled "
+                  f"{int((time.monotonic() - opened) * 1000)} ms after the refusal was lifted, with a later idle "
+                  f"{len(rows) - 1 - ids.index(terminal_row['id'])} messages from the newest")
+            second = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
+                "recipient": "opencode:" + session, "payload": "NEXT_WAKE_PAYLOAD", **scope})
+            assert second.status_code == 200, second.text
+            eventually(lambda: len(wake_inputs()) == 2 and idle_now(), 60)
+            status = client.get("/relay/messages/" + second.json()["message_id"], params=scope).json()["deliveries"][0]
+            new_input = wake_inputs()[-1]
+            assert (status["state"], status["attempts"]) == ("delivered", 1), status
+            assert new_input["metadata"]["delivery_id"] == status["delivery_id"], new_input
+            assert first_idle_after(new_input["id"])["outcome"] == "succeeded"
+            print("next delivery: one wake input, ACKed once, first idle succeeded")
+            return
 
         # Ordinary turn, held busy by the mock provider.
         threading.Thread(target=lambda: api("POST", f"/api/session/{session}/prompt",
