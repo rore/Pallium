@@ -1886,6 +1886,9 @@ def test_codex_awaiting_set_is_materialized_and_capped_in_sql(tmp_path: Path) ->
     app = create_app(_test_config(tmp_path))
     scope = {"container_ref": "codex-awaiting-cap"}
     with TestClient(app) as client:
+        empty = client.get("/dashboard/api/relay/summary").json()["awaiting_recipient_checkin"]
+        assert (empty["count"], empty["failure_count"], empty["oldest_age_seconds"], empty["details"]) == (0, 0, None, [])
+        assert empty["details_truncated"] is False
         client.post("/relay/turn", json={"runtime": "codex", "session_ref": "target", **scope}).raise_for_status()
         client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": "sender", **scope}).raise_for_status()
         sent = [client.post("/relay/messages", json={
@@ -1896,9 +1899,11 @@ def test_codex_awaiting_set_is_materialized_and_capped_in_sql(tmp_path: Path) ->
         with storage._relay_session_factory() as session:
             session.execute(text("UPDATE relay_sessions SET last_seen_at=:at WHERE runtime='codex'"),
                             {"at": now - timedelta(minutes=5)})
+            delivery_ids = []
             for n, message in enumerate(sent):
                 delivery_id = session.execute(text("SELECT id FROM relay_deliveries WHERE message_id=:m"),
                                               {"m": message["message_id"]}).scalar_one()
+                delivery_ids.append(delivery_id)
                 session.add(RelayDeliveryTraceRecord(
                     id=f"cap-trace-{n}", attempt_id=f"cap-attempt-{n}", delivery_id=delivery_id,
                     message_id=message["message_id"], stage="completed",
@@ -1915,9 +1920,11 @@ def test_codex_awaiting_set_is_materialized_and_capped_in_sql(tmp_path: Path) ->
 
         summary = client.get("/dashboard/api/relay/summary").json()["awaiting_recipient_checkin"]
         event.remove(engine, "before_cursor_execute", capture)
-        assert (summary["count"], summary["failure_count"], len(summary["details"])) == (27, 1, 25)
-        assert summary["details_truncated"] is True
-        assert summary["details"][0]["delivery_id"] != summary["details"][-1]["delivery_id"]
+        # Totals span all 27; the only failure is the newest trace, outside the 25 details.
+        assert (summary["count"], summary["failure_count"], summary["details_truncated"]) == (27, 1, True)
+        assert 60 <= summary["oldest_age_seconds"] < 120  # the oldest trace, not the oldest detail row
+        assert [row["delivery_id"] for row in summary["details"]] == delivery_ids[:25]  # oldest trace first
+        assert all(row["trace_outcome"] == "accepted" for row in summary["details"])
         assert len(awaiting) == 1
         statement, params = awaiting[0]
         assert "LIMIT" in statement.upper()

@@ -17,7 +17,7 @@
 **Material assumptions:** The awaiting set (pending, unattempted Codex deliveries with a newer trace) is materialized in full before the window and the limit. That is bounded by pending Codex mail, not by sessions or traces. If pending Codex mail can reach very large numbers, revisit this together with diagnostic-lane isolation.
 **Plan:** Replace the inlined subquery and the four statements with one `select(awaiting, count().over(), min(trace_recorded_at).over(), sum(failed or deferred).over())`, ordered by (trace time, delivery ID), LIMIT 25. Empty results default to 0 and None.
 **Verification plan:**
-- Plan regression and cap → `test_codex_awaiting_set_is_materialized_and_capped_in_sql`: 27 awaiting deliveries, one failed; asserts count 27, failure 1, 25 details, truncated, exactly one awaiting statement with LIMIT, and `MATERIALIZE awaiting` in its plan. It fails on the previous code.
+- Plan regression and cap → `test_codex_awaiting_set_is_materialized_and_capped_in_sql`. Empty: count 0, failure 0, oldest None, no details, not truncated. With 27 awaiting deliveries, the only failure is the newest trace, outside the 25 details: it asserts count 27, failure 1, truncated, an oldest age from the oldest trace, the 25 details in oldest-trace order, exactly one awaiting statement with LIMIT, and `MATERIALIZE awaiting` in its plan. It fails on the previous code.
 - No regression → `tests/test_dashboard.py` and `tests/test_relay_wake_health.py`.
 - Real data → replay the summary's recorded SQL on read-only copies of the live stores.
 **Plan review:** Agent technical review: @pallium-manager, relay-reply-cdb5841c. Materialize the set but keep the 25-row cap in SQL, using window aggregates or the existing totals queries. The first candidate `c0c7e685` read the whole set into Python.
@@ -30,5 +30,5 @@
 
 - Mutation check: the new test fails on `origin/main` (no awaiting statement is materialized) and passes on the fix.
 - `tests/test_dashboard.py` and `tests/test_relay_wake_health.py`: 172 passed.
-- Read-only copies of the live stores: the awaiting statement takes 0.079 s, and the whole relay summary 0.515 s for 28 statements. Before, the ordered query was aborted at 20 s.
+- Read-only copies of the live stores, replaying the exact statements of the revision: the awaiting statement takes 0.079 s, its plan includes `MATERIALIZE awaiting`, and it returns the 3 live awaiting rows with total 3. The whole relay summary takes 0.515 to 0.548 s for 28 statements. Before, the ordered query was aborted at 20 s.
 - Audit of every GET `/dashboard/api` route plus `/status` and queue health, replayed on the copies: all under 0.52 s. An AST scan found no per-row queries; the only loop is the fixed 3-runtime count. SQL was recorded on an empty store, and the app was not run on live copies, to keep wake machinery away from real pending deliveries.
