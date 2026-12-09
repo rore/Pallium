@@ -31,6 +31,9 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "native-final-move", "unknown-type", "array-url",
     "timeout", "malformed-registration", "oversize-registration", "empty-page",
     "malformed-page", "malformed-cursor", "invalid-record-id", "missing-idle",
+    # Outside-page proof (anchor older than the latest full page) on measured hosts only.
+    "o-success", "o-244", "o-unknown", "o-in-page", "o-exact-404", "o-exact-wrong", "o-partial",
+    "o-no-idle", "o-changed", "o-revert", "o-duplicate",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, case):
     workspace = tmp_path / "workspace"
@@ -41,7 +44,10 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, case):
     base = _setup(client, session="ses_history_wake", location=str(workspace), enroll=False)
     sent = _send(client, base, "HISTORY_PAYLOAD_שלום_界").json()
     calls = []
-    host = {"pid": None, "page": {"data": [], "cursor": {"previous": None, "next": None}}}
+    host = {"pid": None, "page": {"data": [], "cursor": {"previous": None, "next": None}}, "exact": None}
+    version = {"o-244": "2.4.4", "o-unknown": "2.4.5"}.get(case, "2.4.6" if case.startswith("o-") else "2.4.3")
+    positive = case in ("success", "legacy-abort", "199", "200", "failed", "interrupted", "backend-close",
+                        "terminal-close", "o-success", "o-244", "o-in-page")
 
     class HTTP(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -56,6 +62,9 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, case):
             elif self.path == "/fixture/history":
                 host["page"] = body
                 value, status = {}, 200
+            elif self.path == "/fixture/exact":
+                host["exact"] = body
+                value, status = {}, 200
             elif self.path.startswith("/api/"):
                 expected = "Basic " + base64.b64encode(b"opencode:isolated-auth").decode()
                 assert self.headers.get("Authorization") == expected
@@ -67,8 +76,10 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, case):
                     self.end_headers()
                     return
                 value, status = ({"pid": host["pid"] + int(case == "wrong-info-pid"),
-                                  "version": "wrong" if case == "wrong-info-version" else "2.4.3"}, 200) \
+                                  "version": "wrong" if case == "wrong-info-version" else version}, 200) \
                     if self.path == "/api/info" else (host["page"], 500 if case == "http-error" else 200)
+                if "/message/" in self.path:
+                    value, status = ({"data": host["exact"]}, 200) if host["exact"] else ({}, 404)
                 if case == "oversize-body" and "/message?" in self.path:
                     value = {"oversize": "x" * (4 * 1024 * 1024)}
             else:
@@ -123,7 +134,7 @@ syncBuiltinESMExports();
 const mode=process.env.HISTORY_CASE,cwd=process.env.HISTORY_DIRECTORY,id='ses_history_wake';
 if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefined});
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
-let tick,cleanup,compacted=false,historyReads=0,waits=0;
+let tick,cleanup,compacted=false,historyReads=0,waits=0,exactReads=0;
 let corroborations=0;
 globalThis.setInterval=fn=>{tick=fn;return{unref(){}}};
 globalThis.clearInterval=()=>{};
@@ -138,6 +149,13 @@ globalThis.fetch=async(input,options)=>{
   assert.equal(url.search,'?limit=200&order=desc');
   await publishHistory();
  }
+ if(url.pathname.includes('/message/')){
+  assert.equal(decodeURIComponent(url.pathname.split('/message/')[1]),native[0].id);
+  exactReads++;
+  const exact=mode==='o-exact-404'?null:structuredClone(native[0]);
+  if(mode==='o-exact-wrong')exact.metadata.generation++;
+  await originalFetch(origin+'/fixture/exact',{method:'POST',body:JSON.stringify(exact)});
+ }
  const response=await originalFetch(input,options);
  calls.push({body:options?.body?JSON.parse(options.body):null,status:response.status});
  return response;
@@ -145,7 +163,7 @@ globalThis.fetch=async(input,options)=>{
 const terminals=()=>calls.filter(c=>c.body?.operation==='terminal'&&c.status===200);
 const nativeGet=async()=>({id:mode==='native-delete'&&historyReads?'ses_other':id,
  location:{directory:(mode==='native-move'&&historyReads||mode==='native-final-move'&&historyReads>=2)?cwd+'/moved':cwd},
- revert:mode==='native-revert'&&historyReads?{}:null});
+ revert:(mode==='native-revert'||mode==='o-revert')&&historyReads?{}:null});
 const history=async args=>{
  historyReads++;
  if(mode==='error')throw Error('isolated range error');
@@ -166,7 +184,10 @@ const history=async args=>{
  if(mode==='reordered'&&historyReads%2===0)data.reverse();
  if(mode==='unknown-type')data[0].type='unknown';
  if(mode==='invalid-record-id')data[0].id='invalid';
- if(mode==='missing-idle')data=data.filter(row=>row.type!=='idle');
+ if(mode==='missing-idle'||mode==='o-no-idle')data=data.filter(row=>row.type!=='idle');
+ if(mode==='o-changed'&&historyReads>=4)data.at(-1).id='msg_other_idle';
+ if(mode==='o-duplicate')data[0]={...data[1]};
+ if(mode==='o-partial')return{data:[anchor,...data].reverse().slice(0,199),cursor:{previous:'p',next:'n'}};
  if(mode==='empty-page')return{data:[],cursor:{previous:null,next:null}};
  if(mode==='backend-close'&&historyReads===1)await fetch(origin+'/fixture/close',{method:'POST'});
  if(mode==='oversize')return{data:Array.from({length:201},(_,n)=>({type:'synthetic',id:'msg_over_'+n})),cursor:{previous:'p',next:'n'}};
@@ -176,7 +197,7 @@ const history=async args=>{
 const serviceFile=path.join(process.env.XDG_STATE_HOME,'opencode','service.json');
 mkdirSync(path.dirname(serviceFile),{recursive:true});
 const service={id:'isolated-registration',pid:mode==='wrong-pid'?process.pid+1:process.pid,
- version:mode==='unsupported'?'2.4.2':'2.4.3',url:origin.replace('localhost','127.0.0.1'),password:'isolated-auth'};
+ version:mode==='unsupported'?'2.4.2':process.env.HISTORY_VERSION,url:origin.replace('localhost','127.0.0.1'),password:'isolated-auth'};
 if(mode==='no-auth')delete service.password;
 if(mode==='remote-url')service.url='http://192.0.2.1:12345';
 if(mode==='url-auth')service.url='http://user:password@localhost:12345';
@@ -213,7 +234,7 @@ const session={
  wait:async()=>{
   waits++;
   if(compacted)return;
-  const length=['199','200','201'].includes(mode)?Number(mode)-1:3;
+  const length=['199','200','201'].includes(mode)?Number(mode)-1:mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
   for(let n=0;n<length-1;n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
   native.push({type:'idle',id:'msg_terminal_history',outcome:['failed','interrupted'].includes(mode)?mode:'succeeded'});
   compacted=true;
@@ -234,7 +255,7 @@ try{
  if(mode==='reload'){await cleanup();cleanup=await production.setup(ctx);
   await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.status===409));}
  // Close during a granted, unsettled wake is deferred, so the wake still settles.
- const positive=['success','legacy-abort','199','200','failed','interrupted','backend-close','terminal-close'].includes(mode);
+ const positive=process.env.HISTORY_POSITIVE==='1';
  // Explicit ticks run actual plugin polls; no ordinary prompt or receipt mutation.
  for(let n=0;n<4&&!terminals().length;n++){
   tick();await new Promise(resolve=>setTimeout(resolve,50));
@@ -249,7 +270,7 @@ try{
  else assert.equal(terminals().length,0,JSON.stringify(calls));
  assert.equal(prompts.length,1);
  assert.equal(calls.filter(c=>c.body?.delivery_id&&c.body?.claim_token).length,1,'one public ACK');
- writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,waits,prompts,terminals:terminals(),logs}));
+ writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,waits,prompts,terminals:terminals(),logs}));
 }finally{await cleanup?.()}
 """, encoding="utf-8")
     root = Path(__file__).resolve().parents[1]
@@ -262,7 +283,8 @@ try{
         env[key] = str(directory)
     env.update(PALLIUM_PORT=str(server.server_port), HISTORY_CASE=case, HISTORY_DIRECTORY=str(workspace),
                HISTORY_PLUGIN=(root / "integrations/opencode/.opencode/plugins/pallium-v2.mjs").as_uri(),
-               HISTORY_REPORT=str(tmp_path / "report.json"))
+               HISTORY_REPORT=str(tmp_path / "report.json"), HISTORY_VERSION=version,
+               HISTORY_POSITIVE=str(int(positive)))
     try:
         result = subprocess.run([shutil.which("node") or "node", str(program)], cwd=workspace, env=env,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -272,8 +294,12 @@ try{
         delivered, = client.get("/relay/messages/" + sent["message_id"], params=SCOPE).json()["deliveries"]
         assert (delivered["state"], delivered["attempts"]) == ("delivered", 1)
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
-        assert len(terminals) == int(case in ("success", "legacy-abort", "199", "200", "failed", "interrupted",
-                                              "backend-close", "terminal-close"))
+        assert len(terminals) == int(positive)
+        report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+        if case in ("o-success", "o-244"):
+            assert report["exactReads"] == 2, report  # Exact read before the page, in both proofs.
+        elif not case.startswith("o-"):
+            assert report["exactReads"] == 0, report  # In-page and 2.4.3 behavior never read outside the page.
         if case in ("backend-close", "terminal-close"):
             closes = [row for row in calls if row["path"] == "/fixture/close"]
             assert closes and all(row["status"] == 409 for row in closes)
