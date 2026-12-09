@@ -5206,3 +5206,26 @@ test("an open entry for generation N does not block generation N+1", async () =>
     assert.equal(f.native.prompt.length, 1);
   } finally { await f.close(); }
 });
+
+for (const mode of ["detach refused 409", "detach aborted"]) {
+  test(`recreated item's marked retry answered unreleased cannot continue unmarked while an earlier marker is open: ${mode}`, async () => {
+    let lost = 0;
+    const f = await lostGrantFixture({ wake: snapshot({ unissued: true }),
+      issue: () => ++lost <= 2 ? lostResponse() : undefined, // unmarked #1 and marked A lost
+      detach: (body, init) => mode === "detach aborted"
+        ? new Promise((resolve) => init.signal.addEventListener("abort", () => resolve(null), { once: true }))
+        : { ok: false, status: 409, text: async () => JSON.stringify({ detail: "OpenCode wake custody is unresolved" }), body: { cancel: async () => {} } } });
+    try {
+      f.state.legacyNext = true; // any unmarked issue after the first would be answered legacy
+      await f.tick(); await f.tick();
+      assert.equal(f.issues().length, 2);
+      await recreateItem(f, mode === "detach aborted" ? 700 : 0); // wake stays unissued: marked retry answers unreleased
+      const before = f.issues().length;
+      await f.tick(); await f.tick();
+      await pause();
+      assert.ok(f.issues().length > before, "the recreated item sent a marked retry");
+      assert.equal(f.issues().filter((b) => !b.unsubmitted).length, 1, "A is still open: no unmarked issue");
+      assert.equal(f.native.prompt.length, 0);
+    } finally { await f.close(); }
+  });
+}
