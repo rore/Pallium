@@ -988,11 +988,15 @@ class RelayOpenCodeWakeRequest(BaseModel):
             raise ValueError("max_messages is supported only for OpenCode context")
         snapshot = (self.generation, self.delivery_id, self.native_input_id)
         needed = self.operation in {"admitted", "terminal", "context", "issue"}
-        if needed and any(value is None for value in snapshot):
+        # An enroll may carry a complete settlement proof (snapshot + terminal) for a successor.
+        proof = self.operation == "enroll" and self.terminal_message_id is not None
+        if (needed or proof) and any(value is None for value in snapshot):
             raise ValueError("this operation requires the complete native wake snapshot")
-        if not needed and any(value is not None for value in snapshot):
+        if not (needed or proof) and any(value is not None for value in snapshot):
             raise ValueError("this operation does not accept a native wake snapshot")
-        if (self.terminal_message_id is not None) != (self.operation == "terminal"):
+        if self.terminal_message_id is not None and self.operation not in {"terminal", "enroll"} or (
+            self.operation == "terminal" and self.terminal_message_id is None
+        ):
             raise ValueError("terminal_message_id is required only for terminal settlement")
         return self
 

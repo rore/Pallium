@@ -265,12 +265,25 @@ export default {
       if (!current() || !scope(id) || !item.endpointId || !await owned(id, item, signal, undefined, guard) || !current()) return;
       if (recovery && !recovery.current()) return;
       const request = wakeResponseContext(id, item);
-      const response = await wakeRequest(id, item, "enroll", {}, (status, error) => {
-        // The intentional custody defer: not retried until a natural lifecycle event enrolls again.
-        if (status === 409 && error?.detail === "OpenCode wake custody is unresolved") item.custodyDeferred = true;
+      let deferred = false;
+      let response = await wakeRequest(id, item, "enroll", {}, (status, error) => {
+        // The intentional custody defer: retried on this chat's next idle or lifecycle event.
+        if (status === 409 && error?.detail === "OpenCode wake custody is unresolved") item.custodyDeferred = deferred = true;
+        // A reload's successor: retried on this chat's next idle (see the event loop).
+        if (deferred || status === 409 && error?.detail === "OpenCode endpoint already has a live native owner") item.enrollRefused = true;
         recovery?.onHttpError?.(status, error);
       }, recovery?.request);
-      if (response) item.custodyDeferred = false;
+      if (deferred && !recovery) {
+        // A successor (plugin reload) settles only with exact native proof: this endpoint's wake
+        // input followed by its own terminal record. Relay checks it against the unsettled snapshot.
+        let history = null;
+        try { history = rows(await ctx.session.context({ sessionID: id })); } // May reject while a location is disposed.
+        catch (error) { log(`V2 successor proof deferred: ${String(error)}`); }
+        const proof = history && settledWakeProof(history, item.endpointId);
+        if (proof && current() && await owned(id, item, signal) && current())
+          response = await wakeRequest(id, item, "enroll", proof);
+      }
+      if (response) item.custodyDeferred = item.enrollRefused = false;
       if (typeof response?.wait_token === "string") { waitToken = response.wait_token; tokenArrived(); }
       if (guard && !guard.valid) return;
       if (recovery && !recovery.accept(request, response)) return;
@@ -293,6 +306,34 @@ export default {
       const idle = messages.slice(index + 1).find((m) => m?.type === "idle");
       return validInput(idle?.id) && idle.id !== wake.native_input_id &&
         ["succeeded", "failed", "interrupted"].includes(idle.outcome) ? idle.id : null;
+    };
+    // Successor handoff proof, stricter than the owner's own settlement: this endpoint's exact last
+    // wake marker, unique in history, then its first idle (recognized outcome) with no user input
+    // between. Stock dedupes a same-ID prompt (queued or delivered: no new input or model call),
+    // so a delayed former submission adds at most an input-less idle after this one.
+    // A refused successor's retries share one per-chat in-flight guard. Returns null when one
+    // is already in flight, else whether this enroll succeeded.
+    const retryEnroll = async (id, item) => {
+      if (item.enrollRetrying) return null;
+      item.enrollRetrying = true;
+      try { return !!await enroll(id, item); }
+      catch (error) { log(`V2 enroll retry deferred: ${String(error)}`); return false; }
+      finally { item.enrollRetrying = false; }
+    };
+    const settledWakeProof = (messages, endpointId) => {
+      const prefix = `msg_pallium_${String(endpointId).slice(14)}_`;
+      const markers = messages.filter((m) => m?.type === "user" && m.metadata?.pallium_relay_wake === true);
+      const input = markers.at(-1);
+      if (!input || input.text !== WAKE_TEXT || !Number.isInteger(input.metadata.generation) ||
+          !validDelivery(input.metadata.delivery_id) || input.id !== prefix + input.metadata.generation) return null;
+      if (messages.filter((m) => m?.id === input.id).length !== 1 ||
+          markers.some((m) => m !== input && m.metadata.generation === input.metadata.generation)) return null;
+      const index = messages.indexOf(input);
+      const next = messages.slice(index + 1).find((m) => m?.type === "user" || m?.type === "idle");
+      if (next?.type !== "idle" || !validInput(next.id) || next.id === input.id ||
+          !["succeeded", "failed", "interrupted"].includes(next.outcome)) return null;
+      return { generation: input.metadata.generation, delivery_id: input.metadata.delivery_id,
+        native_input_id: input.id, terminal_message_id: next.id };
     };
     const sameWake = (a, b) => a && b &&
       ["generation", "delivery_id", "native_input_id", "scope_generation", "admitted", "terminal"].every((key) => a[key] === b[key]) &&
@@ -1316,6 +1357,17 @@ export default {
             if (current()) pallium.removeSessionPin(id);
           } else if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed" || event.type === "session.idle") {
             void ingestAssistant(id);
+            // A refused successor retries when its chat goes idle: the old instance may have stopped and
+            // the unsettled wake input drained. A still-live old lease gets one retry after it can lapse.
+            // One retry in flight per chat across these events and the delayed retry; a
+            // rejection defers only this chat.
+            const item = sessions.get(id);
+            if (item?.enrollRefused && !item.enrollRetrying) void retryEnroll(id, item).then((ok) => {
+              if (ok !== false || !item.enrollRefused || item.enrollRetry || !live(id, item)) return;
+              const retry = item.enrollRetry = rest(16000)
+                .then(() => live(id, item) && item.enrollRefused && retryEnroll(id, item))
+                .finally(() => { if (item.enrollRetry === retry) item.enrollRetry = null; });
+            });
           } else if (event.type === "session.created") {
             void restore(id);
           }
