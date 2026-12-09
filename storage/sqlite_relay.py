@@ -351,6 +351,8 @@ class SQLiteRelayMixin:
             "admitted": bool(wake.admitted),
             "terminal": bool(wake.terminal),
             "retry_exhausted": wake.failures >= 20,
+            # Authoritative "never granted" for this generation; NULL (pre-column) never qualifies.
+            "unissued": wake.issued == 0,
         }
 
     def _opencode_binding(self, db, request, current, *, enrollment=False, reacquire=False):
@@ -426,7 +428,7 @@ class SQLiteRelayMixin:
         self, *, operation, session_ref, container_ref, endpoint_id, scope_generation,
         native_location, owner_id, generation=None, delivery_id=None,
         native_input_id=None, terminal_message_id=None, max_chars=2300, max_messages=1,
-        require_unclaimed=False, now=None,
+        require_unclaimed=False, unsubmitted=False, now=None,
     ) -> dict[str, Any]:
         request = dict(
             session_ref=session_ref, container_ref=container_ref, endpoint_id=endpoint_id,
@@ -506,7 +508,29 @@ class SQLiteRelayMixin:
                 # This orders against authorization only, not the stock inbox insertion after it.
                 if wake.admitted or wake.terminal:
                     raise RelayConflictError("OpenCode wake is already admitted or terminal")
-                if wake.issued != 0:
+                if unsubmitted is True:
+                    # The granted owner (custody blocks any other) proves it never invoked the
+                    # native prompt for this generation. A marked issue never authorizes a prompt:
+                    # it releases an ordinarily ACKed anchor like "skipped", or changes nothing.
+                    anchor = db.get(RelayDeliveryRecord, wake.delivery_id) if wake.issued in (0, 1) else None
+                    if wake.issued == 0 and (anchor is None or anchor.state == "delivered"):
+                        # Never granted and already settled: the existing never-issued skip.
+                        wake.delivery_id = None
+                        wake.failures = 0
+                        issue = "skipped"
+                    elif (wake.issued == 1 and wake.claim_attempts is None
+                          and anchor is not None and anchor.state == "delivered"):
+                        wake.delivery_id = None
+                        wake.failures = wake.issued = 0
+                        issue = "skipped"
+                    elif wake.claim_attempts is None and anchor is not None:
+                        # Still unsettled: authorize here, as unmarked would, in this same writer
+                        # transaction so no ordinary ACK can commit between check and authorization.
+                        issue = "granted" if wake.issued == 0 else "legacy"
+                        wake.issued = 1
+                    else:
+                        issue = "unreleased"
+                elif wake.issued != 0:
                     # Possibly issued (granted before) or unknown (row predates the column): keep
                     # main's stable-ID submit, which stock OpenCode deduplicates. Never skip it.
                     issue = "legacy"

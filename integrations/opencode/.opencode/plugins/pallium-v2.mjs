@@ -80,6 +80,9 @@ export default {
   async setup(ctx) {
     const cwd = ctx.location.directory;
     const ownerId = "opencode-owner-" + randomUUID().replaceAll("-", "");
+    // Owner-lifetime fence: exact wake bindings with a marked (unsubmitted) issue that may still
+    // commit. Item recreation under this owner must never authorize an unmarked prompt for them.
+    const openMarks = new Map();
     const sessions = new Map();
     const assistantChecks = new Map();
     const registrations = [];
@@ -142,6 +145,8 @@ export default {
         item.lastAssistant = null;
         item.busy = false;
         item.wakeBusy = false;
+        item.issueProof = null; // Lost-grant proof never crosses a scope change.
+        item.issueFence = null;
         // Relay claims are generation-scoped; role snapshots remain immutable
         // so delayed assistant output can still bind to its original input.
         item.naturalClaims = new Map();
@@ -598,11 +603,51 @@ export default {
           // Relay orders an ordinary ACK against this grant: "skipped" means the delivery was
           // already ACKed and nothing was ever issued. A lost grant retries on the next poll.
           // Plugin and service ship together: without a grant, nothing is submitted.
-          const grant = await wakeRequest(id, item, "issue", fields);
-          if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
-          if (!await owned(id, item, signal) || !current()) return;
-          await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
-            metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
+          // Lost-grant proof (live item only): seeded solely by an authoritative `unissued`
+          // snapshot of this exact generation; `attempted` is sticky; one exclusive fence covers
+          // issue through prompt invocation (wakeBusy can be reset by a rejected poll response).
+          // A marked issue never authorizes. While one may still commit (openMarks, owner lifetime),
+          // no unmarked issue or prompt for that exact binding; marked retries stay safe.
+          if (item.issueFence) return;
+          let proof = item.issueProof;
+          if (!proof || fields.generation > proof.generation)
+            proof = item.issueProof = { ...fields, unissued: false, attempted: false, lost: false };
+          const exact = proof.generation === fields.generation && proof.delivery_id === fields.delivery_id &&
+            proof.native_input_id === fields.native_input_id;
+          if (exact && wake.unissued === true) proof.unissued = true;
+          // A newer scope or generation of this endpoint proves an older binding can never match.
+          for (const [key, mark] of openMarks) if (mark.endpointId === endpointId && (mark.scopeGeneration < scopeGeneration ||
+              mark.scopeGeneration === scopeGeneration && mark.generation < fields.generation)) openMarks.delete(key);
+          const markKey = [endpointId, scopeGeneration, fields.generation, fields.delivery_id, fields.native_input_id].join("|");
+          const fence = item.issueFence = {};
+          let authorized = false;
+          try {
+            if (exact && !proof.attempted && (proof.lost && proof.unissued || openMarks.has(markKey))) {
+              const mark = openMarks.get(markKey) ??
+                { endpointId, scopeGeneration, generation: fields.generation, open: 0 };
+              openMarks.set(markKey, mark);
+              mark.open++;
+              const retired = await wakeRequest(id, item, "issue", { ...fields, unsubmitted: true });
+              if (retired?.issue === "skipped") { openMarks.delete(markKey); return; } // Exact release.
+              const authorizing = retired?.issue === "granted" || retired?.issue === "legacy";
+              if (!authorizing && retired?.issue !== "unreleased") return; // Unknown outcome: stays open.
+              if (--mark.open === 0 && openMarks.get(markKey) === mark) openMarks.delete(markKey);
+              // A marked authorization never falls through to another issue; it counts only as the
+              // sole open marker (an earlier unknown one could still commit a release).
+              if (authorizing) authorized = !openMarks.has(markKey);
+              if (authorizing && !authorized) return;
+            }
+            if (!authorized) {
+              if (!exact || openMarks.has(markKey)) return;
+              const grant = await wakeRequest(id, item, "issue", fields);
+              if (!grant) proof.lost = true;
+              if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
+            }
+            if (!await owned(id, item, signal) || !current() || openMarks.has(markKey)) return;
+            proof.attempted = true; // Synchronously before the native call; never cleared.
+            await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
+              metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
+          } finally { if (item.issueFence === fence) item.issueFence = null; }
         }
         if (!await owned(id, item, signal) || !current()) return;
         if (!observed(rows(await ctx.session.context({ sessionID: id })))) return;
