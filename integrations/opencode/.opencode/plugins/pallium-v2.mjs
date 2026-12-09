@@ -276,7 +276,10 @@ export default {
       if (deferred && !recovery) {
         // A successor (plugin reload) settles only with exact native proof: this endpoint's wake
         // input followed by its own terminal record. Relay checks it against the unsettled snapshot.
-        const proof = settledWakeProof(rows(await ctx.session.context({ sessionID: id })), item.endpointId);
+        let history = null;
+        try { history = rows(await ctx.session.context({ sessionID: id })); } // May reject while a location is disposed.
+        catch (error) { log(`V2 successor proof deferred: ${String(error)}`); }
+        const proof = history && settledWakeProof(history, item.endpointId);
         if (proof && current() && await owned(id, item, signal) && current())
           response = await wakeRequest(id, item, "enroll", proof);
       }
@@ -1347,11 +1350,19 @@ export default {
             void ingestAssistant(id);
             // A refused successor retries when its chat goes idle: the old instance may have stopped and
             // the unsettled wake input drained. A still-live old lease gets one retry after it can lapse.
+            // One retry in flight per chat across these events; a rejection defers only this chat.
             const item = sessions.get(id);
-            if (item?.enrollRefused) void enroll(id, item).then((ok) => {
-              if (ok || !item.enrollRefused || item.enrollRetry || !live(id, item)) return;
-              item.enrollRetry = rest(16000).then(() => { item.enrollRetry = null; return live(id, item) && item.enrollRefused && enroll(id, item); });
-            });
+            if (item?.enrollRefused && !item.enrollRetrying) {
+              item.enrollRetrying = true;
+              void enroll(id, item).then((ok) => {
+                if (ok || !item.enrollRefused || item.enrollRetry || !live(id, item)) return;
+                const retry = item.enrollRetry = rest(16000)
+                  .then(() => live(id, item) && item.enrollRefused && enroll(id, item))
+                  .catch((error) => log(`V2 enroll retry deferred: ${String(error)}`))
+                  .finally(() => { if (item.enrollRetry === retry) item.enrollRetry = null; });
+              }).catch((error) => log(`V2 enroll retry deferred: ${String(error)}`))
+                .finally(() => { item.enrollRetrying = false; });
+            }
           } else if (event.type === "session.created") {
             void restore(id);
           }

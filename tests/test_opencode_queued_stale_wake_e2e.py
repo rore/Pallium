@@ -105,7 +105,8 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             elif body:
                 ops.append({"op": body["operation"], "status": response.status_code, "owner": body.get("owner_id"),
                             "issue": response.json().get("issue") if response.is_success else None,
-                            "text": response.text if body["operation"] in ("context", "enroll") else None, "at": time.monotonic()})
+                            "text": response.text if body["operation"] in ("context", "enroll") else None, "at": time.monotonic(),
+                            "body": body if body["operation"] == "enroll" else None})
                 note(f"relay op {body['operation']} status={response.status_code}" + (
                     f" issue={ops[-1]['issue']}" if body["operation"] == "issue" else ""))
                 if is_issue and nth <= 2:
@@ -477,6 +478,18 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             settled = [o for o in successor_enrolls if o["status"] == 200]
             assert settled and settled[0]["at"] > release_at, "the successor never settled the drained input"
             assert settled[0]["at"] - release_at < 25, "settlement must follow the drained input's idle, not a later turn"
+
+            def first_idle_after(native_id):
+                ordered = sorted(seen["msg"].values(), key=lambda m: (m["time_created"], m.get("seq") or 0))
+                at = next(i for i, m in enumerate(ordered) if m["id"] == native_id)
+                nxt = next(m for m in ordered[at + 1:] if m.get("type") in ("user", "idle"))
+                assert nxt.get("type") == "idle", f"user input between {native_id} and its idle"
+                return nxt
+            original_idle = first_idle_after(nid)
+            proof = settled[0]["body"]
+            assert {k: proof.get(k) for k in ("generation", "delivery_id", "native_input_id", "terminal_message_id")} == {
+                "generation": issues[0]["gen"], "delivery_id": client.get("/relay/messages/" + sent_box["message_id"], params=scope).json()["deliveries"][0]["delivery_id"],
+                "native_input_id": nid, "terminal_message_id": original_idle["id"]}, proof
             t2 = time.monotonic()
             note("SEND second relay message")
             second = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
@@ -493,7 +506,13 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             print("reload phase 2: wake rows:", len(wake_rows()), "delivery:", status["state"],
                   "successor ops:", [(o["op"], o["status"]) for o in ops if o["owner"] != first_owner][-6:])
             assert len(wake_rows()) == 2, "the second message must wake the idle chat exactly once"
-            assert status["state"] == "delivered", status
+            assert status["state"] == "delivered" and status["attempts"] == 1, status
+            second_issue = [i for i in issues if i["gen"] != issues[0]["gen"]]
+            assert len({i["nid"] for i in second_issue}) == 1 and second_issue[0]["issue"] == "granted", issues
+            second_nid = second_issue[0]["nid"]
+            second_row = seen["msg"][second_nid]
+            assert status["delivery_id"] in str(second_row.get("data")), "the second wake input carries its own delivery"
+            assert '"outcome":"succeeded"' in str(first_idle_after(second_nid).get("data")).replace(" ", "")
         stop.set()
         print("=== END; context ops:",
               [(o["status"], (o["text"] or "")[:200]) for o in ops if o["op"] == "context"])

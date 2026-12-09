@@ -899,6 +899,39 @@ for (const [refusal, retried] of [["OpenCode wake custody is unresolved", false]
   });
 }
 
+test("a refused successor survives a rejected proof read and overlapping idle events with one retry in flight", async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  let enrolls = 0, release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const refused = () => ({ ok: false, status: 409, body: { cancel: async () => {} },
+    text: async () => JSON.stringify({ detail: "OpenCode wake custody is unresolved" }) });
+  const f = await callerFixture({
+    fetch: async (path, body) => {
+      if (path !== "/relay/opencode/wake" || body.operation !== "enroll") return undefined;
+      if (++enrolls === 2) await held; // the first idle retry stays in flight
+      return refused();
+    },
+    context: async () => { throw new Error("location disposed"); },
+  });
+  const count = () => f.calls.filter((c) => c.body.operation === "enroll").length;
+  try {
+    await until(() => count() === 1, "startup enrollment refused for custody");
+    const idle = { type: "session.idle", data: { sessionID }, location: { directory: location } };
+    await f.emit(idle);
+    await until(() => count() === 2, "the idle event retries once");
+    await f.emit(idle);
+    await f.emit({ ...idle, type: "session.execution.succeeded" });
+    await pause();
+    assert.equal(count(), 2, "overlapping events never start a second in-flight retry");
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(unhandled, [], "a rejected proof read is handled and defers only this chat");
+    assert.ok(!f.calls.some((c) => c.body.operation === "enroll" && "terminal_message_id" in c.body), "no proof was sent");
+  } finally { process.off("unhandledRejection", onUnhandled); release(); await f.close(); }
+});
+
 test("discovery bootstraps a quiet chat still bound here (listed dormant past 24 h)", async () => {
   const f = await callerFixture({ list: [[{ ...relaySession, state: "dormant" }]] });
   try {
