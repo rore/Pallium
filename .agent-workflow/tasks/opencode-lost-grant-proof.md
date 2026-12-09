@@ -80,7 +80,7 @@ Agent technical review: independent Pallium manager, relay-reply-2a07c8b0 (2026-
 - The pending, NULL and wake-claimed controls keep custody.
 - The owner-lifetime fence stops a timed-out marked request from racing a later unmarked prompt after item recreation.
 Reviewed revision: `0e94e5c2ec36cf22a2f7d467845889513e545709`
-Verification adequacy:
+Verification adequacy: adequate for the delta, with the limits below.
 - The 125 focused Relay passes, the final plugin ordering controls and the earlier stock witness (`7aa372b6`) together cover the delta. Stock was not rerun on the final head.
 - Remaining limitation: an accepted or ambiguous native admission (the prompt was invoked, or a marker outcome is unknown) keeps the existing custody path. It can still fail once visibly, or wait for a natural turn.
 - Human result review and the required PR checkpoints still apply.
