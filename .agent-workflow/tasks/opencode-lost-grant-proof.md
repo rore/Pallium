@@ -15,7 +15,13 @@
 **Reason:** It changes when Relay releases a wake anchor (SQLite wake custody) and the plugin's concurrency around native submission.
 **Discovery:** See "Investigation" below: a stock lost-response reproduction shows grant, no native input, ordinary ACK, `legacy` re-submit and the incident's failed idle. Relay already defers owner change, detach and close while a granted wake is unsettled. A rejected poll response can reset `wakeBusy` while a flight runs, so `wakeBusy` is not an issue-through-prompt fence.
 **Material assumptions:** Only `runWake` invokes the native wake prompt, and it checks `current()` synchronously before that call, so a retired item cannot enter it. Wake generations only increase. If either stops holding, the proof is unsound.
-**Plan:** Server: view `unissued`; honor the strict marker only in the exact state and release like skipped. Plugin: live-item proof record for strictly newer generations, seeded from `unissued === true` of the exact identity, sticky `attempted` before the prompt, exclusive `issueFence` held across issue and prompt, reset on scope change.
+**Plan:** Server: the view adds `unissued`. A marked issue never authorizes a prompt: it releases an ordinarily ACKed anchor like skipped (exact state only) or answers `unreleased` with no change, and the anchor is looked up only for marked issues. Plugin, on the live item only:
+- The proof record exists only for strictly newer generations and is seeded from `unissued === true` of the exact identity.
+- The first issue is unmarked. A marked retry is sent only after an unmarked issue got no response; on `unreleased` the same flight continues unmarked.
+- An unknown marked outcome sets sticky `retiring`: that generation is never authorized or prompted again, because a late commit could release it.
+- `attempted` is sticky and set before the prompt.
+- An exclusive `issueFence` covers issue through prompt.
+- The record resets on scope change.
 **Verification plan:**
 - Relay positive and negatives, schema strictness, view, stale generation → `tests/test_opencode_relay_wake_e2e.py`, `tests/test_opencode_wake_on_send.py`.
 - Plugin seed, already-issued first observation, sticky attempted, stale generation, rejected-poll overlap, restart → `integrations/opencode/tests/v2-plugin.test.mjs`.
@@ -28,11 +34,12 @@
 
 ## Evidence
 
-- Relay and wake-on-send: 122 passed, 20 new.
-- Plugin: 335 tests, 333 passed. The 2 failures ("fresh supersession requires observed producer promotion before admission", "fresh supersession fences lifecycle and backend changes during settlement") fail identically on the parent revision. Run with the live port blocked.
-- Stock 2.4.4, all 3 passed:
-  - Lost grant: the retry is answered `skipped`; no wake native input or inbox row, no wake model request, no failed idle; one ACK by the ordinary turn. The next message wakes once and reaches a succeeded first idle.
-  - Control: after the prompt is invoked, the retry carries no marker and is answered `legacy`.
+- Result review round 1, NO-GO on `2f71289a`: a marked issue that timed out locally could commit after a later flight prompted. Corrected in `2078fc2e` and `6f179cd7` (the response schema admits `unreleased`).
+- Relay wake e2e: 107 passed. Covered: strict-True schema, `unreleased` over HTTP, a marked issue at issued 0 that neither grants nor skips, the ordering where the server cannot tell a stale marker, and the claimed-then-ACKed anchor never released.
+- Plugin: 337 tests, 335 passed with the live port blocked. The 2 failures are the "fresh supersession" pair, which also fail on the parent revision. New tests: the counterexample (the unknown marked outcome retires the generation; exactly one unmarked issue; no prompt), a single loss where the genuine wake prompts once, and a first issue that is unmarked. Mutation: without `retiring`, the counterexample test fails.
+- Stock 2.4.4, 3 passed:
+  - Lost grant: issue #1 unmarked, the marked retry answered `skipped`. No wake native input, model call or failed idle; one ACK. The next message wakes once and reaches a succeeded first idle.
+  - Control: unmarked `granted` then `legacy`, and never `skipped`.
   - Queued admission: unchanged.
 
 ## Investigation
