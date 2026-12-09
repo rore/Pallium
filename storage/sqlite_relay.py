@@ -351,6 +351,8 @@ class SQLiteRelayMixin:
             "admitted": bool(wake.admitted),
             "terminal": bool(wake.terminal),
             "retry_exhausted": wake.failures >= 20,
+            # Authoritative "never granted" for this generation; NULL (pre-column) never qualifies.
+            "unissued": wake.issued == 0,
         }
 
     def _opencode_binding(self, db, request, current, *, enrollment=False, reacquire=False):
@@ -426,7 +428,7 @@ class SQLiteRelayMixin:
         self, *, operation, session_ref, container_ref, endpoint_id, scope_generation,
         native_location, owner_id, generation=None, delivery_id=None,
         native_input_id=None, terminal_message_id=None, max_chars=2300, max_messages=1,
-        require_unclaimed=False, now=None,
+        require_unclaimed=False, unsubmitted=False, now=None,
     ) -> dict[str, Any]:
         request = dict(
             session_ref=session_ref, container_ref=container_ref, endpoint_id=endpoint_id,
@@ -506,12 +508,22 @@ class SQLiteRelayMixin:
                 # This orders against authorization only, not the stock inbox insertion after it.
                 if wake.admitted or wake.terminal:
                     raise RelayConflictError("OpenCode wake is already admitted or terminal")
-                if wake.issued != 0:
+                anchor = db.get(RelayDeliveryRecord, wake.delivery_id)
+                if (
+                    unsubmitted is True and wake.issued == 1 and wake.claim_attempts is None
+                    and anchor is not None and anchor.state == "delivered"
+                ):
+                    # The granted owner (custody blocks any other) proves it never invoked the
+                    # native prompt for this exact generation, and an ordinary turn ACKed the
+                    # anchor: nothing native exists to settle, so release it like "skipped".
+                    wake.delivery_id = None
+                    wake.failures = wake.issued = 0
+                    issue = "skipped"
+                elif wake.issued != 0:
                     # Possibly issued (granted before) or unknown (row predates the column): keep
                     # main's stable-ID submit, which stock OpenCode deduplicates. Never skip it.
                     issue = "legacy"
                 else:
-                    anchor = db.get(RelayDeliveryRecord, wake.delivery_id)
                     if anchor is None or anchor.state == "delivered":
                         # Never issued and already ACKed (or gone): release for the next delivery.
                         wake.delivery_id = None

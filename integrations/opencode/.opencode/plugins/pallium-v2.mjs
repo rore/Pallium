@@ -142,6 +142,8 @@ export default {
         item.lastAssistant = null;
         item.busy = false;
         item.wakeBusy = false;
+        item.issueProof = null; // Lost-grant proof never crosses a scope change.
+        item.issueFence = null;
         // Relay claims are generation-scoped; role snapshots remain immutable
         // so delayed assistant output can still bind to its original input.
         item.naturalClaims = new Map();
@@ -598,11 +600,26 @@ export default {
           // Relay orders an ordinary ACK against this grant: "skipped" means the delivery was
           // already ACKed and nothing was ever issued. A lost grant retries on the next poll.
           // Plugin and service ship together: without a grant, nothing is submitted.
-          const grant = await wakeRequest(id, item, "issue", fields);
-          if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
-          if (!await owned(id, item, signal) || !current()) return;
-          await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
-            metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
+          // Lost-grant proof (live item only): seeded solely by an authoritative `unissued`
+          // snapshot of this exact generation; `attempted` is sticky; one exclusive fence covers
+          // issue through prompt invocation (wakeBusy can be reset by a rejected poll response).
+          if (item.issueFence) return;
+          let proof = item.issueProof;
+          if (!proof || fields.generation > proof.generation)
+            proof = item.issueProof = { ...fields, unissued: false, attempted: false };
+          const exact = proof.generation === fields.generation && proof.delivery_id === fields.delivery_id &&
+            proof.native_input_id === fields.native_input_id;
+          if (exact && wake.unissued === true) proof.unissued = true;
+          const fence = item.issueFence = {};
+          try {
+            const unsubmitted = exact && proof.unissued && !proof.attempted;
+            const grant = await wakeRequest(id, item, "issue", unsubmitted ? { ...fields, unsubmitted: true } : fields);
+            if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
+            if (!await owned(id, item, signal) || !current()) return;
+            if (exact) proof.attempted = true; // Synchronously before the native call; never cleared.
+            await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
+              metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
+          } finally { if (item.issueFence === fence) item.issueFence = null; }
         }
         if (!await owned(id, item, signal) || !current()) return;
         if (!observed(rows(await ctx.session.context({ sessionID: id })))) return;
