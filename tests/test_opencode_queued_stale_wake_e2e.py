@@ -41,7 +41,19 @@ def test_lost_grant_after_prompt_keeps_custody(client, tmp_path):
     _scenario(client, tmp_path, legacy=False, control=True)
 
 
-def _scenario(client, tmp_path, legacy, control=False):
+def test_plugin_reload_after_grant_keeps_waking(client, tmp_path):
+    """Incident shape: the wake is granted and its prompt queued behind a busy turn, then the location is disposed
+    (`DELETE /api/debug/location`), so the plugin reloads under a new owner id. The successor must not stay
+    refused: after the original wake input drains, a second Relay message wakes the idle chat exactly once."""
+    _scenario(client, tmp_path, legacy=False, reload=True)
+
+
+def test_same_id_native_prompt_resubmission_report(client, tmp_path):
+    """Stock fact for successor proof: what a same-ID prompt does while queued and after its first idle."""
+    _scenario(client, tmp_path, legacy=False, probe=True)
+
+
+def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False):
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -93,7 +105,7 @@ def _scenario(client, tmp_path, legacy, control=False):
             elif body:
                 ops.append({"op": body["operation"], "status": response.status_code, "owner": body.get("owner_id"),
                             "issue": response.json().get("issue") if response.is_success else None,
-                            "text": response.text if body["operation"] == "context" else None, "at": time.monotonic()})
+                            "text": response.text if body["operation"] in ("context", "enroll") else None, "at": time.monotonic()})
                 note(f"relay op {body['operation']} status={response.status_code}" + (
                     f" issue={ops[-1]['issue']}" if body["operation"] == "issue" else ""))
                 if is_issue and nth <= 2:
@@ -299,6 +311,33 @@ def _scenario(client, tmp_path, legacy, control=False):
         threading.Thread(target=monitor, daemon=True).start()
         time.sleep(.5)
         t0 = time.monotonic()
+        if probe:
+            nid = "msg_pallium_" + "0" * 32 + "_1"
+            body = {"id": nid, "text": "SAME_ID_PROBE", "delivery": "queue", "metadata": {"probe": True}}
+            def submit(label):
+                try:
+                    note(f"{label}: {json.dumps(api('POST', f'/api/session/{session}/prompt', body), default=str)[:160]}")
+                except Exception as exc:
+                    note(f"{label}: error {exc!r}"[:200])
+            submit("same-ID prompt #1 (queued)")
+            time.sleep(1)
+            submit("same-ID prompt #2 (still queued)")
+            time.sleep(1)
+            note("RELEASE model hold")
+            prov["hold"].set()
+            eventually(lambda: nid in seen["msg"] and [m for m in seen["msg"].values() if m.get("type") == "idle"
+                                                       and m["time_created"] >= seen["msg"][nid]["time_created"]], 30)
+            time.sleep(1)
+            submit("same-ID prompt #3 (after its first idle)")
+            time.sleep(6)
+            stop.set()
+            for mono, wall, label in sorted(timeline):
+                print(f"{(mono - t0) * 1000:9.0f} ms  {label}")
+            inbox = [k for k in seen["inbox"] if nid in k]
+            print("PROBE inbox rows with id:", len(inbox), "message rows with id:", int(nid in seen["msg"]),
+                  "model requests:", prov["requests"],
+                  "idles:", [str(m.get("data"))[:90] for m in seen["msg"].values() if m.get("type") == "idle"])
+            return
         note("SEND relay message")
         response = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
             "recipient": "opencode:" + session, "payload": "QUEUED_WAKE_PAYLOAD", **scope})
@@ -317,7 +356,27 @@ def _scenario(client, tmp_path, legacy, control=False):
             deadline = time.monotonic() + (15 if not control else 12)
             while time.monotonic() < deadline and len(issues) < (2 if control else 1):
                 time.sleep(.1)
+            if reload:
+                assert issues and issues[0]["issue"] == "granted", issues
+                first_owner = next(o["owner"] for o in reversed(ops) if o["op"] == "issue")
+                note("RELOAD: DELETE /api/debug/location")
+                try:
+                    api("DELETE", "/api/debug/location?" + urlencode({"location[directory]": directory}))
+                except Exception as exc:
+                    note("location delete error " + repr(exc))
+                # A connected client re-creates the location at once (incident: 1.6 s); here, ask for it.
+                eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
+                    for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
+                note("successor plugin active")
+                # Incident order: keep the busy turn past the successor's one-shot 30 s retry, so only the
+                # drained input's idle (not a startup retry) can settle it.
+                reloaded_at = time.monotonic()
+                eventually(lambda: time.monotonic() - reloaded_at > 36 and [
+                    o for o in ops if o["op"] == "enroll" and o["owner"] != first_owner], 50)
+                note("successor refusals during hold: %s" % [(o["status"], (o["text"] or "")[11:60]) for o in ops
+                                                             if o["op"] == "enroll" and o["owner"] != first_owner])
         note("RELEASE model hold (issue seen=%s)" % any(o["op"] == "issue" for o in ops))
+        release_at = time.monotonic()
         prov["hold"].set()
         if legacy:
             end = time.monotonic() + 1.5
@@ -406,6 +465,34 @@ def _scenario(client, tmp_path, legacy, control=False):
                   "delivery:", status["state"], "ms after send:", int((time.monotonic() - t2) * 1000))
             assert len(wake_rows()) == 1, "second message must wake exactly once: %s" % wake_rows()
             assert first_idle and '"outcome":"succeeded"' in str(first_idle[0].get("data")).replace(" ", ""), first_idle
+            assert status["state"] == "delivered", status
+        if reload:
+            nid = issues[0]["nid"]
+            successor = [o for o in ops if o["op"] in ("enroll", "poll") and o["owner"] != first_owner]
+            print("reload: original input present:", nid in seen["msg"], "successor ops:",
+                  [(o["op"], o["status"]) for o in successor][:8], "idles:", idle_outcomes())
+            assert nid in seen["msg"], "the original queued wake input never drained"
+            successor_enrolls = [o for o in ops if o["op"] == "enroll" and o["owner"] != first_owner]
+            assert successor_enrolls and all(o["status"] == 409 for o in successor_enrolls if o["at"] < release_at), successor_enrolls
+            settled = [o for o in successor_enrolls if o["status"] == 200]
+            assert settled and settled[0]["at"] > release_at, "the successor never settled the drained input"
+            assert settled[0]["at"] - release_at < 25, "settlement must follow the drained input's idle, not a later turn"
+            t2 = time.monotonic()
+            note("SEND second relay message")
+            second = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
+                "recipient": "opencode:" + session, "payload": "SECOND_WAKE_PAYLOAD", **scope})
+            assert second.status_code == 200, second.text
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline and len(wake_rows()) < 2:
+                time.sleep(.2)
+            time.sleep(3)
+            status = client.get("/relay/messages/" + second.json()["message_id"], params=scope).json()["deliveries"][0]
+            for mono, wall, label in sorted(timeline):
+                if mono >= t2:
+                    print(f"{(mono - t0) * 1000:9.0f} ms  {label}")
+            print("reload phase 2: wake rows:", len(wake_rows()), "delivery:", status["state"],
+                  "successor ops:", [(o["op"], o["status"]) for o in ops if o["owner"] != first_owner][-6:])
+            assert len(wake_rows()) == 2, "the second message must wake the idle chat exactly once"
             assert status["state"] == "delivered", status
         stop.set()
         print("=== END; context ops:",

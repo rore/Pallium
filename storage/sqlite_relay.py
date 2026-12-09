@@ -403,8 +403,8 @@ class SQLiteRelayMixin:
         Only rows that went through the issue grant participate (issued == 1); pre-column rows
         (NULL) keep legacy behavior. An ACKed or missing anchor does not prove the input drained,
         so an ordinary ACK alone does not release ownership. If the granting host is gone before
-        `terminal`, that chat's automatic wake stays deferred and its mail is picked up on the
-        next ordinary turn (accepted rare-case tradeoff; no reconciliation protocol).
+        `terminal` (a plugin reload gets a new owner ID), a same-location successor settles it on
+        enroll only with exact native proof: that input followed by its own terminal record.
         """
         return wake is not None and wake.delivery_id is not None and wake.issued == 1 and not wake.terminal
 
@@ -487,6 +487,14 @@ class SQLiteRelayMixin:
                 elif wake.owner_id not in {None, owner_id} and _now(wake.owner_expires_at) > current:
                     raise RelayConflictError("OpenCode endpoint already has a live native owner")
                 moved = wake.scope_generation != scope_generation or wake.native_location != native_location
+                if (not moved and terminal_message_id is not None and wake.owner_id not in {None, owner_id}
+                        and self._opencode_custody_unresolved(wake)):
+                    # Successor settlement: the binding matched the exact snapshot, and the native
+                    # history shows that input followed by its own terminal record. Settle, then hand off.
+                    if terminal_message_id == native_input_id:
+                        raise RelayConflictError("a distinct correlated native terminal record is required")
+                    wake.admitted = wake.terminal = 1
+                    wake.retry_not_before = current + timedelta(seconds=min(30, 2 ** min(wake.failures + 1, 5)))
                 if moved or wake.owner_id not in {None, owner_id}:
                     # No handoff or invalidation of a possibly issued, unsettled native wake: defer
                     # with no mutation; the original owner or ordinary pickup settles it.

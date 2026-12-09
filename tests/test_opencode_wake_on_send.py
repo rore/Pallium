@@ -434,3 +434,40 @@ def test_hub_wait_purges_before_checking_the_owner(monkeypatch):
     hub._next_purge = 0.0  # the owner is now purge-eligible, but nothing has purged it yet
     assert asyncio.run(hub.wait("stale", token, 1)) is None  # refused at once, not parked
     assert "stale" not in hub._waiting and "stale" not in hub._endpoints
+
+
+def test_a_successor_settles_a_drained_granted_wake_only_with_exact_native_proof(client, monkeypatch, relay_admission_clock):
+    """Plugin reload: a new owner ID inherits a granted wake whose input already drained to its terminal record."""
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, "drained", relay_admission_clock=relay_admission_clock)
+    snap = _snapshot(base, _wake(client, base, "poll").json()["wake"])
+    assert _wake(client, base, "issue", **snap).json()["issue"] == "granted"
+    rival = {**base, "owner_id": OTHER}
+    proof = {key: snap[key] for key in ("generation", "delivery_id", "native_input_id")}
+    proof["terminal_message_id"] = "msg_successor_terminal"
+    assert _wake(client, base, "poll").status_code == 200  # renew the original lease
+    live = _wake(client, rival, "enroll", **proof)
+    assert live.status_code == 409 and "live native owner" in live.text  # proof never overrides a live lease
+    _lapse(monkeypatch)
+    refused = [
+        _wake(client, rival, "enroll"),  # no proof
+        _wake(client, rival, "enroll", **{**proof, "terminal_message_id": snap["native_input_id"]}),  # not distinct
+        _wake(client, rival, "enroll", **{**proof, "generation": snap["generation"] + 1}),  # stale snapshot
+        _wake(client, {**rival, "native_location": "C:/work/moved.json"}, "enroll", **proof),  # a move keeps custody
+    ]
+    assert [r.status_code for r in refused] == [409] * 4, [r.text for r in refused]
+    assert "custody is unresolved" in refused[0].text and "custody is unresolved" in refused[3].text
+    settled = _wake(client, rival, "enroll", **proof)
+    assert settled.status_code == 200, settled.text
+    assert settled.json()["wake"]["terminal"] is True and settled.json()["wake"]["generation"] == snap["generation"]
+    assert _wake(client, base, "poll").status_code == 409  # the replaced owner is refused
+    assert _wake(client, rival, "enroll").status_code == 200  # plain re-enroll after settlement
+
+
+def test_enroll_settlement_proof_must_be_complete(client, relay_admission_clock):
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    partial = _wake(client, base, "enroll", terminal_message_id="msg_successor_terminal")
+    assert partial.status_code == 422, partial.text
+    snapshot_only = _wake(client, base, "enroll", generation=1, delivery_id="relay-delivery-" + "a" * 32,
+                          native_input_id="msg_pallium_x_1")
+    assert snapshot_only.status_code == 422, snapshot_only.text
