@@ -80,6 +80,9 @@ export default {
   async setup(ctx) {
     const cwd = ctx.location.directory;
     const ownerId = "opencode-owner-" + randomUUID().replaceAll("-", "");
+    // Owner-lifetime fence: exact wake bindings with a marked (unsubmitted) issue that may still
+    // commit. Item recreation under this owner must never authorize an unmarked prompt for them.
+    const openMarks = new Map();
     const sessions = new Map();
     const assistantChecks = new Map();
     const registrations = [];
@@ -603,23 +606,32 @@ export default {
           // Lost-grant proof (live item only): seeded solely by an authoritative `unissued`
           // snapshot of this exact generation; `attempted` is sticky; one exclusive fence covers
           // issue through prompt invocation (wakeBusy can be reset by a rejected poll response).
-          // A marked issue never authorizes; once one has an unknown outcome it may still commit
-          // late, so this generation is never prompted again (`retiring`, sticky).
+          // A marked issue never authorizes. While one may still commit (openMarks, owner lifetime),
+          // no unmarked issue or prompt for that exact binding; marked retries stay safe.
           if (item.issueFence) return;
           let proof = item.issueProof;
           if (!proof || fields.generation > proof.generation)
-            proof = item.issueProof = { ...fields, unissued: false, attempted: false, lost: false, retiring: false };
+            proof = item.issueProof = { ...fields, unissued: false, attempted: false, lost: false };
           const exact = proof.generation === fields.generation && proof.delivery_id === fields.delivery_id &&
             proof.native_input_id === fields.native_input_id;
           if (exact && wake.unissued === true) proof.unissued = true;
+          // A newer scope or generation of this endpoint proves an older binding can never match.
+          for (const [key, mark] of openMarks) if (mark.endpointId === endpointId && (mark.scopeGeneration < scopeGeneration ||
+              mark.scopeGeneration === scopeGeneration && mark.generation < fields.generation)) openMarks.delete(key);
+          const markKey = [endpointId, scopeGeneration, fields.generation, fields.delivery_id, fields.native_input_id].join("|");
           const fence = item.issueFence = {};
           try {
-            if (exact && proof.lost && proof.unissued && !proof.attempted) {
+            if (exact && !proof.attempted && (proof.lost && proof.unissued || openMarks.has(markKey))) {
+              const mark = openMarks.get(markKey) ??
+                { endpointId, scopeGeneration, generation: fields.generation, open: 0 };
+              openMarks.set(markKey, mark);
+              mark.open++;
               const retired = await wakeRequest(id, item, "issue", { ...fields, unsubmitted: true });
-              if (retired?.issue === "skipped") return;
-              if (retired?.issue !== "unreleased") { proof.retiring = true; return; }
+              if (retired?.issue === "skipped") { openMarks.delete(markKey); return; } // Exact release.
+              if (retired?.issue !== "unreleased") return; // Unknown outcome: stays open.
+              if (--mark.open === 0 && openMarks.get(markKey) === mark) openMarks.delete(markKey);
             }
-            if (!exact || proof.retiring) return;
+            if (!exact || openMarks.has(markKey)) return;
             const grant = await wakeRequest(id, item, "issue", fields);
             if (!grant) proof.lost = true;
             if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
