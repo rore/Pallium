@@ -184,7 +184,9 @@ const history=async args=>{
  if(mode==='reordered'&&historyReads%2===0)data.reverse();
  if(mode==='unknown-type')data[0].type='unknown';
  if(mode==='invalid-record-id')data[0].id='invalid';
- if(mode==='missing-idle'||mode==='o-no-idle')data=data.filter(row=>row.type!=='idle');
+ if(mode==='missing-idle')data=data.filter(row=>row.type!=='idle');
+ // Keep the page full (anchor still outside it) while it holds no idle.
+ if(mode==='o-no-idle')data=data.map(row=>row.type==='idle'?{type:'synthetic',id:row.id,text:'no idle'}:row);
  if(mode==='o-changed'&&historyReads>=4)data.at(-1).id='msg_other_idle';
  if(mode==='o-duplicate')data[0]={...data[1]};
  if(mode==='o-partial')return{data:[anchor,...data].reverse().slice(0,199),cursor:{previous:'p',next:'n'}};
@@ -298,6 +300,8 @@ try{
         report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
         if case in ("o-success", "o-244"):
             assert report["exactReads"] == 2, report  # Exact read before the page, in both proofs.
+        elif case == "o-no-idle":
+            assert report["exactReads"] >= 1, report  # Reached the outside-page guard, which holds.
         elif not case.startswith("o-"):
             assert report["exactReads"] == 0, report  # In-page and 2.4.3 behavior never read outside the page.
         if case in ("backend-close", "terminal-close"):
