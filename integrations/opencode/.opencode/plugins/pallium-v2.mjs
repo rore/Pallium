@@ -495,7 +495,7 @@ export default {
     // Stock hosts whose history contract was measured: the in-page proof needs a newest-first
     // contiguous page; the outside-page proof also needs an exact read that returns only
     // delivered history (404 for queued, missing or reverted-away messages).
-    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6"]), OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6"]);
+    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6", "2.5.0"]), OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6", "2.5.0"]);
     const settleStockHistory = async (id, item, wake, current, fields) => {
       if (!wake.admitted || wake.terminal || !/^ses_[A-Za-z0-9_-]{1,508}$/.test(id)) return;
       const binding = { ...base(id, item) }, pin = pallium.getPinnedContainer(id);

@@ -33,7 +33,7 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "malformed-page", "malformed-cursor", "invalid-record-id", "missing-idle",
     # Outside-page proof (anchor older than the latest full page) on measured hosts only.
     "o-success", "o-244", "o-unknown", "o-in-page", "o-exact-404", "o-exact-wrong", "o-partial",
-    "o-no-idle", "o-changed", "o-revert", "o-duplicate",
+    "o-no-idle", "o-changed", "o-revert", "o-duplicate", "o-250", "o-250-in-page", "o-unknown-251",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, case):
     workspace = tmp_path / "workspace"
@@ -45,9 +45,10 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, case):
     sent = _send(client, base, "HISTORY_PAYLOAD_שלום_界").json()
     calls = []
     host = {"pid": None, "page": {"data": [], "cursor": {"previous": None, "next": None}}, "exact": None}
-    version = {"o-244": "2.4.4", "o-unknown": "2.4.5"}.get(case, "2.4.6" if case.startswith("o-") else "2.4.3")
+    version = {"o-244": "2.4.4", "o-unknown": "2.4.5", "o-250": "2.5.0", "o-250-in-page": "2.5.0",
+               "o-unknown-251": "2.5.1"}.get(case, "2.4.6" if case.startswith("o-") else "2.4.3")
     positive = case in ("success", "legacy-abort", "199", "200", "failed", "interrupted", "backend-close",
-                        "terminal-close", "o-success", "o-244", "o-in-page")
+                        "terminal-close", "o-success", "o-244", "o-in-page", "o-250", "o-250-in-page")
 
     class HTTP(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -236,7 +237,7 @@ const session={
  wait:async()=>{
   waits++;
   if(compacted)return;
-  const length=['199','200','201'].includes(mode)?Number(mode)-1:mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
+  const length=['199','200','201'].includes(mode)?Number(mode)-1:mode.startsWith('o-')&&!mode.endsWith('in-page')?200:3;
   for(let n=0;n<length-1;n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
   native.push({type:'idle',id:'msg_terminal_history',outcome:['failed','interrupted'].includes(mode)?mode:'succeeded'});
   compacted=true;
@@ -298,7 +299,7 @@ try{
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
         assert len(terminals) == int(positive)
         report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
-        if case in ("o-success", "o-244"):
+        if case in ("o-success", "o-244", "o-250"):
             assert report["exactReads"] == 2, report  # Exact read before the page, in both proofs.
         elif case == "o-no-idle":
             assert report["exactReads"] >= 1, report  # Reached the outside-page guard, which holds.

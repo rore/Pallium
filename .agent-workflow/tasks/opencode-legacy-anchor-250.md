@@ -23,5 +23,11 @@
 **Plan review:** Agent technical review: Pallium manager request over Relay, 2026-12-09, for a focused 2.5.0 compatibility pass and, if it passes, only the explicit version addition with version controls.
 **Approvals:** —
 **Exceptions:** —
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Evidence
+
+- Stock oracle on an isolated copy of the 2.5.0 CLI (`opencode v2.5.0`; service and `/api/info` report 2.5.0): every recorded fact equals the 2.4.6 run, including exact-read equality with the ordered history after compaction, 404 for unknown and queued items, the full newest page as the newest contiguous slice, staged revert visibility, and committed reverts past and before the input.
+- Stock 2.5.0 witness (`test_legacy_admitted_anchor_outside_page_settles`, same test-only context view as on 2.4.6): the input was aged by 50 ordinary turns (203 messages); the new owner settled it about 2.6 s after the refusal was lifted, by the oldest page idle (196 messages from the newest); the next delivery produced one wake input, was ACKed once, and its first idle succeeded.
+- Controlled host: the 18 `o-*` cases pass, including `o-250`, `o-250-in-page` (settle) and `o-unknown-251` (holds). `o-250` and `o-250-in-page` fail on the previous plugin.
