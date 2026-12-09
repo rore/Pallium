@@ -25,6 +25,16 @@ PLUGINS = Path(__file__).resolve().parents[1] / "integrations" / "opencode" / ".
 
 
 def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
+    _scenario(client, tmp_path, legacy=False)
+
+
+def test_legacy_retry_after_lost_grant(client, tmp_path):
+    """First issue commits server-side but the plugin gets a 503; the ordinary turn ACKs; the retried issue is delayed
+    until the delivery is delivered, then forwarded unchanged."""
+    _scenario(client, tmp_path, legacy=True)
+
+
+def _scenario(client, tmp_path, legacy):
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -35,6 +45,8 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
     ops = []
     timeline = []  # (monotonic, wall, label)
     prov = {"hold": threading.Event(), "held": threading.Event(), "requests": []}
+    seen = {"inbox": set(), "msg": {}, "acked": False, "leaks": [], "polls": 0}
+    fault = {"n": 0, "first": None, "second": None, "ack_by": None}
 
     def note(label):
         timeline.append((time.monotonic(), time.time(), label))
@@ -50,6 +62,17 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
             if self.path == "/relay/opencode/wake/wait":
                 waiting = {"op": "wait", "status": None, "owner": body.get("owner_id"), "at": time.monotonic()}
                 ops.append(waiting)
+            is_issue = legacy and body.get("operation") == "issue"
+            if is_issue:
+                fault["n"] += 1
+                nth = fault["n"]
+                if nth == 2:
+                    fault["held"] = True  # delay (not alter) the retried request until the delivery is delivered
+                    note("issue #2 arrived at proxy: HOLDING until delivery state=delivered")
+                    end = time.monotonic() + 60
+                    while not seen["acked"] and time.monotonic() < end:
+                        time.sleep(.05)
+                    note("issue #2 released to app (acked=%s)" % seen["acked"])
             response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
             if waiting is not None:
                 waiting["status"] = response.status_code
@@ -59,6 +82,19 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
                             "text": response.text if body["operation"] == "context" else None, "at": time.monotonic()})
                 note(f"relay op {body['operation']} status={response.status_code}" + (
                     f" issue={ops[-1]['issue']}" if body["operation"] == "issue" else ""))
+                if is_issue and nth <= 2:
+                    info = {"gen": body.get("generation"), "nid": body.get("native_input_id"), "issue": response.json().get("issue"), "resp": response.text[:60]}
+                    fault["first" if nth == 1 else "second"] = info
+                    note(f"issue #{nth} request generation={info['gen']} native_input_id={info['nid']} app_response={info['resp']}")
+                if is_issue and nth == 1:
+                    note("FAULT: returning 503 relay_busy to plugin instead of the app response")
+                    data = json.dumps({"detail": {"code": "relay_busy", "retryable": True}}).encode()
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
             data = response.content
             self.send_response(response.status_code)
             self.send_header("Content-Type", "application/json")
@@ -197,7 +233,6 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
         assert prov["held"].wait(30), "the ordinary turn never reached the model; logs=" + str(logs[-10:])
 
         sent_box = {}
-        seen = {"inbox": set(), "msg": {}, "acked": False}
 
         def monitor():
             while not stop.is_set():
@@ -205,15 +240,23 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
                     con = sqlite3.connect("file:" + str(dbpath).replace("\\", "/") + "?mode=ro", uri=True, timeout=1)
                     con.row_factory = sqlite3.Row
                     try:
+                        if fault["first"] and not seen["acked"]:
+                            seen["polls"] += 1
                         for r in con.execute("select * from session_inbox"):
                             r = dict(r)
                             key = json.dumps(r, default=str, sort_keys=True)
+                            nid = (fault["first"] or {}).get("nid")
+                            if nid and nid in key and not seen["acked"] and key not in seen["inbox"]:
+                                seen["leaks"].append("inbox " + key[:200])
                             if key not in seen["inbox"]:
                                 seen["inbox"].add(key)
-                                note("session_inbox " + json.dumps({k: r.get(k) for k in (
+                                note(("[native_input_id match] " if nid and nid in key else "") + "session_inbox " + json.dumps({k: r.get(k) for k in (
                                     "type", "delivery", "time_created", "enqueued_seq") if k in r}, default=str))
                         for r in con.execute("select * from session_message"):
                             r = dict(r)
+                            nid = (fault["first"] or {}).get("nid")
+                            if nid and r["id"] == nid and not seen["acked"]:
+                                seen["leaks"].append("session_message " + r["id"])
                             if r["id"] not in seen["msg"]:
                                 data = str(r.get("data"))
                                 seen["msg"][r["id"]] = r
@@ -234,7 +277,7 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
                         d = client.get("/relay/messages/" + sent_box["message_id"], params=scope).json()["deliveries"][0]
                         if d["state"] == "delivered":
                             seen["acked"] = True
-                            note("relay delivery state=delivered (ACK)")
+                            note(f"relay delivery state=delivered (ACK); model requests so far={prov['requests']}")
                     except Exception:
                         pass
                 time.sleep(.1)
@@ -248,15 +291,42 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
         assert response.status_code == 200, response.text
         sent_box.update(response.json())
 
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and not any(o["op"] == "issue" for o in ops):
-            time.sleep(.1)
+        if legacy:
+            # Keep the busy turn held until the plugin's retried (2nd) issue is parked in the proxy, so the
+            # whole hold window stays inside the plugin's 6 s request timeout.
+            end = time.monotonic() + 20
+            while time.monotonic() < end and not fault.get("held"):
+                time.sleep(.05)
+            note("non-forwarding check before release: leaks=%s polls=%d" % (seen["leaks"], seen["polls"]))
+        else:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not any(o["op"] == "issue" for o in ops):
+                time.sleep(.1)
         note("RELEASE model hold (issue seen=%s)" % any(o["op"] == "issue" for o in ops))
         prov["hold"].set()
+        if legacy:
+            end = time.monotonic() + 1.5
+            while time.monotonic() < end and not seen["acked"]:
+                time.sleep(.05)
+            if not seen["acked"]:
+                note("busy turn did not ACK; sending NEW ordinary user prompt")
+                try:
+                    api("POST", f"/api/session/{session}/prompt", {"text": "second ordinary prompt", "delivery": "queue"})
+                except Exception as exc:
+                    note("second prompt error " + repr(exc))
+                fault["ack_by"] = "second ordinary prompt"
+            else:
+                fault["ack_by"] = "busy turn"
+
+        def after_wake(idles):
+            wake_row = seen["msg"].get((fault["first"] or {}).get("nid"))
+            return [m for m in idles if wake_row and m["time_created"] >= wake_row["time_created"]]
 
         def done():
             idles = [m for m in seen["msg"].values() if m.get("type") == "idle"]
             wake = [m for m in seen["msg"].values() if "wake" in str(m.get("data")).lower() and m.get("type") == "user"]
+            if legacy:
+                return bool(fault["second"]) and bool(after_wake(idles)) and seen["acked"]
             return bool(wake) and len(idles) >= 2 and seen["acked"]
         end = time.monotonic() + 60
         while time.monotonic() < end and not done():
@@ -266,6 +336,20 @@ def test_wake_issued_while_ordinary_turn_busy_report(client, tmp_path):
         print("\n=== TIMELINE (ms from send; model requests: %s) ===" % prov["requests"])
         for mono, wall, label in sorted(timeline):
             print(f"{(mono - t0) * 1000:9.0f} ms  wall={time.strftime('%H:%M:%S', time.localtime(wall))}.{int(wall * 1000) % 1000:03d}  {label}")
+        if legacy:
+            f1, f2 = fault["first"] or {}, fault["second"] or {}
+            nid = f1.get("nid")
+            idles = sorted(after_wake([m for m in seen["msg"].values() if m.get("type") == "idle"]),
+                           key=lambda m: m["time_created"])
+            idle_data = str(idles[0].get("data")) if idles else None
+            ids_match = bool(f1) and (f1.get("gen"), f1.get("nid")) == (f2.get("gen"), f2.get("nid"))
+            legacy2 = f2.get("issue") == "legacy"
+            print("first grant:", f1)
+            print("second issue:", f2, "ids_match=", ids_match)
+            print("ACK by:", fault["ack_by"], "; pre-ACK leaks:", seen["leaks"], "polls before ack:", seen["polls"])
+            print("first idle after wake input:", idle_data)
+            reproduced = legacy2 and ids_match and not seen["leaks"] and bool(idle_data and "no matching delivery" in idle_data)
+            print(f"REPRODUCED={str(reproduced).lower()}")
         print("=== END TIMELINE; context ops:",
               [(o["status"], (o["text"] or "")[:200]) for o in ops if o["op"] == "context"])
     finally:
