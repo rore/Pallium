@@ -22,7 +22,7 @@
 - Budget and fences → `tests/test_supervisor.py` (100 passed).
 - Wrapper default → `tests/test_restart_service.py`.
 - CLI readiness default → `tests/test_service.py` (`test_wait_for_service_default_budget_covers_a_cold_start`, fake clock, fails at 120 s).
-**Plan review:** Agent technical review: independent Pallium manager, relay-reply-df900d67 and relay-reply-6cef8d88 (2026-12-09), retrospective clean-context review of the two-budget change, plus a GO on the CLI extension plan. The evidence proves fencing and budgets, not readiness within 240 s on every host.
+**Plan review:** Agent technical review: independent Pallium manager, two technical plan reviews of 2026-12-09: a retrospective clean-context review of the two-budget change, plus a GO on the CLI extension plan. The evidence proves fencing and budgets, not readiness within 240 s on every host.
 **Approvals:** Not required at this risk level.
 **Exceptions:** —
 **State:** Ready for review
@@ -30,6 +30,6 @@
 
 ## Result review
 
-Agent technical review: independent Pallium manager, relay-reply-b1a54d28 (2026-12-09). GO: the CLI default and the derived install message are the only new runtime changes, all three callers share the default, explicit overrides still work, and the fake-clock test distinguishes both budgets.
+Agent technical review: independent Pallium manager, technical result review of 2026-12-09 on the reviewed revision below. GO: the CLI default and the derived install message are the only new runtime changes, all three callers share the default, explicit overrides still work, and the fake-clock test distinguishes both budgets.
 Reviewed revision: `967e6f7b`
 Verification adequacy: `tests/test_service.py`, `tests/test_supervisor.py` and `tests/test_restart_service.py`: 179 passed, 18 skipped. This is adequate focused evidence. It does not guarantee readiness within the budget on every cold host.

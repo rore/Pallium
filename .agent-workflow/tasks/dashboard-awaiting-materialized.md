@@ -20,7 +20,7 @@
 - Plan regression and cap → `test_codex_awaiting_set_is_materialized_and_capped_in_sql`. Empty: count 0, failure 0, oldest None, no details, not truncated. With 27 awaiting deliveries, the only failure is the newest trace, outside the 25 details: it asserts count 27, failure 1, truncated, an oldest age from the oldest trace, the 25 details in oldest-trace order, exactly one awaiting statement with LIMIT, and `MATERIALIZE awaiting` in its plan. It fails on the previous code.
 - No regression → `tests/test_dashboard.py` and `tests/test_relay_wake_health.py`.
 - Real data → replay the summary's recorded SQL on read-only copies of the live stores.
-**Plan review:** Agent technical review: @pallium-manager, relay-reply-cdb5841c. Materialize the set but keep the 25-row cap in SQL, using window aggregates or the existing totals queries. The first candidate `c0c7e685` read the whole set into Python.
+**Plan review:** Agent technical review: independent Pallium manager, technical review of 2026-12-09 that rejected the first candidate. Materialize the set but keep the 25-row cap in SQL, using window aggregates or the existing totals queries. The first candidate `c0c7e685` read the whole set into Python.
 **Approvals:** Approved by user 2026-12-09 08:40 UTC: "review the fix with the manager, then install locally, then merge to main and align local again so it runs main".
 **Exceptions:** —
 **State:** Ready for review
@@ -35,6 +35,6 @@
 
 ## Result review
 
-Agent technical review: independent Pallium manager, relay-reply-e23f96ad (2026-12-09). GO on the runtime in `579a1d51`. The filter and latest-trace join are unchanged, the window aggregates cover the complete set before LIMIT 25, and empty results keep the old defaults. The test-only additions in `315af549` were reviewed.
+Agent technical review: independent Pallium manager, technical result review of 2026-12-09. GO on the runtime in `579a1d51`. The filter and latest-trace join are unchanged, the window aggregates cover the complete set before LIMIT 25, and empty results keep the old defaults. The test-only additions in `315af549` were reviewed.
 Reviewed revision: `315af549` (runtime identical to `579a1d51`)
 Verification adequacy: The exact revised replay (awaiting 79 ms, summary 515 ms) and the focused suites (172 passed) support the fix. Live install evidence and hosted CI follow.
