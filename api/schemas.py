@@ -1222,7 +1222,7 @@ class RelayOpenCodeWakeResponse(RelayTurnResponse):
     session: RelaySessionResponse
     wake: RelayOpenCodeWakeSnapshot | None
     restored: bool
-    issue: Literal["granted", "skipped", "legacy"] | None = None
+    issue: Literal["granted", "skipped", "legacy", "unreleased"] | None = None
     wait_token: str | None = None  # enroll only: authorizes this owner's wake wait
 
 
