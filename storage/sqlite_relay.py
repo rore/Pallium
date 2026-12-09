@@ -508,22 +508,24 @@ class SQLiteRelayMixin:
                 # This orders against authorization only, not the stock inbox insertion after it.
                 if wake.admitted or wake.terminal:
                     raise RelayConflictError("OpenCode wake is already admitted or terminal")
-                anchor = db.get(RelayDeliveryRecord, wake.delivery_id)
-                if (
-                    unsubmitted is True and wake.issued == 1 and wake.claim_attempts is None
-                    and anchor is not None and anchor.state == "delivered"
-                ):
+                if unsubmitted is True:
                     # The granted owner (custody blocks any other) proves it never invoked the
-                    # native prompt for this exact generation, and an ordinary turn ACKed the
-                    # anchor: nothing native exists to settle, so release it like "skipped".
-                    wake.delivery_id = None
-                    wake.failures = wake.issued = 0
-                    issue = "skipped"
+                    # native prompt for this generation. A marked issue never authorizes a prompt:
+                    # it releases an ordinarily ACKed anchor like "skipped", or changes nothing.
+                    anchor = db.get(RelayDeliveryRecord, wake.delivery_id) if (
+                        wake.issued == 1 and wake.claim_attempts is None) else None
+                    if anchor is not None and anchor.state == "delivered":
+                        wake.delivery_id = None
+                        wake.failures = wake.issued = 0
+                        issue = "skipped"
+                    else:
+                        issue = "unreleased"
                 elif wake.issued != 0:
                     # Possibly issued (granted before) or unknown (row predates the column): keep
                     # main's stable-ID submit, which stock OpenCode deduplicates. Never skip it.
                     issue = "legacy"
                 else:
+                    anchor = db.get(RelayDeliveryRecord, wake.delivery_id)
                     if anchor is None or anchor.state == "delivered":
                         # Never issued and already ACKed (or gone): release for the next delivery.
                         wake.delivery_id = None

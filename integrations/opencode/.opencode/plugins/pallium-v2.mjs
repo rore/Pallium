@@ -603,20 +603,28 @@ export default {
           // Lost-grant proof (live item only): seeded solely by an authoritative `unissued`
           // snapshot of this exact generation; `attempted` is sticky; one exclusive fence covers
           // issue through prompt invocation (wakeBusy can be reset by a rejected poll response).
+          // A marked issue never authorizes; once one has an unknown outcome it may still commit
+          // late, so this generation is never prompted again (`retiring`, sticky).
           if (item.issueFence) return;
           let proof = item.issueProof;
           if (!proof || fields.generation > proof.generation)
-            proof = item.issueProof = { ...fields, unissued: false, attempted: false };
+            proof = item.issueProof = { ...fields, unissued: false, attempted: false, lost: false, retiring: false };
           const exact = proof.generation === fields.generation && proof.delivery_id === fields.delivery_id &&
             proof.native_input_id === fields.native_input_id;
           if (exact && wake.unissued === true) proof.unissued = true;
           const fence = item.issueFence = {};
           try {
-            const unsubmitted = exact && proof.unissued && !proof.attempted;
-            const grant = await wakeRequest(id, item, "issue", unsubmitted ? { ...fields, unsubmitted: true } : fields);
+            if (exact && proof.lost && proof.unissued && !proof.attempted) {
+              const retired = await wakeRequest(id, item, "issue", { ...fields, unsubmitted: true });
+              if (retired?.issue === "skipped") return;
+              if (retired?.issue !== "unreleased") { proof.retiring = true; return; }
+            }
+            if (!exact || proof.retiring) return;
+            const grant = await wakeRequest(id, item, "issue", fields);
+            if (!grant) proof.lost = true;
             if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
             if (!await owned(id, item, signal) || !current()) return;
-            if (exact) proof.attempted = true; // Synchronously before the native call; never cleared.
+            proof.attempted = true; // Synchronously before the native call; never cleared.
             await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
               metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
           } finally { if (item.issueFence === fence) item.issueFence = null; }
