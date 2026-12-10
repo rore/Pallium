@@ -113,6 +113,8 @@ def write_generation(directory: Path, gen: str, snapshot: Snapshot) -> tuple[str
                 keep = snapshot.valid[start:stop]
                 block = np.ascontiguousarray(snapshot.matrix[start:stop][keep])
                 handle.write(block)
+                handle.flush()
+                os.fsync(handle.fileno())  # Per chunk: never a large dirty-page flush that stalls other commits.
                 rows_hash.update(block)
                 live_ids.extend(snapshot.ids[start + int(i)] for i in np.flatnonzero(keep))
             handle.flush()
@@ -182,6 +184,12 @@ class VectorIndex:
             view.ids.append(entry_id)
             view.rows[entry_id] = view.count
             self._view = view._replace(count=view.count + 1)  # Publish the row last.
+
+    def reserve(self, rows: int) -> None:
+        """Make room for ``rows`` entries up front, so a known-size build never copies the matrix to grow."""
+        with self._mutation_lock:
+            if rows > len(self._view.matrix):
+                self._resize(self._view, rows)
 
     def remove(self, entry_id: str) -> None:
         """Remove a vector by entry_id. Raises KeyError if not found."""

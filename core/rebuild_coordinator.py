@@ -261,6 +261,7 @@ class RebuildCoordinator:
                 self._dir / "shadow", dimensions=self._target_dimensions,
                 model_name=self._target_model_name, embedding_schema_version=self._target_schema_version,
             )
+        self._shadow.reserve(self._total + self._total // 64)  # Room for writes during the scan, without copies.
         self._shadow.epoch, self._shadow.applied_rev = self._epoch, r0
         self._processed = self._shadow.entry_count()
         self._last_progress = time.monotonic()

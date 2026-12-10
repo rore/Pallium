@@ -139,13 +139,16 @@ class Phase:
         }
 
 
-def insert_rows(storage, count: int, *, prefix: str) -> None:
-    """Insert history items and their vector rows, so searches hydrate real results."""
+def insert_rows(storage, count: int, *, prefix: str, per_commit: int = 50000) -> None:
+    """Insert history items and their vector rows, so searches hydrate real results.
+
+    Seeding uses large transactions; measured phases use small ones, like real writers.
+    """
     raw = storage._engine.raw_connection()
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
-        for start in range(0, count, 50000):
-            ids = [str(uuid.uuid4()) for _ in range(min(50000, count - start))]
+        for start in range(0, count, per_commit):
+            ids = [str(uuid.uuid4()) for _ in range(min(per_commit, count - start))]
             raw.executemany(
                 "INSERT INTO source_items (id, source_type, source_id, content_type, content, role, container_ref, "
                 "visibility, processing_status, processing_attempts, created_at, occurred_at) "
@@ -281,20 +284,23 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             for load in loads.values():
                 load.paused.set()
             time.sleep(1.0)
-            idle = []
+            idle, idle_cpu = [], []
             for _ in range(300):
-                started = time.perf_counter()
+                started, cpu = time.perf_counter(), time.thread_time()
                 embedder.reconcile()
                 idle.append((time.perf_counter() - started) * 1000)
+                idle_cpu.append((time.thread_time() - cpu) * 1000)
+            # Wall time includes waiting for other threads; thread CPU time is the cycle's own cost.
             result["idle_cycle_ms"] = {"median": round(statistics.median(idle), 4),
-                                       "p99": round(sorted(idle)[296], 4)}
+                                       "p99": round(sorted(idle)[296], 4),
+                                       "thread_cpu_median": round(statistics.median(idle_cpu), 4)}
             for load in loads.values():
                 load.paused.clear()
 
             growth = entries // 8 + 1000  # Crosses the matrix's growth step.
             capacity = len(index._view.matrix)
             with Phase(loads) as phase:
-                insert_rows(storage, growth, prefix="growth")
+                insert_rows(storage, growth, prefix="growth", per_commit=100)
                 wait_until(lambda: index.entry_count() == base + growth, 3600)
             assert len(index._view.matrix) > capacity, "growth step not exercised"
             result["growth_replay"] = {**phase.result, "rows": growth,
@@ -333,7 +339,7 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
                 with Phase(loads) as quiet:
                     time.sleep(5.0)
                 with Phase(loads) as phase:
-                    insert_rows(storage, 1000, prefix="concurrent")
+                    insert_rows(storage, 1000, prefix="concurrent", per_commit=100)
                     wait_until(lambda: index.entry_count() == base + growth + 1000, 3600)
                     published = service.checkpoint_vector_index()
             finally:
