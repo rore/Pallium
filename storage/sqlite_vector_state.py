@@ -44,6 +44,13 @@ VECTOR_STATE_SCHEMA = (
         END""",
 )
 
+VECTOR_DIRTY_BATCH_SQL = (
+    "SELECT s.epoch, d.entry_id, d.rev, e.id, e.text_view FROM vector_state AS s "
+    "LEFT JOIN (SELECT entry_id, rev FROM vector_dirty WHERE rev > ? ORDER BY rev LIMIT ?) AS d ON 1 "
+    "LEFT JOIN index_entries AS e ON e.id = d.entry_id AND e.index_type = 'vector' "
+    "WHERE s.id = 1 ORDER BY d.rev"
+)
+
 _REBUILD_CLEAR = ("rebuild_op = NULL, rebuild_r0 = NULL, rebuild_gen = NULL, rebuild_meta = NULL, "
                   "rebuild_cursor = NULL, rebuild_at = NULL")
 
@@ -76,7 +83,7 @@ class SQLiteVectorStateMixin:
             connection.exec_driver_sql("COMMIT")
 
     def vector_state(self) -> dict:
-        with self._vector_txn(write=False) as connection:
+        with self._engine.connect() as connection:  # One statement: one snapshot.
             row = connection.exec_driver_sql("SELECT * FROM vector_state WHERE id = 1").mappings().one()
         state = dict(row)
         for key in ("gen_meta", "rebuild_meta"):
@@ -84,18 +91,20 @@ class SQLiteVectorStateMixin:
         return state
 
     def vector_dirty_after(self, after_rev: int, limit: int) -> tuple[int, list[tuple[str, int]], dict]:
-        """Return the epoch, the next dirty rows and their current vector rows from one snapshot."""
-        with self._vector_txn(write=False) as connection:
-            epoch = connection.exec_driver_sql("SELECT epoch FROM vector_state WHERE id = 1").scalar_one()
-            dirty = [tuple(row) for row in connection.exec_driver_sql(
-                "SELECT entry_id, rev FROM vector_dirty WHERE rev > ? ORDER BY rev LIMIT ?", (after_rev, limit),
-            )]
-            rows = self._vector_rows(connection, [entry_id for entry_id, _rev in dirty])
-        return epoch, dirty, rows
+        """Return the epoch, the next dirty rows and their current vector rows.
+
+        One statement, so one read snapshot; an empty batch still returns the
+        epoch, and an absent row (deleted) comes back with a NULL entry.
+        """
+        with self._engine.connect() as connection:
+            result = connection.exec_driver_sql(VECTOR_DIRTY_BATCH_SQL, (after_rev, limit)).all()
+        dirty = [(entry_id, rev) for _epoch, entry_id, rev, _present, _text in result if entry_id is not None]
+        rows = {entry_id: text for _epoch, entry_id, _rev, present, text in result if present is not None}
+        return result[0][0], dirty, rows
 
     def vector_present_ids(self, entry_ids: list[str]) -> set[str]:
         """Return the IDs that are current vector rows."""
-        with self._vector_txn(write=False) as connection:
+        with self._engine.connect() as connection:
             return set(self._vector_rows(connection, entry_ids))
 
     def _vector_rows(self, connection, entry_ids: list[str]) -> dict[str, str]:

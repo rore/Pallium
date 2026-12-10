@@ -1,0 +1,162 @@
+"""NumPy exact vector store: parity with usearch, edge cases, persistence and concurrent coherence."""
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from storage.vector_index import VectorIndex, generation_dir, write_generation
+
+D = 32
+
+
+def vectors(n: int, seed: int = 0) -> np.ndarray:
+    return np.random.default_rng(seed).standard_normal((n, D)).astype(np.float32)
+
+
+def filled(n: int, seed: int = 0) -> tuple[VectorIndex, dict[str, np.ndarray]]:
+    index = VectorIndex(Path("unused"), D, "m")
+    data = {f"id-{i:05d}": v for i, v in enumerate(vectors(n, seed))}
+    for entry_id, vector in data.items():
+        index.add(entry_id, vector.tolist())
+    return index, data
+
+
+def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+
+def test_full_top_k_matches_usearch_exact_within_float32_tolerance():
+    usearch = pytest.importorskip("usearch.index")
+    index, data = filled(2000)
+    native = usearch.Index(ndim=D, metric="cos", dtype="f32")
+    keys = np.arange(len(data), dtype=np.uint64)
+    native.add(keys, np.stack(list(data.values())))
+    ids = list(data)
+    for query in vectors(25, seed=1):
+        ours = index.search(query.tolist(), 10)
+        theirs = native.search(query, 10, exact=True)
+        expected = [(ids[int(key)], 1.0 - float(dist)) for key, dist in zip(theirs.keys, theirs.distances)]
+        assert [entry_id for entry_id, _ in ours] == [entry_id for entry_id, _ in expected]
+        assert np.allclose([s for _, s in ours], [s for _, s in expected], atol=1e-5)
+
+
+def test_zero_vectors_ties_and_dimension_errors():
+    index = VectorIndex(Path("unused"), D, "m")
+    index.add("zero", [0.0] * D)
+    index.add("b", [1.0] + [0.0] * (D - 1))
+    index.add("a", [2.0] + [0.0] * (D - 1))  # Same direction as "b": a tie.
+    hits = index.search([1.0] + [0.0] * (D - 1), 3)
+    assert [h[0] for h in hits] == ["a", "b", "zero"] and hits[2][1] == 0.0
+    assert index.search([0.0] * D, 2) == [("a", 0.0), ("b", 0.0)]
+    assert index.score_subset([0.0] * D, ["zero", "a"]) == [("zero", 1.0), ("a", 0.0)]
+    for bad in ([1.0] * (D + 1), [float("nan")] * D):
+        with pytest.raises(ValueError):
+            index.add("bad", bad)
+        with pytest.raises(ValueError):
+            index.search(bad, 1)
+    assert index.entry_count() == 3 and not index.contains("bad")
+
+
+def test_duplicates_replace_and_deletes_compact():
+    index, data = filled(3000)
+    index.add("id-00000", (-data["id-00001"]).tolist())  # Replace: only the new vector remains.
+    assert index.entry_count() == 3000
+    assert index.score_subset(data["id-00001"].tolist(), ["id-00000"])[0][1] == pytest.approx(-1.0, abs=1e-5)
+    for i in range(1, 1500):
+        index.remove(f"id-{i:05d}")
+    assert index._dead < 1500 and index.entry_count() == 1501  # Compacted on the way.
+    query = data["id-02999"]
+    assert index.search(query.tolist(), 1)[0][0] == "id-02999"
+    with pytest.raises(KeyError):
+        index.remove("id-00001")
+
+
+def test_generation_round_trip_preserves_scores(tmp_path):
+    index, data = filled(1500)
+    for i in range(0, 1500, 3):
+        index.remove(f"id-{i:05d}")
+    snapshot = index.capture()
+    meta = index.generation_meta(snapshot, write_generation(tmp_path, "g", snapshot))
+    loaded = VectorIndex.load_generation(tmp_path, "g", meta)
+    assert loaded.known_entry_ids() == index.known_entry_ids()
+    query = vectors(1, seed=5)[0].tolist()
+    assert loaded.search(query, 20) == index.search(query, 20)
+
+
+def test_legacy_usearch_files_load_once_as_interim(tmp_path):
+    usearch = pytest.importorskip("usearch.index")
+    data = vectors(50)
+    path = tmp_path / "legacy.usearch"
+    native = usearch.Index(ndim=D, metric="cos", dtype="f32")
+    keys = np.arange(3, 53, dtype=np.uint64)  # Sparse, non-zero-based keys as left by removals.
+    native.add(keys, data)
+    native.save(str(path))
+    Path(f"{path}.idmap.json").write_text(json.dumps(
+        {"id_to_key": {f"id-{k}": int(k) for k in keys}, "next_key": 60}), encoding="utf-8")
+    Path(f"{path}.meta.json").write_text(json.dumps(
+        {"model_name": "m", "dimensions": D, "entry_count": 50, "embedding_schema_version": 1}), encoding="utf-8")
+    loaded = VectorIndex.load(path)
+    assert loaded.entry_count() == 50 and loaded.generation is None
+    assert loaded.search(data[7].tolist(), 1)[0][0] == "id-10"
+
+
+def test_concurrent_searches_stay_coherent_during_mutation_growth_and_capture(tmp_path):
+    index, data = filled(2000)
+    lock = threading.Lock()
+    stop = threading.Event()
+    errors: list[str] = []
+    queries = vectors(8, seed=9)
+
+    def searcher():
+        while not stop.is_set():
+            query = queries[np.random.default_rng().integers(8)]
+            for entry_id, score in index.search(query.tolist(), 15):
+                with lock:
+                    vector = data.get(entry_id)
+                if vector is not None and abs(score - cosine(query, vector)) > 1e-4:
+                    errors.append(f"{entry_id}: {score} vs {cosine(query, vector)}")
+
+    threads = [threading.Thread(target=searcher) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    rng = np.random.default_rng(3)
+    for step in range(6000):  # Growth, removals (compaction), replacements and captures.
+        entry_id = f"new-{step:05d}"
+        vector = rng.standard_normal(D).astype(np.float32)
+        with lock:
+            data[entry_id] = vector
+        index.add(entry_id, vector.tolist())
+        if step % 3 == 0:
+            victim = f"id-{step % 2000:05d}"
+            if index.contains(victim):
+                index.remove(victim)
+        if step % 1000 == 0:
+            snapshot = index.capture()
+            write_generation(generation_dir(tmp_path / "x"), f"g{step}", snapshot)
+    stop.set()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+
+
+def test_checkpoint_gate_byte_budget_spacing_controls_age_and_pending():
+    from core.vector_embed import CHECKPOINT_PENDING_CHANGES, VectorEmbedder
+    from core.vector_index_holder import VectorIndexHolder
+
+    index, _ = filled(1000)  # 1000 x 32 x 4 bytes = 128 KB per snapshot.
+    embedder = VectorEmbedder(None, index_holder=VectorIndexHolder(index), checkpoint_interval=60.0,
+                              daily_write_budget=128_000 * 86400 / 600)  # Spacing: 600 s.
+    now = embedder._last_checkpoint
+    index.applied_rev, index.covered_rev = CHECKPOINT_PENDING_CHANGES, 0
+    embedder._last_checkpoint = now - 300
+    assert not embedder.checkpoint_due(index)  # Pending pressure, but inside the byte-budget spacing.
+    embedder._last_checkpoint = now - 601
+    assert embedder.checkpoint_due(index)
+    index.applied_rev = 1
+    assert embedder.checkpoint_due(index)  # Age makes it due once the spacing has passed.
+    embedder._checkpoint_interval = 3600.0
+    assert not embedder.checkpoint_due(index)  # Neither old enough nor enough pending changes.

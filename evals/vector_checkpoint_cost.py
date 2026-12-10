@@ -1,13 +1,17 @@
-"""Measure the vector dirty-set and checkpoint costs on a disposable store.
+"""Measure vector dirty-set and checkpoint costs through the application on a disposable store.
 
-Usage: python -m evals.vector_checkpoint_cost --entries 26000 260000 [--dims 768]
+Usage: python -m evals.vector_checkpoint_cost --entries 26000 260000 [--dims 768] [--output FILE]
 
-Builds a throwaway SQLite store and index per size with a deterministic
-provider (embedding model cost excluded), then reports JSON with: trigger
-overhead per insert, idle replay cycle, checkpoint time/CPU/bytes/peak memory,
-lock hold during capture, foreground probe latency (p50/p95/p99) at baseline
-and during checkpoint and rebuild, verified load time, replay of 1k/10k dirty
-rows, and rebuild time. Never touches the installed service or its data.
+Per size: seeds a throwaway SQLite store, starts the application in-process
+with a deterministic embedding provider (model cost excluded), and keeps two
+scheduled foreground loads running through the HTTP entry points: Relay sends
+(``POST /relay/messages``) and history searches (``POST /query``). Latency
+counts from each request's scheduled start, so a stall before a request starts
+still counts. Phases: bootstrap rebuild, idle baseline, growth replay, forced
+checkpoint and replay under extra concurrent searches. Reports samples,
+p50/p95/p99/max per phase, CPU, peak RSS, idle reconcile cycle, insert trigger
+overhead, verified load, replay throughput and disk writes. Never touches the
+installed service or its data.
 """
 from __future__ import annotations
 
@@ -24,6 +28,10 @@ import uuid
 from pathlib import Path
 
 import numpy as np
+
+RELAY_PERIOD_S = 0.05
+SEARCH_PERIOD_S = 0.1
+SCOPE = {"container_ref": "git:example.test/vector-cost"}
 
 
 def rss_bytes() -> int:
@@ -56,71 +64,87 @@ class Provider:
         return "cost-model"
 
 
-class Probe:
-    """Foreground stand-in: a tiny search plus Python work every millisecond."""
+def percentiles(samples: list[float]) -> dict:
+    data = sorted(samples) or [0.0]
+    pick = lambda q: round(data[min(len(data) - 1, int(q * len(data)))], 2)  # noqa: E731
+    return {"n": len(samples), "p50_ms": pick(0.5), "p95_ms": pick(0.95), "p99_ms": pick(0.99),
+            "max_ms": round(data[-1], 2)}
 
-    def __init__(self, holder, dims: int) -> None:
-        self.holder, self.query = holder, np.random.default_rng(1).random(dims, dtype=np.float32).tolist()
-        self.samples: list[float] = []
+
+class Scheduled:
+    """Run ``call`` at fixed times; latency counts from the scheduled start, failures are counted."""
+
+    def __init__(self, call, period: float) -> None:
+        self.call, self.period = call, period
+        self.samples: list[tuple[float, float]] = []  # (scheduled time, latency ms)
+        self.failures = 0
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def run(self) -> None:
+        due = time.perf_counter()
         while not self.stop.is_set():
-            started = time.perf_counter()
-            index = self.holder.index
-            if index is not None:
-                index.search(self.query, 5)
-            self.samples.append((time.perf_counter() - started) * 1000)
-            time.sleep(0.001)
+            delay = due - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                ok = self.call()
+            except Exception:
+                ok = False
+            self.failures += not ok
+            self.samples.append((due, (time.perf_counter() - due) * 1000))
+            due += self.period
+
+    def window(self, start: float, end: float) -> dict:
+        """Requests whose scheduled-to-done span overlaps the window."""
+        return percentiles([ms for due, ms in self.samples if due < end and due + ms / 1000 >= start])
+
+
+class Phase:
+    """Record a window's wall time, process CPU and peak RSS while the scheduled loads run."""
+
+    def __init__(self, loads: dict[str, Scheduled]) -> None:
+        self.loads = loads
+        self.stop = threading.Event()
 
     def __enter__(self):
-        self.thread.start()
+        self.base_rss = self.peak = rss_bytes()
+        self.sampler = threading.Thread(target=self.sample, daemon=True)
+        self.sampler.start()
+        self.cpu, self.start = time.process_time(), time.perf_counter()
         return self
 
-    def __exit__(self, *exc):
-        self.stop.set()
-        self.thread.join()
-
-    def summary(self) -> dict:
-        data = sorted(self.samples) or [0.0]
-        pick = lambda q: round(data[min(len(data) - 1, int(q * len(data)))], 3)  # noqa: E731
-        return {"n": len(self.samples), "p50_ms": pick(0.5), "p95_ms": pick(0.95), "p99_ms": pick(0.99),
-                "max_ms": round(data[-1], 3)}
-
-
-def peak_rss_during(fn):
-    peak, stop = [rss_bytes()], threading.Event()
-
-    def sample():
-        while not stop.is_set():
-            peak[0] = max(peak[0], rss_bytes())
+    def sample(self) -> None:
+        while not self.stop.is_set():
+            self.peak = max(self.peak, rss_bytes())
             time.sleep(0.005)
 
-    sampler = threading.Thread(target=sample, daemon=True)
-    base = rss_bytes()
-    sampler.start()
-    try:
-        result = fn()
-    finally:
-        stop.set()
-        sampler.join()
-    return result, max(0, peak[0] - base)
+    def __exit__(self, *exc):
+        self.end = time.perf_counter()
+        cpu = time.process_time() - self.cpu
+        self.stop.set()
+        self.sampler.join()
+        self.result = {
+            "seconds": round(self.end - self.start, 3), "cpu_seconds": round(cpu, 3),
+            "cores_used": round(cpu / max(self.end - self.start, 1e-9), 2),
+            "peak_rss_delta_mb": round(max(0, self.peak - self.base_rss) / 2**20, 1),
+            **{name: load.window(self.start, self.end) for name, load in self.loads.items()},
+        }
 
 
-def insert_rows(storage, count: int, *, prefix: str) -> list[str]:
-    ids = [str(uuid.uuid4()) for _ in range(count)]
+def insert_rows(storage, count: int, *, prefix: str) -> None:
     raw = storage._engine.raw_connection()
     try:
-        raw.executemany(
-            "INSERT INTO index_entries (id, target_kind, target_id, index_type, text_view, text_view_name, "
-            "provider_name, provider_version) VALUES (?, 'source_item', ?, 'vector', ?, 'v', 'p', '1')",
-            [(entry_id, entry_id, f"{prefix} {entry_id} " + "x" * 560) for entry_id in ids],
-        )
-        raw.commit()
+        for start in range(0, count, 50000):
+            ids = [str(uuid.uuid4()) for _ in range(min(50000, count - start))]
+            raw.executemany(
+                "INSERT INTO index_entries (id, target_kind, target_id, index_type, text_view, text_view_name, "
+                "provider_name, provider_version) VALUES (?, 'source_item', ?, 'vector', ?, 'v', 'p', '1')",
+                [(entry_id, entry_id, f"{prefix} {entry_id} " + "x" * 560) for entry_id in ids],
+            )
+            raw.commit()
     finally:
         raw.close()
-    return ids
 
 
 def single_insert_ms(storage, samples: int = 300) -> float:
@@ -142,107 +166,187 @@ def single_insert_ms(storage, samples: int = 300) -> float:
     return statistics.median(times)
 
 
+def wait_until(predicate, timeout: float) -> float:
+    started = time.perf_counter()
+    while not predicate():
+        if time.perf_counter() - started > timeout:
+            raise TimeoutError("condition not reached")
+        time.sleep(0.02)
+    return time.perf_counter() - started
+
+
+def build_config(db_url: str, index_path: Path, dims: int):
+    from app.config import AppConfig, EmbeddingProviderConfig, SemanticPackageConfig
+    from storage.vector_index import VectorIndexConfig
+
+    return AppConfig(
+        storage_backend="sqlite", sqlite_url=db_url, default_use_case="demo_agent_memory",
+        semantic_packages={"demo_agent_memory": SemanticPackageConfig(
+            name="demo_agent_memory", implementation="demo_agent_memory", enabled=True)},
+        vector_index=VectorIndexConfig(enabled=True, index_path=str(index_path), embedding_provider="cost",
+                                       min_similarity=0.0),
+        embedding_providers={"cost": EmbeddingProviderConfig(name="cost", kind="onnx", model="cost-model",
+                                                             dimensions=dims)},
+    )
+
+
+def build_app(config, dims: int):
+    import app.dependencies as dependencies
+    from app.main import create_app
+
+    provider = Provider(dims)
+    dependencies.build_embedding_provider = lambda config, *, provider_name: provider
+    dependencies.schedule_codex_relay_wake = lambda *args, **kwargs: None
+    return create_app(config)
+
+
 def measure(entries: int, dims: int, root: Path) -> dict:
-    from core.rebuild_coordinator import RebuildCoordinator
-    from core.vector_embed import VectorEmbedder
-    from core.vector_index_holder import VectorIndexHolder
+    from starlette.testclient import TestClient
+
     from storage.sqlite import SQLiteStorageProvider
     from storage.vector_index import VectorIndex, generation_dir
 
     result: dict = {"entries": entries, "dims": dims}
-    storage = SQLiteStorageProvider(f"sqlite:///{root / 'cost.db'}")
-    provider = Provider(dims)
-    index_path = root / "index.usearch"
-    holder = VectorIndexHolder(None, generation_dir=generation_dir(index_path))
-
+    index_path = root / "index"
+    config = build_config(f"sqlite:///{root / 'cost.db'}", index_path, dims)
+    seed = SQLiteStorageProvider(database_url=config.sqlite_url,
+                                 relay_database_url=config.resolved_relay_sqlite_url)
     started = time.perf_counter()
-    insert_rows(storage, entries, prefix="seed")
+    insert_rows(seed, entries, prefix="seed")
     result["seed_seconds"] = round(time.perf_counter() - started, 2)
-    with_trigger = single_insert_ms(storage)
-    with storage._engine.begin() as connection:
+    with_trigger = single_insert_ms(seed)
+    with seed._engine.begin() as connection:
         connection.exec_driver_sql("DROP TRIGGER trg_vector_dirty_insert")
-    without_trigger = single_insert_ms(storage)
-    storage._ensure_vector_state()
+    without_trigger = single_insert_ms(seed)
+    seed._ensure_vector_state()
     result["insert_txn_ms"] = {"with_trigger": round(with_trigger, 4), "without_trigger": round(without_trigger, 4),
                                "trigger_overhead_ms": round(with_trigger - without_trigger, 4)}
+    seed._engine.dispose()
 
-    # Rebuild from SQLite (bootstrap path), with the foreground probe running.
-    coordinator = RebuildCoordinator(
-        storage=storage, embedding_provider=provider, index_holder=holder, index_path=index_path,
-        target_model_name=provider.model_name(), target_dimensions=dims, target_schema_version=1,
-        reason="cost", batch_size=512,
-    )
-    with Probe(holder, dims) as probe:
-        cpu = time.process_time()
-        started = time.perf_counter()
-        _, rss = peak_rss_during(coordinator.run_sync)
-        result["rebuild"] = {"seconds": round(time.perf_counter() - started, 2),
-                             "cpu_seconds": round(time.process_time() - cpu, 2),
-                             "peak_rss_delta_mb": round(rss / 2**20, 1), "probe": probe.summary()}
-    assert coordinator.status()["status"] == "completed", coordinator.status()
-    index = holder.index
-    embedder = VectorEmbedder(storage, provider, index_holder=holder, checkpoint_interval=10**9)
+    rng = np.random.default_rng(1)
+    with TestClient(build_app(config, dims)) as client:
+        service = client.app.state.pallium_service
+        storage, holder = service._storage, service._index_holder
+        for runtime, session in (("codex", "cost-sender"), ("claude-code", "cost-receiver")):
+            client.post("/relay/turn", json={"runtime": runtime, "session_ref": session, **SCOPE})
 
-    idle = []
-    for _ in range(300):
-        started = time.perf_counter()
-        embedder.reconcile()
-        idle.append((time.perf_counter() - started) * 1000)
-    result["idle_cycle_ms"] = {"median": round(statistics.median(idle), 4), "p99": round(sorted(idle)[296], 4)}
+        def relay() -> bool:
+            return client.post("/relay/messages", json={
+                "sender_runtime": "codex", "sender_session_ref": "cost-sender",
+                "recipient": "claude-code:cost-receiver", "payload": "cost probe", **SCOPE,
+            }).status_code == 200
 
-    with Probe(holder, dims) as probe:
-        time.sleep(1.0)
-    baseline = probe.summary()
+        def search() -> bool:
+            return client.post("/query", json={
+                "text": f"cost probe {rng.integers(10**6)}", "limit": 5, "source_only": True, **SCOPE,
+            }).status_code == 200
 
-    insert_rows(storage, 1, prefix="change")
-    embedder.reconcile()
-    lock_hold = []
-    real_capture = index.capture
+        loads = {"relay": Scheduled(relay, RELAY_PERIOD_S), "search": Scheduled(search, SEARCH_PERIOD_S)}
+        for load in loads.values():
+            load.thread.start()
+        try:
+            coordinator = client.app.state._rebuild_coordinator
+            with Phase(loads) as phase:
+                wait_until(lambda: (coordinator.status() or {}).get("status") == "completed", 3600)
+            result["rebuild"] = phase.result
+            index = holder.index
+            base = index.entry_count()  # Seeded rows plus the trigger-overhead probe rows.
+            assert base == entries + 600, base
 
-    def timed_capture():
-        started = time.perf_counter()
-        snapshot = real_capture()
-        lock_hold.append((time.perf_counter() - started) * 1000)
-        return snapshot
+            with Phase(loads) as phase:
+                time.sleep(5.0)
+            result["baseline"] = phase.result
 
-    index.capture = timed_capture
-    with Probe(holder, dims) as probe:
-        cpu = time.process_time()
-        started = time.perf_counter()
-        published, rss = peak_rss_during(lambda: embedder.checkpoint(force=True))
-        elapsed = time.perf_counter() - started
-    assert published
-    gen_files = list(generation_dir(index_path).glob(f"{index.generation}.*"))
-    snapshot_bytes = sum(path.stat().st_size for path in gen_files)
-    result["checkpoint"] = {
-        "seconds": round(elapsed, 3), "cpu_seconds": round(time.process_time() - cpu, 3),
-        "capture_ms_incl_idmap": round(lock_hold[0], 1), "snapshot_mb": round(snapshot_bytes / 2**20, 1),
-        "peak_rss_delta_mb": round(rss / 2**20, 1), "probe_baseline": baseline, "probe_during": probe.summary(),
-    }
-    state = storage.vector_state()
-    started = time.perf_counter()
-    loaded, rss = peak_rss_during(lambda: VectorIndex.load_generation(generation_dir(index_path), state["gen"],
-                                                                      state["gen_meta"]))
-    result["verified_load"] = {"seconds": round(time.perf_counter() - started, 2),
-                               "peak_rss_delta_mb": round(rss / 2**20, 1)}
+            embedder = service._vector_embedder
+            idle = []
+            for _ in range(300):
+                started = time.perf_counter()
+                embedder.reconcile()
+                idle.append((time.perf_counter() - started) * 1000)
+            result["idle_cycle_ms"] = {"median": round(statistics.median(idle), 4),
+                                       "p99": round(sorted(idle)[296], 4)}
+
+            growth = entries // 8 + 1000  # Crosses the matrix's growth step.
+            capacity = len(index._view.matrix)
+            with Phase(loads) as phase:
+                insert_rows(storage, growth, prefix="growth")
+                wait_until(lambda: index.entry_count() == base + growth, 3600)
+            assert len(index._view.matrix) > capacity, "growth step not exercised"
+            result["growth_replay"] = {**phase.result, "rows": growth,
+                                       "rows_per_second": round(growth / phase.result["seconds"], 1)}
+
+            with Phase(loads) as phase:
+                published = service.checkpoint_vector_index()
+            assert published
+            gen_files = list(generation_dir(index_path).glob(f"{index.generation}.*"))
+            snapshot_bytes = sum(path.stat().st_size for path in gen_files)
+            result["checkpoint"] = {**phase.result, "snapshot_mb": round(snapshot_bytes / 2**20, 1)}
+
+            stop_extra = threading.Event()
+
+            def hammer() -> None:
+                while not stop_extra.is_set():
+                    search()
+
+            extra = [threading.Thread(target=hammer, daemon=True) for _ in range(2)]
+            lock_waits = []
+            real_lock = index._mutation_lock
+
+            class TimedLock:
+                def __enter__(self):
+                    started = time.perf_counter()
+                    real_lock.acquire()
+                    lock_waits.append((time.perf_counter() - started) * 1000)
+
+                def __exit__(self, *exc):
+                    real_lock.release()
+
+            index._mutation_lock = TimedLock()
+            for thread in extra:
+                thread.start()
+            try:
+                with Phase(loads) as quiet:
+                    time.sleep(5.0)
+                with Phase(loads) as phase:
+                    insert_rows(storage, 1000, prefix="concurrent")
+                    wait_until(lambda: index.entry_count() == base + growth + 1000, 3600)
+                    published = service.checkpoint_vector_index()
+            finally:
+                stop_extra.set()
+                for thread in extra:
+                    thread.join()
+                index._mutation_lock = real_lock
+            assert published
+            result["concurrent_search_baseline"] = quiet.result
+            result["concurrent_search"] = {**phase.result, "extra_search_threads": 2,
+                                           "mutation_lock_wait": percentiles(lock_waits)}
+        finally:
+            for load in loads.values():
+                load.stop.set()
+                load.thread.join()
+        result["foreground_failures"] = {name: load.failures for name, load in loads.items()}
+        state = storage.vector_state()
+
+    with Phase({}) as phase:
+        loaded = VectorIndex.load_generation(generation_dir(index_path), state["gen"], state["gen_meta"])
+    result["verified_load"] = {key: phase.result[key] for key in ("seconds", "cpu_seconds", "peak_rss_delta_mb")}
     del loaded
 
-    for changes in (1000, 10000):
-        insert_rows(storage, changes, prefix=f"replay{changes}")
-        started = time.perf_counter()
-        applied = embedder.reconcile()
-        result[f"replay_{changes}_seconds"] = round(time.perf_counter() - started, 2)
-        assert applied == changes, applied
-
-    # Forced-kill orphan exposure: a kill lands in a write window with this probability per kill.
-    interval = 1800.0
-    result["orphan_per_forced_kill"] = {
-        "checkpoint_write_window_fraction": round(elapsed / interval, 6),
-        "expected_orphan_mb": round(snapshot_bytes / 2**20 * elapsed / interval, 3),
-        "worst_case_orphan_mb": round(snapshot_bytes / 2**20, 1),
+    from core.vector_embed import CHECKPOINT_INTERVAL_SECONDS, DAILY_WRITE_BUDGET_BYTES
+    spacing = max(CHECKPOINT_INTERVAL_SECONDS, snapshot_bytes * 86400 / DAILY_WRITE_BUDGET_BYTES)
+    rate = result["growth_replay"]["rows_per_second"]
+    result["disk_and_backlog"] = {
+        "snapshot_mb": round(snapshot_bytes / 2**20, 1),
+        "min_checkpoint_spacing_seconds": round(spacing),
+        "checkpoint_writes_per_day_max_mb": round(snapshot_bytes / 2**20 * 86400 / spacing, 1),
+        "per_clean_shutdown_mb": round(snapshot_bytes / 2**20, 1),
+        "per_rebuild_mb_progress_plus_publish": round(
+            snapshot_bytes / 2**20 * (1 + result["rebuild"]["seconds"] // 600), 1),
+        # Rows written during one spacing that a forced kill leaves to replay, and the replay time.
+        "replay_backlog_at": {f"{per_hour}_rows_per_hour": {
+            "rows": round(per_hour * spacing / 3600), "replay_seconds": round(per_hour * spacing / 3600 / rate, 1),
+        } for per_hour in (100, 1000, 10000)},
     }
-    result["disk_writes_per_day_max_mb"] = round(snapshot_bytes / 2**20 * 86400 / interval, 1)
-    storage._engine.dispose()
     return result
 
 
@@ -250,14 +354,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--entries", type=int, nargs="+", default=[26000, 260000])
     parser.add_argument("--dims", type=int, default=768)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     results = []
     for entries in args.entries:
-        with tempfile.TemporaryDirectory(prefix="vector-cost-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="vector-cost-", ignore_cleanup_errors=True) as tmp:
             results.append(measure(entries, args.dims, Path(tmp)))
             print(json.dumps(results[-1]), flush=True)
-    print("VECTOR_COST_RESULTS " + json.dumps({"platform": sys.platform, "python": sys.version.split()[0],
-                                                "results": results}), flush=True)
+    report = {"platform": sys.platform, "python": sys.version.split()[0], "cpus": os.cpu_count(),
+              "results": results}
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=1), encoding="utf-8")
     return 0
 
 

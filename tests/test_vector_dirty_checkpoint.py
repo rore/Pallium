@@ -68,8 +68,10 @@ def sqlite_ids(storage) -> set[str]:
 
 def assert_exact(index: VectorIndex, storage) -> None:
     assert set(index.known_entry_ids()) == sqlite_ids(storage)
-    keys = list(index._id_to_key.values())
-    assert len(index._index) == len(keys) and all(index._index.contains(key) for key in keys)
+    view = index._view
+    assert all(row < view.count and view.valid[row] and view.ids[row] == entry_id
+               for entry_id, row in view.rows.items())
+    assert int(view.valid[:view.count].sum()) == len(view.rows)
 
 
 def start(storage, index_path, provider):
@@ -192,12 +194,12 @@ def test_invalid_generation_is_rebuilt(env, damage):
         data[len(data) // 2] ^= 0xFF
         index_file.write_bytes(bytes(data))
     elif damage == "idmap-bytes":
-        idmap_file.write_bytes(idmap_file.read_bytes().replace(b'"next_key":', b'"next_key": '))
+        idmap_file.write_bytes(idmap_file.read_bytes() + b" ")
     elif damage == "missing":
         index_file.unlink()
-    else:  # Consistent hashes, but the map names a key the native index lacks.
+    else:  # Hashes match, but the recorded count disagrees with the files.
         state = storage.vector_state()
-        meta = dict(state["gen_meta"], next_key=99)
+        meta = dict(state["gen_meta"], entry_count=state["gen_meta"]["entry_count"] + 1)
         with pytest.raises(ValueError):
             VectorIndex.load_generation(generation_dir(path), gen, meta)
         return

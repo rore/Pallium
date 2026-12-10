@@ -564,7 +564,6 @@ class TestFullLifecycle:
         old_index = VectorIndex(index_path, dimensions=8, model_name="test-model", embedding_schema_version=1)
         for i in range(10):
             old_index.add(f"entry-{i}", [float(i % 3) / 3.0] * 8)
-        old_index.save()  # Legacy interim files, removed once a generation is published
 
         # 2. Put old index in holder — it's "live"
         holder = VectorIndexHolder(old_index)
@@ -593,9 +592,8 @@ class TestFullLifecycle:
         # 5. Verify: new index has correct schema and entries
         assert holder.index.embedding_schema_version == 2
         assert holder.index.entry_count() == 10
-        # Generation named in SQLite replaces the legacy files
+        # Generation named in SQLite replaces the old index
         state = storage.vector_state()
-        assert not index_path.exists()
         reloaded = VectorIndex.load_generation(generation_dir(index_path), state["gen"], state["gen_meta"])
         assert reloaded.embedding_schema_version == 2
         assert reloaded.entry_count() == 10
@@ -905,7 +903,6 @@ class TestFilteredRawSourceInventory:
             coordinator, holder, _, provider = _make_coordinator(tmp_path, [], storage=storage)
             old = VectorIndex.create_empty(coordinator._index_path, dimensions=8, model_name="test-model")
             old.add("old", [0.1] * 8)
-            old.save()
             holder.swap(old)
             original_get, hydrated = storage.get_source_item, []
             def get_source(source_id):

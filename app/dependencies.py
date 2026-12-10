@@ -51,7 +51,7 @@ from semantic.demo_agent_memory import DemoAgentMemoryPlugin
 from semantic.llm_agent_memory import LLMAgentMemoryPlugin
 from storage.base import StorageProvider
 from storage.sqlite import SQLiteStorageProvider
-from storage.vector_index import VectorIndex, VectorIndexConfig, _require_usearch, generation_dir
+from storage.vector_index import VectorIndex, VectorIndexConfig, generation_dir
 
 logger = logging.getLogger(__name__)
 
@@ -544,19 +544,14 @@ def _load_vector_index(
 ) -> tuple[VectorIndex | None, str]:
     """Load the verified generation named by SQLite; otherwise return an interim index and a rebuild reason.
 
-    Returns ``(None, "")`` if usearch is not installed. An interim index (a
-    legacy file or an empty index) serves searches but is never replayed or
-    checkpointed; the rebuild publishes its replacement.
+    An interim index (a pre-generation usearch index read once, or an empty
+    index) serves searches but is never replayed or checkpointed; the rebuild
+    publishes its replacement.
     """
     from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
 
     index_path = Path(config.index_path)
     target = (embedding_provider.model_name(), embedding_provider.dimensions(), EMBEDDING_SCHEMA_VERSION)
-    try:
-        _require_usearch()
-    except ImportError:
-        logger.error("usearch not installed. Vector index disabled. pip install usearch")
-        return None, ""
     state = storage.vector_state()
     index: VectorIndex | None = None
     reason = ""

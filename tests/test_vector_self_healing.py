@@ -134,8 +134,8 @@ def test_vector_index_known_entry_ids(tmp_path: Path) -> None:
 
 
 def test_vector_index_contains_uses_direct_membership():
-    vi = VectorIndex.__new__(VectorIndex)
-    vi._id_to_key = {"entry-a": 0}
+    vi = VectorIndex(Path("unused.index"), dimensions=2, model_name="test-model")
+    vi.add("entry-a", [1.0, 0.0])
     assert vi.contains("entry-a") is True
     assert vi.contains("missing") is False
 

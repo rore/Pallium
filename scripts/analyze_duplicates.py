@@ -25,29 +25,16 @@ def main():
     data_dir = Path(args.db).parent if args.db else Path.home() / ".pallium" / "data"
     db_path = Path(args.db) if args.db else data_dir / "pallium.db"
     index_path = data_dir / "vector_index"
-    idmap_path = data_dir / "vector_index.idmap.json"
 
     if not db_path.exists():
         print(f"ERROR: DB not found at {db_path}")
         sys.exit(1)
-    if not index_path.exists():
-        print(f"ERROR: Vector index not found at {index_path}")
-        sys.exit(1)
-
-    # Load idmap
-    idmap = json.loads(idmap_path.read_text(encoding="utf-8"))
-    id_to_key: dict[str, int] = idmap["id_to_key"]
-    key_to_id: dict[int, str] = {int(k): v for v, k in id_to_key.items()}
-
-    # Load usearch index
-    from usearch.index import Index
-    index = Index(ndim=384, metric="cos", dtype="f32")
-    index.load(str(index_path))
-    print(f"Loaded vector index: {index.size} vectors")
-
-    # Load memory metadata from SQLite
+    # Load memory metadata and the checkpointed vector index (read-only).
     import sqlite3
-    conn = sqlite3.connect(str(db_path))
+    from storage.vector_index import VectorIndex
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    index = VectorIndex.load_checkpoint(conn, index_path)
+    print(f"Loaded vector index: {index.entry_count()} vectors")
     conn.row_factory = sqlite3.Row
 
     # Get active memory objects
@@ -101,20 +88,19 @@ def main():
     print(f"Vector entries for comparison: {len(entry_to_memory)} (content-only where available)")
     print(f"Memories with only context embeddings: {len(context_only_memories)}")
 
-    # Build groups: (container_ref, type) -> { memory_id: [usearch_keys] }
-    groups: dict[tuple[str, str], dict[str, list[int]]] = {}
+    # Build groups: (container_ref, type) -> { memory_id: [entry_ids] }
+    groups: dict[tuple[str, str], dict[str, list[str]]] = {}
     skipped = 0
     for entry_id, memory_id in entry_to_memory.items():
         if memory_id not in memories:
             skipped += 1
             continue
-        if entry_id not in id_to_key:
+        if not index.contains(entry_id):
             skipped += 1
             continue
         mem = memories[memory_id]
         group_key = (mem["container_ref"] or "", mem["type"])
-        usearch_key = id_to_key[entry_id]
-        groups.setdefault(group_key, {}).setdefault(memory_id, []).append(usearch_key)
+        groups.setdefault(group_key, {}).setdefault(memory_id, []).append(entry_id)
 
     total_memories_in_groups = sum(len(mems) for mems in groups.values())
     print(f"Groups (container+type): {len(groups)}, memories in groups: {total_memories_in_groups}, skipped entries: {skipped}")
@@ -132,13 +118,9 @@ def main():
         # For each memory, compute centroid vector (average of its embeddings)
         # This is simpler and good enough — if two memories are semantically similar,
         # their centroids will be similar too
-        centroids = np.zeros((len(mem_ids), 384), dtype=np.float32)
+        centroids = np.zeros((len(mem_ids), index.dimensions), dtype=np.float32)
         for i, mid in enumerate(mem_ids):
-            keys = mem_keys[mid]
-            vecs = np.zeros((len(keys), 384), dtype=np.float32)
-            for j, key in enumerate(keys):
-                vecs[j] = index[key]
-            centroids[i] = vecs.mean(axis=0)
+            centroids[i] = np.mean([index.vector(entry_id) for entry_id in mem_keys[mid]], axis=0)
 
         # Normalize
         norms = np.linalg.norm(centroids, axis=1, keepdims=True)

@@ -251,24 +251,25 @@ class TestGracefulDegradation:
         assert service.service._embedding_provider is None
         assert "vector disabled" in caplog.text.lower() or "vector embedding provider failed" in caplog.text.lower()
 
-    def test_usearch_not_installed_disables_vector(self, tmp_path: Path, monkeypatch, caplog) -> None:
-        """If usearch is not installed, _load_vector_index returns None."""
-        vector_config = VectorIndexConfig(
-            enabled=True,
-            index_path=str(tmp_path / "test.index"),
-            embedding_provider="local",
-        )
+    def test_usearch_not_installed_falls_back_to_empty_interim_index(self, tmp_path: Path, caplog) -> None:
+        """Legacy files cannot be read without usearch: startup serves an empty interim index and rebuilds."""
+        from storage.sqlite import SQLiteStorageProvider
 
-        def raise_import_error():
-            raise ImportError("No module named 'usearch'")
+        index_path = tmp_path / "test.index"
+        index_path.write_bytes(b"legacy")
+        Path(f"{index_path}.idmap.json").write_text(json.dumps({"id_to_key": {"a": 0}}), encoding="utf-8")
+        Path(f"{index_path}.meta.json").write_text(json.dumps(
+            {"model_name": "test-model", "dimensions": 4, "entry_count": 1, "embedding_schema_version": 1}
+        ), encoding="utf-8")
+        vector_config = VectorIndexConfig(enabled=True, index_path=str(index_path), embedding_provider="local")
+        storage = SQLiteStorageProvider(f"sqlite:///{tmp_path / 'db.sqlite'}")
 
-        monkeypatch.setattr("app.dependencies._require_usearch", raise_import_error)
+        with patch.dict("sys.modules", {"usearch": None, "usearch.index": None}), caplog.at_level(logging.WARNING):
+            index, reason = _load_vector_index(vector_config, StubEmbeddingProvider(), storage)
 
-        with caplog.at_level(logging.ERROR):
-            result = _load_vector_index(vector_config, StubEmbeddingProvider(), MagicMock())
-
-        assert result == (None, "")
-        assert "usearch" in caplog.text.lower()
+        assert index is not None and index.entry_count() == 0
+        assert reason == "no vector checkpoint"
+        assert "legacy vector index not loaded" in caplog.text.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -394,21 +395,6 @@ class TestLoadVectorIndex:
         from storage.sqlite import SQLiteStorageProvider
         return SQLiteStorageProvider(f"sqlite:///{tmp_path / 'db.sqlite'}")
 
-    def test_usearch_import_error_returns_none(self, tmp_path: Path, caplog) -> None:
-        """When usearch is not installed, _load_vector_index returns None."""
-        if HAS_USEARCH:
-            pytest.skip("This test requires usearch to NOT be installed")
-
-        index_path = tmp_path / "no_usearch.index"
-        config = VectorIndexConfig(index_path=str(index_path))
-        provider = StubEmbeddingProvider()
-
-        with caplog.at_level(logging.ERROR):
-            result = _load_vector_index(config, provider, MagicMock())
-
-        assert result == (None, "")
-        assert "usearch" in caplog.text.lower()
-
     @requires_usearch
     def test_creates_empty_when_no_file(self, tmp_path: Path) -> None:
         index_path = tmp_path / "new.index"
@@ -428,10 +414,17 @@ class TestLoadVectorIndex:
     def test_loads_existing_index(self, tmp_path: Path) -> None:
         from storage.vector_index import VectorIndex
 
+        import numpy as np
+        from usearch.index import Index
+
         index_path = tmp_path / "existing.index"
-        original = VectorIndex.create_empty(index_path, dimensions=4, model_name="saved-model")
-        original.add("entry-1", [0.1, 0.2, 0.3, 0.4])
-        original.save()
+        native = Index(ndim=4, metric="cos", dtype="f32")
+        native.add(0, np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32))
+        native.save(str(index_path))
+        Path(f"{index_path}.idmap.json").write_text(json.dumps({"id_to_key": {"entry-1": 0}}), encoding="utf-8")
+        Path(f"{index_path}.meta.json").write_text(json.dumps(
+            {"model_name": "saved-model", "dimensions": 4, "entry_count": 1, "embedding_schema_version": 1}
+        ), encoding="utf-8")
 
         config = VectorIndexConfig(index_path=str(index_path))
         provider = StubEmbeddingProvider(dims=4, model="saved-model")

@@ -21,7 +21,10 @@ from storage.vector_index import Snapshot, VectorIndex, delete_generation, write
 logger = logging.getLogger(__name__)
 
 SYNC_BATCH_SIZE = 256
-CHECKPOINT_INTERVAL_SECONDS = 1800.0
+CHECKPOINT_INTERVAL_SECONDS = 1800.0  # Age that makes a checkpoint due when anything changed.
+CHECKPOINT_PENDING_CHANGES = 2000  # Pending revisions that make a checkpoint due sooner.
+# Snapshot writes stay within 20% of the measured 23 GB/day full-rewrite baseline.
+DAILY_WRITE_BUDGET_BYTES = 4.6e9
 
 
 class VectorStateInvalidated(RuntimeError):
@@ -97,8 +100,7 @@ def write_and_publish(
     uncertain commit reads the pointer back before deciding.
     """
     gen = uuid.uuid4().hex
-    meta = index.generation_meta(snapshot)
-    write_generation(directory, gen, snapshot)
+    meta = index.generation_meta(snapshot, write_generation(directory, gen, snapshot))
     try:
         ok = commit(gen, meta)
     except Exception:
@@ -127,6 +129,7 @@ class VectorEmbedder:
         index_holder: VectorIndexHolder,
         enabled: bool | None = None,
         checkpoint_interval: float = CHECKPOINT_INTERVAL_SECONDS,
+        daily_write_budget: float = DAILY_WRITE_BUDGET_BYTES,
     ) -> None:
         self._storage = storage
         self._embedding_provider = embedding_provider
@@ -134,6 +137,7 @@ class VectorEmbedder:
         self._enabled = bool(embedding_provider or index_holder.index) if enabled is None else enabled
         self._logger = logger
         self._checkpoint_interval = checkpoint_interval
+        self._daily_write_budget = daily_write_budget
         self._last_checkpoint = time.monotonic()
         self.degraded_reason: str | None = None
 
@@ -255,14 +259,23 @@ class VectorEmbedder:
                 raise
             return 0
 
+    def checkpoint_due(self, index: VectorIndex) -> bool:
+        """Age or pending changes make a checkpoint due; the byte budget's spacing always applies."""
+        since = time.monotonic() - self._last_checkpoint
+        snapshot_bytes = index.entry_count() * index.dimensions * 4
+        if since < snapshot_bytes * 86400 / self._daily_write_budget:
+            return False
+        pending = index.applied_rev - index.covered_rev
+        return since >= self._checkpoint_interval or pending >= CHECKPOINT_PENDING_CHANGES
+
     def checkpoint(self, *, force: bool = False) -> bool:
-        """Publish the live index as a new generation when due and changed."""
+        """Publish the live index as a new generation when due and changed (always when forced)."""
         index, directory = self._holder.index, self._holder.generation_dir
         if index is None or index.epoch is None or directory is None:
             return False
         if index.generation is not None and index.applied_rev <= index.covered_rev:
             return False
-        if not force and time.monotonic() - self._last_checkpoint < self._checkpoint_interval:
+        if not force and not self.checkpoint_due(index):
             return False
         with self._holder.mutation:
             if self._holder.index is not index:

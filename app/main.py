@@ -115,8 +115,8 @@ def _start_reconcile_thread(
 
     The server process is the sole vector index owner. This thread syncs
     IndexEntry records (written by processor subprocesses to SQLite) into
-    the in-memory usearch index. usearch is concurrent by design, so
-    search() and add() can run simultaneously without locks.
+    the in-memory vector index. Searches take no lock and read an immutable
+    view, so they run alongside replay and checkpoints.
     """
     stop = threading.Event()
 

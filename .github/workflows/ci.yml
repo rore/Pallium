@@ -111,12 +111,20 @@ jobs:
       - name: Run tests
         run: python -m pytest tests/ ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q --durations=20 --junitxml=test-results/linux-${{ matrix.python-version }}-test-all.xml
 
+      # Manual load measurement on a quiet runner, after the suite: never on PRs, pushes or schedules.
+      - name: Vector cost qualification
+        if: always() && github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output test-results/linux-${{ matrix.python-version }}-vector-cost.json
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pytest-linux-${{ matrix.python-version }}-test-${{ github.run_attempt }}
-          path: test-results/linux-${{ matrix.python-version }}-test-all.xml
+          path: |
+            test-results/linux-${{ matrix.python-version }}-test-all.xml
+            test-results/linux-${{ matrix.python-version }}-vector-cost.json
           if-no-files-found: error
           retention-days: 7
 
@@ -237,6 +245,11 @@ jobs:
         continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
         run: python -m pytest tests/ ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q --ignore=tests/test_restart_service.py --ignore=tests/test_structural_work_refs_e2e.py --ignore=tests/test_stable_actor_identity_e2e.py --ignore=tests/test_service_launcher_lifecycle.py --ignore=tests/test_codex_retained_native_reconnect.py --deselect=tests/test_service.py::test_windows_stop_verifier_executes_new_and_legacy_launcher_parsers --deselect=tests/test_codex_retained_wake.py::test_session_start_lock_budget_claims_emits_and_acks_once --durations=20 --junitxml=test-results/windows-${{ matrix.python-version }}-windows-full-remaining.xml
 
+      - name: Vector cost qualification
+        if: always() && github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output test-results/windows-${{ matrix.python-version }}-vector-cost.json
+
       - name: Preserve manual selection failures
         if: always() && github.event_name == 'workflow_dispatch'
         shell: pwsh
@@ -256,6 +269,7 @@ jobs:
           path: |
             test-results/windows-${{ matrix.python-version }}-windows-full-serial.xml
             test-results/windows-${{ matrix.python-version }}-windows-full-remaining.xml
+            test-results/windows-${{ matrix.python-version }}-vector-cost.json
           if-no-files-found: error
           retention-days: 7
 
