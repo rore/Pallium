@@ -39,14 +39,23 @@ SCOPE = {"container_ref": "git:example.test/vector-cost"}
 
 def rss_bytes() -> int:
     if sys.platform == "win32":
+        from ctypes import wintypes
+
         class Counters(ctypes.Structure):
-            _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong)] + [
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
                 (name, ctypes.c_size_t) for name in (
                     "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
                     "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE  # A pointer-sized pseudo-handle.
+        kernel32.GetCurrentProcess.argtypes = []
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
         counters = Counters(cb=ctypes.sizeof(Counters))
-        ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.windll.kernel32.GetCurrentProcess(),
-                                                 ctypes.byref(counters), counters.cb)
+        if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
         return counters.WorkingSetSize
     with open("/proc/self/statm") as handle:
         return int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
@@ -177,23 +186,51 @@ def insert_rows(storage, count: int, *, prefix: str, per_commit: int = 50000) ->
         raw.close()
 
 
-def single_insert_ms(storage, samples: int = 300) -> float:
-    raw = storage._engine.raw_connection()
-    times = []
+def paired_trigger_cost(root: Path, entries: int, dims: int) -> dict:
+    """Insert cost with and without the vector triggers on two matched disposable stores.
+
+    Both stores get the same seed; the trigger store's dirty set is then trimmed as a
+    checkpoint would leave it, and the other store's triggers are dropped. Samples
+    alternate order (A,B then B,A), with the same transaction shape and durability.
+    """
+    from sqlalchemy import text
+
+    from storage.sqlite import SQLiteStorageProvider
+
+    stores = {}
+    for name in ("with_trigger", "without_trigger"):
+        (root / name).mkdir(parents=True)
+        config = build_config(f"sqlite:///{root / name / 'cost.db'}", root / name / "index", dims, "deterministic")
+        stores[name] = SQLiteStorageProvider(database_url=config.sqlite_url,
+                                             relay_database_url=config.resolved_relay_sqlite_url)
+        insert_rows(stores[name], entries, prefix="seed")
+    with stores["with_trigger"]._engine.begin() as connection:
+        connection.execute(text("DELETE FROM vector_dirty"))  # As a checkpoint leaves it.
+    with stores["without_trigger"]._engine.begin() as connection:
+        connection.execute(text("DROP TRIGGER trg_vector_dirty_insert"))
+        connection.execute(text("DROP TRIGGER trg_vector_dirty_delete"))
+    result = {}
     try:
-        for _ in range(samples):
-            entry_id = str(uuid.uuid4())
-            started = time.perf_counter()
-            raw.execute(
-                "INSERT INTO index_entries (id, target_kind, target_id, index_type, text_view, text_view_name, "
-                "provider_name, provider_version) VALUES (?, 'source_item', ?, 'vector', ?, 'v', 'p', '1')",
-                (entry_id, entry_id, "probe " + "x" * 590),
-            )
-            raw.commit()
-            times.append((time.perf_counter() - started) * 1000)
+        for shape, rows, rounds in (("single_row_txn", 1, 300), ("batch_100_txn", 100, 30)):
+            samples = {name: [] for name in stores}
+            for name in stores:  # Warm-up.
+                insert_rows(stores[name], rows, prefix="warm", per_commit=rows)
+            for i in range(rounds):
+                for name in (("with_trigger", "without_trigger") if i % 2 == 0 else ("without_trigger", "with_trigger")):
+                    started = time.perf_counter()
+                    insert_rows(stores[name], rows, prefix="probe", per_commit=rows)
+                    samples[name].append((time.perf_counter() - started) * 1000)
+            stats = {name: {"median_ms": round(statistics.median(v), 4),
+                            "p95_ms": round(sorted(v)[int(0.95 * len(v))], 4), "n": len(v)}
+                     for name, v in samples.items()}
+            stats["median_delta_ms"] = round(stats["with_trigger"]["median_ms"]
+                                             - stats["without_trigger"]["median_ms"], 4)
+            stats["median_delta_ms_per_row"] = round(stats["median_delta_ms"] / rows, 4)
+            result[shape] = stats
     finally:
-        raw.close()
-    return statistics.median(times)
+        for store in stores.values():
+            store._engine.dispose()
+    return result
 
 
 def wait_until(predicate, timeout: float) -> float:
@@ -246,14 +283,8 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
     started = time.perf_counter()
     insert_rows(seed, entries, prefix="seed")
     result["seed_seconds"] = round(time.perf_counter() - started, 2)
-    with_trigger = single_insert_ms(seed)
-    with seed._engine.begin() as connection:
-        connection.exec_driver_sql("DROP TRIGGER trg_vector_dirty_insert")
-    without_trigger = single_insert_ms(seed)
-    seed._ensure_vector_state()
-    result["insert_txn_ms"] = {"with_trigger": round(with_trigger, 4), "without_trigger": round(without_trigger, 4),
-                               "trigger_overhead_ms": round(with_trigger - without_trigger, 4)}
     seed._engine.dispose()
+    result["insert_txn_ms"] = paired_trigger_cost(root / "trigger-pair", entries, dims)
 
     rng = np.random.default_rng(1)
     with TestClient(build_app(config, dims, provider)) as client:
@@ -284,8 +315,8 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
                 wait_until(lambda: (coordinator.status() or {}).get("status") == "completed", 3600)
             result["rebuild"] = phase.result
             index = holder.index
-            base = index.entry_count()  # Seeded rows plus the trigger-overhead probe rows.
-            assert base == entries + 600, base
+            base = index.entry_count()
+            assert base == entries, base
 
             with Phase(loads) as phase:
                 time.sleep(20.0)  # Long enough for a sample count comparable to the checkpoint windows.
