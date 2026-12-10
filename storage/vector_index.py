@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -42,6 +43,46 @@ def _replace_with_retry(src: str, dst: str, retries: int = 5, delay: float = 0.2
             time.sleep(delay * (attempt + 1))
 
 
+GENERATION_FORMAT = 2
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    index_bytes: bytes
+    idmap_bytes: bytes
+    entry_count: int
+    next_key: int
+
+
+def generation_dir(index_path: Path) -> Path:
+    """Directory of immutable generations; SQLite names the one in use."""
+    return Path(f"{index_path}.generations")
+
+
+def generation_files(directory: Path, gen: str) -> tuple[Path, Path]:
+    return Path(directory) / f"{gen}.usearch", Path(directory) / f"{gen}.idmap.json"
+
+
+def write_generation(directory: Path, gen: str, snapshot: Snapshot) -> None:
+    """Write and flush a new generation's files; nothing reads them until SQLite names them."""
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    try:
+        for path, data in zip(generation_files(directory, gen), (snapshot.index_bytes, snapshot.idmap_bytes)):
+            with open(path, "xb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+    except BaseException:
+        delete_generation(directory, gen)
+        raise
+
+
+def delete_generation(directory: Path, gen: str | None) -> None:
+    if gen:
+        for path in generation_files(directory, gen):
+            path.unlink(missing_ok=True)
+
+
 def _atomic_write_json(path: Path, data: dict) -> None:
     """Write JSON to a file atomically via temp file + os.replace."""
     tmp = path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
@@ -82,6 +123,20 @@ class VectorIndex:
         self._id_to_key: dict[str, int] = {}
         self._key_to_id: dict[int, str] = {}
         self._next_key: int = 0
+        # Checkpoint position, owned by the index owner: generation, epoch and replayed revision.
+        self.generation: str | None = None
+        self.epoch: int | None = None
+        self.applied_rev: int = 0
+        self.covered_rev: int = 0
+
+    def capture(self) -> Snapshot:
+        """Copy a consistent binary and ID map; file work happens outside the lock."""
+        with self._mutation_lock:
+            index_bytes = bytes(self._index.save())
+            ids, keys = list(self._id_to_key), list(self._id_to_key.values())
+            next_key = self._next_key
+        idmap = json.dumps({"ids": ids, "keys": keys, "next_key": next_key}, separators=(",", ":")).encode()
+        return Snapshot(index_bytes, idmap, len(ids), next_key)
 
     def add(self, entry_id: str, vector: list[float]) -> None:
         """Add or replace a vector for the given entry_id."""
@@ -91,19 +146,20 @@ class VectorIndex:
             if entry_id in self._id_to_key:
                 self.remove(entry_id)
             key = self._next_key
+            # Native first: a failed native call leaves the map and index consistent.
+            self._index.add(key, np.array(vector, dtype=np.float32))
             self._next_key += 1
             self._id_to_key[entry_id] = key
             self._key_to_id[key] = entry_id
-            self._index.add(key, np.array(vector, dtype=np.float32))
 
     def remove(self, entry_id: str) -> None:
         """Remove a vector by entry_id. Raises KeyError if not found."""
         with self._mutation_lock:
             if entry_id not in self._id_to_key:
                 raise KeyError(entry_id)
-            key = self._id_to_key.pop(entry_id)
-            del self._key_to_id[key]
+            key = self._id_to_key[entry_id]
             self._index.remove(key)
+            del self._id_to_key[entry_id], self._key_to_id[key]
 
     def search(self, query_vector: list[float], k: int) -> list[tuple[str, float]]:
         """Returns (entry_id, cosine_similarity) sorted descending by similarity.
@@ -247,6 +303,53 @@ class VectorIndex:
     def embedding_schema_version(self) -> int:
         """Return the embedding schema version this index was built with."""
         return self._embedding_schema_version
+
+    def generation_meta(self, snapshot: Snapshot) -> dict:
+        return {
+            "format": GENERATION_FORMAT,
+            "model_name": self._model_name,
+            "dimensions": self._dimensions,
+            "embedding_schema_version": self._embedding_schema_version,
+            "entry_count": snapshot.entry_count,
+            "next_key": snapshot.next_key,
+            "index_sha256": hashlib.sha256(snapshot.index_bytes).hexdigest(),
+            "idmap_sha256": hashlib.sha256(snapshot.idmap_bytes).hexdigest(),
+        }
+
+    @classmethod
+    def load_generation(cls, directory: Path, gen: str, meta: dict) -> VectorIndex:
+        """Load a generation named by SQLite after verifying it; raises ValueError on any mismatch."""
+        index_file, idmap_file = generation_files(directory, gen)
+        if meta.get("format") != GENERATION_FORMAT:
+            raise ValueError(f"unsupported generation format {meta.get('format')!r}")
+        try:
+            index_bytes, idmap_bytes = index_file.read_bytes(), idmap_file.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"generation files unreadable: {exc}") from None
+        if hashlib.sha256(index_bytes).hexdigest() != meta["index_sha256"]:
+            raise ValueError("index file hash mismatch")
+        if hashlib.sha256(idmap_bytes).hexdigest() != meta["idmap_sha256"]:
+            raise ValueError("ID map hash mismatch")
+        idmap = json.loads(idmap_bytes)
+        ids, keys, next_key = idmap["ids"], [int(key) for key in idmap["keys"]], int(idmap["next_key"])
+        count = meta["entry_count"]
+        if len(ids) != count or len(keys) != count or next_key != meta["next_key"]:
+            raise ValueError("ID map does not match the recorded count or next key")
+        if len(set(ids)) != count or len(set(keys)) != count or any(key < 0 or key >= next_key for key in keys):
+            raise ValueError("ID map has duplicate or out-of-range keys")
+        instance = cls(Path(directory) / gen, meta["dimensions"], meta["model_name"],
+                       embedding_schema_version=meta["embedding_schema_version"])
+        if count:  # Loading an empty native index can crash the Windows native runtime.
+            import numpy as np
+
+            instance._index.load(index_bytes)
+            if len(instance._index) != count or not bool(np.all(instance._index.contains(np.array(keys, dtype=np.uint64)))):
+                raise ValueError("native index keys do not match the ID map")
+        instance._id_to_key = dict(zip(ids, keys))
+        instance._key_to_id = dict(zip(keys, ids))
+        instance._next_key = next_key
+        instance.generation = gen
+        return instance
 
     def contains(self, entry_id: str) -> bool:
         """Return whether a vector exists for entry_id."""

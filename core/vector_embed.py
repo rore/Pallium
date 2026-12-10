@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import logging
+import time
+import uuid
+from pathlib import Path
+from typing import Callable
 
 from core.contracts import ProcessResult
 from core.indexing import (
@@ -12,19 +16,112 @@ from core.models import IndexEntry, SourceItem
 from core.vector_index_holder import VectorIndexHolder
 from providers.embedding.base import EmbeddingProvider
 from storage.base import StorageProvider
-from storage.vector_index import VectorIndex
+from storage.vector_index import Snapshot, VectorIndex, delete_generation, write_generation
+
+logger = logging.getLogger(__name__)
+
+SYNC_BATCH_SIZE = 256
+CHECKPOINT_INTERVAL_SECONDS = 1800.0
+
+
+class VectorStateInvalidated(RuntimeError):
+    """The SQLite epoch moved: this index can no longer publish or replay."""
+
+
+def record_provider(storage: StorageProvider, provider: EmbeddingProvider, entry_ids: list[str]) -> None:
+    for entry_id in entry_ids:
+        try:
+            storage.update_index_entry_provider(
+                entry_id, provider_name=provider.model_name(), provider_version=f"dim={provider.dimensions()}",
+            )
+        except KeyError:
+            pass  # Deleted since; its dirty row removes the vector.
+
+
+def replay_dirty(
+    storage: StorageProvider,
+    provider: EmbeddingProvider,
+    index: VectorIndex,
+    *,
+    lock,
+    is_current: Callable[[], bool],
+    until_rev: int | None = None,
+    batch_size: int = SYNC_BATCH_SIZE,
+) -> int:
+    """Apply dirty IDs above ``index.applied_rev`` by current SQLite presence.
+
+    Embedding runs outside ``lock``; membership is rechecked under it so stale
+    work cannot re-add a removed vector. The watermark advances only after a
+    whole batch is applied. Returns the number of index changes.
+    """
+    changed = 0
+    while True:
+        epoch, dirty, rows = storage.vector_dirty_after(index.applied_rev, batch_size)
+        if epoch != index.epoch:
+            raise VectorStateInvalidated(f"vector epoch {index.epoch} -> {epoch}")
+        more = len(dirty) == batch_size
+        if until_rev is not None and any(rev > until_rev for _entry_id, rev in dirty):
+            dirty, more = [item for item in dirty if item[1] <= until_rev], False
+        if not dirty:
+            return changed
+        pending = [(entry_id, rows[entry_id]) for entry_id, _rev in dirty
+                   if entry_id in rows and not index.contains(entry_id)]
+        vectors = provider.embed([text for _entry_id, text in pending], mode="passage") if pending else []
+        with lock:
+            if not is_current():
+                return changed
+            present = storage.vector_present_ids([entry_id for entry_id, _rev in dirty])
+            for entry_id, _rev in dirty:
+                if entry_id not in present and index.contains(entry_id):
+                    index.remove(entry_id)
+                    changed += 1
+            added = []
+            for (entry_id, _text), vector in zip(pending, vectors):
+                if entry_id in present:
+                    index.add(entry_id, vector)
+                    added.append(entry_id)
+            changed += len(added)
+            index.applied_rev = dirty[-1][1]
+        record_provider(storage, provider, added)
+        if not more:
+            return changed
+
+
+def write_and_publish(
+    storage: StorageProvider,
+    directory: Path,
+    index: VectorIndex,
+    snapshot: Snapshot,
+    commit: Callable[[str, dict], bool],
+    *,
+    pointer: str = "gen",
+) -> str | None:
+    """Write a new generation and let ``commit`` name it in SQLite.
+
+    Returns the generation on success. A refused commit deletes the files; an
+    uncertain commit reads the pointer back before deciding.
+    """
+    gen = uuid.uuid4().hex
+    meta = index.generation_meta(snapshot)
+    write_generation(directory, gen, snapshot)
+    try:
+        ok = commit(gen, meta)
+    except Exception:
+        if storage.vector_state()[pointer] != gen:
+            delete_generation(directory, gen)
+        raise
+    if not ok:
+        delete_generation(directory, gen)
+        return None
+    return gen
 
 
 class VectorEmbedder:
-    """Encapsulates vector embedding and index persistence for PalliumService.
+    """Keeps the in-memory vector index in step with SQLite and checkpoints it.
 
-    Handles:
-    - Embedding ProcessResult index entries into the in-memory vector index
-    - Building vector IndexEntries for source items via plugin embedding text
-    - Embedding and persisting individual vector entries
-    - Saving the in-memory vector index to disk
-
-    All operations are no-ops when embedding_provider or vector_index is None.
+    The reconcile cycle replays dirty IDs and publishes generations. Foreground
+    adds and removals stay immediate; adds verify the holder and SQLite
+    membership at the owner boundary and never move the replay watermark.
     """
 
     def __init__(
@@ -34,56 +131,45 @@ class VectorEmbedder:
         *,
         index_holder: VectorIndexHolder,
         enabled: bool | None = None,
+        checkpoint_interval: float = CHECKPOINT_INTERVAL_SECONDS,
     ) -> None:
         self._storage = storage
         self._embedding_provider = embedding_provider
         self._holder = index_holder
         self._enabled = bool(embedding_provider or index_holder.index) if enabled is None else enabled
-        self._logger = logging.getLogger(__name__)
-        self._reconcile_after_id: str | None = None
-        self._reconcile_stale_after_id: str | None = None
+        self._logger = logger
+        self._checkpoint_interval = checkpoint_interval
+        self._last_checkpoint = time.monotonic()
+        self.degraded_reason: str | None = None
 
     @property
     def _vector_index(self) -> VectorIndex | None:
         return self._holder.index
 
-    def reset_reconcile_state(self) -> None:
-        """Reset pagination cursors after a hot-swap so reconcile starts fresh."""
-        self._reconcile_after_id = None
-        self._reconcile_stale_after_id = None
+    def _add_current(self, entries: list[IndexEntry]) -> bool:
+        index = self._holder.index
+        if self._embedding_provider is None or index is None or not entries:
+            return False
+        vectors = self._embedding_provider.embed([entry.text_view for entry in entries], mode="passage")
+        with self._holder.mutation:
+            if self._holder.index is not index:
+                return False
+            present = self._storage.vector_present_ids([entry.id for entry in entries])
+            added = []
+            for entry, vector in zip(entries, vectors):
+                if entry.id in present:
+                    index.add(entry.id, vector)
+                    added.append(entry.id)
+        record_provider(self._storage, self._embedding_provider, added)
+        return bool(added)
 
     def embed_process_result(self, process_result: ProcessResult) -> bool:
-        """Add vector index entries to the in-memory index after SQLite commit.
-
-        Filters committed index entries for index_type="vector", embeds them
-        via the embedding provider, and adds them to the in-memory vector index.
-        Does NOT save the index to disk -- the caller is responsible for calling
-        save_vector_index() once all embedding work for the current processing
-        cycle is complete.
-        If either embedding_provider or vector_index is None, this is a no-op.
-        If embedding fails, the error is logged and execution continues --
-        reconciliation catches gaps.
-
-        Returns True if any vectors were added to the in-memory index.
-        """
-        if self._embedding_provider is None or self._vector_index is None:
-            return False
+        """Add committed vector entries to the live index; the dirty set covers any failure."""
         vector_entries = [e for e in process_result.index_entries if e.index_type == VECTOR_INDEX_TYPE]
-        if not vector_entries:
-            return False
         try:
-            texts = [entry.text_view for entry in vector_entries]
-            vectors = self._embedding_provider.embed(texts, mode="passage")
-            for entry, vector in zip(vector_entries, vectors):
-                self._vector_index.add(entry.id, vector)
-                self._storage.update_index_entry_provider(
-                    entry.id,
-                    provider_name=self._embedding_provider.model_name(),
-                    provider_version=f"dim={self._embedding_provider.dimensions()}",
-                )
-            return True
+            return self._add_current(vector_entries)
         except Exception:
-            self._logger.warning("Vector embedding failed after commit; reconciliation will catch gaps", exc_info=True)
+            self._logger.warning("Vector embedding failed after commit; replay will catch gaps", exc_info=True)
             return False
 
     def build_source_item_vector_entry(self, source_item: SourceItem) -> IndexEntry | None:
@@ -130,116 +216,80 @@ class VectorEmbedder:
             return None
 
     def embed_and_persist_vector_entry(self, index_entry: IndexEntry) -> bool:
-        """Embed a single index entry and add it to the in-memory vector index.
-
-        Does NOT save the index to disk -- the caller is responsible for calling
-        save_vector_index() once all embedding work for the current processing
-        cycle is complete.
-
-        Returns True if the vector was successfully added to the index.
-        """
-        if self._embedding_provider is None or self._vector_index is None:
-            return False
-        if self._vector_index.contains(index_entry.id):
+        """Embed one committed entry into the live index. Returns True if added."""
+        index = self._holder.index
+        if index is None or index.contains(index_entry.id):
             return False
         try:
-            vectors = self._embedding_provider.embed([index_entry.text_view], mode="passage")
-            self._vector_index.add(index_entry.id, vectors[0])
-            self._storage.update_index_entry_provider(
-                index_entry.id,
-                provider_name=self._embedding_provider.model_name(),
-                provider_version=f"dim={self._embedding_provider.dimensions()}",
-            )
-            return True
+            return self._add_current([index_entry])
         except Exception:
             self._logger.warning("Source item vector embedding failed", exc_info=True)
             return False
 
-    def save_vector_index(self) -> None:
-        """Flush the in-memory vector index to disk.
+    def remove_vector_entries(self, entry_ids: list[str]) -> bool:
+        """Remove deleted entries from the live index now; their dirty rows also remove them."""
+        index = self._holder.index
+        if index is None:
+            return False
+        removed = False
+        with self._holder.mutation:
+            for entry_id in entry_ids:
+                if self._holder.index is index and index.contains(entry_id):
+                    index.remove(entry_id)
+                    removed = True
+        return removed
 
-        No-op when vector_index is None.  Failures are logged and swallowed --
-        reconciliation via rebuild-vector-index recovers missing vectors.
-        """
-        if self._vector_index is None:
-            return
-        try:
-            self._vector_index.save()
-        except Exception:
-            self._logger.warning("Vector index save failed; reconciliation will catch gaps", exc_info=True)
-
-    def reconcile(self, batch_size: int = 50, *, raise_errors: bool = False) -> int:
-        """Find and fix mismatches between SQLite vector entries and usearch index.
-
-        Forward direction: embed SQLite entries missing from usearch (batch-bounded).
-        Reverse direction: remove usearch entries missing from SQLite (batch-bounded).
-        Returns total number of entries changed (embedded + removed).
-        """
-        if self._embedding_provider is None or self._vector_index is None:
+    def reconcile(self, batch_size: int = SYNC_BATCH_SIZE, *, raise_errors: bool = False) -> int:
+        """Replay dirty IDs into the live index, then checkpoint when due."""
+        index = self._holder.index
+        if self._embedding_provider is None or index is None or index.epoch is None:
             return 0
         try:
-            sqlite_count = self._storage.count_index_entries_by_type("vector")
-            index_count = self._vector_index.entry_count()
-            if sqlite_count == index_count:
-                self._reconcile_after_id = None
-                self._reconcile_stale_after_id = None
-                return 0
-
-            total_changed = 0
-
-            usearch_ids = sorted(self._vector_index.known_entry_ids())
-            if usearch_ids:
-                stale_candidates = usearch_ids
-                if self._reconcile_stale_after_id is not None:
-                    stale_candidates = [
-                        entry_id for entry_id in usearch_ids if entry_id > self._reconcile_stale_after_id
-                    ]
-                if not stale_candidates:
-                    self._reconcile_stale_after_id = None
-                    stale_candidates = usearch_ids
-                stale_batch_ids = stale_candidates[:batch_size]
-                existing_entries = self._storage.get_index_entries(stale_batch_ids)
-                for entry_id in stale_batch_ids:
-                    if entry_id in existing_entries:
-                        continue
-                    try:
-                        self._vector_index.remove(entry_id)
-                        total_changed += 1
-                    except KeyError:
-                        pass
-                if len(stale_candidates) > len(stale_batch_ids):
-                    self._reconcile_stale_after_id = stale_batch_ids[-1]
-                else:
-                    self._reconcile_stale_after_id = None
-
-            sqlite_batch = self._storage.list_index_entries_by_type_page(
-                "vector",
-                after_id=self._reconcile_after_id,
-                limit=batch_size,
+            changed = replay_dirty(
+                self._storage, self._embedding_provider, index, lock=self._holder.mutation,
+                is_current=lambda: self._holder.index is index, batch_size=batch_size,
             )
-            if sqlite_batch:
-                usearch_id_set = self._vector_index.known_entry_ids()
-                missing_entries = [entry for entry in sqlite_batch if entry.id not in usearch_id_set]
-                texts = [entry.text_view for entry in missing_entries]
-                vectors = self._embedding_provider.embed(texts, mode="passage") if texts else []
-                for entry, vector in zip(missing_entries, vectors):
-                    self._vector_index.add(entry.id, vector)
-                    self._storage.update_index_entry_provider(
-                        entry.id,
-                        provider_name=self._embedding_provider.model_name(),
-                        provider_version=f"dim={self._embedding_provider.dimensions()}",
-                    )
-                    total_changed += 1
-                self._reconcile_after_id = sqlite_batch[-1].id
-            else:
-                self._reconcile_after_id = None
-
-            if total_changed > 0:
-                self._vector_index.save()
-
-            return total_changed
+            self.checkpoint()
+            return changed
+        except VectorStateInvalidated as exc:
+            self._degrade(index, f"vector checkpoint invalidated ({exc}); rebuild at next start")
+            return 0
         except Exception:
-            self._logger.warning("Vector reconciliation failed; will retry next cycle", exc_info=True)
+            self._logger.warning("Vector replay failed; will retry next cycle", exc_info=True)
             if raise_errors:
                 raise
             return 0
+
+    def checkpoint(self, *, force: bool = False) -> bool:
+        """Publish the live index as a new generation when due and changed."""
+        index, directory = self._holder.index, self._holder.generation_dir
+        if index is None or index.epoch is None or directory is None:
+            return False
+        if index.generation is not None and index.applied_rev <= index.covered_rev:
+            return False
+        if not force and time.monotonic() - self._last_checkpoint < self._checkpoint_interval:
+            return False
+        with self._holder.mutation:
+            if self._holder.index is not index:
+                return False
+            snapshot, rev, prev_gen = index.capture(), index.applied_rev, index.generation
+        gen = write_and_publish(
+            self._storage, directory, index, snapshot,
+            lambda gen, meta: self._storage.vector_publish(
+                epoch=index.epoch, prev_gen=prev_gen, gen=gen, rev=rev, meta=meta,
+            ),
+        )
+        self._last_checkpoint = time.monotonic()
+        if gen is None:
+            self._logger.warning("Vector checkpoint refused: epoch, pointer or rebuild authority changed")
+            return False
+        index.generation, index.covered_rev = gen, rev
+        delete_generation(directory, prev_gen)
+        return True
+
+    def _degrade(self, index: VectorIndex, reason: str) -> None:
+        self._logger.error("Vector index degraded: %s", reason)
+        self.degraded_reason = reason
+        with self._holder.mutation:
+            if self._holder.index is index:
+                self._holder.swap(None)

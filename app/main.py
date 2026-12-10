@@ -109,7 +109,7 @@ def _start_reconcile_thread(
     reconcile_failed: threading.Event | None = None,
     bootstrap: bool = False,
     owned_threads: list[threading.Thread] | None = None,
-    rebuild_thread: threading.Thread | None = None,
+    rebuild_coordinator=None,
 ) -> threading.Event:
     """Start a daemon thread that periodically reconciles SQLite → usearch.
 
@@ -121,9 +121,12 @@ def _start_reconcile_thread(
     stop = threading.Event()
 
     def loop() -> None:
+        rebuild_thread = getattr(rebuild_coordinator, "_thread", None)
         if bootstrap and rebuild_thread is not None:
             # Reconcile the replacement index, not new-model vectors into the old index.
-            rebuild_thread.join()
+            while rebuild_thread.is_alive() and not stop.is_set():
+                rebuild_thread.join(interval)
+                rebuild_coordinator.check_stall()
         if bootstrap and not stop.is_set():
             try:
                 service.reconcile_vector_index(raise_errors=True)
@@ -134,6 +137,8 @@ def _start_reconcile_thread(
                     reconcile_failed.set()
                 logger.exception("Initial vector reconciliation failed")
         while not stop.wait(interval):
+            if rebuild_coordinator is not None:
+                rebuild_coordinator.check_stall()
             try:
                 service.reconcile_vector_index()
                 if reconcile_done is not None and not (
@@ -148,34 +153,6 @@ def _start_reconcile_thread(
         owned_threads.append(thread)
     thread.start()
     return stop
-
-
-def _recover_interrupted_swap(index_path: Path) -> None:
-    """Recover from a crash during atomic file swap.
-
-    Two crash windows exist:
-    1. After live→.old rename but before shadow→live: live files missing, .old has good copy → rollback
-    2. After shadow→live but before .old cleanup: both live and .old exist → forward (delete .old)
-    """
-    old_meta = Path(f"{index_path}.meta.json.old")
-    if not old_meta.exists():
-        return
-
-    live_meta = Path(f"{index_path}.meta.json")
-    if not live_meta.exists():
-        # Crash window 1: live files gone, .old is the only good copy → rollback
-        from storage.vector_index import _replace_with_retry
-        for suffix in ["", ".meta.json", ".idmap.json"]:
-            old_path = Path(f"{index_path}{suffix}.old")
-            live_path = Path(f"{index_path}{suffix}") if suffix else index_path
-            if old_path.exists():
-                _replace_with_retry(str(old_path), str(live_path))
-        logger.info("Rolled back interrupted swap at %s (restored from .old)", index_path)
-    else:
-        # Crash window 2: swap completed, .old is stale backup → forward cleanup
-        for suffix in ["", ".meta.json", ".idmap.json"]:
-            Path(f"{index_path}{suffix}.old").unlink(missing_ok=True)
-        logger.info("Cleaned interrupted swap remnants at %s", index_path)
 
 
 def _build_mcp(bind_host: str | None, *, tool_adapter=None):
@@ -395,6 +372,10 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 if thread.ident is not None:
                     thread.join()
             wait_for_operations()
+            try:  # Clean close: publish replayed changes so the next start replays less.
+                service.checkpoint_vector_index()
+            except Exception:
+                logger.warning("Vector checkpoint at shutdown failed", exc_info=True)
             drain_claude_relay_wakes(claude_wake_registry)
             codex_wake.drain_codex_relay_wakes(codex_wake_registry)
             close_resources()
@@ -407,9 +388,6 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 from core.rebuild_coordinator import RebuildCoordinator
                 from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
 
-                _recover_interrupted_swap(build_result.index_path)
-                RebuildCoordinator.cleanup_orphaned_rebuild(build_result.index_path)
-
                 rebuild_coordinator = RebuildCoordinator(
                     storage=service._storage,
                     embedding_provider=build_result.embedding_provider,
@@ -419,7 +397,6 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                     target_dimensions=build_result.embedding_provider.dimensions(),
                     target_schema_version=EMBEDDING_SCHEMA_VERSION,
                     reason=build_result.rebuild_reason,
-                    on_swap_callback=service._vector_embedder.reset_reconcile_state,
                 )
                 rebuild_coordinator.start()
                 app_instance.state._rebuild_coordinator = rebuild_coordinator
@@ -432,7 +409,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                     service, reconcile_done=reconcile_done, owned_threads=owned_threads,
                     bootstrap=bool(getattr(app_instance.state, "_production_bootstrap", False)),
                     reconcile_failed=app_instance.state._reconcile_failed,
-                    rebuild_thread=getattr(rebuild_coordinator, "_thread", None),
+                    rebuild_coordinator=rebuild_coordinator,
                 )
                 app_instance.state._reconcile_stop = stop
             else:

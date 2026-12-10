@@ -51,7 +51,7 @@ from semantic.demo_agent_memory import DemoAgentMemoryPlugin
 from semantic.llm_agent_memory import LLMAgentMemoryPlugin
 from storage.base import StorageProvider
 from storage.sqlite import SQLiteStorageProvider
-from storage.vector_index import VectorIndex, VectorIndexConfig
+from storage.vector_index import VectorIndex, VectorIndexConfig, _require_usearch, generation_dir
 
 logger = logging.getLogger(__name__)
 
@@ -421,59 +421,24 @@ def _build_service_from_storage(
                 logger.error("Vector embedding provider failed to initialize: %s. Vector disabled.", exc)
                 embedding_provider = None
 
-        # 2. Load or create vector index
+        # 2. Load the generation SQLite names, or serve an interim index while rebuilding
         if embedding_provider is not None:
             with startup_stage("vector_index_load"):
-                vector_index = _load_or_create_vector_index(vector_config, embedding_provider)
+                vector_index, rebuild_reason = _load_vector_index(vector_config, embedding_provider, storage)
+            rebuild_needed = bool(rebuild_reason)
 
-        # Create holder early — rebuild coordinator will swap into it
         if vector_index is not None:
-            index_holder = VectorIndexHolder(vector_index)
+            index_holder = VectorIndexHolder(
+                vector_index, generation_dir=generation_dir(Path(vector_config.index_path)),
+            )
 
-        # 3. Model/schema consistency check — detect need, don't block
-        if vector_index is not None and embedding_provider is not None:
-            from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
-
-            if vector_index.entry_count() > 0:
-                if vector_index.model_name != embedding_provider.model_name():
-                    rebuild_needed = True
-                    rebuild_reason = f"model changed: {vector_index.model_name} -> {embedding_provider.model_name()}"
-                elif vector_index.embedding_schema_version != EMBEDDING_SCHEMA_VERSION:
-                    rebuild_needed = True
-                    rebuild_reason = f"schema version: {vector_index.embedding_schema_version} -> {EMBEDDING_SCHEMA_VERSION}"
-
-        if (
-            not rebuild_needed
-            and vector_index is not None
-            and embedding_provider is not None
-        ):
+        if not rebuild_needed and vector_index is not None and embedding_provider is not None:
             from core.rebuild_coordinator import raw_source_vector_backfill_needed
             with startup_stage("raw_source_backfill_check"):
                 backfill_needed = raw_source_vector_backfill_needed(storage)
             if backfill_needed:
                 rebuild_needed = True
                 rebuild_reason = "eligible raw sources missing vector entries"
-
-        # Check for pending rebuild from prior crash
-        if not rebuild_needed and vector_config.enabled and enable_vector:
-            from core.rebuild_coordinator import RebuildCoordinator
-            pending = RebuildCoordinator.has_pending_rebuild(Path(vector_config.index_path))
-            if pending is not None and pending.status == "in_progress":
-                rebuild_needed = True
-                rebuild_reason = f"resuming: {pending.reason}"
-
-        # 4. Count reconciliation check — warn but continue; runtime reconciliation fills gaps
-        if vector_index is not None and embedding_provider is not None:
-            with startup_stage("vector_counts"):
-                sqlite_count = storage.count_index_entries_by_type("vector")
-                index_count = vector_index.entry_count()
-            if sqlite_count != index_count:
-                logger.warning(
-                    "Vector index count mismatch: SQLite=%d, index=%d. "
-                    "Continuing with reduced recall; runtime reconciliation will backfill.",
-                    sqlite_count,
-                    index_count,
-                )
 
         # 5. Build VectorRetrievalProvider
         if vector_index is not None and embedding_provider is not None:
@@ -572,33 +537,54 @@ def _build_service_from_storage(
     )
 
 
-def _load_or_create_vector_index(
+def _load_vector_index(
     config: VectorIndexConfig,
     embedding_provider: EmbeddingProvider,
-) -> VectorIndex | None:
-    """Load an existing vector index or create a new empty one.
+    storage,
+) -> tuple[VectorIndex | None, str]:
+    """Load the verified generation named by SQLite; otherwise return an interim index and a rebuild reason.
 
-    Returns ``None`` if usearch is not installed or the index cannot be loaded.
+    Returns ``(None, "")`` if usearch is not installed. An interim index (a
+    legacy file or an empty index) serves searches but is never replayed or
+    checkpointed; the rebuild publishes its replacement.
     """
     from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
 
     index_path = Path(config.index_path)
+    target = (embedding_provider.model_name(), embedding_provider.dimensions(), EMBEDDING_SCHEMA_VERSION)
     try:
-        if index_path.exists() and Path(f"{index_path}.meta.json").exists():
-            return VectorIndex.load(index_path)
-        else:
-            return VectorIndex.create_empty(
-                index_path,
-                dimensions=embedding_provider.dimensions(),
-                model_name=embedding_provider.model_name(),
-                embedding_schema_version=EMBEDDING_SCHEMA_VERSION,
-            )
+        _require_usearch()
     except ImportError:
         logger.error("usearch not installed. Vector index disabled. pip install usearch")
-        return None
-    except Exception as exc:
-        logger.error("Failed to load vector index: %s. Vector disabled.", exc)
-        return None
+        return None, ""
+    state = storage.vector_state()
+    index: VectorIndex | None = None
+    reason = ""
+    if state["gen"]:
+        try:
+            index = VectorIndex.load_generation(generation_dir(index_path), state["gen"], state["gen_meta"])
+        except (ValueError, KeyError, TypeError) as exc:
+            reason = f"vector checkpoint rejected: {exc}"
+            logger.error("Vector checkpoint %s rejected (%s); rebuilding from SQLite", state["gen"], exc)
+        else:
+            current = (index.model_name, index.dimensions, index.embedding_schema_version)
+            if current != target:
+                reason = f"model changed: {current} -> {target}"
+            else:
+                index.epoch, index.applied_rev, index.covered_rev = state["epoch"], state["gen_rev"], state["gen_rev"]
+    else:
+        reason = "no vector checkpoint"
+    if not reason and state["rebuild_op"]:
+        reason = "resuming interrupted rebuild"
+    if index is None:
+        try:
+            if index_path.exists() and Path(f"{index_path}.meta.json").exists():
+                index = VectorIndex.load(index_path)  # Pre-generation index, served until the rebuild publishes.
+        except Exception as exc:
+            logger.warning("Legacy vector index not loaded: %s", exc)
+        if index is None:
+            index = VectorIndex(index_path, target[1], target[0], embedding_schema_version=target[2])
+    return index, reason
 
 
 def build_claude_wake_registry(relay_sqlite_url: str) -> ClaudeWakeRegistry:

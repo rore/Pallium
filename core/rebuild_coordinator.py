@@ -1,14 +1,14 @@
-"""Background vector index rebuild with checkpoint/resume and hot-swap."""
+"""Background vector index rebuild with SQLite-fenced progress and publication."""
 from __future__ import annotations
 
-import json
 import logging
 import shutil
 import threading
-from dataclasses import asdict, dataclass
+import time
+import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
 
 from sqlalchemy.exc import IntegrityError
 
@@ -17,13 +17,18 @@ from core.indexing import (
     VECTOR_EMBEDDING_PROVIDER_NAME, VECTOR_EMBEDDING_PROVIDER_VERSION,
     VECTOR_INDEX_TYPE, build_index_entry, source_item_embedding_text,
 )
+from core.vector_embed import VectorStateInvalidated, replay_dirty, write_and_publish
 from core.vector_index_holder import VectorIndexHolder
 from core.vector_rebuild import _recompute_embedding_text
 from providers.embedding.base import EmbeddingProvider
 from storage.base import StorageProvider
-from storage.vector_index import VectorIndex, _atomic_write_json, _replace_with_retry
+from storage.sqlite_vector_state import DIRTY_BUDGET_ROWS
+from storage.vector_index import VectorIndex, delete_generation, generation_dir
 
 logger = logging.getLogger(__name__)
+
+PROGRESS_INTERVAL_SECONDS = 600.0
+STALL_SECONDS = 1800.0
 
 
 def raw_source_vector_backfill_needed(
@@ -69,47 +74,26 @@ def raw_source_vector_backfill_needed(
         after_id = batch[-1].id
 
 
-@dataclass
-class RebuildCheckpoint:
-    status: str  # "in_progress" | "completed" | "failed"
-    reason: str
-    model_name: str
-    dimensions: int
-    embedding_schema_version: int
-    temp_index_dir: str
-    last_processed_entry_id: str | None
-    entry_count_total: int
-    entry_count_processed: int
-    batch_size: int
-    started_at: str = ""
-    updated_at: str = ""
-
-    def save(self, path: Path) -> None:
-        self.updated_at = datetime.now(timezone.utc).isoformat()
-        _atomic_write_json(path, asdict(self))
-
-    @classmethod
-    def load(cls, path: Path) -> RebuildCheckpoint | None:
-        if not path.exists():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-        # Only pass fields that exist in the dataclass
-        valid_fields = {f for f in cls.__dataclass_fields__}
-        return cls(**{k: v for k, v in data.items() if k in valid_fields})
+class _Revoked(RuntimeError):
+    """This rebuild lost its authority to publish."""
 
 
-SHADOW_SAVE_INTERVAL = 1024
+def remove_legacy_index_files(index_path: Path) -> None:
+    """Delete the pre-generation index files once a generation is published."""
+    for path in (Path(index_path), Path(f"{index_path}.idmap.json"), Path(f"{index_path}.meta.json"),
+                 Path(f"{index_path}.rebuild_state.json")):
+        path.unlink(missing_ok=True)
+    shutil.rmtree(Path(f"{index_path}.rebuild"), ignore_errors=True)
 
 
 class RebuildCoordinator:
-    """Background vector index rebuild with checkpoint/resume and hot-swap.
+    """Rebuild the vector index from SQLite in a background thread.
 
-    Flow:
-    1. Build shadow index at {index_path}.rebuild/ (sibling directory)
-    2. Page through SQLite entries in batches (ID-ordered)
-    3. After each batch: save checkpoint JSON. Save shadow binary every ~1024 entries.
-    4. On completion: validate shadow, atomic file swap, holder.swap()
-    5. On crash/restart: read checkpoint, resume from last_processed_entry_id
+    1. Take rebuild authority in SQLite (operation ID, epoch, R0); later dirty rows stay replayable.
+    2. Embed vector rows in ID-ordered pages into a private shadow index.
+    3. Periodically write the shadow as a generation and commit it with the scan cursor.
+    4. Replay dirty rows up to a fixed fence, then publish and swap under the owner boundary.
+    Losing authority (stall, invalidation) stops publication and removes this rebuild's files.
     """
 
     BATCH_SIZE_DEFAULT = 128
@@ -126,35 +110,42 @@ class RebuildCoordinator:
         target_schema_version: int,
         reason: str,
         batch_size: int = BATCH_SIZE_DEFAULT,
-        shadow_save_interval: int = SHADOW_SAVE_INTERVAL,
-        on_swap_callback: Callable[[], None] | None = None,
+        progress_interval: float = PROGRESS_INTERVAL_SECONDS,
+        stall_seconds: float = STALL_SECONDS,
+        dirty_budget: int = DIRTY_BUDGET_ROWS,
     ) -> None:
         self._storage = storage
         self._embedding_provider = embedding_provider
         self._index_holder = index_holder
         self._index_path = Path(index_path)
+        self._dir = generation_dir(self._index_path)
         self._target_model_name = target_model_name
         self._target_dimensions = target_dimensions
         self._target_schema_version = target_schema_version
         self._reason = reason
         self._batch_size = batch_size
-        self._shadow_save_interval = shadow_save_interval
-        self._on_swap_callback = on_swap_callback
+        self._progress_interval = progress_interval
+        self._stall_seconds = stall_seconds
+        self._dirty_budget = dirty_budget
         self._stop_event = threading.Event()
+        self._revoked = threading.Event()
         self._thread: threading.Thread | None = None
-        self._checkpoint: RebuildCheckpoint | None = None
-        self._terminal_status: str | None = None
-        self._shadow_index: VectorIndex | None = None
-        self._state_path = Path(f"{self._index_path}.rebuild_state.json")
-        self._shadow_dir = Path(f"{self._index_path}.rebuild")
+        self._status: str | None = None
+        self._op: str | None = None
+        self._epoch = 0
+        self._shadow: VectorIndex | None = None
+        self._cursor: str | None = None
+        self._progress_gen: str | None = None
+        self._processed = 0
+        self._total = 0
+        self._started_at = ""
+        self._last_progress = time.monotonic()
 
     # --- Public API ---
 
     def start(self) -> None:
         """Start rebuild in a background daemon thread."""
-        self._thread = threading.Thread(
-            target=self._run_safe, daemon=True, name="vector-rebuild",
-        )
+        self._thread = threading.Thread(target=self._run_safe, daemon=True, name="vector-rebuild")
         self._thread.start()
 
     def stop(self, timeout: float | None = 5.0) -> None:
@@ -167,118 +158,96 @@ class RebuildCoordinator:
         """Run rebuild synchronously (for tests and CLI)."""
         self._run_safe()
 
+    def check_stall(self) -> bool:
+        """Revoke an active rebuild that made no progress within the stall window."""
+        if self._status != "in_progress" or self._op is None or self._revoked.is_set():
+            return False
+        if time.monotonic() - self._last_progress <= self._stall_seconds:
+            return False
+        logger.error("Vector rebuild stalled for over %.0fs; revoking its authority", self._stall_seconds)
+        self._revoked.set()
+        self._status = "failed"
+        self._storage.vector_rebuild_revoke(self._op)
+        return True
+
     def status(self) -> dict | None:
         """Return current rebuild status for /status endpoint."""
-        if self._checkpoint is None:
-            if self._terminal_status is None:
-                return None
-            return {
-                "active": False,
-                "status": self._terminal_status,
-                "reason": self._reason,
-                "progress_percent": 0.0,
-                "entries_processed": 0,
-                "entries_total": 0,
-                "started_at": "",
-            }
+        if self._status is None:
+            return None
         return {
-            "active": self._terminal_status is None and self._checkpoint.status == "in_progress",
-            "status": self._terminal_status or self._checkpoint.status,
+            "active": self._status == "in_progress",
+            "status": self._status,
             "reason": self._reason,
-            "progress_percent": round(
-                self._checkpoint.entry_count_processed / max(self._checkpoint.entry_count_total, 1) * 100, 1
-            ),
-            "entries_processed": self._checkpoint.entry_count_processed,
-            "entries_total": self._checkpoint.entry_count_total,
-            "started_at": self._checkpoint.started_at,
+            "progress_percent": round(self._processed / max(self._total, 1) * 100, 1),
+            "entries_processed": self._processed,
+            "entries_total": self._total,
+            "started_at": self._started_at,
         }
-
-    @staticmethod
-    def cleanup_orphaned_rebuild(index_path: Path) -> bool:
-        """Remove orphaned rebuild artifacts (shadow dir without state file)."""
-        shadow_dir = Path(f"{index_path}.rebuild")
-        state_path = Path(f"{index_path}.rebuild_state.json")
-        if shadow_dir.exists() and not state_path.exists():
-            shutil.rmtree(shadow_dir, ignore_errors=True)
-            logger.info("Cleaned orphaned rebuild dir: %s", shadow_dir)
-            return True
-        return False
-
-    @staticmethod
-    def has_pending_rebuild(index_path: Path) -> RebuildCheckpoint | None:
-        """Check if there's a resumable rebuild from a prior crash."""
-        state_path = Path(f"{index_path}.rebuild_state.json")
-        return RebuildCheckpoint.load(state_path)
 
     # --- Internal ---
 
     def _run_safe(self) -> None:
         try:
             if self._stop_event.is_set():
-                self._terminal_status = "interrupted"
+                self._status = "interrupted"
                 return
+            self._status = "in_progress"
             self._start_or_resume()
-            if self._stop_event.is_set():
-                self._terminal_status = "interrupted"
-                return
             self._rebuild_loop()
+        except (_Revoked, VectorStateInvalidated) as exc:
+            logger.error("Vector rebuild lost its authority: %s", exc)
+            self._fail()
         except Exception:
             logger.error("Rebuild failed", exc_info=True)
-            self._terminal_status = "failed"
-            if self._checkpoint is not None:
-                self._checkpoint.status = "failed"
-                try:
-                    self._checkpoint.save(self._state_path)
-                except Exception:
-                    logger.error("Could not persist failed rebuild checkpoint", exc_info=True)
+            self._fail()
+
+    def _fail(self) -> None:
+        """Release authority and remove this rebuild's files; the next owner start may try again."""
+        self._status = "failed"
+        if self._op is not None:
+            try:
+                self._storage.vector_rebuild_revoke(self._op)
+            except Exception:
+                logger.error("Could not release vector rebuild authority", exc_info=True)
+        delete_generation(self._dir, self._progress_gen)
+        self._progress_gen = None
+
+    def _check_authority(self) -> None:
+        if self._revoked.is_set():
+            raise _Revoked("revoked")
 
     def _start_or_resume(self) -> None:
-        """Initialize or resume from checkpoint."""
-        existing = RebuildCheckpoint.load(self._state_path)
-        if existing is not None and existing.status == "in_progress":
-            logger.info(
-                "Resuming rebuild from checkpoint: %d/%d entries processed",
-                existing.entry_count_processed, existing.entry_count_total,
-            )
-            added = self._inventory_raw_source_vectors()
-            if self._stop_event.is_set():
-                return
-            self._checkpoint = existing
-            total = self._storage.count_index_entries_by_type(VECTOR_INDEX_TYPE)
-            reset_needed = bool(added) or total != existing.entry_count_total
-            if reset_needed:
-                self._checkpoint.last_processed_entry_id = None
-                self._checkpoint.entry_count_processed = 0
-                self._checkpoint.entry_count_total = total
-                self._create_shadow_index()
-            shadow_index_path = self._shadow_dir / "index.usearch"
-            if not reset_needed and shadow_index_path.exists() and Path(f"{shadow_index_path}.meta.json").exists():
-                self._shadow_index = VectorIndex.load(shadow_index_path)
-            elif not reset_needed:
-                self._checkpoint.last_processed_entry_id = None
-                self._checkpoint.entry_count_processed = 0
-                self._create_shadow_index()
+        state = self._storage.vector_state()
+        self._total = self._storage.count_index_entries_by_type(VECTOR_INDEX_TYPE)
+        self._started_at = datetime.now(timezone.utc).isoformat()
+        self._shadow = None
+        if state["rebuild_op"]:
+            self._op, self._epoch, r0 = state["rebuild_op"], state["epoch"], state["rebuild_r0"]
+            self._progress_gen = state["rebuild_gen"]
+            meta = state["rebuild_meta"]
+            if self._progress_gen and meta and (meta["model_name"], meta["dimensions"], meta["embedding_schema_version"]) == (
+                self._target_model_name, self._target_dimensions, self._target_schema_version,
+            ):
+                try:
+                    self._shadow = VectorIndex.load_generation(self._dir, self._progress_gen, meta)
+                    self._cursor = state["rebuild_cursor"]
+                except ValueError as exc:
+                    logger.warning("Rebuild progress rejected (%s); restarting the scan", exc)
+            logger.info("Resuming vector rebuild (%s)", "from saved progress" if self._shadow else "from the start")
         else:
-            self._inventory_raw_source_vectors()
-            if self._stop_event.is_set():
-                return
-            total = self._storage.count_index_entries_by_type(VECTOR_INDEX_TYPE)
-            self._checkpoint = RebuildCheckpoint(
-                status="in_progress",
-                reason=self._reason,
-                model_name=self._target_model_name,
-                dimensions=self._target_dimensions,
-                embedding_schema_version=self._target_schema_version,
-                temp_index_dir=str(self._shadow_dir),
-                last_processed_entry_id=None,
-                entry_count_total=total,
-                entry_count_processed=0,
-                batch_size=self._batch_size,
-                started_at=datetime.now(timezone.utc).isoformat(),
+            self._op = uuid.uuid4().hex
+            self._epoch, r0 = self._storage.vector_rebuild_begin(self._op)
+            logger.info("Starting vector rebuild: %d entries, reason=%s", self._total, self._reason)
+        if self._shadow is None:
+            self._cursor = None
+            self._shadow = VectorIndex(
+                self._dir / "shadow", dimensions=self._target_dimensions,
+                model_name=self._target_model_name, embedding_schema_version=self._target_schema_version,
             )
-            self._create_shadow_index()
-            self._checkpoint.save(self._state_path)
-            logger.info("Starting rebuild: %d entries, reason=%s", total, self._reason)
+        self._shadow.epoch, self._shadow.applied_rev = self._epoch, r0
+        self._processed = self._shadow.entry_count()
+        self._last_progress = time.monotonic()
+        self._inventory_raw_source_vectors()
 
     def _inventory_raw_source_vectors(self) -> int:
         """Backfill missing eligible raw-source vector rows from lexical pages."""
@@ -302,6 +271,7 @@ class RebuildCoordinator:
                 )
             if not batch:
                 return created
+            self._last_progress = time.monotonic()
             for lexical_entry in batch:
                 if self._stop_event.is_set():
                     return created
@@ -342,43 +312,27 @@ class RebuildCoordinator:
                     continue
                 created += 1
             after_id = batch[-1].id
-    def _create_shadow_index(self) -> None:
-        """Create a fresh shadow VectorIndex in the rebuild directory."""
-        self._shadow_dir.mkdir(parents=True, exist_ok=True)
-        shadow_index_path = self._shadow_dir / "index.usearch"
-        self._shadow_index = VectorIndex(
-            shadow_index_path,
-            dimensions=self._target_dimensions,
-            model_name=self._target_model_name,
-            embedding_schema_version=self._target_schema_version,
-        )
 
     def _rebuild_loop(self) -> None:
-        """Process batches until done or stopped."""
+        last_save = time.monotonic()
         while not self._stop_event.is_set():
-            processed = self._process_one_batch()
-            if processed == 0:
+            self._check_authority()
+            if self._process_one_batch() == 0:
                 self._finalize()
                 return
-            if self._stop_event.wait(0.01):
-                logger.info("Rebuild stopped by signal at %d entries", self._checkpoint.entry_count_processed)
-                self._terminal_status = "interrupted"
-                return
-        if self._stop_event.is_set() and self._checkpoint.status == "in_progress":
-            self._terminal_status = "interrupted"
+            if time.monotonic() - last_save >= self._progress_interval:
+                self._save_progress()
+                last_save = time.monotonic()
+        # Stopped: keep authority and saved progress so the next owner start resumes.
+        self._status = "interrupted"
 
     def _process_one_batch(self) -> int:
-        """Process one batch of entries. Returns count processed (0 = done)."""
         batch = self._storage.list_index_entries_by_type_page(
-            "vector",
-            after_id=self._checkpoint.last_processed_entry_id,
-            limit=self._batch_size,
+            VECTOR_INDEX_TYPE, after_id=self._cursor, limit=self._batch_size,
         )
         if not batch:
             return 0
-
-        texts = []
-        valid_entries = []
+        texts, valid_entries = [], []
         for entry in batch:
             text = _recompute_embedding_text(self._storage, entry)
             if text is None:
@@ -388,88 +342,64 @@ class RebuildCoordinator:
             if text:
                 texts.append(text)
                 valid_entries.append(entry)
-
         if texts:
             vectors = self._embedding_provider.embed(texts, mode="passage")
             for entry, vector in zip(valid_entries, vectors):
-                self._shadow_index.add(entry.id, vector)
-
-        self._checkpoint.last_processed_entry_id = batch[-1].id
-        self._checkpoint.entry_count_processed += len(batch)
-        self._checkpoint.save(self._state_path)
-
-        if self._checkpoint.entry_count_processed % self._shadow_save_interval < self._batch_size:
-            self._shadow_index.save()
-
-        logger.info(
-            "Rebuild progress: %d/%d entries (%.1f%%)",
-            self._checkpoint.entry_count_processed,
-            self._checkpoint.entry_count_total,
-            self._checkpoint.entry_count_processed / max(self._checkpoint.entry_count_total, 1) * 100,
-        )
+                self._shadow.add(entry.id, vector)
+        self._cursor = batch[-1].id
+        self._processed += len(batch)
+        self._last_progress = time.monotonic()
+        logger.info("Rebuild progress: %d/%d entries (%.1f%%)", self._processed, self._total,
+                    self._processed / max(self._total, 1) * 100)
         return len(batch)
 
-    def _finalize(self) -> None:
-        """Validate shadow index and perform atomic swap."""
-        self._shadow_index.save()
-
-        shadow_index_path = self._shadow_dir / "index.usearch"
-        try:
-            validated = VectorIndex.load(shadow_index_path)
-        except Exception as exc:
-            logger.error("Shadow index validation failed: %s. Rebuild marked failed.", exc)
-            self._checkpoint.status = "failed"
-            self._checkpoint.save(self._state_path)
-            return
-
-        if validated.entry_count() == 0 and self._checkpoint.entry_count_total > 0:
-            logger.error(
-                "Shadow index is empty but expected %d entries. Rebuild marked failed.",
-                self._checkpoint.entry_count_total,
-            )
-            self._checkpoint.status = "failed"
-            self._checkpoint.save(self._state_path)
-            return
-
-        self._atomic_swap_files(shadow_index_path)
-
-        new_index = VectorIndex.load(self._index_path)
-        old_index = self._index_holder.swap(new_index)
-
-        if self._on_swap_callback is not None:
-            self._on_swap_callback()
-
-        shutil.rmtree(self._shadow_dir, ignore_errors=True)
-        self._state_path.unlink(missing_ok=True)
-        self._checkpoint.status = "completed"
-
-        logger.info(
-            "Rebuild complete: swapped live index (%d entries). Old had %d entries.",
-            new_index.entry_count(),
-            old_index.entry_count() if old_index else 0,
+    def _save_progress(self) -> None:
+        """Commit the shadow generation and its cursor together."""
+        cursor = self._cursor
+        gen = write_and_publish(
+            self._storage, self._dir, self._shadow, self._shadow.capture(),
+            lambda gen, meta: self._storage.vector_rebuild_progress(
+                op=self._op, epoch=self._epoch, gen=gen, meta=meta, cursor=cursor,
+            ),
+            pointer="rebuild_gen",
         )
+        if gen is None:
+            raise _Revoked("progress commit refused")
+        delete_generation(self._dir, self._progress_gen)
+        self._progress_gen = gen
 
-    def _atomic_swap_files(self, shadow_index_path: Path) -> None:
-        """Move shadow index files to the live path."""
-        live = self._index_path
-        shadow_dir = shadow_index_path.parent
-        suffixes = ["", ".meta.json", ".idmap.json"]
+    def _finalize(self) -> None:
+        """Catch up to a fixed fence, then publish and swap under the owner boundary."""
+        if self._storage.vector_dirty_exceeds(self._dirty_budget):
+            self._storage.vector_invalidate()
+            raise _Revoked("dirty-row budget exceeded")
+        fence = self._storage.vector_state()["rev"]
+        replay_dirty(self._storage, self._embedding_provider, self._shadow,
+                     lock=nullcontext(), is_current=lambda: True, until_rev=fence)
+        self._check_authority()
+        shadow = self._shadow
+        shadow.applied_rev = fence  # Every dirty row at or below the fence is applied.
+        prev_live = self._storage.vector_state()["gen"]
+        holder = self._index_holder
 
-        # Backup live files to .old
-        for suffix in suffixes:
-            src = Path(f"{live}{suffix}") if suffix else live
-            dst = Path(f"{live}{suffix}.old")
-            if src.exists():
-                _replace_with_retry(str(src), str(dst))
+        def commit(gen: str, meta: dict) -> bool:
+            with holder.mutation:
+                if self._revoked.is_set() or not self._storage.vector_publish(
+                    epoch=self._epoch, prev_gen=None, gen=gen, rev=fence, meta=meta, rebuild_op=self._op,
+                ):
+                    return False
+                shadow.generation, shadow.covered_rev = gen, fence
+                holder.swap(shadow)
+                return True
 
-        # Move shadow files to live
-        for suffix in suffixes:
-            src = shadow_dir / (f"index.usearch{suffix}" if suffix else "index.usearch")
-            dst = Path(f"{live}{suffix}") if suffix else live
-            if src.exists():
-                _replace_with_retry(str(src), str(dst))
-
-        # Remove .old backups
-        for suffix in suffixes:
-            old_path = Path(f"{live}{suffix}.old")
-            old_path.unlink(missing_ok=True)
+        gen = write_and_publish(self._storage, self._dir, shadow, shadow.capture(), commit)
+        if gen is None:
+            raise _Revoked("publication refused")
+        self._op = None
+        for old in (prev_live, self._progress_gen):
+            if old != gen:
+                delete_generation(self._dir, old)
+        self._progress_gen = None
+        remove_legacy_index_files(self._index_path)
+        self._status = "completed"
+        logger.info("Rebuild complete: published generation %s with %d entries", gen, shadow.entry_count())
