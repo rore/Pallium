@@ -325,7 +325,7 @@ def test_rebuild_resumes_only_from_committed_progress(env):
     coordinator = RebuildCoordinator(
         storage=storage, embedding_provider=provider, index_holder=holder, index_path=path,
         target_model_name="test-model", target_dimensions=DIMS, target_schema_version=EMBEDDING_SCHEMA_VERSION,
-        reason="test", batch_size=2, progress_interval=0,
+        reason="test", batch_size=2, progress_interval=0, daily_write_budget=float("inf"),
     )
     provider.hook = lambda: coordinator._stop_event.set() if provider.calls == 2 else None
     coordinator.run_sync()  # Two progress commits, then interrupted.
@@ -350,7 +350,7 @@ def test_stalled_rebuild_cannot_publish_and_removes_its_files(env):
     coordinator = RebuildCoordinator(
         storage=storage, embedding_provider=provider, index_holder=holder, index_path=path,
         target_model_name="test-model", target_dimensions=DIMS, target_schema_version=EMBEDDING_SCHEMA_VERSION,
-        reason="test", batch_size=2, progress_interval=0, stall_seconds=0.05,
+        reason="test", batch_size=2, progress_interval=0, daily_write_budget=float("inf"), stall_seconds=0.05,
     )
     second = threading.Event()
     provider.hook = lambda: (second.set(), release.wait(10)) if provider.calls == 2 else None
@@ -519,7 +519,7 @@ def test_stop_during_catch_up_does_not_publish_and_keeps_progress(env):
         add_row(storage, f"row {i}")
     provider = Provider()
     holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
-    coordinator = coordinator_for(storage, path, provider, holder, progress_interval=0)
+    coordinator = coordinator_for(storage, path, provider, holder, progress_interval=0, daily_write_budget=float("inf"))
     real_finalize = coordinator._finalize
 
     def finalize_after_stop():
@@ -577,7 +577,7 @@ def test_resume_after_a_skipped_save_restores_the_last_committed_shadow_and_curs
         add_row(storage, f"row {i}")
     provider = Provider()
     holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
-    coordinator = coordinator_for(storage, path, provider, holder, progress_interval=0)
+    coordinator = coordinator_for(storage, path, provider, holder, progress_interval=0, daily_write_budget=float("inf"))
 
     def hook():
         if provider.calls == 2:  # The first save has committed; the byte spacing now skips later saves.

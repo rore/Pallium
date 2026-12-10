@@ -81,12 +81,15 @@ class Scheduled:
         self.call, self.period = call, period
         self.samples: list[tuple[float, float, float]] = []  # (scheduled time, latency ms, service ms)
         self.failures = 0
-        self.stop, self.paused = threading.Event(), threading.Event()
+        self.stop, self.paused, self.restart = threading.Event(), threading.Event(), threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def run(self) -> None:
         due = time.perf_counter()
         while not self.stop.is_set():
+            if self.restart.is_set():  # A new phase starts its schedule fresh: no backlog carried over.
+                self.restart.clear()
+                due = max(due, time.perf_counter())
             delay = due - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
@@ -121,6 +124,8 @@ class Phase:
         self.stop = threading.Event()
 
     def __enter__(self):
+        for load in self.loads.values():
+            load.restart.set()
         self.base_rss = self.peak = rss_bytes()
         self.sampler = threading.Thread(target=self.sample, daemon=True)
         self.sampler.start()
@@ -347,11 +352,12 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             }
 
             # Provider tax alone: the same embedding load with no index work, to separate it from replay.
-            provider, texts = embedder._embedding_provider, [f"seed tax {i} " + "x" * 560 for i in range(256)]
-            with Phase(loads) as phase:
+            # Real model only: the deterministic stub's cost is Python list building, not representative.
+            model, texts = embedder._embedding_provider, [f"seed tax {i} " + "x" * 560 for i in range(256)]
+            with Phase(loads if provider == "onnx" else {}) as phase:
                 embedded, deadline = 0, time.perf_counter() + min(60.0, result["growth_replay"]["seconds"])
                 while time.perf_counter() < deadline:
-                    provider.embed(texts, mode="passage")
+                    model.embed(texts, mode="passage")
                     embedded += len(texts)
             result["provider_only"] = {**phase.result, "rows": embedded,
                                        "rows_per_second": round(embedded / phase.result["seconds"], 1)}
