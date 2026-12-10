@@ -30,8 +30,9 @@ from pathlib import Path
 
 import numpy as np
 
-RELAY_PERIOD_S = 0.05
-SEARCH_PERIOD_S = 0.1
+# Busier than observed use, but below service time under load, so a queue cannot grow without bound.
+RELAY_PERIOD_S = 0.25
+SEARCH_PERIOD_S = 0.5
 SCOPE = {"container_ref": "git:example.test/vector-cost"}
 
 
@@ -73,13 +74,13 @@ def percentiles(samples: list[float]) -> dict:
 
 
 class Scheduled:
-    """Run ``call`` at fixed times; latency counts from the scheduled start, failures are counted."""
+    """Run ``call`` at fixed times; latency counts from the scheduled start, service from the actual start."""
 
     def __init__(self, call, period: float) -> None:
         self.call, self.period = call, period
-        self.samples: list[tuple[float, float]] = []  # (scheduled time, latency ms)
+        self.samples: list[tuple[float, float, float]] = []  # (scheduled time, latency ms, service ms)
         self.failures = 0
-        self.stop = threading.Event()
+        self.stop, self.paused = threading.Event(), threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def run(self) -> None:
@@ -88,17 +89,22 @@ class Scheduled:
             delay = due - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
-            try:
-                ok = self.call()
-            except Exception:
-                ok = False
-            self.failures += not ok
-            self.samples.append((due, (time.perf_counter() - due) * 1000))
+            if not self.paused.is_set():
+                started = time.perf_counter()
+                try:
+                    ok = self.call()
+                except Exception:
+                    ok = False
+                done = time.perf_counter()
+                self.failures += not ok
+                self.samples.append((due, (done - due) * 1000, (done - started) * 1000))
             due += self.period
 
     def window(self, start: float, end: float) -> dict:
         """Requests whose scheduled-to-done span overlaps the window."""
-        return percentiles([ms for due, ms in self.samples if due < end and due + ms / 1000 >= start])
+        hits = [(ms, service) for due, ms, service in self.samples if due < end and due + ms / 1000 >= start]
+        return {**percentiles([ms for ms, _ in hits]),
+                "service": percentiles([service for _, service in hits])}
 
 
 class Phase:
@@ -134,10 +140,19 @@ class Phase:
 
 
 def insert_rows(storage, count: int, *, prefix: str) -> None:
+    """Insert history items and their vector rows, so searches hydrate real results."""
     raw = storage._engine.raw_connection()
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         for start in range(0, count, 50000):
             ids = [str(uuid.uuid4()) for _ in range(min(50000, count - start))]
+            raw.executemany(
+                "INSERT INTO source_items (id, source_type, source_id, content_type, content, role, container_ref, "
+                "visibility, processing_status, processing_attempts, created_at, occurred_at) "
+                "VALUES (?, 'agent_conversation', ?, 'text/plain', ?, 'user', ?, 'private', 'completed', 0, ?, ?)",
+                [(entry_id, entry_id, f"{prefix} {entry_id} " + "x" * 560, SCOPE["container_ref"], now, now)
+                 for entry_id in ids],
+            )
             raw.executemany(
                 "INSERT INTO index_entries (id, target_kind, target_id, index_type, text_view, text_view_name, "
                 "provider_name, provider_version) VALUES (?, 'source_item', ?, 'vector', ?, 'v', 'p', '1')",
@@ -240,9 +255,11 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             }).status_code == 200
 
         def search() -> bool:
-            return client.post("/query", json={
-                "text": f"cost probe {rng.integers(10**6)}", "limit": 5, "source_only": True, **SCOPE,
-            }).status_code == 200
+            response = client.post("/query", json={
+                "text": f"seed probe {rng.integers(10**6)}", "limit": 5, "source_only": True, "visibility": "private",
+                **SCOPE,
+            })
+            return response.status_code == 200 and bool(response.json().get("results"))
 
         loads = {"relay": Scheduled(relay, RELAY_PERIOD_S), "search": Scheduled(search, SEARCH_PERIOD_S)}
         for load in loads.values():
@@ -261,6 +278,9 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             result["baseline"] = phase.result
 
             embedder = service._vector_embedder
+            for load in loads.values():
+                load.paused.set()
+            time.sleep(1.0)
             idle = []
             for _ in range(300):
                 started = time.perf_counter()
@@ -268,6 +288,8 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
                 idle.append((time.perf_counter() - started) * 1000)
             result["idle_cycle_ms"] = {"median": round(statistics.median(idle), 4),
                                        "p99": round(sorted(idle)[296], 4)}
+            for load in loads.values():
+                load.paused.clear()
 
             growth = entries // 8 + 1000  # Crosses the matrix's growth step.
             capacity = len(index._view.matrix)
