@@ -146,6 +146,7 @@ def test_reconcile_forward_embeds_missing_entries(test_db_url: str, tmp_path: Pa
     embedding_provider = StubEmbeddingProvider()
     index_path = tmp_path / "reconcile.index"
     vector_index = VectorIndex.create_empty(index_path, dimensions=4, model_name="test-model")
+    vector_index.epoch = storage.vector_state()["epoch"]
 
     vector_embedder = VectorEmbedder(storage, embedding_provider, index_holder=VectorIndexHolder(vector_index))
 
@@ -171,73 +172,13 @@ def test_reconcile_forward_embeds_missing_entries(test_db_url: str, tmp_path: Pa
 
 
 @requires_usearch
-def test_reconcile_reverse_removes_stale_entries(test_db_url: str, tmp_path: Path) -> None:
-    """Entries in usearch but not in SQLite are removed by reconciliation."""
-    storage = SQLiteStorageProvider(test_db_url)
-    embedding_provider = StubEmbeddingProvider()
-    index_path = tmp_path / "reconcile.index"
-    vector_index = VectorIndex.create_empty(index_path, dimensions=4, model_name="test-model")
-
-    vector_embedder = VectorEmbedder(storage, embedding_provider, index_holder=VectorIndexHolder(vector_index))
-
-    # Add an entry to usearch only (simulating retention deleting the SQLite row)
-    vector_index.add("stale-entry-1", [0.1, 0.2, 0.3, 0.4])
-    assert vector_index.entry_count() == 1
-    assert storage.count_index_entries_by_type("vector") == 0
-
-    reconciled = vector_embedder.reconcile(batch_size=50)
-
-    assert reconciled == 1
-    assert vector_index.entry_count() == 0
-
-
-@requires_usearch
-def test_reconcile_reverse_respects_batch_size(test_db_url: str, tmp_path: Path) -> None:
-    storage = SQLiteStorageProvider(test_db_url)
-    embedding_provider = StubEmbeddingProvider()
-    index_path = tmp_path / "reconcile-batch.index"
-    vector_index = VectorIndex.create_empty(index_path, dimensions=4, model_name="test-model")
-
-    vector_embedder = VectorEmbedder(storage, embedding_provider, index_holder=VectorIndexHolder(vector_index))
-
-    for index in range(5):
-        vector_index.add(f"stale-entry-{index}", [0.1, 0.2, 0.3, 0.4])
-
-    reconciled = vector_embedder.reconcile(batch_size=2)
-    assert reconciled == 2
-    assert vector_index.entry_count() == 3
-
-    reconciled = vector_embedder.reconcile(batch_size=2)
-    assert reconciled == 2
-    assert vector_index.entry_count() == 1
-
-    reconciled = vector_embedder.reconcile(batch_size=2)
-    assert reconciled == 1
-    assert vector_index.entry_count() == 0
-
-
-@requires_usearch
-def test_reconcile_noop_when_counts_match(test_db_url: str, tmp_path: Path) -> None:
-    """When SQLite and usearch counts match, reconciliation is a no-op."""
-    storage = SQLiteStorageProvider(test_db_url)
-    embedding_provider = StubEmbeddingProvider()
-    index_path = tmp_path / "reconcile.index"
-    vector_index = VectorIndex.create_empty(index_path, dimensions=4, model_name="test-model")
-
-    vector_embedder = VectorEmbedder(storage, embedding_provider, index_holder=VectorIndexHolder(vector_index))
-
-    # Both empty — counts match
-    reconciled = vector_embedder.reconcile(batch_size=50)
-    assert reconciled == 0
-
-
-@requires_usearch
 def test_reconcile_forward_respects_batch_size(test_db_url: str, tmp_path: Path) -> None:
-    """Forward reconciliation embeds at most batch_size entries per call."""
+    """Replay drains the dirty set in batch_size pages."""
     storage = SQLiteStorageProvider(test_db_url)
     embedding_provider = StubEmbeddingProvider()
     index_path = tmp_path / "reconcile.index"
     vector_index = VectorIndex.create_empty(index_path, dimensions=4, model_name="test-model")
+    vector_index.epoch = storage.vector_state()["epoch"]
 
     vector_embedder = VectorEmbedder(storage, embedding_provider, index_holder=VectorIndexHolder(vector_index))
 
@@ -256,20 +197,10 @@ def test_reconcile_forward_respects_batch_size(test_db_url: str, tmp_path: Path)
     assert storage.count_index_entries_by_type("vector") == 5
     assert vector_index.entry_count() == 0
 
-    # Reconcile with batch_size=2 — should embed exactly 2
-    reconciled = vector_embedder.reconcile(batch_size=2)
-    assert reconciled == 2
-    assert vector_index.entry_count() == 2
-
-    # Second call embeds 2 more
-    reconciled = vector_embedder.reconcile(batch_size=2)
-    assert reconciled == 2
-    assert vector_index.entry_count() == 4
-
-    # Third call embeds the last 1
-    reconciled = vector_embedder.reconcile(batch_size=2)
-    assert reconciled == 1
+    # Replay pages through the dirty set in batch_size chunks but drains it fully
+    assert vector_embedder.reconcile(batch_size=2) == 5
     assert vector_index.entry_count() == 5
+    assert vector_embedder.reconcile(batch_size=2) == 0
 
 
 @requires_usearch
@@ -309,7 +240,7 @@ def test_service_reconcile_vector_index_delegates(test_db_url: str, tmp_path: Pa
 
 @requires_usearch
 def test_service_reconcile_vector_index_limits_strict_bootstrap_batch(test_db_url: str, tmp_path: Path) -> None:
-    """Strict startup reconciliation processes one bounded batch, not the backlog."""
+    """Strict startup reconciliation pages the backlog in bounded batches."""
     from core.indexing import build_index_entry
     from core.service import PalliumService
 
@@ -326,13 +257,14 @@ def test_service_reconcile_vector_index_limits_strict_bootstrap_batch(test_db_ur
         vector_index = VectorIndex.create_empty(
             tmp_path / "svc-batch.index", dimensions=4, model_name="test-model",
         )
+        vector_index.epoch = storage.vector_state()["epoch"]
         service = PalliumService.__new__(PalliumService)
         service._vector_embedder = VectorEmbedder(
             storage, StubEmbeddingProvider(), index_holder=VectorIndexHolder(vector_index),
         )
 
-        assert service.reconcile_vector_index(raise_errors=True) == 50
-        assert vector_index.entry_count() == 50
+        assert service.reconcile_vector_index(raise_errors=True) == 55
+        assert vector_index.entry_count() == 55
         assert storage.count_index_entries_by_type("vector") == 55
     finally:
         storage.close()
@@ -343,12 +275,13 @@ def test_reconcile_raise_errors_is_opt_in(test_db_url: str, tmp_path: Path, monk
     storage = SQLiteStorageProvider(test_db_url)
     try:
         vector_index = VectorIndex.create_empty(tmp_path / "strict.index", dimensions=4, model_name="test-model")
+        vector_index.epoch = storage.vector_state()["epoch"]
         embedder = VectorEmbedder(storage, StubEmbeddingProvider(), index_holder=VectorIndexHolder(vector_index))
 
-        def fail_count(_index_type):
+        def fail_dirty(*_args, **_kwargs):
             raise RuntimeError("reconcile failure detail")
 
-        monkeypatch.setattr(storage, "count_index_entries_by_type", fail_count)
+        monkeypatch.setattr(storage, "vector_dirty_after", fail_dirty)
         assert embedder.reconcile() == 0
         with pytest.raises(RuntimeError, match="reconcile failure detail"):
             embedder.reconcile(raise_errors=True)

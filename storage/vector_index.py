@@ -48,7 +48,7 @@ GENERATION_FORMAT = 2
 
 @dataclass(frozen=True)
 class Snapshot:
-    index_bytes: bytes
+    index_bytes: bytes | bytearray
     idmap_bytes: bytes
     entry_count: int
     next_key: int
@@ -132,7 +132,7 @@ class VectorIndex:
     def capture(self) -> Snapshot:
         """Copy a consistent binary and ID map; file work happens outside the lock."""
         with self._mutation_lock:
-            index_bytes = bytes(self._index.save())
+            index_bytes = self._index.save()  # One native copy; no second bytes() copy.
             ids, keys = list(self._id_to_key), list(self._id_to_key.values())
             next_key = self._next_key
         idmap = json.dumps({"ids": ids, "keys": keys, "next_key": next_key}, separators=(",", ":")).encode()

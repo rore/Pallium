@@ -102,6 +102,17 @@ class SQLiteVectorStateMixin:
             ).all())
         return rows
 
+    def vector_record_provider(self, entry_ids: list[str], provider_name: str, provider_version: str) -> None:
+        """Record the embedding provider on embedded rows in one write; deleted rows are skipped."""
+        with self._vector_txn() as connection:
+            for start in range(0, len(entry_ids), 500):
+                chunk = entry_ids[start:start + 500]
+                connection.exec_driver_sql(
+                    f"UPDATE index_entries SET provider_name = ?, provider_version = ? "
+                    f"WHERE id IN ({','.join('?' * len(chunk))})",
+                    (provider_name, provider_version, *chunk),
+                )
+
     def vector_publish(self, *, epoch: int, prev_gen: str | None, gen: str, rev: int, meta: dict,
                        rebuild_op: str | None = None) -> bool:
         """Name a written generation as the checkpoint and trim the dirty rows it covers.

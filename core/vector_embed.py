@@ -29,13 +29,8 @@ class VectorStateInvalidated(RuntimeError):
 
 
 def record_provider(storage: StorageProvider, provider: EmbeddingProvider, entry_ids: list[str]) -> None:
-    for entry_id in entry_ids:
-        try:
-            storage.update_index_entry_provider(
-                entry_id, provider_name=provider.model_name(), provider_version=f"dim={provider.dimensions()}",
-            )
-        except KeyError:
-            pass  # Deleted since; its dirty row removes the vector.
+    if entry_ids:
+        storage.vector_record_provider(entry_ids, provider.model_name(), f"dim={provider.dimensions()}")
 
 
 def replay_dirty(

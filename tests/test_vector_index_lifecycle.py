@@ -98,6 +98,7 @@ def test_reconcile_picks_up_sqlite_only_entries(test_db_url, vector_index_path):
     storage = SQLiteStorageProvider(test_db_url)
     embedding = StubEmbeddingProvider()
     vector_index = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="stub-embed")
+    vector_index.epoch = storage.vector_state()["epoch"]
     embedder = VectorEmbedder(storage, embedding, index_holder=VectorIndexHolder(vector_index))
 
     # Simulate processor: write IndexEntry to SQLite without touching usearch
@@ -128,6 +129,7 @@ def test_reconcile_is_idempotent(test_db_url, vector_index_path):
     storage = SQLiteStorageProvider(test_db_url)
     embedding = StubEmbeddingProvider()
     vector_index = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="stub-embed")
+    vector_index.epoch = storage.vector_state()["epoch"]
     embedder = VectorEmbedder(storage, embedding, index_holder=VectorIndexHolder(vector_index))
 
     entry = build_index_entry(
@@ -145,6 +147,7 @@ def test_reconcile_sets_provider_metadata(test_db_url, vector_index_path):
     storage = SQLiteStorageProvider(test_db_url)
     embedding = StubEmbeddingProvider()
     vector_index = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="stub-embed")
+    vector_index.epoch = storage.vector_state()["epoch"]
     embedder = VectorEmbedder(storage, embedding, index_holder=VectorIndexHolder(vector_index))
 
     entry = build_index_entry(
@@ -261,6 +264,7 @@ def test_reconcile_daemon_thread_fires(test_db_url, vector_index_path):
     storage = SQLiteStorageProvider(test_db_url)
     embedding = StubEmbeddingProvider()
     vector_index = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="stub-embed")
+    vector_index.epoch = storage.vector_state()["epoch"]
     plugins = {"demo_agent_memory": DemoAgentMemoryPlugin()}
 
     service = PalliumService(

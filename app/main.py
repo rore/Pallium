@@ -661,8 +661,11 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             storage_info["sqlite_mb"] = _file_size_mb(sqlite_path)
             relay_path = resolve_live_db_path(resolved_config.resolved_relay_sqlite_url)
             storage_info["relay_sqlite_mb"] = _file_size_mb(relay_path)
-            vector_path = resolved_config.vector_index.index_path
-            storage_info["vector_index_mb"] = _file_size_mb(vector_path) if vector_index_configured else None
+            if vector_index_configured:  # Every generation file, including any left by a forced kill.
+                from storage.vector_index import generation_dir
+                gen_dir = generation_dir(Path(resolved_config.vector_index.index_path))
+                sizes = [path.stat().st_size for path in gen_dir.iterdir()] if gen_dir.is_dir() else []
+                storage_info["vector_index_mb"] = round(sum(sizes) / (1024 * 1024), 2) if sizes else None
         except Exception:
             logger.warning("status: storage size failed", exc_info=True)
 
@@ -753,6 +756,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             "ingestion": ingestion_info,
             "vector_expected": vector_expected,
             "vector_rebuild": rebuild_info,
+            "vector_degraded_reason": service._vector_embedder.degraded_reason,
             "uptime_seconds": uptime,
             "query": query_info,
             "derived_memory": derived_memory_info,

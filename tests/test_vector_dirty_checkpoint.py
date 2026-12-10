@@ -347,3 +347,81 @@ def test_budget_overflow_invalidates_checkpoint_and_rebuild(env):
     holder2, _, reason = start(storage, path, Provider())
     assert reason == "no vector checkpoint"
     assert_exact(holder2.index, storage)
+
+
+def test_epoch_change_between_capture_and_commit_refuses_publication(env):
+    storage, path = env
+    add_row(storage, "a")
+    holder, embedder, _ = start(storage, path, Provider())
+    gen = holder.index.generation
+    add_row(storage, "b")
+    real_capture = holder.index.capture
+
+    def capture_then_invalidate():
+        snapshot = real_capture()
+        storage.vector_invalidate()
+        return snapshot
+
+    holder.index.capture = capture_then_invalidate
+    embedder.reconcile()
+    assert storage.vector_state()["gen"] is None and holder.index.generation == gen
+    assert not generation_dir(path).exists() or len(list(generation_dir(path).iterdir())) == 2
+
+
+def test_write_between_capture_and_commit_stays_replayable(env):
+    storage, path = env
+    add_row(storage, "a")
+    holder, embedder, _ = start(storage, path, Provider())
+    add_row(storage, "b")
+    real_capture = holder.index.capture
+    late = []
+
+    def capture_then_write():
+        snapshot = real_capture()
+        late.append(add_row(storage, "late"))
+        return snapshot
+
+    holder.index.capture = capture_then_write
+    embedder.reconcile()
+    assert [entry_id for entry_id, _ in storage.vector_dirty_after(0, 10)[1]] == late
+    holder2, _, reason = start(storage, path, Provider())
+    assert reason == ""
+    assert_exact(holder2.index, storage)
+
+
+def test_row_deleted_during_replay_embedding_is_not_added(env):
+    storage, path = env
+    holder, embedder, _ = start(storage, path, Provider())
+    doomed = add_row(storage, "doomed")
+    provider = embedder._embedding_provider
+    provider.hook = lambda: delete_row(storage, doomed)
+    embedder.reconcile()
+    provider.hook = None
+    assert doomed not in holder.index.known_entry_ids()
+    assert_exact(holder.index, storage)
+
+
+def test_resume_never_pairs_an_older_shadow_with_a_newer_cursor(env):
+    storage, path = env
+    for i in range(8):
+        add_row(storage, f"row {i}")
+    provider = Provider()
+    holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
+    coordinator = RebuildCoordinator(
+        storage=storage, embedding_provider=provider, index_holder=holder, index_path=path,
+        target_model_name="test-model", target_dimensions=DIMS, target_schema_version=EMBEDDING_SCHEMA_VERSION,
+        reason="test", batch_size=2, progress_interval=10**9,
+    )
+
+    def hook():
+        if provider.calls == 2:
+            coordinator._save_progress()  # Shadow and cursor after batch 1 only.
+        elif provider.calls == 3:
+            coordinator._stop_event.set()  # Batches 2 and 3 scanned but never saved.
+
+    provider.hook = hook
+    coordinator.run_sync()
+    assert storage.vector_state()["rebuild_meta"]["entry_count"] == 2
+    provider.hook = None
+    holder2, _, _ = start(storage, path, provider)
+    assert_exact(holder2.index, storage)
