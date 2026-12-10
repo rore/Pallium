@@ -62,7 +62,10 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 GENERATION_FORMAT = 3
 _fsync = os.fsync  # Module seam: the cost harness times each flush.
-_CHUNK_ROWS = 8192  # Streaming unit for write, hash and load: about 25 MB at 768 dimensions.
+_CHUNK_ROWS = 8192  # Streaming unit for hash and load: about 25 MB at 768 dimensions.
+# Generation writes flush this many bytes at a time, then idle as long as the flush took: another
+# commit waits for at most one small flush, and a checkpoint uses at most half the disk's time.
+_FLUSH_BYTES = 8 << 20
 
 
 class _View(NamedTuple):
@@ -108,14 +111,17 @@ def write_generation(directory: Path, gen: str, snapshot: Snapshot) -> tuple[str
     index_file, ids_file = generation_files(directory, gen)
     rows_hash, live_ids = hashlib.sha256(), []
     try:
+        step = max(1, _FLUSH_BYTES // max(1, snapshot.matrix.shape[1] * 4))
         with open(index_file, "xb") as handle:
-            for start in range(0, snapshot.count, _CHUNK_ROWS):
-                stop = min(start + _CHUNK_ROWS, snapshot.count)
+            for start in range(0, snapshot.count, step):
+                stop = min(start + step, snapshot.count)
                 keep = snapshot.valid[start:stop]
                 block = np.ascontiguousarray(snapshot.matrix[start:stop][keep])
                 handle.write(block)
                 handle.flush()
-                _fsync(handle.fileno())  # Per chunk: never a large dirty-page flush that stalls other commits.
+                flushed = time.perf_counter()
+                _fsync(handle.fileno())
+                time.sleep(time.perf_counter() - flushed)
                 rows_hash.update(block)
                 live_ids.extend(snapshot.ids[start + int(i)] for i in np.flatnonzero(keep))
             handle.flush()
