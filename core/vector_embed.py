@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 
 from core.contracts import ProcessResult
 from core.indexing import (
@@ -13,6 +15,12 @@ from core.vector_index_holder import VectorIndexHolder
 from providers.embedding.base import EmbeddingProvider
 from storage.base import StorageProvider
 from storage.vector_index import VectorIndex
+
+
+# A save rewrites the whole index file; batch them (measured: ~23 GB/day per-item vs ~2.7 GB/day
+# at 30 min). SQLite stays authoritative, and reconcile
+# re-adds any vectors a crash drops before the next save.
+VECTOR_SAVE_INTERVAL_SECONDS = 1800.0
 
 
 class VectorEmbedder:
@@ -34,8 +42,16 @@ class VectorEmbedder:
         *,
         index_holder: VectorIndexHolder,
         enabled: bool | None = None,
+        save_interval_seconds: float = VECTOR_SAVE_INTERVAL_SECONDS,
     ) -> None:
         self._storage = storage
+        self._save_interval = save_interval_seconds
+        self._save_lock = threading.Lock()
+        self._dirty_index: VectorIndex | None = None
+        # Batched saves can lose recent changes in a crash, leaving equal counts with different
+        # IDs. Until one paged pass in each direction completes after start, ignore equal counts.
+        self._audit_stale_done = self._audit_forward_done = False
+        self._last_save_attempt = time.monotonic()
         self._embedding_provider = embedding_provider
         self._holder = index_holder
         self._enabled = bool(embedding_provider or index_holder.index) if enabled is None else enabled
@@ -156,17 +172,53 @@ class VectorEmbedder:
             return False
 
     def save_vector_index(self) -> None:
-        """Flush the in-memory vector index to disk.
+        """Persist the in-memory index now (the immediate contract for rare writers).
 
-        No-op when vector_index is None.  Failures are logged and swallowed --
-        reconciliation via rebuild-vector-index recovers missing vectors.
+        No-op when vector_index is None. Failures are logged and swallowed --
+        reconciliation recovers missing vectors.
         """
-        if self._vector_index is None:
-            return
-        try:
-            self._vector_index.save()
-        except Exception:
-            self._logger.warning("Vector index save failed; reconciliation will catch gaps", exc_info=True)
+        index = self._vector_index
+        if index is not None:
+            self._save(index, force=True)
+
+    def mark_vector_index_changed(self) -> None:
+        """Per-item and reconcile writers: defer the full-file rewrite to a batched save."""
+        # Read the live index and record the mark atomically with publication, so a mark that
+        # paused across a rebuild swap can never replace a newer index's pending mark.
+        with self._save_lock, self._holder.publish_lock:
+            index = self._holder.index
+            if index is None:
+                return
+            self._dirty_index = index
+        self.flush_vector_index()
+
+    def flush_vector_index(self, *, force: bool = False) -> None:
+        """Write a deferred change when the save interval has passed (or now, with force)."""
+        index = self._dirty_index
+        if index is not None:
+            self._save(index, force=force)
+
+    def _save(self, index: VectorIndex, *, force: bool) -> None:
+        # The holder's publish lock orders saves against a rebuild publishing new files; an
+        # index that is no longer live is never written over them.
+        with self._save_lock, self._holder.publish_lock:
+            if self._holder.publication_uncertain:
+                return  # Never write over files a failed publication may have left; restart reloads them.
+            if self._dirty_index is not None and self._dirty_index is not self._holder.index:
+                self._dirty_index = None  # Replaced by a published rebuild; reconcile catches up.
+            if index is not self._holder.index:
+                return
+            if not force and time.monotonic() - self._last_save_attempt < self._save_interval:
+                return
+            dirty = self._dirty_index
+            self._dirty_index = None  # Before saving: a concurrent add marks it again.
+            self._last_save_attempt = time.monotonic()  # Also after a failure: one retry per interval.
+            try:
+                index.save()
+            except Exception:
+                if self._dirty_index is None:
+                    self._dirty_index = dirty or index
+                self._logger.warning("Vector index save failed; reconciliation will catch gaps", exc_info=True)
 
     def reconcile(self, batch_size: int = 50, *, raise_errors: bool = False) -> int:
         """Find and fix mismatches between SQLite vector entries and usearch index.
@@ -180,7 +232,7 @@ class VectorEmbedder:
         try:
             sqlite_count = self._storage.count_index_entries_by_type("vector")
             index_count = self._vector_index.entry_count()
-            if sqlite_count == index_count:
+            if sqlite_count == index_count and self._audit_stale_done and self._audit_forward_done:
                 self._reconcile_after_id = None
                 self._reconcile_stale_after_id = None
                 return 0
@@ -211,6 +263,9 @@ class VectorEmbedder:
                     self._reconcile_stale_after_id = stale_batch_ids[-1]
                 else:
                     self._reconcile_stale_after_id = None
+                    self._audit_stale_done = True
+            else:
+                self._audit_stale_done = True
 
             sqlite_batch = self._storage.list_index_entries_by_type_page(
                 "vector",
@@ -231,11 +286,14 @@ class VectorEmbedder:
                     )
                     total_changed += 1
                 self._reconcile_after_id = sqlite_batch[-1].id
+                if len(sqlite_batch) < batch_size:
+                    self._audit_forward_done = True
             else:
                 self._reconcile_after_id = None
+                self._audit_forward_done = True
 
             if total_changed > 0:
-                self._vector_index.save()
+                self.mark_vector_index_changed()
 
             return total_changed
         except Exception:

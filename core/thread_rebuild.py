@@ -355,7 +355,7 @@ class ThreadRebuilder:
                     supersession_pairs=supersession_pairs,
                 )
                 if self._vector_embedder.embed_process_result(thread_result):
-                    self._vector_embedder.save_vector_index()
+                    self._vector_embedder.mark_vector_index_changed()
                 self._maybe_assign_workstreams(
                     thread_items=thread_items,
                     thread_result=thread_result,

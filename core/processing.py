@@ -488,7 +488,7 @@ class ItemProcessor:
             source_vector_added = self._vector_embedder.embed_and_persist_vector_entry(source_vector_entry)
 
         if memory_vectors_added or source_vector_added:
-            self._vector_embedder.save_vector_index()
+            self._vector_embedder.mark_vector_index_changed()
 
     def _should_force_rebuild_by_threshold(
         self,

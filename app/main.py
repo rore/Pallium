@@ -142,6 +142,10 @@ def _start_reconcile_thread(
                     reconcile_done.set()
             except Exception:
                 logger.debug("Vector reconciliation error in daemon thread", exc_info=True)
+            try:
+                service.flush_vector_index()  # Due batched save; shutdown forces one in service.close.
+            except Exception:
+                logger.debug("Batched vector index save failed", exc_info=True)
 
     thread = threading.Thread(target=loop, daemon=True, name="vector-reconcile")
     if owned_threads is not None:

@@ -18,6 +18,7 @@ def _service(monkeypatch):
     service._audit_slots = __import__("threading").BoundedSemaphore(2)
     service._logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
     service._storage = SimpleNamespace()
+    service._vector_embedder = SimpleNamespace(flush_vector_index=lambda **_: None)
     return service
 
 

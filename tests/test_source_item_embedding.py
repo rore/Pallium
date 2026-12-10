@@ -340,6 +340,7 @@ class TestBackgroundProcessorCreatesVectorEntry:
         assert len(embedding.embed_calls) >= 1
         # Vector index should have at least one entry
         assert len(vector_idx.entries) >= 1
+        service.flush_vector_index(force=True)  # saves are batched; a forced flush persists them
         assert vector_idx.save_count >= 1
 
     def test_no_vector_entry_for_non_qualifying_item(self, test_db_url):
@@ -481,12 +482,13 @@ class TestVectorIndexSaveFrequency:
 
         # Both memory object vector + source item vector should be in the index
         assert len(vector_idx.entries) == 2
-        # But save should only be called once (batched), not twice
+        # Saves are deferred to the batch interval; the flush writes both vectors once
+        assert vector_idx.save_count == 0
+        service.flush_vector_index(force=True)
         assert vector_idx.save_count == 1
 
-    def test_multiple_items_save_once_per_item(self, test_db_url):
-        """Processing N items should save the vector index N times (once per item),
-        not 2N times."""
+    def test_multiple_items_share_one_batched_save(self, test_db_url):
+        """Processing N items within the save interval rewrites the index once, not N times."""
         embedding = FakeEmbeddingProvider()
         vector_idx = FakeVectorIndex()
         service = _build_service(
@@ -511,8 +513,11 @@ class TestVectorIndexSaveFrequency:
 
         # 3 items × 2 vectors each = 6 entries
         assert len(vector_idx.entries) == 6
-        # 3 saves (one per item), not 6
-        assert vector_idx.save_count == 3
+        assert vector_idx.save_count == 0
+        service.flush_vector_index(force=True)
+        assert vector_idx.save_count == 1  # one rewrite for the whole batch
+        service.flush_vector_index(force=True)
+        assert vector_idx.save_count == 1  # nothing pending: no rewrite
 
     def test_non_qualifying_item_does_not_save(self, test_db_url):
         """Items that don't qualify for source embedding and produce no memory
