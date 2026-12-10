@@ -13,9 +13,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_vector_checkpoint_cost_at_26k_and_260k(capsys):
+def test_vector_checkpoint_cost_at_26k_and_260k(capsys, record_property):
     from evals.vector_checkpoint_cost import main
 
     assert main(["--entries", "26000", "260000"]) == 0
-    with capsys.disabled():
-        print(capsys.readouterr().out)
+    # xdist drops worker output; the junit artifact keeps the measurements.
+    for line in capsys.readouterr().out.splitlines():
+        if line.startswith("VECTOR_COST_RESULTS "):
+            record_property("vector_cost_results", line.removeprefix("VECTOR_COST_RESULTS "))

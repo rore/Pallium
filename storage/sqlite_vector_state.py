@@ -52,6 +52,13 @@ class SQLiteVectorStateMixin:
     """Vector change-tracking and checkpoint state on the main database."""
 
     def _ensure_vector_state(self) -> None:
+        with self._engine.connect() as connection:  # Read first: no writer lock on an existing store.
+            present = {row[0] for row in connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE name IN "
+                "('vector_state', 'vector_dirty', 'trg_vector_dirty_insert', 'trg_vector_dirty_delete')",
+            )}
+        if len(present) == 4:
+            return
         with self._vector_txn() as connection:
             for statement in VECTOR_STATE_SCHEMA:
                 connection.exec_driver_sql(statement)
