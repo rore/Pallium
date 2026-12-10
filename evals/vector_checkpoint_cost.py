@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 
 # Busier than observed use, but below service time under load, so a queue cannot grow without bound.
+CHECKPOINT_REPEATS = 6
 RELAY_PERIOD_S = 0.25
 SEARCH_PERIOD_S = 0.5
 SCOPE = {"container_ref": "git:example.test/vector-cost"}
@@ -102,7 +103,12 @@ class Scheduled:
 
     def window(self, start: float, end: float) -> dict:
         """Requests whose scheduled-to-done span overlaps the window."""
-        hits = [(ms, service) for due, ms, service in self.samples if due < end and due + ms / 1000 >= start]
+        return self.windows([(start, end)])
+
+    def windows(self, spans: list[tuple[float, float]]) -> dict:
+        """Requests whose scheduled-to-done span overlaps any of the windows."""
+        hits = [(ms, service) for due, ms, service in self.samples
+                if any(due < end and due + ms / 1000 >= start for start, end in spans)]
         return {**percentiles([ms for ms, _ in hits]),
                 "service": percentiles([service for _, service in hits])}
 
@@ -277,7 +283,7 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             assert base == entries + 600, base
 
             with Phase(loads) as phase:
-                time.sleep(5.0)
+                time.sleep(20.0)  # Long enough for a sample count comparable to the checkpoint windows.
             result["baseline"] = phase.result
 
             embedder = service._vector_embedder
@@ -315,16 +321,30 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
                 flushes.append((time.perf_counter() - started) * 1000)
 
             vector_index_module._fsync = timed_fsync
+            spans, windows = [], []
             try:
-                with Phase(loads) as phase:
-                    published = service.checkpoint_vector_index()
+                for repeat in range(CHECKPOINT_REPEATS):  # Bounded windows, one change before each.
+                    before = index.entry_count()
+                    insert_rows(storage, 1, prefix=f"checkpoint{repeat}", per_commit=1)
+                    wait_until(lambda: index.entry_count() > before, 600)
+                    with Phase(loads) as phase:
+                        published = service.checkpoint_vector_index()
+                    assert published
+                    spans.append((phase.start, phase.end))
+                    windows.append(phase.result)
+                    time.sleep(2.0)
             finally:
                 vector_index_module._fsync = real_fsync
-            assert published
             gen_files = list(generation_dir(index_path).glob(f"{index.generation}.*"))
             snapshot_bytes = sum(path.stat().st_size for path in gen_files)
-            result["checkpoint"] = {**phase.result, "snapshot_mb": round(snapshot_bytes / 2**20, 1),
-                                    "fsync_ms": {**percentiles(flushes), "total": round(sum(flushes), 1)}}
+            result["checkpoint"] = {
+                "repeats": CHECKPOINT_REPEATS, "seconds": [w["seconds"] for w in windows],
+                "cpu_seconds": [w["cpu_seconds"] for w in windows],
+                "peak_rss_delta_mb": max(w["peak_rss_delta_mb"] for w in windows),
+                **{name: load.windows(spans) for name, load in loads.items()},
+                "snapshot_mb": round(snapshot_bytes / 2**20, 1),
+                "fsync_ms": {**percentiles(flushes), "total": round(sum(flushes), 1)},
+            }
 
             # Provider tax alone: the same embedding load with no index work, to separate it from replay.
             provider, texts = embedder._embedding_provider, [f"seed tax {i} " + "x" * 560 for i in range(256)]
@@ -361,9 +381,10 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             try:
                 with Phase(loads) as quiet:
                     time.sleep(5.0)
+                before = index.entry_count()
                 with Phase(loads) as phase:
                     insert_rows(storage, 1000, prefix="concurrent", per_commit=100)
-                    wait_until(lambda: index.entry_count() == base + growth + 1000, 3600)
+                    wait_until(lambda: index.entry_count() == before + 1000, 3600)
                     published = service.checkpoint_vector_index()
             finally:
                 stop_extra.set()

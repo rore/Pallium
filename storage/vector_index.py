@@ -63,8 +63,9 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 GENERATION_FORMAT = 3
 _fsync = os.fsync  # Module seam: the cost harness times each flush.
 _CHUNK_ROWS = 8192  # Streaming unit for hash and load: about 25 MB at 768 dimensions.
-# Generation writes flush this many bytes at a time, then idle as long as the flush took: another
-# commit waits for at most one small flush, and a checkpoint uses at most half the disk's time.
+# Generation files are written in pieces of this size, each flushed and then followed by an idle
+# pause as long as the flush took. This paces the writer so other commits interleave with small
+# flushes; it is not a bound on their wait (the device and other writers decide that).
 _FLUSH_BYTES = 8 << 20
 
 
@@ -117,24 +118,28 @@ def write_generation(directory: Path, gen: str, snapshot: Snapshot) -> tuple[str
                 stop = min(start + step, snapshot.count)
                 keep = snapshot.valid[start:stop]
                 block = np.ascontiguousarray(snapshot.matrix[start:stop][keep])
-                handle.write(block)
-                handle.flush()
-                flushed = time.perf_counter()
-                _fsync(handle.fileno())
-                time.sleep(time.perf_counter() - flushed)
+                _paced_write(handle, block)
                 rows_hash.update(block)
                 live_ids.extend(snapshot.ids[start + int(i)] for i in np.flatnonzero(keep))
             handle.flush()
             _fsync(handle.fileno())
         ids_bytes = json.dumps(live_ids, separators=(",", ":")).encode()
         with open(ids_file, "xb") as handle:
-            handle.write(ids_bytes)
-            handle.flush()
-            _fsync(handle.fileno())
+            _paced_write(handle, ids_bytes)
     except BaseException:
         delete_generation(directory, gen)
         raise
     return rows_hash.hexdigest(), hashlib.sha256(ids_bytes).hexdigest()
+
+
+def _paced_write(handle, data) -> None:
+    view = memoryview(data).cast("B")
+    for start in range(0, len(view), _FLUSH_BYTES):
+        handle.write(view[start:start + _FLUSH_BYTES])
+        handle.flush()
+        flushed = time.perf_counter()
+        _fsync(handle.fileno())
+        time.sleep(time.perf_counter() - flushed)
 
 
 def delete_generation(directory: Path, gen: str | None) -> None:
