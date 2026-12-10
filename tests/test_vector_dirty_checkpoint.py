@@ -569,3 +569,32 @@ def test_invalidate_rechecks_the_budget_under_the_writer_lock(env):
     assert storage.vector_dirty_exceeds(0)
     embedder.reconcile(raise_errors=True)  # Replays and checkpoints: trims the backlog after the probe.
     assert storage.vector_invalidate(0) is False and storage.vector_state()["gen"] == holder.index.generation
+
+
+def test_resume_after_a_skipped_save_restores_the_last_committed_shadow_and_cursor(env):
+    storage, path = env
+    for i in range(6):
+        add_row(storage, f"row {i}")
+    provider = Provider()
+    holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
+    coordinator = coordinator_for(storage, path, provider, holder, progress_interval=0)
+
+    def hook():
+        if provider.calls == 2:  # The first save has committed; the byte spacing now skips later saves.
+            coordinator._daily_write_budget = 1.0
+        elif provider.calls == 3:
+            coordinator._stop_event.set()
+
+    provider.hook = hook
+    coordinator.run_sync()
+    state = storage.vector_state()
+    assert coordinator.status()["status"] == "interrupted" and provider.calls == 3
+    assert state["rebuild_meta"]["entry_count"] == 2  # Only batch one was saved.
+    saved_cursor = state["rebuild_cursor"]
+    assert saved_cursor == sorted(sqlite_ids(storage))[1]
+
+    provider.hook, provider.calls = None, 0
+    holder2, _, reason = start(storage, path, provider)
+    assert reason == "no vector checkpoint"
+    assert provider.calls == 2  # Batches two and three re-embedded from the saved cursor; batch one reused.
+    assert_exact(holder2.index, storage)
