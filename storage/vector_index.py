@@ -61,6 +61,7 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 
 GENERATION_FORMAT = 3
+_fsync = os.fsync  # Module seam: the cost harness times each flush.
 _CHUNK_ROWS = 8192  # Streaming unit for write, hash and load: about 25 MB at 768 dimensions.
 
 
@@ -114,16 +115,16 @@ def write_generation(directory: Path, gen: str, snapshot: Snapshot) -> tuple[str
                 block = np.ascontiguousarray(snapshot.matrix[start:stop][keep])
                 handle.write(block)
                 handle.flush()
-                os.fsync(handle.fileno())  # Per chunk: never a large dirty-page flush that stalls other commits.
+                _fsync(handle.fileno())  # Per chunk: never a large dirty-page flush that stalls other commits.
                 rows_hash.update(block)
                 live_ids.extend(snapshot.ids[start + int(i)] for i in np.flatnonzero(keep))
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync(handle.fileno())
         ids_bytes = json.dumps(live_ids, separators=(",", ":")).encode()
         with open(ids_file, "xb") as handle:
             handle.write(ids_bytes)
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync(handle.fileno())
     except BaseException:
         delete_generation(directory, gen)
         raise

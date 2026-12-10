@@ -27,6 +27,11 @@ CHECKPOINT_PENDING_CHANGES = 2000  # Pending revisions that make a checkpoint du
 DAILY_WRITE_BUDGET_BYTES = 4.6e9
 
 
+def write_spacing_seconds(snapshot_bytes: int, daily_write_budget: float = DAILY_WRITE_BUDGET_BYTES) -> float:
+    """Minimum seconds between full snapshot writes of this size that keeps them within the daily budget."""
+    return snapshot_bytes * 86400 / daily_write_budget
+
+
 class VectorStateInvalidated(RuntimeError):
     """The SQLite epoch moved: this index can no longer publish or replay."""
 
@@ -282,8 +287,7 @@ class VectorEmbedder:
     def checkpoint_due(self, index: VectorIndex) -> bool:
         """Age or pending changes make a checkpoint due; the byte budget's spacing always applies."""
         since = time.monotonic() - self._last_checkpoint
-        snapshot_bytes = index.entry_count() * index.dimensions * 4
-        if since < snapshot_bytes * 86400 / self._daily_write_budget:
+        if since < write_spacing_seconds(index.entry_count() * index.dimensions * 4, self._daily_write_budget):
             return False
         pending = index.applied_rev - index.covered_rev
         return since >= self._checkpoint_interval or pending >= CHECKPOINT_PENDING_CHANGES

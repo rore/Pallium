@@ -306,12 +306,35 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             result["growth_replay"] = {**phase.result, "rows": growth,
                                        "rows_per_second": round(growth / phase.result["seconds"], 1)}
 
-            with Phase(loads) as phase:
-                published = service.checkpoint_vector_index()
+            import storage.vector_index as vector_index_module
+            flushes, real_fsync = [], vector_index_module._fsync
+
+            def timed_fsync(fd):
+                started = time.perf_counter()
+                real_fsync(fd)
+                flushes.append((time.perf_counter() - started) * 1000)
+
+            vector_index_module._fsync = timed_fsync
+            try:
+                with Phase(loads) as phase:
+                    published = service.checkpoint_vector_index()
+            finally:
+                vector_index_module._fsync = real_fsync
             assert published
             gen_files = list(generation_dir(index_path).glob(f"{index.generation}.*"))
             snapshot_bytes = sum(path.stat().st_size for path in gen_files)
-            result["checkpoint"] = {**phase.result, "snapshot_mb": round(snapshot_bytes / 2**20, 1)}
+            result["checkpoint"] = {**phase.result, "snapshot_mb": round(snapshot_bytes / 2**20, 1),
+                                    "fsync_ms": {**percentiles(flushes), "total": round(sum(flushes), 1)}}
+
+            # Provider tax alone: the same embedding load with no index work, to separate it from replay.
+            provider, texts = embedder._embedding_provider, [f"seed tax {i} " + "x" * 560 for i in range(256)]
+            with Phase(loads) as phase:
+                embedded, deadline = 0, time.perf_counter() + min(60.0, result["growth_replay"]["seconds"])
+                while time.perf_counter() < deadline:
+                    provider.embed(texts, mode="passage")
+                    embedded += len(texts)
+            result["provider_only"] = {**phase.result, "rows": embedded,
+                                       "rows_per_second": round(embedded / phase.result["seconds"], 1)}
 
             stop_extra = threading.Event()
 

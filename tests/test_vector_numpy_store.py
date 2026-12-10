@@ -160,3 +160,29 @@ def test_checkpoint_gate_byte_budget_spacing_controls_age_and_pending():
     assert embedder.checkpoint_due(index)  # Age makes it due once the spacing has passed.
     embedder._checkpoint_interval = 3600.0
     assert not embedder.checkpoint_due(index)  # Neither old enough nor enough pending changes.
+
+
+def test_rebuild_progress_saves_are_spaced_by_shadow_size(tmp_path):
+    from core.rebuild_coordinator import RebuildCoordinator
+    from core.vector_embed import write_spacing_seconds
+    from core.vector_index_holder import VectorIndexHolder
+
+    assert write_spacing_seconds(4_600_000_000 // 86400 * 600, 4.6e9) == pytest.approx(600, rel=1e-3)
+
+    class Storage:
+        pass
+
+    coordinator = RebuildCoordinator(
+        storage=Storage(), embedding_provider=None, index_holder=VectorIndexHolder(None), index_path=tmp_path / "i",
+        target_model_name="m", target_dimensions=D, target_schema_version=1, reason="t",
+        progress_interval=0, daily_write_budget=1.0,  # One byte a day: never due while the shadow is non-empty.
+    )
+    coordinator._shadow, _ = filled(10)
+    batches = iter([1, 1, 0])
+    saves = []
+    coordinator._process_one_batch = lambda: next(batches)
+    coordinator._save_progress = lambda: saves.append(1)
+    coordinator._finalize = lambda: None
+    coordinator._check_authority = lambda: None
+    coordinator._rebuild_loop()
+    assert saves == []

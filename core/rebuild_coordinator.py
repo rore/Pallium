@@ -17,7 +17,10 @@ from core.indexing import (
     VECTOR_EMBEDDING_PROVIDER_NAME, VECTOR_EMBEDDING_PROVIDER_VERSION,
     VECTOR_INDEX_TYPE, build_index_entry, source_item_embedding_text,
 )
-from core.vector_embed import VectorStateInvalidated, confirmed, replay_dirty, write_and_publish
+from core.vector_embed import (
+    DAILY_WRITE_BUDGET_BYTES, VectorStateInvalidated, confirmed, replay_dirty, write_and_publish,
+    write_spacing_seconds,
+)
 from core.vector_index_holder import VectorIndexHolder
 from core.vector_rebuild import _recompute_embedding_text
 from providers.embedding.base import EmbeddingProvider
@@ -113,6 +116,7 @@ class RebuildCoordinator:
         progress_interval: float = PROGRESS_INTERVAL_SECONDS,
         stall_seconds: float = STALL_SECONDS,
         dirty_budget: int = DIRTY_BUDGET_ROWS,
+        daily_write_budget: float = DAILY_WRITE_BUDGET_BYTES,
     ) -> None:
         self._storage = storage
         self._embedding_provider = embedding_provider
@@ -127,6 +131,7 @@ class RebuildCoordinator:
         self._progress_interval = progress_interval
         self._stall_seconds = stall_seconds
         self._dirty_budget = dirty_budget
+        self._daily_write_budget = daily_write_budget
         self._stop_event = threading.Event()
         self._revoked = threading.Event()
         self._revoke_pending = False
@@ -338,7 +343,11 @@ class RebuildCoordinator:
             if self._process_one_batch() == 0:
                 self._finalize()
                 return
-            if time.monotonic() - last_save >= self._progress_interval:
+            # Saves rewrite the whole shadow: space them by its size so a long rebuild stays in the
+            # daily write budget. Stall detection follows batches (_last_progress), not saves.
+            shadow_bytes = self._shadow.entry_count() * self._shadow.dimensions * 4
+            spacing = max(self._progress_interval, write_spacing_seconds(shadow_bytes, self._daily_write_budget))
+            if time.monotonic() - last_save >= spacing:
                 self._save_progress()
                 last_save = time.monotonic()
         # Stopped: keep authority and saved progress so the next owner start resumes.
