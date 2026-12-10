@@ -51,6 +51,7 @@ from semantic.demo_agent_memory import DemoAgentMemoryPlugin
 from semantic.llm_agent_memory import LLMAgentMemoryPlugin
 from storage.base import StorageProvider
 from storage.sqlite import SQLiteStorageProvider
+import storage.vector_index as vector_index_module
 from storage.vector_index import VectorIndex, VectorIndexConfig, generation_dir
 
 logger = logging.getLogger(__name__)
@@ -544,6 +545,8 @@ def _load_vector_index(
 ) -> tuple[VectorIndex | None, str]:
     """Load the verified generation named by SQLite; otherwise return an interim index and a rebuild reason.
 
+    Returns ``(None, "")`` if numpy (the vector extra) is not installed.
+
     An interim index (a pre-generation usearch index read once, or an empty
     index) serves searches but is never replayed or checkpointed; the rebuild
     publishes its replacement.
@@ -552,6 +555,9 @@ def _load_vector_index(
 
     index_path = Path(config.index_path)
     target = (embedding_provider.model_name(), embedding_provider.dimensions(), EMBEDDING_SCHEMA_VERSION)
+    if vector_index_module.np is None:
+        logger.error("numpy not installed. Vector index disabled. pip install 'pallium[vector]'")
+        return None, ""
     state = storage.vector_state()
     index: VectorIndex | None = None
     reason = ""

@@ -1,6 +1,7 @@
 """Measure vector dirty-set and checkpoint costs through the application on a disposable store.
 
 Usage: python -m evals.vector_checkpoint_cost --entries 26000 260000 [--dims 768] [--output FILE]
+       python -m evals.vector_checkpoint_cost --provider onnx --entries 1000  # real-model spot check
 
 Per size: seeds a throwaway SQLite store, starts the application in-process
 with a deterministic embedding provider (model cost excluded), and keeps two
@@ -175,7 +176,7 @@ def wait_until(predicate, timeout: float) -> float:
     return time.perf_counter() - started
 
 
-def build_config(db_url: str, index_path: Path, dims: int):
+def build_config(db_url: str, index_path: Path, dims: int, provider: str):
     from app.config import AppConfig, EmbeddingProviderConfig, SemanticPackageConfig
     from storage.vector_index import VectorIndexConfig
 
@@ -185,30 +186,32 @@ def build_config(db_url: str, index_path: Path, dims: int):
             name="demo_agent_memory", implementation="demo_agent_memory", enabled=True)},
         vector_index=VectorIndexConfig(enabled=True, index_path=str(index_path), embedding_provider="cost",
                                        min_similarity=0.0),
-        embedding_providers={"cost": EmbeddingProviderConfig(name="cost", kind="onnx", model="cost-model",
-                                                             dimensions=dims)},
+        # "onnx" is the production provider and model (downloaded once into the Hugging Face cache).
+        embedding_providers={"cost": EmbeddingProviderConfig(
+            name="cost", kind="onnx", model="" if provider == "onnx" else "cost-model", dimensions=dims)},
     )
 
 
-def build_app(config, dims: int):
+def build_app(config, dims: int, provider: str):
     import app.dependencies as dependencies
     from app.main import create_app
 
-    provider = Provider(dims)
-    dependencies.build_embedding_provider = lambda config, *, provider_name: provider
+    if provider == "deterministic":
+        stub = Provider(dims)
+        dependencies.build_embedding_provider = lambda config, *, provider_name: stub
     dependencies.schedule_codex_relay_wake = lambda *args, **kwargs: None
     return create_app(config)
 
 
-def measure(entries: int, dims: int, root: Path) -> dict:
+def measure(entries: int, dims: int, root: Path, provider: str = "deterministic") -> dict:
     from starlette.testclient import TestClient
 
     from storage.sqlite import SQLiteStorageProvider
     from storage.vector_index import VectorIndex, generation_dir
 
-    result: dict = {"entries": entries, "dims": dims}
+    result: dict = {"entries": entries, "dims": dims, "provider": provider}
     index_path = root / "index"
-    config = build_config(f"sqlite:///{root / 'cost.db'}", index_path, dims)
+    config = build_config(f"sqlite:///{root / 'cost.db'}", index_path, dims, provider)
     seed = SQLiteStorageProvider(database_url=config.sqlite_url,
                                  relay_database_url=config.resolved_relay_sqlite_url)
     started = time.perf_counter()
@@ -224,7 +227,7 @@ def measure(entries: int, dims: int, root: Path) -> dict:
     seed._engine.dispose()
 
     rng = np.random.default_rng(1)
-    with TestClient(build_app(config, dims)) as client:
+    with TestClient(build_app(config, dims, provider)) as client:
         service = client.app.state.pallium_service
         storage, holder = service._storage, service._index_holder
         for runtime, session in (("codex", "cost-sender"), ("claude-code", "cost-receiver")):
@@ -355,11 +358,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--entries", type=int, nargs="+", default=[26000, 260000])
     parser.add_argument("--dims", type=int, default=768)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--provider", choices=["deterministic", "onnx"], default="deterministic")
     args = parser.parse_args(argv)
     results = []
     for entries in args.entries:
         with tempfile.TemporaryDirectory(prefix="vector-cost-", ignore_cleanup_errors=True) as tmp:
-            results.append(measure(entries, args.dims, Path(tmp)))
+            results.append(measure(entries, args.dims, Path(tmp), args.provider))
             print(json.dumps(results[-1]), flush=True)
     report = {"platform": sys.platform, "python": sys.version.split()[0], "cpus": os.cpu_count(),
               "results": results}

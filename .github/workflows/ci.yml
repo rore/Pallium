@@ -115,7 +115,7 @@ jobs:
       - name: Vector cost qualification
         if: always() && github.event_name == 'workflow_dispatch'
         continue-on-error: true
-        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output test-results/linux-${{ matrix.python-version }}-vector-cost.json
+        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output test-results/linux-${{ matrix.python-version }}-vector-cost.json && python -m evals.vector_checkpoint_cost --provider onnx --entries 1000 --output test-results/linux-${{ matrix.python-version }}-vector-cost-onnx.json
 
       - name: Upload test results
         if: always()
@@ -125,6 +125,7 @@ jobs:
           path: |
             test-results/linux-${{ matrix.python-version }}-test-all.xml
             test-results/linux-${{ matrix.python-version }}-vector-cost.json
+            test-results/linux-${{ matrix.python-version }}-vector-cost-onnx.json
           if-no-files-found: error
           retention-days: 7
 
@@ -248,7 +249,7 @@ jobs:
       - name: Vector cost qualification
         if: always() && github.event_name == 'workflow_dispatch'
         continue-on-error: true
-        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output test-results/windows-${{ matrix.python-version }}-vector-cost.json
+        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output test-results/windows-${{ matrix.python-version }}-vector-cost.json && python -m evals.vector_checkpoint_cost --provider onnx --entries 1000 --output test-results/windows-${{ matrix.python-version }}-vector-cost-onnx.json
 
       - name: Preserve manual selection failures
         if: always() && github.event_name == 'workflow_dispatch'
@@ -270,6 +271,7 @@ jobs:
             test-results/windows-${{ matrix.python-version }}-windows-full-serial.xml
             test-results/windows-${{ matrix.python-version }}-windows-full-remaining.xml
             test-results/windows-${{ matrix.python-version }}-vector-cost.json
+            test-results/windows-${{ matrix.python-version }}-vector-cost-onnx.json
           if-no-files-found: error
           retention-days: 7
 

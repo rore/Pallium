@@ -271,6 +271,16 @@ class TestGracefulDegradation:
         assert reason == "no vector checkpoint"
         assert "legacy vector index not loaded" in caplog.text.lower()
 
+    def test_numpy_not_installed_disables_vector(self, tmp_path: Path, monkeypatch, caplog) -> None:
+        from storage.sqlite import SQLiteStorageProvider
+
+        monkeypatch.setattr("storage.vector_index.np", None)
+        storage = SQLiteStorageProvider(f"sqlite:///{tmp_path / 'db.sqlite'}")
+        vector_config = VectorIndexConfig(enabled=True, index_path=str(tmp_path / "i"), embedding_provider="local")
+        with caplog.at_level(logging.ERROR):
+            assert _load_vector_index(vector_config, StubEmbeddingProvider(), storage) == (None, "")
+        assert "numpy not installed" in caplog.text.lower()
+
 
 # ---------------------------------------------------------------------------
 # Model mismatch detection

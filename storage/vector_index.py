@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-import numpy as np
+try:  # The vector extra; configuration imports this module without it.
+    import numpy as np
+except ImportError:
+    np = None
 
 
 @dataclass(frozen=True)
