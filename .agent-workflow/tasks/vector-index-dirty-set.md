@@ -32,7 +32,7 @@
 **Plan review:** Agent technical review: Pallium manager review over Relay, 2026-12-10: design pass complete. Accepted SQLite-held metadata and captured-byte hashes, random generation IDs without lineage, no immediate read-back, verification at load, one generation format for checkpoint and rebuild progress, and quiescent self-cleanup; kept immediate foreground visibility with a replay-side membership recheck, one disk-budget threshold with separate stall fencing, and startup sweeps out of scope.
 **Approvals:** Approved by user 2026-12-10 08:34 UTC: "design should be simple, parformance and scales with data size, and doesn't impact the machine. if you get to that, go with it"
 **Exceptions:** —
-**State:** Blocked or returned to planning
+**State:** Ready to implement
 <!-- agent-workflow:end -->
 
 ## Evidence
