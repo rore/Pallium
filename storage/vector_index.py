@@ -304,7 +304,7 @@ class VectorIndex:
     @classmethod
     def load_generation(cls, directory: Path, gen: str, meta: dict) -> VectorIndex:
         """Load a generation named by SQLite after verifying it; raises ValueError on any mismatch."""
-        if meta.get("format") != GENERATION_FORMAT:
+        if not isinstance(meta, dict) or meta.get("format") != GENERATION_FORMAT:
             raise ValueError(f"unsupported generation format {meta.get('format')!r}")
         index_file, ids_file = generation_files(directory, gen)
         count, dimensions = int(meta["entry_count"]), int(meta["dimensions"])

@@ -129,7 +129,7 @@ def _start_reconcile_thread(
                 rebuild_coordinator.check_stall()
         if bootstrap and not stop.is_set():
             try:
-                service.reconcile_vector_index(raise_errors=True)
+                service.reconcile_vector_index(raise_errors=True, should_stop=stop.is_set)
                 if reconcile_done is not None:
                     reconcile_done.set()
             except Exception:
@@ -140,7 +140,7 @@ def _start_reconcile_thread(
             if rebuild_coordinator is not None:
                 rebuild_coordinator.check_stall()
             try:
-                service.reconcile_vector_index()
+                service.reconcile_vector_index(should_stop=stop.is_set)
                 if reconcile_done is not None and not (
                     reconcile_failed is not None and reconcile_failed.is_set()
                 ):

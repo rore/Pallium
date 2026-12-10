@@ -138,8 +138,7 @@ def run_cleaner(
 def _enforce_vector_dirty_budget(storage, cleaner_id: str) -> None:
     """Past the disk budget, revoke the vector checkpoint before dropping replay evidence."""
     try:
-        if storage.vector_dirty_exceeds(DIRTY_BUDGET_ROWS):
-            storage.vector_invalidate()
+        if storage.vector_dirty_exceeds(DIRTY_BUDGET_ROWS) and storage.vector_invalidate(DIRTY_BUDGET_ROWS):
             emit_runtime_log(
                 "cleaner", f"cleaner_id={cleaner_id} vector_dirty_budget_exceeded=1 vector_checkpoint=invalidated",
                 stderr=True,

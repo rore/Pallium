@@ -564,13 +564,15 @@ def _load_vector_index(
     if state["gen"]:
         try:
             index = VectorIndex.load_generation(generation_dir(index_path), state["gen"], state["gen_meta"])
-        except (ValueError, KeyError, TypeError) as exc:
+        except Exception as exc:  # Any unreadable checkpoint means a rebuild, never a failed startup.
             reason = f"vector checkpoint rejected: {exc}"
             logger.error("Vector checkpoint %s rejected (%s); rebuilding from SQLite", state["gen"], exc)
         else:
             current = (index.model_name, index.dimensions, index.embedding_schema_version)
             if current != target:
                 reason = f"model changed: {current} -> {target}"
+                if current[:2] != target[:2]:  # Another model's scores are not comparable; a schema change's are.
+                    index = _empty_target_index(index_path, target)
             else:
                 index.epoch, index.applied_rev, index.covered_rev = state["epoch"], state["gen_rev"], state["gen_rev"]
     else:
@@ -581,11 +583,18 @@ def _load_vector_index(
         try:
             if index_path.exists() and Path(f"{index_path}.meta.json").exists():
                 index = VectorIndex.load(index_path)  # Pre-generation index, served until the rebuild publishes.
+                if (index.model_name, index.dimensions) != target[:2]:
+                    logger.warning("Legacy vector index is for another model; serving no vectors until the rebuild")
+                    index = None
         except Exception as exc:
             logger.warning("Legacy vector index not loaded: %s", exc)
         if index is None:
-            index = VectorIndex(index_path, target[1], target[0], embedding_schema_version=target[2])
+            index = _empty_target_index(index_path, target)
     return index, reason
+
+
+def _empty_target_index(index_path: Path, target: tuple[str, int, int]) -> VectorIndex:
+    return VectorIndex(index_path, target[1], target[0], embedding_schema_version=target[2])
 
 
 def build_claude_wake_registry(relay_sqlite_url: str) -> ClaudeWakeRegistry:

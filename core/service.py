@@ -878,11 +878,11 @@ class PalliumService:
             lease_seconds=lease_seconds,
         )
 
-    def reconcile_vector_index(self, *, raise_errors: bool = False) -> int:
-        """Reconcile SQLite ↔ usearch vector index gaps. Returns count of changes."""
+    def reconcile_vector_index(self, *, raise_errors: bool = False, should_stop=lambda: False) -> int:
+        """Replay SQLite vector changes into the index; returns the count of changes."""
         if raise_errors:
-            return self._vector_embedder.reconcile(batch_size=50, raise_errors=True)
-        return self._vector_embedder.reconcile()
+            return self._vector_embedder.reconcile(batch_size=50, raise_errors=True, should_stop=should_stop)
+        return self._vector_embedder.reconcile(should_stop=should_stop)
 
     def checkpoint_vector_index(self) -> bool:
         """Publish the live vector index now (clean close)."""

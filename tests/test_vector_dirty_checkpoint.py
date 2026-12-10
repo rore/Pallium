@@ -18,8 +18,6 @@ from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSIO
 from storage.sqlite import SQLiteStorageProvider
 from storage.vector_index import VectorIndex, VectorIndexConfig, generation_dir, generation_files
 
-pytest.importorskip("usearch")
-
 DIMS = 4
 
 
@@ -163,10 +161,11 @@ def test_kill_before_commit_leaves_orphan_and_recovers(env, monkeypatch):
     assert_exact(holder2.index, storage)
 
 
-def test_uncertain_commit_reads_pointer_back(env, monkeypatch):
+def test_commit_that_raises_after_landing_is_adopted(env, monkeypatch):
     storage, path = env
     add_row(storage, "a")
     holder, embedder, _ = start(storage, path, Provider())
+    first = holder.index.generation
     add_row(storage, "b")
     real = storage.vector_publish
 
@@ -175,10 +174,40 @@ def test_uncertain_commit_reads_pointer_back(env, monkeypatch):
         raise OSError("connection lost after commit")
 
     monkeypatch.setattr(storage, "vector_publish", committed_then_lost)
+    embedder.reconcile(raise_errors=True)
+    gen = storage.vector_state()["gen"]
+    assert holder.index.generation == gen != first  # Adopted: later checkpoints name it as prev_gen.
+    assert all(p.exists() for p in generation_files(generation_dir(path), gen))
+    monkeypatch.setattr(storage, "vector_publish", real)
+    add_row(storage, "c")
+    embedder.reconcile(raise_errors=True)
+    assert storage.vector_state()["gen"] == holder.index.generation != gen
+
+
+def test_commit_that_raises_without_landing_deletes_its_files(env, monkeypatch):
+    storage, path = env
+    add_row(storage, "a")
+    holder, embedder, _ = start(storage, path, Provider())
+    add_row(storage, "b")
+    monkeypatch.setattr(storage, "vector_publish", lambda **kwargs: (_ for _ in ()).throw(OSError("lost")))
     with pytest.raises(OSError):
         embedder.reconcile(raise_errors=True)
-    gen = storage.vector_state()["gen"]
-    assert all(p.exists() for p in generation_files(generation_dir(path), gen))  # Named files kept.
+    assert {p.stem.split(".")[0] for p in generation_dir(path).iterdir()} == {holder.index.generation}
+
+
+def test_rebuild_publish_that_raises_after_landing_still_swaps(env, monkeypatch):
+    storage, path = env
+    add_row(storage, "a")
+    real = storage.vector_publish
+
+    def committed_then_lost(**kwargs):
+        real(**kwargs)
+        raise OSError("connection lost after commit")
+
+    monkeypatch.setattr(storage, "vector_publish", committed_then_lost)
+    holder, _, _ = start(storage, path, Provider())
+    assert holder.index is not None and holder.index.generation == storage.vector_state()["gen"]
+    assert_exact(holder.index, storage)
 
 
 @pytest.mark.parametrize("damage", ["index-bytes", "idmap-bytes", "missing", "map-disagrees"])
@@ -323,13 +352,16 @@ def test_stalled_rebuild_cannot_publish_and_removes_its_files(env):
         target_model_name="test-model", target_dimensions=DIMS, target_schema_version=EMBEDDING_SCHEMA_VERSION,
         reason="test", batch_size=2, progress_interval=0, stall_seconds=0.05,
     )
+    second = threading.Event()
+    provider.hook = lambda: (second.set(), release.wait(10)) if provider.calls == 2 else None
     coordinator.start()
-    while provider.calls < 2:
-        threading.Event().wait(0.01)
-    threading.Event().wait(0.1)
-    assert coordinator.check_stall() and storage.vector_state()["rebuild_op"] is None
-    release.set()
-    coordinator._thread.join(10)
+    try:
+        assert second.wait(10), "rebuild never reached its second batch"
+        threading.Event().wait(0.1)
+        assert coordinator.check_stall() and storage.vector_state()["rebuild_op"] is None
+    finally:
+        release.set()
+        coordinator._thread.join(10)
     assert coordinator.status()["status"] == "failed" and holder.index is None
     assert not generation_dir(path).exists() or not any(generation_dir(path).iterdir())
 
@@ -427,3 +459,113 @@ def test_resume_never_pairs_an_older_shadow_with_a_newer_cursor(env):
     provider.hook = None
     holder2, _, _ = start(storage, path, provider)
     assert_exact(holder2.index, storage)
+
+
+def coordinator_for(storage, path, provider, holder, **kwargs):
+    return RebuildCoordinator(
+        storage=storage, embedding_provider=provider, index_holder=holder, index_path=path,
+        target_model_name=provider.model_name(), target_dimensions=DIMS,
+        target_schema_version=EMBEDDING_SCHEMA_VERSION, reason="test", batch_size=2, **kwargs,
+    )
+
+
+def test_failed_stall_revoke_is_retried_without_raising(env, monkeypatch):
+    storage, path = env
+    add_row(storage, "a")
+    holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
+    coordinator = coordinator_for(storage, path, Provider(), holder, stall_seconds=0)
+    coordinator._status, coordinator._op = "in_progress", "op"
+    storage.vector_rebuild_begin("op")
+    real = storage.vector_rebuild_revoke
+    monkeypatch.setattr(storage, "vector_rebuild_revoke", lambda op: (_ for _ in ()).throw(OSError("busy")))
+    threading.Event().wait(0.01)
+    assert coordinator.check_stall() is False and coordinator._revoked.is_set()  # Fenced locally.
+    assert storage.vector_state()["rebuild_op"] == "op"
+    monkeypatch.setattr(storage, "vector_rebuild_revoke", real)
+    assert coordinator.check_stall() is True and storage.vector_state()["rebuild_op"] is None
+    assert coordinator.check_stall() is False
+
+
+@pytest.mark.parametrize("damage", ["gen_meta-not-json", "gen_meta-array", "rebuild_meta-not-json"])
+def test_damaged_metadata_rebuilds_instead_of_failing_startup(env, damage):
+    storage, path = env
+    add_row(storage, "a")
+    start(storage, path, Provider())
+    column = damage.split("-")[0]
+    if column == "rebuild_meta":
+        storage.vector_rebuild_begin("op")
+        with storage._engine.begin() as connection:
+            connection.execute(text("UPDATE vector_state SET rebuild_gen = 'x', rebuild_cursor = 'z'"))
+    with storage._engine.begin() as connection:
+        connection.execute(text(f"UPDATE vector_state SET {column} = :v"),
+                           {"v": "[]" if damage.endswith("array") else "{not json"})
+    holder, _, reason = start(storage, path, Provider())
+    assert reason.startswith("vector checkpoint rejected" if column == "gen_meta" else "resuming")
+    assert storage.vector_state()["gen"] == holder.index.generation
+    assert_exact(holder.index, storage)
+
+
+def test_model_change_with_same_dimensions_serves_no_old_vectors(env):
+    storage, path = env
+    add_row(storage, "a")
+    start(storage, path, Provider())
+    index, reason = _load_vector_index(VectorIndexConfig(index_path=str(path)), Provider("other-model"), storage)
+    assert reason.startswith("model changed") and index.model_name == "other-model" and index.entry_count() == 0
+
+
+def test_stop_during_catch_up_does_not_publish_and_keeps_progress(env):
+    storage, path = env
+    for i in range(4):
+        add_row(storage, f"row {i}")
+    provider = Provider()
+    holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
+    coordinator = coordinator_for(storage, path, provider, holder, progress_interval=0)
+    real_finalize = coordinator._finalize
+
+    def finalize_after_stop():
+        add_row(storage, "late")  # Something to catch up on.
+        coordinator._stop_event.set()
+        real_finalize()
+
+    coordinator._finalize = finalize_after_stop
+    coordinator.run_sync()
+    state = storage.vector_state()
+    assert coordinator.status()["status"] == "interrupted" and holder.index is None
+    assert state["gen"] is None and state["rebuild_op"] and state["rebuild_gen"]
+
+
+def test_cleanup_failure_after_publication_keeps_rebuild_completed(env, monkeypatch):
+    storage, path = env
+    add_row(storage, "a")
+    monkeypatch.setattr("core.rebuild_coordinator.remove_legacy_index_files",
+                        lambda path: (_ for _ in ()).throw(PermissionError("locked")))
+    holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
+    coordinator = coordinator_for(storage, path, Provider(), holder)
+    coordinator.run_sync()
+    assert coordinator.status()["status"] == "completed" and holder.index is not None
+
+
+def test_replay_stops_between_batches_and_leaves_the_rest_dirty(env):
+    storage, path = env
+    add_row(storage, "a")
+    holder, embedder, _ = start(storage, path, Provider())
+    for i in range(5):
+        add_row(storage, f"row {i}")
+    checks = []
+
+    def stop_after_first_batch() -> bool:
+        checks.append(1)
+        return len(checks) > 1
+
+    assert embedder.reconcile(batch_size=2, should_stop=stop_after_first_batch, raise_errors=True) == 2
+    assert len(storage.vector_dirty_after(holder.index.applied_rev, 10)[1]) == 3
+
+
+def test_invalidate_rechecks_the_budget_under_the_writer_lock(env):
+    storage, path = env
+    add_row(storage, "a")
+    holder, embedder, _ = start(storage, path, Provider())
+    add_row(storage, "b")
+    assert storage.vector_dirty_exceeds(0)
+    embedder.reconcile(raise_errors=True)  # Replays and checkpoints: trims the backlog after the probe.
+    assert storage.vector_invalidate(0) is False and storage.vector_state()["gen"] == holder.index.generation

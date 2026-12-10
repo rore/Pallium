@@ -17,7 +17,7 @@ from core.indexing import (
     VECTOR_EMBEDDING_PROVIDER_NAME, VECTOR_EMBEDDING_PROVIDER_VERSION,
     VECTOR_INDEX_TYPE, build_index_entry, source_item_embedding_text,
 )
-from core.vector_embed import VectorStateInvalidated, replay_dirty, write_and_publish
+from core.vector_embed import VectorStateInvalidated, confirmed, replay_dirty, write_and_publish
 from core.vector_index_holder import VectorIndexHolder
 from core.vector_rebuild import _recompute_embedding_text
 from providers.embedding.base import EmbeddingProvider
@@ -129,6 +129,7 @@ class RebuildCoordinator:
         self._dirty_budget = dirty_budget
         self._stop_event = threading.Event()
         self._revoked = threading.Event()
+        self._revoke_pending = False
         self._thread: threading.Thread | None = None
         self._status: str | None = None
         self._op: str | None = None
@@ -149,8 +150,9 @@ class RebuildCoordinator:
         self._thread.start()
 
     def stop(self, timeout: float | None = 5.0) -> None:
-        """Signal stop and wait for thread to finish."""
-        self._stop_event.set()
+        """Signal stop and wait for thread to finish; serialized with the final publication."""
+        with self._index_holder.mutation:
+            self._stop_event.set()
         if self._thread is not None and self._thread.ident is not None:
             self._thread.join(timeout=timeout)
 
@@ -159,15 +161,29 @@ class RebuildCoordinator:
         self._run_safe()
 
     def check_stall(self) -> bool:
-        """Revoke an active rebuild that made no progress within the stall window."""
-        if self._status != "in_progress" or self._op is None or self._revoked.is_set():
+        """Revoke an active rebuild that made no progress within the stall window.
+
+        The local fence applies at once; a durable revoke that fails is retried
+        on the next call instead of raising into the reconcile loop.
+        """
+        op = self._op
+        if op is None:
             return False
-        if time.monotonic() - self._last_progress <= self._stall_seconds:
+        if not self._revoked.is_set():
+            if self._status != "in_progress" or time.monotonic() - self._last_progress <= self._stall_seconds:
+                return False
+            logger.error("Vector rebuild stalled for over %.0fs; revoking its authority", self._stall_seconds)
+            self._revoked.set()
+            self._status = "failed"
+            self._revoke_pending = True
+        if not self._revoke_pending:
             return False
-        logger.error("Vector rebuild stalled for over %.0fs; revoking its authority", self._stall_seconds)
-        self._revoked.set()
-        self._status = "failed"
-        self._storage.vector_rebuild_revoke(self._op)
+        try:
+            self._storage.vector_rebuild_revoke(op)
+        except Exception:
+            logger.error("Could not revoke the stalled vector rebuild; retrying next cycle", exc_info=True)
+            return False
+        self._revoke_pending = False
         return True
 
     def status(self) -> dict | None:
@@ -224,14 +240,15 @@ class RebuildCoordinator:
         if state["rebuild_op"]:
             self._op, self._epoch, r0 = state["rebuild_op"], state["epoch"], state["rebuild_r0"]
             self._progress_gen = state["rebuild_gen"]
-            meta = state["rebuild_meta"]
-            if self._progress_gen and meta and (meta["model_name"], meta["dimensions"], meta["embedding_schema_version"]) == (
-                self._target_model_name, self._target_dimensions, self._target_schema_version,
-            ):
+            meta = state["rebuild_meta"] or {}
+            target = (self._target_model_name, self._target_dimensions, self._target_schema_version)
+            if self._progress_gen and (
+                meta.get("model_name"), meta.get("dimensions"), meta.get("embedding_schema_version")
+            ) == target:
                 try:
                     self._shadow = VectorIndex.load_generation(self._dir, self._progress_gen, meta)
                     self._cursor = state["rebuild_cursor"]
-                except ValueError as exc:
+                except Exception as exc:  # Unusable progress: rescan from SQLite.
                     logger.warning("Rebuild progress rejected (%s); restarting the scan", exc)
             logger.info("Resuming vector rebuild (%s)", "from saved progress" if self._shadow else "from the start")
         else:
@@ -370,22 +387,27 @@ class RebuildCoordinator:
 
     def _finalize(self) -> None:
         """Catch up to a fixed fence, then publish and swap under the owner boundary."""
-        if self._storage.vector_dirty_exceeds(self._dirty_budget):
-            self._storage.vector_invalidate()
+        if (self._storage.vector_dirty_exceeds(self._dirty_budget)
+                and self._storage.vector_invalidate(self._dirty_budget)):
             raise _Revoked("dirty-row budget exceeded")
         fence = self._storage.vector_state()["rev"]
-        replay_dirty(self._storage, self._embedding_provider, self._shadow,
-                     lock=nullcontext(), is_current=lambda: True, until_rev=fence)
+        replay_dirty(self._storage, self._embedding_provider, self._shadow, lock=nullcontext(),
+                     is_current=lambda: True, until_rev=fence, should_stop=self._stop_event.is_set)
         self._check_authority()
+        if self._stop_event.is_set():
+            self._status = "interrupted"  # Saved progress stays for the next owner start.
+            return
         shadow = self._shadow
         shadow.applied_rev = fence  # Every dirty row at or below the fence is applied.
         prev_live = self._storage.vector_state()["gen"]
         holder = self._index_holder
 
         def commit(gen: str, meta: dict) -> bool:
-            with holder.mutation:
-                if self._revoked.is_set() or not self._storage.vector_publish(
-                    epoch=self._epoch, prev_gen=None, gen=gen, rev=fence, meta=meta, rebuild_op=self._op,
+            with holder.mutation:  # stop() takes this lock too: shutdown sees all or none of it.
+                if self._revoked.is_set() or self._stop_event.is_set() or not confirmed(
+                    self._storage, lambda: self._storage.vector_publish(
+                        epoch=self._epoch, prev_gen=None, gen=gen, rev=fence, meta=meta, rebuild_op=self._op,
+                    ), gen,
                 ):
                     return False
                 shadow.generation, shadow.covered_rev = gen, fence
@@ -394,12 +416,18 @@ class RebuildCoordinator:
 
         gen = write_and_publish(self._storage, self._dir, shadow, shadow.capture(), commit)
         if gen is None:
+            if self._stop_event.is_set():
+                self._status = "interrupted"
+                return
             raise _Revoked("publication refused")
         self._op = None
-        for old in (prev_live, self._progress_gen):
-            if old != gen:
-                delete_generation(self._dir, old)
-        self._progress_gen = None
-        remove_legacy_index_files(self._index_path)
         self._status = "completed"
+        old_progress, self._progress_gen = self._progress_gen, None
+        try:  # Published and live; leftover files are only disk.
+            for old in (prev_live, old_progress):
+                if old != gen:
+                    delete_generation(self._dir, old)
+            remove_legacy_index_files(self._index_path)
+        except OSError:
+            logger.warning("Superseded vector index files not removed", exc_info=True)
         logger.info("Rebuild complete: published generation %s with %d entries", gen, shadow.entry_count())

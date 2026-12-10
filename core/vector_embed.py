@@ -45,15 +45,16 @@ def replay_dirty(
     is_current: Callable[[], bool],
     until_rev: int | None = None,
     batch_size: int = SYNC_BATCH_SIZE,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> int:
     """Apply dirty IDs above ``index.applied_rev`` by current SQLite presence.
 
     Embedding runs outside ``lock``; membership is rechecked under it so stale
     work cannot re-add a removed vector. The watermark advances only after a
-    whole batch is applied. Returns the number of index changes.
+    whole batch is applied; a stop leaves the rest dirty. Returns the number of index changes.
     """
     changed = 0
-    while True:
+    while not should_stop():
         epoch, dirty, rows = storage.vector_dirty_after(index.applied_rev, batch_size)
         if epoch != index.epoch:
             raise VectorStateInvalidated(f"vector epoch {index.epoch} -> {epoch}")
@@ -83,6 +84,18 @@ def replay_dirty(
         record_provider(storage, provider, added)
         if not more:
             return changed
+    return changed
+
+
+def confirmed(storage: StorageProvider, publish: Callable[[], bool], gen: str, *, pointer: str = "gen") -> bool:
+    """Run a SQLite publish; one that raises after committing ``gen`` still counts as done."""
+    try:
+        return publish()
+    except Exception:
+        if storage.vector_state()[pointer] != gen:
+            raise
+        logger.warning("Vector publish raised after naming generation %s; adopting it", gen, exc_info=True)
+        return True
 
 
 def write_and_publish(
@@ -96,8 +109,9 @@ def write_and_publish(
 ) -> str | None:
     """Write a new generation and let ``commit`` name it in SQLite.
 
-    Returns the generation on success. A refused commit deletes the files; an
-    uncertain commit reads the pointer back before deciding.
+    Returns the generation on success. A refused commit deletes the files. A
+    commit that raises is adopted when SQLite reads back this generation, so
+    ``commit`` must finish its in-memory transition through ``confirmed``.
     """
     gen = uuid.uuid4().hex
     meta = index.generation_meta(snapshot, write_generation(directory, gen, snapshot))
@@ -106,7 +120,9 @@ def write_and_publish(
     except Exception:
         if storage.vector_state()[pointer] != gen:
             delete_generation(directory, gen)
-        raise
+            raise
+        logger.warning("Vector commit raised after naming generation %s; adopting it", gen, exc_info=True)
+        ok = True
     if not ok:
         delete_generation(directory, gen)
         return None
@@ -238,17 +254,21 @@ class VectorEmbedder:
                     removed = True
         return removed
 
-    def reconcile(self, batch_size: int = SYNC_BATCH_SIZE, *, raise_errors: bool = False) -> int:
-        """Replay dirty IDs into the live index, then checkpoint when due."""
+    def reconcile(
+        self, batch_size: int = SYNC_BATCH_SIZE, *, raise_errors: bool = False,
+        should_stop: Callable[[], bool] = lambda: False,
+    ) -> int:
+        """Replay dirty IDs into the live index, then checkpoint when due; a stop leaves the rest dirty."""
         index = self._holder.index
         if self._embedding_provider is None or index is None or index.epoch is None:
             return 0
         try:
             changed = replay_dirty(
                 self._storage, self._embedding_provider, index, lock=self._holder.mutation,
-                is_current=lambda: self._holder.index is index, batch_size=batch_size,
+                is_current=lambda: self._holder.index is index, batch_size=batch_size, should_stop=should_stop,
             )
-            self.checkpoint()
+            if not should_stop():
+                self.checkpoint()
             return changed
         except VectorStateInvalidated as exc:
             self._degrade(index, f"vector checkpoint invalidated ({exc}); rebuild at next start")

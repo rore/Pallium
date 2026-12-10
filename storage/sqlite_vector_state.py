@@ -86,8 +86,12 @@ class SQLiteVectorStateMixin:
         with self._engine.connect() as connection:  # One statement: one snapshot.
             row = connection.exec_driver_sql("SELECT * FROM vector_state WHERE id = 1").mappings().one()
         state = dict(row)
-        for key in ("gen_meta", "rebuild_meta"):
-            state[key] = json.loads(state[key]) if state[key] else None
+        for key in ("gen_meta", "rebuild_meta"):  # Damaged metadata reads as absent: callers rebuild or rescan.
+            try:
+                value = json.loads(state[key]) if state[key] else None
+            except ValueError:
+                value = None
+            state[key] = value if isinstance(value, dict) else None
         return state
 
     def vector_dirty_after(self, after_rev: int, limit: int) -> tuple[int, list[tuple[str, int]], dict]:
@@ -191,14 +195,23 @@ class SQLiteVectorStateMixin:
                 "SELECT COUNT(*) FROM (SELECT 1 FROM vector_dirty LIMIT ?)", (limit + 1,),
             ).scalar_one() > limit
 
-    def vector_invalidate(self) -> None:
-        """Revoke the checkpoint and rebuild authority, then drop replay evidence, in one commit."""
+    def vector_invalidate(self, over_limit: int | None = None) -> bool:
+        """Revoke the checkpoint and rebuild authority, then drop replay evidence, in one commit.
+
+        With ``over_limit``, only if more dirty rows than that remain under the
+        same writer lock (a checkpoint may have trimmed them since the probe).
+        """
         with self._vector_txn() as connection:
+            if over_limit is not None and connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM vector_dirty LIMIT ?)", (over_limit + 1,),
+            ).scalar_one() <= over_limit:
+                return False
             connection.exec_driver_sql(
                 f"UPDATE vector_state SET epoch = epoch + 1, gen = NULL, gen_rev = NULL, gen_meta = NULL, "
                 f"{_REBUILD_CLEAR} WHERE id = 1",
             )
             connection.exec_driver_sql("DELETE FROM vector_dirty")
+        return True
 
 
 def _now() -> str:
