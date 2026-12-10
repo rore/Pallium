@@ -90,6 +90,7 @@ class Scheduled:
         self.call, self.period = call, period
         self.samples: list[tuple[float, float, float]] = []  # (scheduled time, latency ms, service ms)
         self.failures = 0
+        self.busy = False  # A call is in flight.
         self.stop, self.paused, self.restart = threading.Event(), threading.Event(), threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
@@ -103,12 +104,14 @@ class Scheduled:
             if delay > 0:
                 time.sleep(delay)
             if not self.paused.is_set():
+                self.busy = True
                 started = time.perf_counter()
                 try:
                     ok = self.call()
                 except Exception:
                     ok = False
                 done = time.perf_counter()
+                self.busy = False
                 self.failures += not ok
                 self.samples.append((due, (done - due) * 1000, (done - started) * 1000))
             due += self.period
@@ -269,7 +272,200 @@ def build_app(config, dims: int, provider: str):
     return create_app(config)
 
 
-def measure(entries: int, dims: int, root: Path, provider: str = "deterministic") -> dict:
+DIAG_RELAY_PERIOD_S, DIAG_SEARCH_PERIOD_S = 1.0, 4.0  # Sustainable on a hosted Windows runner.
+DIAG_EXCESS_MS, DIAG_EXCESS_RATIO, DIAG_MIN_BLOCKS = 25.0, 0.5, 5  # Prespecified meaningful excess.
+DIAG_MIN_OVERLAP = 20  # Relay calls overlapping a flush needed for the overlap test.
+
+
+def _drain(loads: dict) -> None:
+    """Pause the loads and wait until no call is in flight: windows start and end with nothing pending."""
+    for load in loads.values():
+        load.paused.set()
+    while any(load.busy for load in loads.values()):
+        time.sleep(0.01)
+
+
+def _resume(loads: dict) -> None:
+    for load in loads.values():
+        load.restart.set()
+        load.paused.clear()
+
+
+def _calls(load: Scheduled, start: float, end: float) -> list[tuple[float, float, float]]:
+    """(started, done, service ms) for calls due inside the window."""
+    return [(due + (ms - service) / 1000, due + ms / 1000, service)
+            for due, ms, service in load.samples if start <= due < end]
+
+
+def _fsync_probe(path: Path) -> float:
+    started = time.perf_counter()
+    with open(path, "wb") as handle:
+        handle.write(b"x" * 4096)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return (time.perf_counter() - started) * 1000
+
+
+def diagnose_checkpoint(index, loads: dict, scratch: Path) -> dict:
+    """Paired no-write (A) / buffered-write (B) / paced-fsync (C) windows in all six orders.
+
+    A reference paced write sets every window's duration and B's sleep pattern. Loads drain
+    at each boundary; after each window a 4 KiB fsync probe must return to its reference
+    level before the next one (carry-over control), else attribution is inconclusive.
+    """
+    import itertools
+
+    import storage.vector_index as vim
+
+    scratch.mkdir(parents=True, exist_ok=True)
+    probe_file = scratch / "probe.bin"
+    real_fsync = vim._fsync
+    flushes: list[tuple[float, float]] = []  # (start, end) of each fsync in the current window
+
+    def timed_fsync(fd):
+        started = time.perf_counter()
+        real_fsync(fd)
+        flushes.append((started, time.perf_counter()))
+
+    def paced_write(name: str) -> float:
+        snapshot = index.capture()
+        started = time.perf_counter()
+        vim.write_generation(scratch, name, snapshot)
+        return time.perf_counter() - started
+
+    def settle(files: list[Path]) -> dict:
+        started, probes = time.perf_counter(), []
+        while time.perf_counter() - started < 60.0:
+            probes.append(_fsync_probe(probe_file))
+            if len(probes) >= 5 and statistics.median(probes[-5:]) <= 1.5 * probe_ref:
+                break
+            time.sleep(0.2)
+        for path in files:
+            path.unlink(missing_ok=True)
+        return {"seconds": round(time.perf_counter() - started, 2), "first_probe_ms": round(probes[0], 2),
+                "settled": statistics.median(probes[-5:]) <= 1.5 * probe_ref}
+
+    _drain(loads)
+    probe_ref = statistics.median(_fsync_probe(probe_file) for _ in range(20))
+    # Reference paced write (loads paused): sets the A duration and B's sleep pattern.
+    vim._fsync = timed_fsync
+    try:
+        reference_seconds = paced_write("reference")
+    finally:
+        vim._fsync = real_fsync
+    reference_flushes = [end - start for start, end in flushes]
+    reference_settle = settle(list(scratch.glob("reference.*")))
+
+    # Calibration: 60 s no-write at the diagnostic schedule; offered = due events in the window.
+    _resume(loads)
+    start = time.perf_counter()
+    time.sleep(60.0)
+    end = time.perf_counter()
+    _drain(loads)
+    calibration = {}
+    for name, load in loads.items():
+        calls = _calls(load, start, end)
+        offered = len(calls)  # Every due event runs (one caller thread); drained, so all completed.
+        on_time = sum(done <= end for _, done, _ in calls)
+        lat = [ms for due, ms, _ in load.samples if start <= due < end]
+        calibration[name] = {"offered": offered, "completed_in_window": on_time,
+                             "latency": percentiles(lat), "service": percentiles([c[2] for c in calls])}
+    relay_cal = calibration["relay"]
+    sustainable = (relay_cal["completed_in_window"] >= relay_cal["offered"] - 1
+                   and relay_cal["latency"]["p95_ms"] <= 1.5 * max(relay_cal["service"]["p95_ms"], 1.0)
+                   and calibration["search"]["completed_in_window"] >= calibration["search"]["offered"] - 1)
+    result = {"schedule": {"relay_period_s": DIAG_RELAY_PERIOD_S, "search_period_s": DIAG_SEARCH_PERIOD_S},
+              "probe_reference_ms": round(probe_ref, 2), "reference_write_seconds": round(reference_seconds, 2),
+              "reference_flush_ms": percentiles([f * 1000 for f in reference_flushes]),
+              "reference_settle": reference_settle, "calibration": calibration, "sustainable": sustainable}
+    if not sustainable:
+        result["verdict"] = "runner not sustainable at the diagnostic schedule; no attribution"
+        return result
+
+    windows = []
+    for block, order in enumerate(itertools.permutations("ABC")):
+        for arm in order:
+            flushes.clear()
+            name = f"w{block}{arm}"
+            if arm == "B":
+                durations = itertools.cycle(reference_flushes)
+                vim._fsync = lambda fd: time.sleep(next(durations))  # Same pacing, no flush.
+            elif arm == "C":
+                vim._fsync = timed_fsync
+            _resume(loads)
+            start = time.perf_counter()
+            try:
+                if arm == "A":
+                    time.sleep(reference_seconds)
+                else:
+                    paced_write(name)
+            finally:
+                vim._fsync = real_fsync
+            end = time.perf_counter()
+            _drain(loads)
+            entry = {"block": block, "arm": arm, "start": start, "end": end, "seconds": round(end - start, 2),
+                     "flushes": list(flushes) if arm == "C" else []}
+            entry["settle"] = settle(list(scratch.glob(f"{name}.*")))
+            for load_name, load in loads.items():
+                calls = _calls(load, start, end)
+                entry[load_name] = {"n": len(calls), "service_ms": [round(c[2], 2) for c in calls],
+                                    "calls": [(round(a - start, 4), round(b - start, 4)) for a, b, _ in calls]}
+            windows.append(entry)
+
+    def mean(values):
+        return statistics.fmean(values) if values else float("nan")
+
+    by_block = {}
+    for w in windows:
+        by_block.setdefault(w["block"], {})[w["arm"]] = mean(w["relay"]["service_ms"])
+    def excess(arm):
+        valid = [b for b in by_block.values() if b[arm] == b[arm] and b["A"] == b["A"]]  # Both arms have calls.
+        hits = [b[arm] - b["A"] >= max(DIAG_EXCESS_MS, DIAG_EXCESS_RATIO * b["A"]) for b in valid]
+        return {"blocks_with_excess": sum(hits), "blocks_with_calls": len(valid),
+                "repeatable": sum(hits) >= DIAG_MIN_BLOCKS,
+                "per_block_mean_ms": [(round(b["A"], 2), round(b[arm], 2)) for b in by_block.values()]}
+    paired = {"C_vs_A": excess("C"), "B_vs_A": excess("B")}
+
+    overlap, clear = [], []
+    for w in windows:
+        if w["arm"] != "C":
+            continue
+        spans = [(a - w["start"], b - w["start"]) for a, b in w["flushes"]]
+        for (a, b), service in zip(w["relay"]["calls"], w["relay"]["service_ms"]):
+            (overlap if any(a < fe and b > fs for fs, fe in spans) else clear).append(service)
+    overlap_test = {"overlapping": percentiles(overlap), "not_overlapping": percentiles(clear)}
+    overlap_test["meaningful"] = (len(overlap) >= DIAG_MIN_OVERLAP and len(clear) >= DIAG_MIN_OVERLAP
+                                  and statistics.median(overlap) - statistics.median(clear) >= DIAG_EXCESS_MS)
+    overlap_test["sufficient"] = len(overlap) >= DIAG_MIN_OVERLAP and len(clear) >= DIAG_MIN_OVERLAP
+
+    pooled = {}
+    for arm in "ABC":
+        arm_windows = [w for w in windows if w["arm"] == arm]
+        pooled[arm] = {name: {"service": percentiles([s for w in arm_windows for s in w[name]["service_ms"]]),
+                              "per_window_n": [w[name]["n"] for w in arm_windows],
+                              "per_window_max_ms": [max(w[name]["service_ms"], default=0) for w in arm_windows]}
+                       for name in loads}
+    carry_over_ok = all(w["settle"]["settled"] for w in windows)
+    if not carry_over_ok:
+        verdict = "inconclusive: carry-over control failed (a probe did not return to reference)"
+    elif min(paired["C_vs_A"]["blocks_with_calls"], paired["B_vs_A"]["blocks_with_calls"]) < 6:
+        verdict = "inconclusive: a paired block has a window without Relay calls"
+    elif not overlap_test["sufficient"]:
+        verdict = "inconclusive: too few Relay calls overlapping or clear of flushes"
+    elif paired["C_vs_A"]["repeatable"] and not paired["B_vs_A"]["repeatable"] and overlap_test["meaningful"]:
+        verdict = "fsync of full-file writes repeatably implicated"
+    elif paired["C_vs_A"]["repeatable"] and paired["B_vs_A"]["repeatable"]:
+        verdict = "write volume or page cache implicated (buffered writes also slow Relay)"
+    elif not paired["C_vs_A"]["repeatable"] and not paired["B_vs_A"]["repeatable"]:
+        verdict = "no repeatable Relay excess from checkpoint writes at this schedule"
+    else:
+        verdict = "inconclusive: inconsistent evidence"
+    result.update({"windows": windows, "paired_relay": paired, "relay_flush_overlap": overlap_test,
+                   "pooled_by_arm": pooled, "carry_over_ok": carry_over_ok, "verdict": verdict})
+    return result
+
+
+def measure(entries: int, dims: int, root: Path, provider: str = "deterministic", diagnose: bool = False) -> dict:
     from starlette.testclient import TestClient
 
     from storage.sqlite import SQLiteStorageProvider
@@ -306,7 +502,8 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             })
             return response.status_code == 200 and bool(response.json().get("results"))
 
-        loads = {"relay": Scheduled(relay, RELAY_PERIOD_S), "search": Scheduled(search, SEARCH_PERIOD_S)}
+        periods = (DIAG_RELAY_PERIOD_S, DIAG_SEARCH_PERIOD_S) if diagnose else (RELAY_PERIOD_S, SEARCH_PERIOD_S)
+        loads = {"relay": Scheduled(relay, periods[0]), "search": Scheduled(search, periods[1])}
         for load in loads.values():
             load.thread.start()
         try:
@@ -317,6 +514,9 @@ def measure(entries: int, dims: int, root: Path, provider: str = "deterministic"
             index = holder.index
             base = index.entry_count()
             assert base == entries, base
+            if diagnose:
+                result["diagnostic"] = diagnose_checkpoint(index, loads, root / "diagnostic")
+                return result
 
             with Phase(loads) as phase:
                 time.sleep(20.0)  # Long enough for a sample count comparable to the checkpoint windows.
@@ -468,11 +668,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dims", type=int, default=768)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--provider", choices=["deterministic", "onnx"], default="deterministic")
+    parser.add_argument("--diagnose-checkpoint", action="store_true",
+                        help="Paired no-write / buffered / paced-fsync windows instead of the cost phases")
     args = parser.parse_args(argv)
     results = []
     for entries in args.entries:
         with tempfile.TemporaryDirectory(prefix="vector-cost-", ignore_cleanup_errors=True) as tmp:
-            results.append(measure(entries, args.dims, Path(tmp), args.provider))
+            results.append(measure(entries, args.dims, Path(tmp), args.provider, args.diagnose_checkpoint))
             print(json.dumps(results[-1]), flush=True)
     report = {"platform": sys.platform, "python": sys.version.split()[0], "cpus": os.cpu_count(),
               "results": results}

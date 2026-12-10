@@ -11,6 +11,10 @@ on:
         description: Diagnostic vector cost benchmark only (no test suites; never a CI pass)
         type: boolean
         default: false
+      vector_cost_diagnose:
+        description: With vector_cost_only, run only the checkpoint diagnostic (Windows, 3.13, 260k)
+        type: boolean
+        default: false
   schedule:
     # Nightly full run (incl. the full Windows matrix). Off-peak, off :00.
     - cron: "17 6 * * *"
@@ -303,8 +307,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ["3.12", "3.13"]
+        os: ${{ fromJSON(inputs.vector_cost_diagnose && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        python-version: ${{ fromJSON(inputs.vector_cost_diagnose && '["3.13"]' || '["3.12", "3.13"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -318,11 +322,18 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev,vector,mcp]"
 
+      - name: Checkpoint diagnostic at 260k
+        if: inputs.vector_cost_diagnose
+        continue-on-error: true
+        run: python -m evals.vector_checkpoint_cost --entries 260000 --diagnose-checkpoint --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-diagnostic.json
+
       - name: Deterministic provider at 26k and 260k
+        if: ${{ !inputs.vector_cost_diagnose }}
         continue-on-error: true
         run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-cost.json
 
       - name: Real-model spot check
+        if: ${{ !inputs.vector_cost_diagnose }}
         continue-on-error: true
         run: python -m evals.vector_checkpoint_cost --provider onnx --entries 1000 --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-cost-onnx.json
 

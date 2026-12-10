@@ -881,7 +881,12 @@ def test_vector_cost_benchmark_mode_is_opt_in_isolated_and_never_a_ci_pass() -> 
     workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "vector_cost_only:" in workflow and "default: false" in workflow
     assert "${{ github.ref }}${{ inputs.vector_cost_only && '-vector-cost' || '' }}" in workflow
-    assert "if: github.event_name == 'workflow_dispatch' && inputs.vector_cost_only" in _job("vector-cost", "result")
+    block = _job("vector-cost", "result")
+    assert "if: github.event_name == 'workflow_dispatch' && inputs.vector_cost_only" in block
+    # The diagnostic narrows to one Windows lane and replaces, not adds to, the cost steps.
+    assert "vector_cost_diagnose:" in workflow
+    assert "inputs.vector_cost_diagnose && '[\"windows-latest\"]'" in block
+    assert block.count("if: ${{ !inputs.vector_cost_diagnose }}") == 2
     for job, after in (("test", "windows-smoke"), ("windows-smoke", "windows-full"), ("windows-full", "nightly-slow-smoke")):
         assert "&& !inputs.vector_cost_only" in _job(job, after), job
     # Even with every lane green, a benchmark-only run fails CI result.
