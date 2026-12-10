@@ -835,13 +835,14 @@ def test_opencode_settlement_qualification_inventories_every_new_case_and_preser
                          for index, status in enumerate((404, 404, 404, 409, 409, 409, 404)))
     assert len(http_cases) == len(set(http_cases)) == 25 and set(http_cases) == expected_http
 
-def _gate(jobs: dict, event: str) -> subprocess.CompletedProcess:
+def _gate(jobs: dict, event: str, *, vector_cost_only: bool = False) -> subprocess.CompletedProcess:
     block = _job("result")
     assert "if: always()" in block
     assert "needs: [select, focused, test, windows-smoke, windows-full, nightly-slow-smoke]" in block
     code = textwrap.dedent(block.split("python - <<'PY'\n", 1)[1].rsplit("          PY", 1)[0])
     return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                          env={**os.environ, "RESULTS": json.dumps(jobs), "EVENT": event})
+                          env={**os.environ, "RESULTS": json.dumps(jobs), "EVENT": event,
+                               "VECTOR_COST_ONLY": "true" if vector_cost_only else "false"})
 
 
 def _results(lane: str, event: str) -> dict:
@@ -874,6 +875,17 @@ def test_aggregate_gate_accepts_only_complete_successful_required_lanes() -> Non
     assert _gate(jobs, "pull_request").returncode != 0
     assert _gate(_results("docs", "schedule"), "schedule").returncode != 0
     assert _gate(_results("docs", "workflow_dispatch"), "workflow_dispatch").returncode != 0
+
+
+def test_vector_cost_benchmark_mode_is_opt_in_isolated_and_never_a_ci_pass() -> None:
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "vector_cost_only:" in workflow and "default: false" in workflow
+    assert "${{ github.ref }}${{ inputs.vector_cost_only && '-vector-cost' || '' }}" in workflow
+    assert "if: github.event_name == 'workflow_dispatch' && inputs.vector_cost_only" in _job("vector-cost", "result")
+    for job, after in (("test", "windows-smoke"), ("windows-smoke", "windows-full"), ("windows-full", "nightly-slow-smoke")):
+        assert "&& !inputs.vector_cost_only" in _job(job, after), job
+    # Even with every lane green, a benchmark-only run fails CI result.
+    assert _gate(_results("full", "workflow_dispatch"), "workflow_dispatch", vector_cost_only=True).returncode != 0
 
 
 def test_selection_step_uses_trusted_policy_and_full_fallback(tmp_path: Path) -> None:

@@ -6,12 +6,18 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      vector_cost_only:
+        description: Diagnostic vector cost benchmark only (no test suites; never a CI pass)
+        type: boolean
+        default: false
   schedule:
     # Nightly full run (incl. the full Windows matrix). Off-peak, off :00.
     - cron: "17 6 * * *"
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Benchmark-only runs get their own group, so they never cancel a full run (or the reverse).
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ inputs.vector_cost_only && '-vector-cost' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -84,7 +90,7 @@ jobs:
   # Full application coverage for application/unknown changes and scheduled/manual runs.
   test:
     needs: select
-    if: needs.select.outputs.lane == 'full'
+    if: needs.select.outputs.lane == 'full' && !inputs.vector_cost_only
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -111,21 +117,13 @@ jobs:
       - name: Run tests
         run: python -m pytest tests/ ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q --durations=20 --junitxml=test-results/linux-${{ matrix.python-version }}-test-all.xml
 
-      # Manual load measurement on a quiet runner, after the suite: never on PRs, pushes or schedules.
-      - name: Vector cost qualification
-        if: always() && github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output test-results/linux-${{ matrix.python-version }}-vector-cost.json && python -m evals.vector_checkpoint_cost --provider onnx --entries 1000 --output test-results/linux-${{ matrix.python-version }}-vector-cost-onnx.json
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pytest-linux-${{ matrix.python-version }}-test-${{ github.run_attempt }}
-          path: |
-            test-results/linux-${{ matrix.python-version }}-test-all.xml
-            test-results/linux-${{ matrix.python-version }}-vector-cost.json
-            test-results/linux-${{ matrix.python-version }}-vector-cost-onnx.json
+          path: test-results/linux-${{ matrix.python-version }}-test-all.xml
           if-no-files-found: error
           retention-days: 7
 
@@ -135,7 +133,7 @@ jobs:
   # The full Windows matrix runs in `windows-full` on push-to-main + nightly.
   windows-smoke:
     needs: select
-    if: needs.select.outputs.lane == 'full'
+    if: needs.select.outputs.lane == 'full' && !inputs.vector_cost_only
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -205,7 +203,7 @@ jobs:
   # Full Windows matrix for full-lane pushes, nightly and manual runs, never on PRs.
   windows-full:
     needs: select
-    if: needs.select.outputs.lane == 'full' && github.event_name != 'pull_request'
+    if: needs.select.outputs.lane == 'full' && github.event_name != 'pull_request' && !inputs.vector_cost_only
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -246,10 +244,6 @@ jobs:
         continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
         run: python -m pytest tests/ ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q --ignore=tests/test_restart_service.py --ignore=tests/test_structural_work_refs_e2e.py --ignore=tests/test_stable_actor_identity_e2e.py --ignore=tests/test_service_launcher_lifecycle.py --ignore=tests/test_codex_retained_native_reconnect.py --deselect=tests/test_service.py::test_windows_stop_verifier_executes_new_and_legacy_launcher_parsers --deselect=tests/test_codex_retained_wake.py::test_session_start_lock_budget_claims_emits_and_acks_once --durations=20 --junitxml=test-results/windows-${{ matrix.python-version }}-windows-full-remaining.xml
 
-      - name: Vector cost qualification
-        if: always() && github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output test-results/windows-${{ matrix.python-version }}-vector-cost.json && python -m evals.vector_checkpoint_cost --provider onnx --entries 1000 --output test-results/windows-${{ matrix.python-version }}-vector-cost-onnx.json
 
       - name: Preserve manual selection failures
         if: always() && github.event_name == 'workflow_dispatch'
@@ -270,8 +264,6 @@ jobs:
           path: |
             test-results/windows-${{ matrix.python-version }}-windows-full-serial.xml
             test-results/windows-${{ matrix.python-version }}-windows-full-remaining.xml
-            test-results/windows-${{ matrix.python-version }}-vector-cost.json
-            test-results/windows-${{ matrix.python-version }}-vector-cost-onnx.json
           if-no-files-found: error
           retention-days: 7
 
@@ -303,6 +295,46 @@ jobs:
           tests/test_relay_load_smoke.py
           -m slow -n 0 -q --durations=20
 
+  # Diagnostic benchmark on hosted runners (manual, opt-in). Evidence only: CI result fails in this mode.
+  vector-cost:
+    if: github.event_name == 'workflow_dispatch' && inputs.vector_cost_only
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        run: pip install -e ".[dev,vector,mcp]"
+
+      - name: Deterministic provider at 26k and 260k
+        continue-on-error: true
+        run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-cost.json
+
+      - name: Real-model spot check
+        continue-on-error: true
+        run: python -m evals.vector_checkpoint_cost --provider onnx --entries 1000 --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-cost-onnx.json
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vector-cost-${{ runner.os }}-${{ matrix.python-version }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: cost-results/
+          if-no-files-found: error
+          retention-days: 7
+
   result:
     name: CI result
     needs: [select, focused, test, windows-smoke, windows-full, nightly-slow-smoke]
@@ -313,9 +345,11 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
+          VECTOR_COST_ONLY: ${{ inputs.vector_cost_only && 'true' || 'false' }}
         run: |
           python - <<'PY'
           import json, os
+          assert os.environ["VECTOR_COST_ONLY"] != "true", "vector cost benchmark run: diagnostic only, not CI qualification"
           jobs = json.loads(os.environ["RESULTS"])
           selection = jobs["select"]
           assert selection["result"] == "success", "test selection did not succeed"
