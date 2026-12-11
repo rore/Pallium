@@ -59,6 +59,7 @@ SCOPE = {"container_ref": REFS["container_ref"]}
 RETENTION_ADVANCE = dt.timedelta(days=8)  # Past the 7-day superseded TTL.
 GRACE_S = 5.0  # A call counts as completed on time if it finishes within this of its due time.
 BATCH = 64
+P99_MIN_SAMPLES = 100  # Successful samples per side before a p99 is judged; fewer reports the delta as inconclusive.
 REQUIRED = {"c1": ["comparison", "checkpoint_candidate_1", "checkpoint_candidate_2", "idle_candidate_1",
                    "idle_candidate_2", *[f"no_5xx_segment_{i}" for i in range(1, 5)]],
             "c23": ["checkpoint_baseline", "steady_10x", "checkpoint_10x", "burst", "immediate_correction", "idle",
@@ -267,6 +268,7 @@ class Head:
         self.client = None
         self.status: Counter[str] = Counter()
         self.status_lock = threading.Lock()
+        self.retention_lock = threading.Lock()
         self.text = Texts()
         self.write_spans: list[tuple[float, float]] = []
 
@@ -401,13 +403,14 @@ class Head:
         with self.storage._engine.connect() as connection:
             return {row[0] for row in connection.execute(query, {"m": list(memory_ids)})}
 
-    def superseded_vector_ids(self) -> set[str]:
+    def memory_vector_ids(self) -> set[str]:
+        """Every memory vector row. A memory superseded after this read is still in it, so the pass's deletes
+        are counted exactly; while workloads run, only the retention pass deletes these rows."""
         from sqlalchemy import text
 
         with self.storage._engine.connect() as connection:
             return {row[0] for row in connection.execute(text(
-                "SELECT ie.id FROM index_entries ie JOIN memory_objects mo ON mo.id = ie.target_id "
-                "WHERE ie.index_type = 'vector' AND ie.target_kind = 'memory_object' AND mo.lifecycle = 'superseded'"))}
+                "SELECT id FROM index_entries WHERE index_type = 'vector' AND target_kind = 'memory_object'"))}
 
     def index_count(self) -> int:
         index = self.service._vector_index
@@ -489,14 +492,16 @@ class Head:
         """The cleaner's entry point (vectors disabled), with its clock past the superseded TTL."""
         from app.dependencies import build_service
 
-        if not hasattr(self, "_cleaner"):
-            self._cleaner = build_service(self.config, enable_vector=False).service
-        candidates = self.superseded_vector_ids()  # Only the pass deletes these rows.
-        stats = self._cleaner.run_retention_pass(worker_id="envelope-cleaner",
-                                                 now=dt.datetime.now(dt.timezone.utc) + RETENTION_ADVANCE)
+        with self.retention_lock:  # One pass at a time, so each counts only its own deletes.
+            if not hasattr(self, "_cleaner"):
+                self._cleaner = build_service(self.config, enable_vector=False).service
+            candidates = self.memory_vector_ids()
+            stats = self._cleaner.run_retention_pass(worker_id="envelope-cleaner",
+                                                     now=dt.datetime.now(dt.timezone.utc) + RETENTION_ADVANCE)
+            remaining = self.memory_vector_ids()
         return {"deleted_memory_objects": getattr(stats, "deleted_memory_objects", 0),
                 "deleted_index_entries": getattr(stats, "deleted_index_entries", 0),
-                "vector_rows_deleted": len(candidates - self.sql_vector_ids())}
+                "vector_rows_deleted": len(candidates - remaining)}
 
     def wait_applied_past_checkpoint(self, timeout: float = 60.0) -> bool:
         """Candidate: wait until the index holds changes its last generation does not cover."""
@@ -724,7 +729,8 @@ def segment(args) -> dict:
             "no_5xx": status_verdict(head.status),
         })
         if hasattr(head.service, "checkpoint_vector_index"):  # The existing gate applies to the candidate.
-            result["checkpoint"] = checkpoint_verdict(control, phase_report(probe, events["in_write"]), list(probe))
+            result["checkpoint"] = checkpoint_verdict(control, phase_report(probe, events["in_write"]), list(probe),
+                                                      events["in_write"])
         if not drained(result["quiescence"]):
             problems.append("quiescence not exact")
     finally:
@@ -898,12 +904,14 @@ def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> 
             if not stats["vector_rows_deleted"]:
                 break
         target_deleted = len(target_vectors - head.sql_vector_ids())
-        drain, drained_at = [], None
-        while time.perf_counter() < deadline:  # Drain starts after the last burst-driven delete.
+        drain, milestone_at, drained_at = [], None, None
+        while time.perf_counter() < deadline:  # Drain starts after the last burst-driven delete; no reset.
             residual = head.residual()
             drain.append((round(time.perf_counter() - end, 1), residual))
-            if residual is not None and residual <= (before or 0) + BATCH:
-                drained_at = drain[-1][0]
+            if residual is not None and milestone_at is None and residual <= (before or 0) + BATCH:
+                milestone_at = drain[-1][0]  # Intermediate: within one replay batch of the pre-burst residual.
+            if residual is not None and residual <= (before or 0):
+                drained_at = drain[-1][0]  # Back to the pre-burst residual.
                 break
             time.sleep(5 * max(t, 0.1))
         background_end = halt_all(work.loads.values(), problems, "burst background")
@@ -913,10 +921,13 @@ def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> 
                for load in extra}
     background = work.report([(start, background_end)])
     ops = net_rows(rows1 - rows0, background, offered["burst_adds"]["ok"], offered["burst_supersedes"]["ok"])
-    final = head.quiescence_check()
+    final = head.quiescence_check()  # After stopping the background load; its own time is recorded.
     result = {"before": before, "offered": offered, "background": background, "operations": ops,
               "burst_target_vectors": len(target_vectors), "burst_target_vectors_deleted": target_deleted,
-              "drain_trace": drain, "drained_seconds": drained_at, "final_drain": final, "usage": usage.result,
+              "drain_trace": drain, "within_batch_seconds": milestone_at, "drained_seconds": drained_at,
+              "deadline_seconds": round(deadline - end, 1),
+              "exact_quiescence_seconds_after_background_stop": final["seconds"], "final_drain": final,
+              "usage": usage.result,
               "probes": phase_report(probe, [(start, background_end)])}
     return judge(result,
                  invalid={"net_rows_match": ops["net_rows_match"], "final_drain_exact": drained(final)},
@@ -958,20 +969,27 @@ def immediate_correction(head: Head) -> dict:
                  miss={k: result[k] for k in ("new_vector_served", "old_vector_gone", "returned_by_search")})
 
 
-def checkpoint_verdict(control: dict, in_write: dict, probes_: list[str]) -> dict:
-    """Existing gate: probe p99 during the actual writes within 50 ms of the same run's quiet control.
+def checkpoint_verdict(control: dict, in_write: dict, probes_: list[str], spans: list[tuple[float, float]],
+                       *, control_sustained: bool = True, context: dict | None = None) -> dict:
+    """Existing gate: probe p99 during the actual writes within 50 ms of a sustained same-rate control.
 
-    Fewer than DIAG_MIN_OVERLAP samples on either side cannot support a p99: inconclusive, with the counts.
+    Deltas are always reported. With fewer than P99_MIN_SAMPLES successful samples on either side, or an
+    unsustained control, the verdict is inconclusive whatever the delta.
     """
     rows = {}
     for name in probes_:
-        ctl, hit = control[name]["latency"], in_write[name]["latency"]
-        rows[name] = {"control_n": ctl["n"], "in_write_n": hit["n"], "control_p99_ms": ctl.get("p99_ms"),
-                      "in_write_p99_ms": hit.get("p99_ms"),
-                      "delta_ms": round(hit["p99_ms"] - ctl["p99_ms"], 2) if ctl["n"] and hit["n"] else None}
-    sparse = {f"{n}_samples": min(r["control_n"], r["in_write_n"]) >= cost.DIAG_MIN_OVERLAP for n, r in rows.items()}
+        ctl, hit = control[name], in_write[name]
+        rows[name] = {"control_ok": ctl["ok"], "in_write_ok": hit["ok"], "control_p99_ms": ctl["latency"].get("p99_ms"),
+                      "in_write_p99_ms": hit["latency"].get("p99_ms"),
+                      "delta_ms": round(hit["latency"]["p99_ms"] - ctl["latency"]["p99_ms"], 2)
+                      if ctl["latency"]["n"] and hit["latency"]["n"] else None}
+    result = {"probes": rows, "in_write_seconds": round(sum(b - a for a, b in spans), 3), "windows": len(spans),
+              "min_samples": P99_MIN_SAMPLES, "control_sustained": control_sustained} | ({"context": context} if context else {})
+    enough = {f"{n}_samples": min(r["control_ok"], r["in_write_ok"]) >= P99_MIN_SAMPLES for n, r in rows.items()}
     within = {f"{n}_within_50ms": r["delta_ms"] is None or r["delta_ms"] <= 50 for n, r in rows.items()}
-    return judge({"probes": rows}, miss=within, inconclusive=sparse)
+    if not (control_sustained and all(enough.values())):
+        return judge(result, inconclusive={"sustained_control": control_sustained, **enough})
+    return judge(result, miss=within)
 
 
 def idle_verdict(idle: dict) -> dict:
@@ -1038,7 +1056,8 @@ def c23_foreground(root: Path, args) -> dict:
             return result
         events = windows(head, args.windows, gap=20.0)
         base_end = halt_all(work.loads.values(), problems, "baseline")
-        result["checkpoint_baseline"] = checkpoint_verdict(control, phase_report(probe, events["in_write"]), list(probe))
+        result["checkpoint_baseline"] = checkpoint_verdict(control, phase_report(probe, events["in_write"]), list(probe),
+                                                           events["in_write"])
         result["baseline"] |= {"events": event_report(probe, events, problems, "baseline"),
                                "workload": work.report([(base_start, base_end)]), "drain": head.quiescence_check()}
         if not drained(result["baseline"]["drain"]):
@@ -1052,7 +1071,15 @@ def c23_foreground(root: Path, args) -> dict:
         events = windows(head, max(1, args.windows // 2), gap=20.0)
         halt_all(work.loads.values(), problems, "10x windows")
         result["windows_10x"] = event_report(probe, events, problems, "10x windows") | {"drain": head.quiescence_check()}
-        result["checkpoint_10x"] = checkpoint_verdict(control, phase_report(probe, events["in_write"]), list(probe))
+        in_write_10x = phase_report(probe, events["in_write"])
+        steady_control = result["steady_10x"].get("probes", {})
+        sustained_10x = bool(steady_control) and all(
+            r["sustained"] for k, r in result["steady_10x"].get("workload", {}).items() if k != "retention_deleted"
+        ) and not result["steady_10x"].get("stopped_early") and all(steady_control[n]["sustained"] for n in probe)
+        result["checkpoint_10x"] = checkpoint_verdict(  # Judged against the 10x steady control; 1x is context only.
+            steady_control if sustained_10x else control, in_write_10x, list(probe), events["in_write"],
+            control_sustained=sustained_10x,
+            context={"versus_1x_quiet_control": checkpoint_verdict(control, in_write_10x, list(probe), events["in_write"])["probes"]})
         if not drained(result["windows_10x"]["drain"]):
             problems.append("10x windows drain not exact")
         log("burst")
@@ -1153,6 +1180,9 @@ def crash_child(args) -> int:
         deadline = time.monotonic() + 3600
         while time.monotonic() < deadline:
             time.sleep(1)
+            if not committed_state(witness)["rebuild_op"]:  # Finished without a committed save to kill.
+                log("shadow rebuild finished before a progress save; no kill")
+                return 1
         return 1
     head.start()
     for _ in range(20):

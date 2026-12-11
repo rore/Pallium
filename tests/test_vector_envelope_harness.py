@@ -153,15 +153,21 @@ def test_c1_without_verdicts_is_not_a_pass(monkeypatch, tmp_path: Path) -> None:
 
 
 def probe_latency(n: int, p99: float) -> dict:
-    return {"latency": {"n": n, "p99_ms": p99}}
+    return {"ok": n, "latency": {"n": n, "p99_ms": p99}}
 
 
-def test_checkpoint_gate_sparse_over_limit_and_within() -> None:
-    control = {"relay_probe": probe_latency(100, 20.0)}
-    gate = lambda n, p99: envelope.checkpoint_verdict(control, {"relay_probe": probe_latency(n, p99)}, ["relay_probe"])  # noqa: E731
-    assert gate(5, 25.0)["verdict"] == "inconclusive"  # Too few samples for a p99.
-    assert gate(40, 80.0)["verdict"] == "miss"
-    assert gate(40, 60.0)["verdict"] == "pass"
+def test_checkpoint_gate_thin_tails_unsustained_control_over_limit_and_within() -> None:
+    control = {"relay_probe": probe_latency(500, 20.0)}
+
+    def gate(n, p99, sustained=True):
+        return envelope.checkpoint_verdict(control, {"relay_probe": probe_latency(n, p99)}, ["relay_probe"],
+                                           [(0.0, 1.5)], control_sustained=sustained)
+    thin = gate(40, 25.0)  # A thin tail is inconclusive even when its delta looks fine.
+    assert thin["verdict"] == "inconclusive" and thin["probes"]["relay_probe"]["delta_ms"] == 5.0
+    assert thin["in_write_seconds"] == 1.5
+    assert gate(150, 25.0, sustained=False)["verdict"] == "inconclusive"
+    assert gate(150, 80.0)["verdict"] == "miss"
+    assert gate(150, 60.0)["verdict"] == "pass"
 
 
 class FakeStore:
@@ -215,11 +221,13 @@ class FakeStore:
         return True
 
     def quiescence_check(self, timeout=600):
-        return {"quiescent": True, "ids_equal": True}
+        return {"quiescent": True, "ids_equal": True, "seconds": 0.0}
 
 
 def test_burst_drain_covers_replay_after_its_last_retention_delete() -> None:
     result = envelope.burst(FakeStore(), {}, 0.01, [])
     assert result["burst_target_vectors"] > 0 and result["burst_target_vectors_deleted"] == result["burst_target_vectors"]
     assert max(r for _, r in result["drain_trace"]) > envelope.BATCH  # The drain saw the deletes' replay.
-    assert result["drained_seconds"] is not None and result["verdict"] == "pass", result["why"]
+    assert result["within_batch_seconds"] is not None and result["drained_seconds"] >= result["within_batch_seconds"]
+    assert result["drain_trace"][-1][1] == 0  # Back to the pre-burst residual, not just within one batch.
+    assert result["verdict"] == "pass", result["why"]
