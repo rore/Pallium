@@ -132,17 +132,23 @@ def test_rebuilding_cli_excludes_a_second_publisher(env):
         wait_exact(client, storage)
 
 
-def test_generation_published_between_load_and_start_is_reloaded(env):
-    config, _provider, storage, _root = env
-    with TestClient(create_app(config)):
-        pass  # First owner publishes generation 1.
-    app = create_app(config)  # Construction loads generation 1 before owning the index.
+@pytest.mark.parametrize("first_generation", [True, False], ids=["after-generation", "before-first-generation"])
+def test_generation_published_between_load_and_start_is_reloaded(env, monkeypatch, first_generation):
+    config, provider, storage, _root = env
+    if first_generation:
+        with TestClient(create_app(config)):
+            pass  # First owner publishes generation 1.
+    app = create_app(config)  # Construction loads before owning the index: generation 1, or an empty interim index.
     loaded = app.state.pallium_service._vector_embedder._holder.index.generation
+    assert (loaded is not None) == first_generation
     late = add_vector_row(storage, "written before the CLI rebuild")
     assert app_run.run(["rebuild-vector-index"]) == 0  # Publishes generation 2 and trims the late row's revision.
     assert storage.vector_state()["gen"] != loaded
+    rebuilds = []
+    monkeypatch.setattr(RebuildCoordinator, "start", lambda self: rebuilds.append(self.status()))
     with TestClient(app) as client:
         assert client.app.state.pallium_service._vector_embedder._holder.index.generation == storage.vector_state()["gen"]
+        assert rebuilds == []  # The verified current generation is served; no redundant rebuild starts.
         wait_exact(client, storage)
         assert late in served_ids(client)
 
@@ -203,32 +209,54 @@ def test_offline_cli_resumes_an_abandoned_rebuild_and_releases(env):
     lock.release()
 
 
-def test_alias_urls_in_another_process_meet_the_same_owner(tmp_path):
-    db = tmp_path / "data" / "main.db"
+def probe_in_subprocess(cwd: Path, urls: list[str]) -> list:
+    probe = ("import sys; from app.dependencies import acquire_vector_owner; "
+             "print([acquire_vector_owner(u) for u in sys.argv[1:]])")
+    output = subprocess.run(
+        [sys.executable, "-c", probe, *urls], cwd=cwd, capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), os.environ.get("PYTHONPATH", "")])},
+    )
+    assert output.returncode == 0, output.stderr[-2000:]
+    return output.stdout.strip().splitlines()[-1]
+
+
+def test_path_and_uri_aliases_in_another_process_meet_the_same_owner(tmp_path):
+    db = tmp_path / "da ta" / "main.db"  # A space exercises URI percent escapes.
     db.parent.mkdir()
     lock = acquire_vector_owner(f"sqlite:///{db}")
     assert lock
-    aliases = [f"sqlite:///{tmp_path / 'data' / '..' / 'data' / 'main.db'}", "sqlite:///data/main.db"]
+    uri = db.as_uri()  # file:///C:/.../da%20ta/main.db on Windows, file:///.../da%20ta/main.db elsewhere.
+    aliases = [
+        f"sqlite:///{tmp_path / 'da ta' / '..' / 'da ta' / 'main.db'}", "sqlite:///da ta/main.db",
+        f"sqlite:///{uri}?uri=true", f"sqlite:///file://localhost{uri[len('file://'):]}?uri=true&mode=rw",
+        "sqlite:///file:da%20ta/main.db?uri=true",
+    ]
     if sys.platform == "win32":
         aliases.append(f"sqlite:///{str(db).upper()}")
-    probe = ("import sys; from app.dependencies import acquire_vector_owner; "
-             "print([acquire_vector_owner(u) for u in sys.argv[1:]])")
     try:
-        output = subprocess.run(
-            [sys.executable, "-c", probe, *aliases], cwd=tmp_path, capture_output=True, text=True, timeout=120,
-            env={**os.environ, "PYTHONPATH": os.pathsep.join([str(REPO), os.environ.get("PYTHONPATH", "")])},
-        )
-        assert output.returncode == 0, output.stderr[-2000:]
-        assert output.stdout.strip().splitlines()[-1] == str([False] * len(aliases))
+        assert probe_in_subprocess(tmp_path, aliases) == str([False] * len(aliases))
     finally:
         lock.release()
 
 
-def test_private_memory_needs_no_owner_and_unknown_urls_fail_closed():
-    assert acquire_vector_owner("sqlite:///:memory:") is None
-    assert acquire_vector_owner("sqlite://") is None
-    assert acquire_vector_owner("sqlite:///file:shared?mode=memory&uri=true") is None
-    with pytest.raises(ValueError):
-        acquire_vector_owner("sqlite:///http://example/db?uri=true")
-    with pytest.raises(ValueError):
-        acquire_vector_owner("postgresql://localhost/db")
+@pytest.mark.skipif(sys.platform == "win32", reason="a colon names an NTFS stream, rejected below")
+def test_file_prefix_without_uri_is_a_plain_filename(tmp_path):
+    lock = acquire_vector_owner(f"sqlite:///{tmp_path / 'file:main.db'}")
+    assert lock
+    try:
+        assert probe_in_subprocess(tmp_path, ["sqlite:///file:main.db"]) == str([False])
+    finally:
+        lock.release()
+
+
+def test_private_memory_needs_no_owner_and_unresolvable_urls_fail_closed():
+    for url in ("sqlite:///:memory:", "sqlite://", "sqlite:///file:shared?mode=memory&uri=true",
+                "sqlite:///file::memory:?uri=true", "sqlite:///file:?uri=true"):
+        assert acquire_vector_owner(url) is None, url
+    unsupported = ["sqlite:///file://remote/share/main.db?uri=true", "postgresql://localhost/db",
+                   "sqlite:///main.db?uri=true&uri=false"]
+    if sys.platform == "win32":
+        unsupported.append("sqlite:///file:main.db")  # Without uri=true this names an NTFS stream.
+    for url in unsupported:
+        with pytest.raises(ValueError):
+            acquire_vector_owner(url)

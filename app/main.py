@@ -192,6 +192,10 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         logger.warning("MetricsStore could not be initialized; metrics persistence disabled", exc_info=True)
 
     query_stats = QueryStats(metrics_store=metrics_store)
+    vector_state_seen = None  # What construction's vector load can have seen; ownership revalidates against it.
+    if early_storage is not None:
+        with contextlib.suppress(Exception):
+            vector_state_seen = early_storage.vector_state()
     try:
         with startup_stage("build_service"):
             build_result = build_service(resolved_config, routing_overrides=routing_overrides, query_stats=query_stats, metrics_store=metrics_store, storage=early_storage)
@@ -322,6 +326,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                       else _write_launch_token())
         app_instance.state._launch_token_path = token_path
         stop = rebuild_coordinator = vector_owner = None
+        vector_owned = False
         claude_wake_reconciler = shadow_service = inventory_service = retained_service = relay_service = None
         owned_threads: list[threading.Thread] = []
         cleaned = False
@@ -374,7 +379,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 if thread.ident is not None:
                     thread.join()
             wait_for_operations()
-            if vector_owner is not False:  # A process that lost ownership never publishes.
+            if vector_owned:  # Only an established owner publishes; a lost or unfinished claim never does.
                 try:  # Clean close: publish replayed changes so the next start replays less.
                     service.checkpoint_vector_index()
                 except Exception:
@@ -389,7 +394,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
 
         def claim_vector_owner() -> tuple[bool, str]:
             """Own the vector index before any replay, rebuild or checkpoint; reload a superseded generation."""
-            nonlocal vector_owner
+            nonlocal vector_owner, vector_owned
             holder, provider = build_result.index_holder, build_result.embedding_provider
             rebuild_needed, rebuild_reason = build_result.rebuild_needed, build_result.rebuild_reason
             if provider is None or not holder.is_available:
@@ -402,16 +407,20 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             if vector_owner is False:
                 service._vector_embedder._degrade(holder.index, "vector index owned by another process")
                 return False, ""
-            if not rebuild_needed:
-                # Construction loaded the generation before this lock; another owner may have published since.
-                state, loaded = service._storage.vector_state(), getattr(holder.index, "generation", None)
-                if state["gen"] != loaded or (loaded is not None and (
-                        state["epoch"] != holder.index.epoch or state["rebuild_op"] is not None)):
-                    logger.warning("Vector checkpoint changed before ownership; reloading generation %s", state["gen"])
-                    reloaded, rebuild_reason = _load_vector_index(resolved_config.vector_index, provider, service._storage)
-                    with holder.mutation:
-                        holder.swap(reloaded)
-                    rebuild_needed = bool(rebuild_reason)
+            # Construction loaded before this lock: another owner may have published, invalidated or rebuilt since.
+            state = service._storage.vector_state()
+            key = ("gen", "gen_rev", "epoch", "rebuild_op")
+            if vector_state_seen is None or any(state[k] != vector_state_seen[k] for k in key):
+                logger.warning("Vector checkpoint changed before ownership; reloading generation %s", state["gen"])
+                reloaded, rebuild_reason = _load_vector_index(resolved_config.vector_index, provider, service._storage)
+                if not rebuild_reason:
+                    from core.rebuild_coordinator import raw_source_vector_backfill_needed
+                    if raw_source_vector_backfill_needed(service._storage):
+                        rebuild_reason = "eligible raw sources missing vector entries"
+                with holder.mutation:
+                    holder.swap(reloaded)
+                rebuild_needed = bool(rebuild_reason)
+            vector_owned = True
             return rebuild_needed, rebuild_reason
 
         def initialize_runtime() -> None:

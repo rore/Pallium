@@ -597,31 +597,46 @@ def acquire_vector_owner(sqlite_url: str):
     """Claim the one vector-index owner of a main SQLite database, without blocking.
 
     Returns the held lock, False when another process owns it, or None for a
-    process-private in-memory database. The lock file sits beside the resolved
-    database file, so every alias and every home sharing that file meets the
-    same lock. An unrecognized file-backed URL raises: fail closed.
+    process-private SQLite memory or temporary database. The file is resolved
+    as SQLAlchemy's pysqlite dialect and SQLite open it (a plain filename, or a
+    file: URI only with uri=true), and the lock file sits beside it, so every
+    alias and every home sharing that file meets the same lock. A form that
+    cannot be resolved exactly raises: fail closed.
     """
-    from urllib.parse import parse_qs, urlsplit
+    import re
+    import sys
+    from urllib.parse import parse_qs, unquote, urlsplit
 
+    from sqlalchemy import util
     from sqlalchemy.engine import make_url
 
     from app.cli.service import _PalliumLock
 
     url = make_url(sqlite_url)
-    if url.get_backend_name() != "sqlite":
-        raise ValueError(f"unsupported vector owner database backend: {url.get_backend_name()}")
+    if url.get_backend_name() != "sqlite" or url.host or url.port or url.username:
+        raise ValueError("unsupported vector owner database URL")
+    if any(not isinstance(value, str) for value in url.query.values()):
+        raise ValueError("repeated SQLite URL parameters")
     database = url.database or ""
-    if url.query.get("uri") in ("true", "1") or database.startswith("file:"):
+    if util.asbool(url.query.get("uri", False)) and database.startswith("file:"):
+        # SQLite URI rules: empty or localhost authority, percent-decoded path, Windows "/C:/" drive form.
         parts = urlsplit(database)
-        if parts.scheme != "file":
-            raise ValueError("unrecognized SQLite URI for the vector owner")
-        if "memory" in (url.query.get("mode"), *parse_qs(parts.query).get("mode", [])):
+        if parts.netloc not in ("", "localhost") or parts.fragment:
+            raise ValueError("unsupported SQLite URI authority")
+        modes = parse_qs(parts.query).get("mode", []) + ([url.query["mode"]] if "mode" in url.query else [])
+        path = unquote(parts.path)
+        if "memory" in modes or path in ("", ":memory:"):
             return None
-        database = parts.path
-    if database in ("", ":memory:"):
+        if sys.platform == "win32" and re.match(r"/[A-Za-z]:", path):
+            path = path[1:]
+    elif database in ("", ":memory:"):
         return None
-    path = Path(database).resolve()
-    lock = _PalliumLock(path.with_name(f"{path.name}.vector-owner.lock"))
+    else:
+        path = database  # Without uri=true even "file:..." is a plain filename.
+    if sys.platform == "win32" and ":" in os.path.splitdrive(path)[1]:
+        raise ValueError("unsupported SQLite filename")  # A stream name, not a file of its own.
+    resolved = Path(os.path.abspath(path)).resolve()
+    lock = _PalliumLock(resolved.with_name(f"{resolved.name}.vector-owner.lock"))
     return lock if lock.acquire() else False
 
 
