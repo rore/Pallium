@@ -206,6 +206,7 @@ class Load:
         scheduled = started = completed = ok = 0
         latency, service = [], []
         by_k = {s[0]: s for s in self.samples}
+        boundary_only = True  # Every miss is the final due call, not yet finished when the window was read.
         for a, b in spans:
             end = min(b, self.halted_at or b)
             first = max(0, math.ceil((a - self.t0) / self.period))
@@ -213,6 +214,9 @@ class Load:
             scheduled += last - first
             for k in range(first, last):
                 sample = by_k.get(k)
+                on_time = sample is not None and sample[2] - self.due(k) <= GRACE_S
+                if not on_time and (k != last - 1 or sample is not None):
+                    boundary_only = False  # An earlier miss, or a final call that finished late.
                 if sample is None:
                     continue
                 started += 1
@@ -221,8 +225,10 @@ class Load:
                 latency.append((sample[2] - self.due(k)) * 1000)
                 service.append((sample[2] - sample[1]) * 1000)
         return {"scheduled": scheduled, "started": started, "completed": completed, "ok": ok,
-                # Completions equal offered within one boundary tick; every started call succeeded.
-                "sustained": not self.stuck and ok == started and scheduled - completed <= 1,
+                # Completions equal offered, allowing only a final call still in flight at the cutoff; every
+                # started call succeeded and the caller is not stuck.
+                "sustained": not self.stuck and ok == started and (completed == scheduled or (
+                    boundary_only and scheduled - completed == 1)),
                 "latency": cost.percentiles(latency) if latency else {"n": 0},
                 "service": cost.percentiles(service) if service else {"n": 0}}
 
@@ -272,6 +278,7 @@ class Head:
         self.retention_lock = threading.Lock()
         self.text = Texts()
         self.write_spans: list[tuple[float, float]] = []
+        self.convergence_timeout = 600.0
 
     def disposable(self) -> dict:
         """Every path the app may write resolves inside this run's root."""
@@ -438,13 +445,9 @@ class Head:
         return False
 
     def quiescence_check(self, timeout: float | None = None) -> dict:
-        """At quiescence, the served IDs equal the eligible SQLite rows exactly.
-
-        The default timeout covers main's reconcile walk (50 rows per 2 s cycle, in ID order) with margin.
-        """
+        """At quiescence, the served IDs equal the eligible SQLite rows exactly."""
         started = time.perf_counter()
-        if timeout is None:
-            timeout = max(600.0, len(self.sql_vector_ids()) / 50 * 2 * 1.5)
+        timeout = self.convergence_timeout if timeout is None else timeout
         ok = self.wait_quiescent(timeout)
         sql = self.sql_vector_ids()
         served = set(self.service._vector_index.known_entry_ids())
@@ -708,6 +711,9 @@ def segment(args) -> dict:
         return result
     result["seed"] = head.seed(args.entries)
     result["ready_seconds"] = head.start(timeout=args.ready_timeout)
+    if not hasattr(head.service, "checkpoint_vector_index"):  # C1 main only: its reconcile walk sets convergence.
+        head.convergence_timeout = main_walk_timeout(args.entries)
+    result["convergence_timeout_seconds"] = head.convergence_timeout
     try:
         result["preflight"] = head.preflight()
         if not result["preflight"]["passed"]:
@@ -813,6 +819,11 @@ def c1_verdicts(parts: list[dict]) -> dict:
 
 # ---------------------------------------------------------------- c23 and its crash arm
 
+def main_walk_timeout(rows: int) -> float:
+    """main reaches a new row by walking 50 rows per 2 s cycle in ID order; allow the full walk plus half."""
+    return max(600.0, rows / 50 * 2 * 1.5)
+
+
 def judge(phase: dict, **checks: dict[str, bool]) -> dict:
     """Set the phase verdict from named checks: invalid (evidence broken) > miss (capacity) > inconclusive."""
     failed = {level: [name for name, ok in named.items() if not ok] for level, named in checks.items()}
@@ -881,14 +892,15 @@ def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> 
     work = Workload(head, 10.0)
     if not head.wait_quiescent(600):
         return judge({"precondition": "not quiescent"}, invalid={"quiescent_before": False})
-    rows0, before, targets = len(head.sql_vector_ids()), head.residual(), []
+    rows0, before, target_vectors = len(head.sql_vector_ids()), head.residual(), set()
 
     def burst_supersede() -> bool:
         with work.lock:
             target = work.pool.pop(0) if work.pool else None
+        vectors = head.vector_ids_of(target) if target else set()  # Captured before any pass can delete them.
         replacement = target and head.supersede(target, head.text("decision"))
         if replacement:
-            targets.append(target)
+            target_vectors.update(vectors)
             with work.lock:
                 work.pool.append(replacement)
         return bool(replacement)
@@ -902,7 +914,6 @@ def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> 
         time.sleep(300 * t)
         end = halt_all(extra, problems, "burst")
         deadline = end + 600 * max(t, 0.1)
-        target_vectors = head.vector_ids_of(*targets)
         for _ in range(20):  # Retention deletes in batches; run passes until one deletes nothing.
             stats = head.retention_pass()
             with work.lock:

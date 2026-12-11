@@ -233,11 +233,47 @@ def test_burst_drain_covers_replay_after_its_last_retention_delete() -> None:
     assert result["verdict"] == "pass", result["why"]
 
 
-def test_one_boundary_tick_is_tolerated_but_a_failure_is_not() -> None:
+def test_only_a_final_call_in_flight_at_the_cutoff_is_tolerated() -> None:
     load = envelope.Load("tick", lambda: True, 10)
-    load.t0, load.samples = 0.0, [(k, k / 10, k / 10 + 0.01, True) for k in range(9)]
-    assert load.window([(0.0, 1.0)])["sustained"]  # 10 due, 9 done: the last is at the boundary.
-    load.samples = load.samples[:8]
-    assert not load.window([(0.0, 1.0)])["sustained"]
-    load.samples = [(k, k / 10, k / 10 + 0.01, k != 3) for k in range(10)]
-    assert not load.window([(0.0, 1.0)])["sustained"]
+    load.t0 = 0.0
+    window = lambda samples: (setattr(load, "samples", samples), load.window([(0.0, 1.0)])["sustained"])[1]  # noqa: E731
+    on_time = lambda k, ok=True: (k, k / 10, k / 10 + 0.01, ok)  # noqa: E731
+    assert window([on_time(k) for k in range(10)])
+    assert window([on_time(k) for k in range(9)])  # Final due call still in flight at the cutoff.
+    assert not window([on_time(k) for k in range(10) if k != 4])  # An earlier call missing.
+    assert not window([on_time(k) for k in range(9)] + [(9, 0.9, 9.0, True)])  # Final call finished late.
+    assert not window([on_time(k, ok=k != 3) for k in range(10)])  # A failed call.
+
+
+def test_walk_timeout_is_scoped_to_main_c1_convergence(monkeypatch) -> None:
+    head = envelope.Head.__new__(envelope.Head)
+    head.convergence_timeout, seen = 600.0, []
+    monkeypatch.setattr(head, "wait_quiescent", lambda timeout: seen.append(timeout) or True, raising=False)
+    monkeypatch.setattr(head, "sql_vector_ids", lambda: set(), raising=False)
+    head.service = type("S", (), {"_vector_index": type("I", (), {"known_entry_ids": lambda self: frozenset()})()})()
+    head.quiescence_check()
+    assert seen == [600.0]  # The common default stays bounded, at 260k too.
+    assert envelope.main_walk_timeout(26000) == 1560.0 and envelope.main_walk_timeout(1000) == 600.0
+
+
+class RacingStore(FakeStore):
+    """Background retention deletes each superseded row at once, before any post-burst read."""
+
+    def supersede(self, memory_id, text):
+        replacement = super().supersede(memory_id, text)
+        with self.lock:
+            self.rows.discard(memory_id)
+            self.superseded.discard(memory_id)
+            self.raced = getattr(self, "raced", 0) + 1
+        return replacement
+
+    def vector_ids_of(self, *ids):
+        with self.lock:
+            return {i for i in ids if i in self.rows}
+
+
+def test_burst_targets_are_captured_before_any_pass_can_delete_them() -> None:
+    result = envelope.burst(RacingStore(), {}, 0.01, [])
+    supersedes = result["offered"]["burst_supersedes"]["ok"]
+    assert supersedes > 0 and result["burst_target_vectors"] == supersedes
+    assert result["burst_target_vectors_deleted"] == supersedes
