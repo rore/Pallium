@@ -12,9 +12,10 @@ on:
         type: boolean
         default: false
       vector_cost_diagnose:
-        description: With vector_cost_only, run only the checkpoint diagnostic (Windows, 3.13, 260k)
-        type: boolean
-        default: false
+        description: "With vector_cost_only, run one Windows 3.13 diagnostic instead: checkpoint (260k) or envelope (main vs candidate at 26k; 260k growth, load and crash)"
+        type: choice
+        options: ["off", "checkpoint", "envelope"]
+        default: "off"
   schedule:
     # Nightly full run (incl. the full Windows matrix). Off-peak, off :00.
     - cron: "17 6 * * *"
@@ -303,12 +304,13 @@ jobs:
   vector-cost:
     if: github.event_name == 'workflow_dispatch' && inputs.vector_cost_only
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.vector_cost_diagnose == 'envelope' && 240 || 120 }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.vector_cost_diagnose && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
-        python-version: ${{ fromJSON(inputs.vector_cost_diagnose && '["3.13"]' || '["3.12", "3.13"]') }}
+        os: ${{ fromJSON(inputs.vector_cost_diagnose != 'off' && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        python-version: ${{ fromJSON(inputs.vector_cost_diagnose != 'off' && '["3.13"]' || '["3.12", "3.13"]') }}
+        case: ${{ fromJSON(inputs.vector_cost_diagnose == 'envelope' && '["c1", "c23"]' || '["cost"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -322,18 +324,30 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev,vector,mcp]"
 
+      - name: Main checkout for the matched comparison
+        if: matrix.case == 'c1'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main-src
+
+      - name: Envelope ${{ matrix.case }}
+        if: inputs.vector_cost_diagnose == 'envelope'
+        continue-on-error: true
+        run: python evals/vector_envelope.py ${{ matrix.case }} ${{ matrix.case == 'c1' && '--main-src main-src --candidate-src .' || '' }} --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-envelope-${{ matrix.case }}.json
+
       - name: Checkpoint diagnostic at 260k
-        if: inputs.vector_cost_diagnose
+        if: inputs.vector_cost_diagnose == 'checkpoint'
         continue-on-error: true
         run: python -m evals.vector_checkpoint_cost --entries 260000 --diagnose-checkpoint --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-diagnostic.json
 
       - name: Deterministic provider at 26k and 260k
-        if: ${{ !inputs.vector_cost_diagnose }}
+        if: inputs.vector_cost_diagnose == 'off'
         continue-on-error: true
         run: python -m evals.vector_checkpoint_cost --entries 26000 260000 --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-cost.json
 
       - name: Real-model spot check
-        if: ${{ !inputs.vector_cost_diagnose }}
+        if: inputs.vector_cost_diagnose == 'off'
         continue-on-error: true
         run: python -m evals.vector_checkpoint_cost --provider onnx --entries 1000 --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-cost-onnx.json
 
@@ -341,7 +355,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vector-cost-${{ runner.os }}-${{ matrix.python-version }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: vector-cost-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.case }}-${{ github.sha }}-${{ github.run_attempt }}
           path: cost-results/
           if-no-files-found: error
           retention-days: 7
