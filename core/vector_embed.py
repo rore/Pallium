@@ -159,7 +159,7 @@ class VectorEmbedder:
         self._logger = logger
         self._checkpoint_interval = checkpoint_interval
         self._daily_write_budget = daily_write_budget
-        self._last_checkpoint = time.monotonic()
+        self._refused_at = float("-inf")  # A failed publication wrote its bytes too; retries are spaced.
         self.degraded_reason: str | None = None
 
     @property
@@ -285,9 +285,17 @@ class VectorEmbedder:
             return 0
 
     def checkpoint_due(self, index: VectorIndex) -> bool:
-        """Age or pending changes make a checkpoint due; the byte budget's spacing always applies."""
-        since = time.monotonic() - self._last_checkpoint
-        if since < write_spacing_seconds(index.entry_count() * index.dimensions * 4, self._daily_write_budget):
+        """Age or pending changes make a checkpoint due; the byte budget's spacing always applies.
+
+        Both run from the index's last committed generation, so a rebuild's final publication
+        counts; a refused attempt never does, but the next attempt waits a full interval.
+        """
+        now = time.monotonic()
+        spacing = write_spacing_seconds(index.entry_count() * index.dimensions * 4, self._daily_write_budget)
+        if now - self._refused_at < max(spacing, self._checkpoint_interval):
+            return False
+        since = now - index.committed_at
+        if since < spacing:
             return False
         pending = index.applied_rev - index.covered_rev
         return since >= self._checkpoint_interval or pending >= CHECKPOINT_PENDING_CHANGES
@@ -305,17 +313,21 @@ class VectorEmbedder:
             if self._holder.index is not index:
                 return False
             snapshot, rev, prev_gen = index.capture(), index.applied_rev, index.generation
-        gen = write_and_publish(
-            self._storage, directory, index, snapshot,
-            lambda gen, meta: self._storage.vector_publish(
-                epoch=index.epoch, prev_gen=prev_gen, gen=gen, rev=rev, meta=meta,
-            ),
-        )
-        self._last_checkpoint = time.monotonic()
+        try:
+            gen = write_and_publish(
+                self._storage, directory, index, snapshot,
+                lambda gen, meta: self._storage.vector_publish(
+                    epoch=index.epoch, prev_gen=prev_gen, gen=gen, rev=rev, meta=meta,
+                ),
+            )
+        except Exception:  # A failed write or commit is spaced like a refusal.
+            self._refused_at = time.monotonic()
+            raise
         if gen is None:
+            self._refused_at = time.monotonic()
             self._logger.warning("Vector checkpoint refused: epoch, pointer or rebuild authority changed")
             return False
-        index.generation, index.covered_rev = gen, rev
+        index.generation, index.covered_rev, index.committed_at = gen, rev, time.monotonic()
         delete_generation(directory, prev_gen)
         return True
 

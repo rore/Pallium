@@ -193,6 +193,8 @@ def test_commit_that_raises_without_landing_deletes_its_files(env, monkeypatch):
     with pytest.raises(OSError):
         embedder.reconcile(raise_errors=True)
     assert {p.stem.split(".")[0] for p in generation_dir(path).iterdir()} == {holder.index.generation}
+    embedder._checkpoint_interval, holder.index.committed_at = 3600, holder.index.committed_at - 7200
+    assert not embedder.checkpoint_due(holder.index)  # The failed write's bytes count: no immediate retry.
 
 
 def test_rebuild_publish_that_raises_after_landing_still_swaps(env, monkeypatch):
@@ -598,3 +600,41 @@ def test_resume_after_a_skipped_save_restores_the_last_committed_shadow_and_curs
     assert reason == "no vector checkpoint"
     assert provider.calls == 2  # Batches two and three re-embedded from the saved cursor; batch one reused.
     assert_exact(holder2.index, storage)
+
+
+def test_rebuild_publication_anchors_checkpoint_pacing(env, monkeypatch):
+    """A long rebuild's final generation counts as the holder's checkpoint: no duplicate right after."""
+    import time
+
+    storage, path = env
+    add_row(storage, "a")
+    add_row(storage, "b")
+    provider = Provider()
+    index, reason = _load_vector_index(VectorIndexConfig(index_path=str(path)), provider, storage)
+    holder = VectorIndexHolder(index, generation_dir=generation_dir(path))
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    # Spacing 900 s for three 4-dim rows; the 60 s age interval alone would make it due.
+    embedder = VectorEmbedder(storage, provider, index_holder=holder, checkpoint_interval=60,
+                              daily_write_budget=3 * DIMS * 4 * 86400 / 900)
+    provider.hook = lambda: clock.__setitem__(0, clock[0] + 3600)  # Each rebuild batch takes an hour.
+    coordinator_for(storage, path, provider, holder).run_sync()
+    provider.hook = None
+    published = holder.index.generation
+    assert published and storage.vector_state()["gen"] == published
+
+    change = add_row(storage, "c")
+    clock[0] += 1
+    embedder.reconcile()
+    assert change in holder.index.known_entry_ids()  # Visible immediately...
+    assert holder.index.generation == published  # ...without a redundant checkpoint before the spacing...
+    assert [entry_id for entry_id, _ in storage.vector_dirty_after(holder.index.covered_rev, 10)[1]] == [change]
+
+    clock[0] += 900
+    embedder.reconcile()
+    later = holder.index.generation
+    assert later != published and storage.vector_state()["gen"] == later  # ...and the due one includes it.
+    assert storage.vector_dirty_after(0, 10)[1] == []
+    stored = VectorIndex.load_generation(generation_dir(path), later, storage.vector_state()["gen_meta"])
+    assert change in stored.known_entry_ids()
+    assert_exact(holder.index, storage)

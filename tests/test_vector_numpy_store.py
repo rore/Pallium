@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -150,16 +151,19 @@ def test_checkpoint_gate_byte_budget_spacing_controls_age_and_pending():
     index, _ = filled(1000)  # 1000 x 32 x 4 bytes = 128 KB per snapshot.
     embedder = VectorEmbedder(None, index_holder=VectorIndexHolder(index), checkpoint_interval=60.0,
                               daily_write_budget=128_000 * 86400 / 600)  # Spacing: 600 s.
-    now = embedder._last_checkpoint
+    now = index.committed_at
     index.applied_rev, index.covered_rev = CHECKPOINT_PENDING_CHANGES, 0
-    embedder._last_checkpoint = now - 300
+    index.committed_at = now - 300
     assert not embedder.checkpoint_due(index)  # Pending pressure, but inside the byte-budget spacing.
-    embedder._last_checkpoint = now - 601
+    index.committed_at = now - 601
     assert embedder.checkpoint_due(index)
     index.applied_rev = 1
     assert embedder.checkpoint_due(index)  # Age makes it due once the spacing has passed.
     embedder._checkpoint_interval = 3600.0
     assert not embedder.checkpoint_due(index)  # Neither old enough nor enough pending changes.
+    embedder._checkpoint_interval = 60.0
+    embedder._refused_at = time.monotonic()
+    assert not embedder.checkpoint_due(index)  # A refused attempt's bytes count: the retry waits a full spacing.
 
 
 def test_rebuild_progress_saves_are_spaced_by_shadow_size(tmp_path):

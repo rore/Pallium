@@ -420,7 +420,7 @@ class RebuildCoordinator:
                     ), gen,
                 ):
                     return False
-                shadow.generation, shadow.covered_rev = gen, fence
+                shadow.generation, shadow.covered_rev, shadow.committed_at = gen, fence, time.monotonic()
                 holder.swap(shadow)
                 return True
 

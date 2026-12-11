@@ -179,6 +179,8 @@ class VectorIndex:
         self.epoch: int | None = None
         self.applied_rev: int = 0
         self.covered_rev: int = 0
+        # When the named generation was committed (load or creation until then): checkpoint pacing anchor.
+        self.committed_at: float = time.monotonic()
 
     # --- Mutation (serialized) ---
 
