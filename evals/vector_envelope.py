@@ -59,6 +59,10 @@ SCOPE = {"container_ref": REFS["container_ref"]}
 RETENTION_ADVANCE = dt.timedelta(days=8)  # Past the 7-day superseded TTL.
 GRACE_S = 5.0  # A call counts as completed on time if it finishes within this of its due time.
 BATCH = 64
+REQUIRED = {"c1": ["comparison", "checkpoint_candidate_1", "checkpoint_candidate_2", "idle_candidate_1",
+                   "idle_candidate_2", *[f"no_5xx_segment_{i}" for i in range(1, 5)]],
+            "c23": ["checkpoint_baseline", "steady_10x", "checkpoint_10x", "burst", "immediate_correction", "idle",
+                    "no_5xx"]}
 
 
 def log(message: str) -> None:
@@ -387,12 +391,15 @@ class Head:
         with self.storage._engine.connect() as connection:
             return {row[0] for row in connection.execute(text("SELECT id FROM index_entries WHERE index_type = 'vector'"))}
 
-    def vector_ids_of(self, memory_id: str) -> set[str]:
-        from sqlalchemy import text
+    def vector_ids_of(self, *memory_ids: str) -> set[str]:
+        from sqlalchemy import bindparam, text
 
+        if not memory_ids:
+            return set()
+        query = text("SELECT id FROM index_entries WHERE index_type = 'vector' AND target_id IN :m").bindparams(
+            bindparam("m", expanding=True))
         with self.storage._engine.connect() as connection:
-            return {row[0] for row in connection.execute(text(
-                "SELECT id FROM index_entries WHERE index_type = 'vector' AND target_id = :m"), {"m": memory_id})}
+            return {row[0] for row in connection.execute(query, {"m": list(memory_ids)})}
 
     def superseded_vector_ids(self) -> set[str]:
         from sqlalchemy import text
@@ -713,8 +720,11 @@ def segment(args) -> dict:
             "quiet_control": control | {"usage": quiet_usage.result},
             "events": event_report(probe, events, problems, "segment"),
             "workload": work.report([(started, end)]),
-            "quiescence": head.quiescence_check(), "idle": head.idle_cost(), "http_status": dict(head.status),
+            "quiescence": head.quiescence_check(), "idle": idle_verdict(head.idle_cost()), "http_status": dict(head.status),
+            "no_5xx": status_verdict(head.status),
         })
+        if hasattr(head.service, "checkpoint_vector_index"):  # The existing gate applies to the candidate.
+            result["checkpoint"] = checkpoint_verdict(control, phase_report(probe, events["in_write"]), list(probe))
         if not drained(result["quiescence"]):
             problems.append("quiescence not exact")
     finally:
@@ -758,12 +768,35 @@ def c1(args) -> dict:
                                              "--ready-timeout", str(args.ready_timeout)], timeout=3600)
             part = json.loads(out.read_text()) if out.exists() else {"head": label, "error": category}
             parts.append(part | {"sha": shas[label]})
-            if code != 0 or "error" in part or part.get("problems"):
+            if code not in (0, 1) or "error" in part or part.get("problems"):  # 1 is a measured miss, not broken.
                 problems.append(f"{label} segment: {part.get('error') or '; '.join(part.get('problems', [])) or category}")
     seeds = {p.get("seed", {}).get("ids_digest") for p in parts}
     if len(seeds) != 1:
         problems.append("segments were not seeded identically")
-    return {"case": "c1", "entries": args.entries, "shas": shas, "segments": parts, "problems": problems}
+    report = {"case": "c1", "entries": args.entries, "shas": shas, "segments": parts, "problems": problems}
+    if not problems:
+        report |= c1_verdicts(parts)
+    return report
+
+
+def c1_verdicts(parts: list[dict]) -> dict:
+    """Candidate segments keep the existing same-run checkpoint gate; candidate versus main p99 is reported
+    against the proposed 50 ms margin, which is not approved, so it is never a pass."""
+    verdicts = {}
+    for i, part in enumerate((p for p in parts if p["head"] == "candidate"), 1):
+        verdicts |= {f"checkpoint_candidate_{i}": part["checkpoint"], f"idle_candidate_{i}": part["idle"]}
+    for i, part in enumerate(parts, 1):
+        verdicts[f"no_5xx_segment_{i}"] = part["no_5xx"]
+    delta = {}
+    for name in ("relay_probe", "search_probe"):
+        p99 = {head: [p["events"]["in_write"][name]["latency"].get("p99_ms") for p in parts if p["head"] == head]
+               for head in ("main", "candidate")}
+        n = {head: [p["events"]["in_write"][name]["latency"]["n"] for p in parts if p["head"] == head]
+             for head in ("main", "candidate")}
+        delta[name] = {"main_p99_ms": p99["main"], "candidate_p99_ms": p99["candidate"], "in_write_n": n}
+    verdicts["comparison"] = {"probes": delta, "margin_ms": 50, "verdict": "inconclusive",
+                              "why": ["proposed_margin_not_approved"]}
+    return verdicts
 
 
 # ---------------------------------------------------------------- c23 and its crash arm
@@ -793,7 +826,8 @@ def steady(head: Head, probe: dict[str, Load], factor: float, seconds: float, ev
            problems: list[str]) -> dict:
     """Capacity at ``factor``: counters and trace over one window; stops early when the schedule slips."""
     work = Workload(head, factor)
-    head.wait_quiescent(600)  # The pool seed is drained before the window opens.
+    if not head.wait_quiescent(600):  # The pool seed is drained before the window opens.
+        return judge({"factor": factor, "precondition": "not quiescent"}, invalid={"quiescent_before": False})
     rows0, (rev0, applied0) = len(head.sql_vector_ids()), head.counters()
     start, trace, stopped = time.perf_counter(), [], None
     work.start()
@@ -830,11 +864,24 @@ def steady(head: Head, probe: dict[str, Load], factor: float, seconds: float, ev
 
 
 def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> dict:
-    """Overload on top of the planned 10x mix (Relay included), then drain under that mix (bound 10 min)."""
+    """Overload on top of the planned 10x mix (Relay included). One deadline, 10 minutes from the last burst
+    mutation, covers deleting what the burst superseded and draining the replay of those deletes."""
     work = Workload(head, 10.0)
-    head.wait_quiescent(600)
-    rows0, before = len(head.sql_vector_ids()), head.residual()
-    extra = [Load("burst_adds", work.add, 1000 / 300), Load("burst_supersedes", work.supersede, 500 / 300)]
+    if not head.wait_quiescent(600):
+        return judge({"precondition": "not quiescent"}, invalid={"quiescent_before": False})
+    rows0, before, targets = len(head.sql_vector_ids()), head.residual(), []
+
+    def burst_supersede() -> bool:
+        with work.lock:
+            target = work.pool.pop(0) if work.pool else None
+        replacement = target and head.supersede(target, head.text("decision"))
+        if replacement:
+            targets.append(target)
+            with work.lock:
+                work.pool.append(replacement)
+        return bool(replacement)
+    planned = {"burst_adds": round(1000 * t), "burst_supersedes": round(500 * t)}  # 1000 + 500 over 300 s.
+    extra = [Load("burst_adds", work.add, 1000 / 300), Load("burst_supersedes", burst_supersede, 500 / 300)]
     start = time.perf_counter()
     work.start()
     with Usage() as usage:
@@ -842,8 +889,17 @@ def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> 
             load.start()
         time.sleep(300 * t)
         end = halt_all(extra, problems, "burst")
+        deadline = end + 600 * max(t, 0.1)
+        target_vectors = head.vector_ids_of(*targets)
+        for _ in range(20):  # Retention deletes in batches; run passes until one deletes nothing.
+            stats = head.retention_pass()
+            with work.lock:
+                work.deleted.update(stats)
+            if not stats["vector_rows_deleted"]:
+                break
+        target_deleted = len(target_vectors - head.sql_vector_ids())
         drain, drained_at = [], None
-        while time.perf_counter() - end < 600 * max(t, 0.1):
+        while time.perf_counter() < deadline:  # Drain starts after the last burst-driven delete.
             residual = head.residual()
             drain.append((round(time.perf_counter() - end, 1), residual))
             if residual is not None and residual <= (before or 0) + BATCH:
@@ -851,39 +907,81 @@ def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> 
                 break
             time.sleep(5 * max(t, 0.1))
         background_end = halt_all(work.loads.values(), problems, "burst background")
-        work.retention()  # Delete what the burst superseded, so removals are witnessed in this phase.
         rows1 = len(head.sql_vector_ids())
-    offered = {load.name: load.window([(start, end)]) for load in extra}
+    offered = {load.name: load.window([(start, end)]) | {"planned": planned[load.name],
+                                                          "shortfall": max(0, planned[load.name] - load.window([(start, end)])["ok"])}
+               for load in extra}
     background = work.report([(start, background_end)])
     ops = net_rows(rows1 - rows0, background, offered["burst_adds"]["ok"], offered["burst_supersedes"]["ok"])
     final = head.quiescence_check()
     result = {"before": before, "offered": offered, "background": background, "operations": ops,
+              "burst_target_vectors": len(target_vectors), "burst_target_vectors_deleted": target_deleted,
               "drain_trace": drain, "drained_seconds": drained_at, "final_drain": final, "usage": usage.result,
               "probes": phase_report(probe, [(start, background_end)])}
     return judge(result,
                  invalid={"net_rows_match": ops["net_rows_match"], "final_drain_exact": drained(final)},
-                 miss={"burst_adds_delivered": offered["burst_adds"]["sustained"],
-                       "burst_supersedes_delivered": offered["burst_supersedes"]["sustained"],
+                 miss={"planned_adds_ran": not offered["burst_adds"]["shortfall"] and offered["burst_adds"]["sustained"],
+                       "planned_supersedes_ran": not offered["burst_supersedes"]["shortfall"]
+                       and offered["burst_supersedes"]["sustained"],
                        "relay_10x_sustained": background["relay"]["sustained"],
+                       "burst_targets_deleted": target_deleted == len(target_vectors),
                        "drained_within_bound": drained_at is not None},
-                 inconclusive={"deletes_observed": ops["vector_rows_deleted"] > 0})
+                 inconclusive={"burst_targets_observed": len(target_vectors) > 0})
 
 
 def immediate_correction(head: Head) -> dict:
-    """/memory/{id}/correct swaps the memory's vector in the served index within the request."""
+    """/memory/{id}/correct swaps the memory's vector in the served index within the request.
+
+    Periodic replay is disabled for the witness (test seam), so membership can only change in the request.
+    """
+    import core.vector_embed as ve
+
     memory_id = head.remember(head.text("correction"))
-    head.wait_quiescent(60)
+    if not head.wait_quiescent(60):
+        return judge({"precondition": "not quiescent"}, invalid={"quiescent_before": False})
     before = head.vector_ids_of(memory_id)
     corrected_text = head.text("correction")
-    response = head.post(f"/memory/{memory_id}/correct", {"corrected_text": corrected_text, "reason": "envelope"})
-    known = head.service._vector_index.known_entry_ids()  # Read straight after the response, before replay.
-    after = head.vector_ids_of(memory_id)
-    found = head.post("/query", {"text": corrected_text, "limit": 5, "visibility": "private", **SCOPE}) or {}
-    result = {"corrected": bool(response and response.get("corrected")), "vector_replaced": bool(after) and after != before,
+    replay = ve.replay_dirty
+    ve.replay_dirty = lambda *args, **kwargs: 0
+    try:
+        response = head.post(f"/memory/{memory_id}/correct", {"corrected_text": corrected_text, "reason": "envelope"})
+        known = head.service._vector_index.known_entry_ids()
+        after = head.vector_ids_of(memory_id)
+        found = head.post("/query", {"text": corrected_text, "limit": 5, "visibility": "private", **SCOPE}) or {}
+    finally:
+        ve.replay_dirty = replay
+    result = {"replay_disabled": True, "corrected": bool(response and response.get("corrected")),
+              "vector_replaced": bool(after) and after != before,
               "new_vector_served": bool(after) and after <= known, "old_vector_gone": not ((before - after) & known),
               "returned_by_search": any(r.get("memory_object_id") == memory_id for r in found.get("results", []))}
     return judge(result, invalid={"corrected": result["corrected"], "vector_replaced": result["vector_replaced"]},
                  miss={k: result[k] for k in ("new_vector_served", "old_vector_gone", "returned_by_search")})
+
+
+def checkpoint_verdict(control: dict, in_write: dict, probes_: list[str]) -> dict:
+    """Existing gate: probe p99 during the actual writes within 50 ms of the same run's quiet control.
+
+    Fewer than DIAG_MIN_OVERLAP samples on either side cannot support a p99: inconclusive, with the counts.
+    """
+    rows = {}
+    for name in probes_:
+        ctl, hit = control[name]["latency"], in_write[name]["latency"]
+        rows[name] = {"control_n": ctl["n"], "in_write_n": hit["n"], "control_p99_ms": ctl.get("p99_ms"),
+                      "in_write_p99_ms": hit.get("p99_ms"),
+                      "delta_ms": round(hit["p99_ms"] - ctl["p99_ms"], 2) if ctl["n"] and hit["n"] else None}
+    sparse = {f"{n}_samples": min(r["control_n"], r["in_write_n"]) >= cost.DIAG_MIN_OVERLAP for n, r in rows.items()}
+    within = {f"{n}_within_50ms": r["delta_ms"] is None or r["delta_ms"] <= 50 for n, r in rows.items()}
+    return judge({"probes": rows}, miss=within, inconclusive=sparse)
+
+
+def idle_verdict(idle: dict) -> dict:
+    """Existing bar: idle cycle under 0.1 ms, median and p99."""
+    return judge(dict(idle), miss={"median_under_0.1ms": idle["median_ms"] < 0.1, "p99_under_0.1ms": idle["p99_ms"] < 0.1})
+
+
+def status_verdict(status: dict) -> dict:
+    errors = {route: n for route, n in status.items() if route.rsplit(" ", 1)[-1][:1] == "5"}
+    return judge({"5xx": errors}, miss={"no_5xx": not errors})
 
 
 def c23(args) -> dict:
@@ -940,6 +1038,7 @@ def c23_foreground(root: Path, args) -> dict:
             return result
         events = windows(head, args.windows, gap=20.0)
         base_end = halt_all(work.loads.values(), problems, "baseline")
+        result["checkpoint_baseline"] = checkpoint_verdict(control, phase_report(probe, events["in_write"]), list(probe))
         result["baseline"] |= {"events": event_report(probe, events, problems, "baseline"),
                                "workload": work.report([(base_start, base_end)]), "drain": head.quiescence_check()}
         if not drained(result["baseline"]["drain"]):
@@ -953,6 +1052,7 @@ def c23_foreground(root: Path, args) -> dict:
         events = windows(head, max(1, args.windows // 2), gap=20.0)
         halt_all(work.loads.values(), problems, "10x windows")
         result["windows_10x"] = event_report(probe, events, problems, "10x windows") | {"drain": head.quiescence_check()}
+        result["checkpoint_10x"] = checkpoint_verdict(control, phase_report(probe, events["in_write"]), list(probe))
         if not drained(result["windows_10x"]["drain"]):
             problems.append("10x windows drain not exact")
         log("burst")
@@ -962,8 +1062,9 @@ def c23_foreground(root: Path, args) -> dict:
         if not drained(result["quiescence"]):
             problems.append("final quiescence not exact")
         result["immediate_correction"] = immediate_correction(head)
-        result["idle"] = head.idle_cost()
+        result["idle"] = idle_verdict(head.idle_cost())
         result["http_status"] = dict(head.status)
+        result["no_5xx"] = status_verdict(head.status)
         for name in ("steady_10x", "burst", "immediate_correction"):
             if result[name]["verdict"] == "invalid":
                 problems.append(f"{name}: {', '.join(result[name]['why'])}")
@@ -1168,6 +1269,8 @@ def main(argv: list[str] | None = None) -> int:
         return verify_child(args)
     report = {"segment": segment, "c1": c1, "c23": c23}[args.command](args)
     verdicts = {name: phase["verdict"] for name, phase in report.items() if isinstance(phase, dict) and "verdict" in phase}
+    for name in REQUIRED.get(args.command, []):  # An omitted required phase can never read as a pass.
+        verdicts.setdefault(name, "missing")
     report |= {"valid": not report["problems"], "verdicts": verdicts, "platform": sys.platform,
                "python": sys.version.split()[0], "cpus": os.cpu_count()}
     write_report(args.output, report)

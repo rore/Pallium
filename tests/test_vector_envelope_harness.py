@@ -136,6 +136,90 @@ def test_a_failed_phase_cannot_yield_a_valid_report(monkeypatch, tmp_path: Path)
     code, report, crashed = run_c23(monkeypatch, tmp_path, {"problems": ["preflight failed"]})
     assert code == 2 and not report["valid"] and crashed == []  # No crash children on invalid evidence.
     code, report, crashed = run_c23(monkeypatch, tmp_path, {"problems": [], "steady_10x": {"verdict": "miss"}})
-    assert code == 1 and report["valid"] and report["verdicts"] == {"steady_10x": "miss"} and len(crashed) == 2
+    assert code == 1 and report["valid"] and report["verdicts"]["steady_10x"] == "miss" and len(crashed) == 2
     code, report, _ = run_c23(monkeypatch, tmp_path, {"problems": [], "steady_10x": {"verdict": "pass"}})
+    assert code == 1 and report["verdicts"]["burst"] == "missing"  # Omitted required phases are not a pass.
+    every = {name: {"verdict": "pass"} for name in envelope.REQUIRED["c23"]}
+    code, report, _ = run_c23(monkeypatch, tmp_path, {"problems": [], **every})
     assert code == 0 and report["valid"]
+
+
+def test_c1_without_verdicts_is_not_a_pass(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(envelope, "c1", lambda args: {"problems": []})
+    out = tmp_path / "c1.json"
+    code = envelope.main(["c1", "--main-src", ".", "--candidate-src", ".", "--output", str(out)])
+    report = json.loads(out.read_text())
+    assert code == 1 and set(report["verdicts"].values()) == {"missing"}
+
+
+def probe_latency(n: int, p99: float) -> dict:
+    return {"latency": {"n": n, "p99_ms": p99}}
+
+
+def test_checkpoint_gate_sparse_over_limit_and_within() -> None:
+    control = {"relay_probe": probe_latency(100, 20.0)}
+    gate = lambda n, p99: envelope.checkpoint_verdict(control, {"relay_probe": probe_latency(n, p99)}, ["relay_probe"])  # noqa: E731
+    assert gate(5, 25.0)["verdict"] == "inconclusive"  # Too few samples for a p99.
+    assert gate(40, 80.0)["verdict"] == "miss"
+    assert gate(40, 60.0)["verdict"] == "pass"
+
+
+class FakeStore:
+    """Vector rows and a replay residual; a retention pass deletes superseded rows and leaves replay work."""
+
+    def __init__(self) -> None:
+        self.rows, self.superseded, self.pending, self.n = set(), set(), 0, 0
+        self.lock = threading.Lock()
+        self.text = envelope.Texts()
+
+    def _new(self) -> str:
+        with self.lock:
+            self.n += 1
+            self.rows.add(f"m{self.n}")
+            return f"m{self.n}"
+
+    def remember(self, text):
+        return self._new()
+
+    def supersede(self, memory_id, text):
+        self.superseded.add(memory_id)
+        return self._new()
+
+    def search(self, text):
+        return True
+
+    def relay_exchange(self):
+        return True
+
+    def retention_pass(self):
+        with self.lock:
+            gone = self.superseded & self.rows
+            self.rows -= gone
+            self.superseded -= gone
+            self.pending += 100 * len(gone)  # Each delete is replayed later.
+        return {"vector_rows_deleted": len(gone)}
+
+    def residual(self):
+        with self.lock:
+            self.pending = max(0, self.pending - 60)
+            return self.pending
+
+    def sql_vector_ids(self):
+        with self.lock:
+            return set(self.rows)
+
+    def vector_ids_of(self, *ids):
+        return set(ids)
+
+    def wait_quiescent(self, timeout):
+        return True
+
+    def quiescence_check(self, timeout=600):
+        return {"quiescent": True, "ids_equal": True}
+
+
+def test_burst_drain_covers_replay_after_its_last_retention_delete() -> None:
+    result = envelope.burst(FakeStore(), {}, 0.01, [])
+    assert result["burst_target_vectors"] > 0 and result["burst_target_vectors_deleted"] == result["burst_target_vectors"]
+    assert max(r for _, r in result["drain_trace"]) > envelope.BATCH  # The drain saw the deletes' replay.
+    assert result["drained_seconds"] is not None and result["verdict"] == "pass", result["why"]
