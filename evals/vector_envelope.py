@@ -278,7 +278,18 @@ class Head:
         self.retention_lock = threading.Lock()
         self.text = Texts()
         self.write_spans: list[tuple[float, float]] = []
+        self.write_bytes: list[int] = []
         self.convergence_timeout = 600.0
+
+    def file_sizes(self) -> dict:
+        """Main DB, Relay DB and their WALs, and the generation directory, in MB."""
+        def size(path: Path) -> float:
+            files = path.rglob("*") if path.is_dir() else [path] if path.exists() else []
+            return round(sum(f.stat().st_size for f in files if f.is_file()) / 2**20, 1)
+        root = self.root
+        return {"db": size(root / "db.sqlite"), "db_wal": size(root / "db.sqlite-wal"),
+                "relay_db": size(root / "db-relay.sqlite"), "relay_wal": size(root / "db-relay.sqlite-wal"),
+                "generations": size(Path(f"{self.config.vector_index.index_path}.generations"))}
 
     def disposable(self) -> dict:
         """Every path the app may write resolves inside this run's root."""
@@ -360,10 +371,12 @@ class Head:
 
         def timed(function):
             def wrapper(*args, **kwargs):
-                started = time.perf_counter()
+                started, written = time.perf_counter(), written_bytes()
                 try:
                     return function(*args, **kwargs)
                 finally:
+                    # Process-wide write-transfer bytes over the span: other threads' writes are included.
+                    self.write_bytes.append(written_bytes() - written)
                     spans.append((started, time.perf_counter()))
             return wrapper
 
@@ -1024,7 +1037,7 @@ def c23(args) -> dict:
     try:
         isolate(root)
         result = c23_foreground(root, args)
-        if result["problems"]:  # Invalid foreground: no crash children on top of broken evidence.
+        if result["problems"] or args.startup_only:  # Invalid foreground: no crash children on top of broken evidence.
             return result
         write_report(args.output, result | {"crash": "pending"})  # Foreground evidence survives a failed crash arm.
         log("crash arm")
@@ -1047,10 +1060,19 @@ def c23_foreground(root: Path, args) -> dict:
     if not all(result["disposable"].values()):
         problems.append("disposable paths")
         return result
-    with Usage() as usage:
+    with Usage() as seed_usage:
         result["seed"] = head.seed(args.entries)
+    files_after_seed = head.file_sizes()
+    with Usage() as build_usage:
         result["ready_seconds"] = head.start()
-    result["startup_usage"] = usage.result
+    # Process write-transfer bytes (all writes, not physical disk), split by phase, with file evidence.
+    result["startup_split"] = {"seed": seed_usage.result, "files_after_seed": files_after_seed,
+                               "build": build_usage.result, "files_after_build": head.file_sizes(),
+                               "publications_in_build": len(head.write_bytes),
+                               "publication_written_mb": round(sum(head.write_bytes) / 2**20, 1)}
+    if args.startup_only:
+        head.stop()
+        return result
     probe: dict[str, Load] = {}
     try:
         result["preflight"] = head.preflight()
@@ -1119,8 +1141,13 @@ def c23_foreground(root: Path, args) -> dict:
 
 
 def committed_state(storage) -> dict:
+    """The committed pointer and progress, plus the dirty rows still untrimmed."""
+    from sqlalchemy import text
+
     state = storage.vector_state()
-    return {k: state.get(k) for k in ("gen", "rev", "rebuild_op", "rebuild_gen", "rebuild_cursor")}
+    with storage._engine.connect() as connection:
+        dirty = connection.execute(text("SELECT count(*) FROM vector_dirty")).scalar()
+    return {k: state.get(k) for k in ("gen", "rev", "rebuild_op", "rebuild_gen", "rebuild_cursor")} | {"dirty_rows": dirty}
 
 
 def sql_ids(storage) -> set[str]:
@@ -1179,6 +1206,8 @@ def crash_child(args) -> int:
         return 3
     witness = SQLiteStorageProvider(head.config.sqlite_url, head.config.resolved_relay_sqlite_url)
     real_fsync = vim._fsync
+    extra: dict = {}
+    no_write = Path(args.root, f"nowrite-{args.kill}.json")
 
     def killing_fsync(fd):
         state = committed_state(witness)
@@ -1187,7 +1216,7 @@ def crash_child(args) -> int:
             ids = sql_ids(witness)
             Path(args.root, f"crash-{args.kill}.json").write_text(json.dumps(
                 {"stage": args.kill, "committed": state, "writing_gen": stage["writing"], "rows": len(ids),
-                 "ids_digest": digest(ids)}))
+                 "ids_digest": digest(ids), **extra}))
             os._exit(137)
         real_fsync(fd)
 
@@ -1202,12 +1231,23 @@ def crash_child(args) -> int:
                 return 1
         return 1
     head.start()
+    before = sql_ids(witness)
     for _ in range(20):
         head.remember(head.text("pre-crash"))
-    if not head.wait_applied_past_checkpoint():
+    extra["new_vector_ids"] = sorted(sql_ids(witness) - before)
+    ready = head.wait_applied_past_checkpoint()
+    index = head.service._vector_index
+    extra["precondition"] = {"applied_rev": index.applied_rev, "covered_rev": index.covered_rev,
+                             "generation": index.generation}
+    if not ready:
+        no_write.write_text(json.dumps({"reason": "applied_rev <= covered_rev before the checkpoint", **extra}))
         return 1
     vim._fsync = killing_fsync
-    head.service.checkpoint_vector_index()
+    returned = head.service.checkpoint_vector_index()
+    no_write.write_text(json.dumps({"reason": "checkpoint returned without reaching the write seam",
+                                    "returned": returned, "writing_gen": stage["writing"], **extra,
+                                    "after": {"applied_rev": index.applied_rev, "covered_rev": index.covered_rev,
+                                              "generation": index.generation}}))
     return 1
 
 
@@ -1254,6 +1294,8 @@ def verify_child(args) -> int:
         "rebuild_finished": not head.storage.vector_state()["rebuild_op"],
         "scan_rows": scan["rows"], "total_rows": marker["rows"], **quiescence,
     }
+    if marker.get("new_vector_ids"):  # The exact rows written after the accepted generation replay on restart.
+        report["new_ids_served"] = set(marker["new_vector_ids"]) <= head.service._vector_index.known_entry_ids()
     if args.kill == "shadow":  # Resumed from the committed cursor, not rescanned from the start.
         report["resumed_from_cursor"] = (scan["first_after"] == marker["committed"]["rebuild_cursor"] is not None
                                          and scan["rows"] < marker["rows"])
@@ -1271,14 +1313,16 @@ def crash_case(root: Path, args, kill: str) -> dict:
     code, category = run_child(None, ["crash-child", *common], timeout=7200)
     case = {"child_exit": code if code is not None else category}
     if code != 137 or not marker.exists() or json.loads(marker.read_text())["stage"] != kill:
-        return case | {"qualified": False, "failed": ["not killed inside the intended write"]}
+        no_write = root / f"nowrite-{kill}.json"
+        reason = json.loads(no_write.read_text()) if no_write.exists() else {"reason": "unrecorded"}
+        return case | {"qualified": False, "failed": ["not killed inside the intended write"], "no_write": reason}
     out = root / f"verify-{kill}.json"
     code, category = run_child(None, ["verify-child", *common, "--output", str(out)], timeout=7200)
     if code != 0 or not out.exists():
         return case | {"qualified": False, "failed": [f"verify child {category}"]}
     case |= json.loads(out.read_text())
     gates = ["committed_unchanged", "sql_ids_unchanged", "uncommitted_output_orphaned", "rebuild_finished",
-             "quiescent", "ids_equal", "resumed_from_cursor" if kill == "shadow" else "no_rebuild"]
+             "quiescent", "ids_equal", *(["resumed_from_cursor"] if kill == "shadow" else ["no_rebuild", "new_ids_served"])]
     case["failed"] = [gate for gate in gates if not case.get(gate)]
     case["qualified"] = not case["failed"]
     return case
@@ -1300,6 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--ready-timeout", type=float, default=1800.0)
     c23p = sub.add_parser("c23")
     c23p.add_argument("--entries", type=int, default=260000)
+    c23p.add_argument("--startup-only", action="store_true", help="Stop after seed and first build (write attribution)")
     c23p.add_argument("--time-scale", type=float, default=1.0, help="Phase durations; below 1 only for plumbing checks")
     c23p.add_argument("--windows", type=int, default=6, help="Forced checkpoint windows at the baseline rate (half at 10x)")
     children = [sub.add_parser(name) for name in ("crash-child", "verify-child")]
