@@ -33,6 +33,8 @@ from app.claude_wake import (
 )
 from app.claude_wake_binding import binding_fingerprint, binding_for_relay_database, service_marker_path, write_json_atomic
 from app.dependencies import (
+    _load_vector_index,
+    acquire_vector_owner,
     build_claude_wake_registry,
     build_router,
     build_service,
@@ -319,7 +321,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         token_path = (None if getattr(app_instance.state, "_production_bootstrap", False)
                       else _write_launch_token())
         app_instance.state._launch_token_path = token_path
-        stop = rebuild_coordinator = None
+        stop = rebuild_coordinator = vector_owner = None
         claude_wake_reconciler = shadow_service = inventory_service = retained_service = relay_service = None
         owned_threads: list[threading.Thread] = []
         cleaned = False
@@ -372,19 +374,52 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 if thread.ident is not None:
                     thread.join()
             wait_for_operations()
-            try:  # Clean close: publish replayed changes so the next start replays less.
-                service.checkpoint_vector_index()
-            except Exception:
-                logger.warning("Vector checkpoint at shutdown failed", exc_info=True)
+            if vector_owner is not False:  # A process that lost ownership never publishes.
+                try:  # Clean close: publish replayed changes so the next start replays less.
+                    service.checkpoint_vector_index()
+                except Exception:
+                    logger.warning("Vector checkpoint at shutdown failed", exc_info=True)
             drain_claude_relay_wakes(claude_wake_registry)
             codex_wake.drain_codex_relay_wakes(codex_wake_registry)
-            close_resources()
+            try:
+                close_resources()
+            finally:
+                if vector_owner:  # Publishers are joined and the final checkpoint is written.
+                    vector_owner.release()
+
+        def claim_vector_owner() -> tuple[bool, str]:
+            """Own the vector index before any replay, rebuild or checkpoint; reload a superseded generation."""
+            nonlocal vector_owner
+            holder, provider = build_result.index_holder, build_result.embedding_provider
+            rebuild_needed, rebuild_reason = build_result.rebuild_needed, build_result.rebuild_reason
+            if provider is None or not holder.is_available:
+                return rebuild_needed, rebuild_reason
+            try:
+                vector_owner = acquire_vector_owner(resolved_config.sqlite_url)
+            except Exception:
+                logger.exception("Vector owner lock unavailable")
+                vector_owner = False
+            if vector_owner is False:
+                service._vector_embedder._degrade(holder.index, "vector index owned by another process")
+                return False, ""
+            if not rebuild_needed:
+                # Construction loaded the generation before this lock; another owner may have published since.
+                state, loaded = service._storage.vector_state(), getattr(holder.index, "generation", None)
+                if state["gen"] != loaded or (loaded is not None and (
+                        state["epoch"] != holder.index.epoch or state["rebuild_op"] is not None)):
+                    logger.warning("Vector checkpoint changed before ownership; reloading generation %s", state["gen"])
+                    reloaded, rebuild_reason = _load_vector_index(resolved_config.vector_index, provider, service._storage)
+                    with holder.mutation:
+                        holder.swap(reloaded)
+                    rebuild_needed = bool(rebuild_reason)
+            return rebuild_needed, rebuild_reason
 
         def initialize_runtime() -> None:
             nonlocal stop, rebuild_coordinator, claude_wake_reconciler
             nonlocal shadow_service, inventory_service, retained_service, relay_service
+            rebuild_needed, rebuild_reason = claim_vector_owner()
             # Start background rebuild if needed
-            if build_result.rebuild_needed and build_result.embedding_provider is not None:
+            if rebuild_needed and build_result.embedding_provider is not None:
                 from core.rebuild_coordinator import RebuildCoordinator
                 from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
 
@@ -396,7 +431,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                     target_model_name=build_result.embedding_provider.model_name(),
                     target_dimensions=build_result.embedding_provider.dimensions(),
                     target_schema_version=EMBEDDING_SCHEMA_VERSION,
-                    reason=build_result.rebuild_reason,
+                    reason=rebuild_reason,
                 )
                 rebuild_coordinator.start()
                 app_instance.state._rebuild_coordinator = rebuild_coordinator
