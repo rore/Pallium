@@ -5,29 +5,33 @@ Usage:
   python evals/vector_envelope.py c23 --output FILE [--entries 260000]
 
 c1: matched main-vs-candidate segments (M P P M) on one runner. Each segment is a fresh
-process importing one head (``--src`` first on ``sys.path``), with a fresh seeded store,
-a quiet baseline and matched snapshot windows: in main an ordinary vector write, which
-saves the index; in the candidate the same write followed by the explicit checkpoint
-path (the real generation write and commit). Each window records proof of the write.
+process importing one head from its source folder, on a fresh store seeded with the same
+deterministic IDs and text, with a quiet control and snapshot windows: in main an ordinary
+vector write, which saves the index; in the candidate the same write followed by the
+explicit checkpoint (the real generation write and commit).
 
-c23: candidate only, one seeded store and app: quiet baseline, size-only snapshot windows,
-drain, steady 10x load with residual tracing, an overload burst and drain, a quiescence
-check, idle cost, then a crash arm in child processes (kill during a checkpoint write and
-during shadow progress, each verified after restart).
+c23: candidate only, one seeded store: baseline rate with snapshot windows, drain, steady
+10x with backlog accounting, an overload burst and drain, quiescence, an immediate
+correction check, idle cost, then a crash arm in child processes: a kill inside a
+checkpoint write and inside a shadow progress save, each verified after restart.
 
-Workload: a synthetic proxy rate per hour (PROXY_PER_HOUR, times --load-factor) of Relay
-sends with recipient pickup and ACK, explicit memory writes (vector additions), supersedes
-removed by the normal retention pass (vector removals; the pass runs with its clock
-advanced past the superseded TTL, labelled), and searches. Probes are amplified sampling
-for latency percentiles and are reported separately from the workload.
+Workload: synthetic proxy rates per hour (PROXY_PER_HOUR, times a load factor) of Relay
+exchanges (send, exact pickup, ACK), explicit memory writes (vector additions), supersedes
+and the normal retention pass, run with its clock past the superseded TTL (labelled), which
+deletes them (vector removals), and searches. Probes are amplified sampling for latency
+percentiles, compared with a quiet control at the same probe rate, and reported apart from
+the workload. Every report carries ``valid`` and ``problems``; an invalid run exits 2.
 """
 from __future__ import annotations
 
 import argparse
-import ctypes
 import datetime as dt
+import hashlib
 import json
+import math
 import os
+import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -36,46 +40,68 @@ import threading
 import time
 import uuid
 import zlib
+from collections import Counter
 from pathlib import Path
 
 SRC_ENV = "VECTOR_ENVELOPE_SRC"
 # Import the head under test (default: this checkout), ahead of any installed copy.
 sys.path.insert(0, os.environ.get(SRC_ENV) or str(Path(__file__).resolve().parents[1]))
+sys.path.insert(1, str(Path(__file__).resolve().parent))  # Shared helpers come from this script's folder.
 
 import numpy as np  # noqa: E402
+
+import vector_checkpoint_cost as cost  # noqa: E402
 
 PROXY_PER_HOUR = {"relay": 120, "adds": 12, "removals": 8, "searches": 60}  # Synthetic proxy baseline.
 REFS = {"container_ref": "git:example.test/envelope", "actor_ref": "envelope", "thread_ref": "envelope-thread",
         "agent_ref": "envelope-agent", "visibility": "private"}
 SCOPE = {"container_ref": REFS["container_ref"]}
 RETENTION_ADVANCE = dt.timedelta(days=8)  # Past the 7-day superseded TTL.
+GRACE_S = 5.0  # A call due inside a window counts as completed if it finishes this soon after the window.
+BATCH = 64
 
-
-# ---------------------------------------------------------------- measurement helpers
 
 def log(message: str) -> None:
     print(f"[envelope {time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
 
 
-def percentiles(values: list[float]) -> dict:
-    data = sorted(values)
-    if not data:
-        return {"n": 0}
-    pick = lambda q: round(data[min(len(data) - 1, int(q * len(data)))], 2)  # noqa: E731
-    return {"n": len(data), "p50_ms": pick(0.5), "p95_ms": pick(0.95), "p99_ms": pick(0.99),
-            "max_ms": round(data[-1], 2)}
+def isolate(root: Path) -> None:
+    """Disposable home; no inherited Pallium launch or service overrides."""
+    for key in [key for key in os.environ if key.startswith("PALLIUM_")]:
+        del os.environ[key]
+    home = root / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    os.environ.update(HOME=str(home), USERPROFILE=str(home), PALLIUM_HOME=str(home / ".pallium"))
 
 
-def process_counters() -> dict:
-    """Peak working set / RSS and bytes written by this process."""
+def error_category(text: str, returncode: int | None = None) -> str:
+    """A safe label for a failure: the exception class, never paths or raw output."""
+    names = re.findall(r"^([A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt))\b", text or "", re.MULTILINE)
+    return names[-1].rsplit(".", 1)[-1] if names else f"exit {returncode}"
+
+
+def entry_id(n: int) -> str:
+    """Deterministic, but spread like real IDs (main's reconcile walks rows in ID order)."""
+    return str(uuid.UUID(bytes=hashlib.md5(str(n).encode()).digest(), version=4))
+
+
+class Texts:
+    """Deterministic workload text, so matched segments embed the same strings."""
+
+    def __init__(self) -> None:
+        self.counters: Counter[str] = Counter()
+        self.lock = threading.Lock()
+
+    def __call__(self, kind: str) -> str:
+        with self.lock:
+            self.counters[kind] += 1
+            return f"{kind} {self.counters[kind]:07d}"
+
+
+def written_bytes() -> int:
     if sys.platform == "win32":
+        import ctypes
         from ctypes import wintypes
-
-        class Memory(ctypes.Structure):
-            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
-                (name, ctypes.c_size_t) for name in (
-                    "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
-                    "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage")]
 
         class Io(ctypes.Structure):
             _fields_ = [(name, ctypes.c_ulonglong) for name in (
@@ -83,83 +109,114 @@ def process_counters() -> dict:
                 "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        psapi = ctypes.WinDLL("psapi", use_last_error=True)
         kernel32.GetCurrentProcess.restype = wintypes.HANDLE
         kernel32.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.POINTER(Io)]
-        kernel32.GetProcessIoCounters.restype = wintypes.BOOL
-        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Memory), wintypes.DWORD]
-        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
-        memory, io = Memory(cb=ctypes.sizeof(Memory)), Io()
-        handle = kernel32.GetCurrentProcess()
-        if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.cb):
+        io = Io()
+        if not kernel32.GetProcessIoCounters(kernel32.GetCurrentProcess(), ctypes.byref(io)):
             raise ctypes.WinError(ctypes.get_last_error())
-        if not kernel32.GetProcessIoCounters(handle, ctypes.byref(io)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return {"peak_rss_mb": round(memory.PeakWorkingSetSize / 2**20, 1),
-                "written_mb": round(io.WriteTransferCount / 2**20, 1)}
-    import resource
-    written = 0
+        return io.WriteTransferCount
     with open("/proc/self/io") as handle:
-        for line in handle:
-            if line.startswith("write_bytes:"):
-                written = int(line.split()[1])
-    return {"peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
-            "written_mb": round(written / 2**20, 1)}
+        return next(int(line.split()[1]) for line in handle if line.startswith("write_bytes:"))
+
+
+class Usage:
+    """Wall time, process CPU, sampled peak RSS and bytes written over one phase."""
+
+    def __enter__(self) -> Usage:
+        self.stop = threading.Event()
+        self.base = self.peak = cost.rss_bytes()
+        self.cpu, self.wall, self.written = time.process_time(), time.perf_counter(), written_bytes()
+        self.thread = threading.Thread(target=self._sample, daemon=True)
+        self.thread.start()
+        return self
+
+    def _sample(self) -> None:
+        while not self.stop.wait(0.05):
+            self.peak = max(self.peak, cost.rss_bytes())
+
+    def __exit__(self, *exc) -> None:
+        self.stop.set()
+        self.thread.join()
+        wall = time.perf_counter() - self.wall
+        self.result = {"seconds": round(wall, 1), "cores_used": round((time.process_time() - self.cpu) / max(wall, 1e-9), 2),
+                       "rss_start_mb": round(self.base / 2**20, 1), "peak_rss_mb": round(self.peak / 2**20, 1),
+                       "written_mb": round((written_bytes() - self.written) / 2**20, 1)}
 
 
 class Load:
-    """Calls ``call`` at fixed times on one thread; latency counts from the scheduled time."""
+    """Calls ``call`` at fixed times t0 + k*period, one at a time; latency counts from the due time.
+
+    The schedule is independent of completions, so a stalled call shows as missing due work.
+    """
 
     def __init__(self, name: str, call, per_second: float) -> None:
-        self.name, self.call, self.period = name, call, 1.0 / per_second if per_second else None
-        self.samples: list[tuple[float, float, float, bool]] = []  # (due, start, done, ok)
-        self.busy = False
+        self.name, self.call, self.period = name, call, 1.0 / per_second
+        self.samples: list[tuple[int, float, float, bool]] = []  # (k, start, done, ok)
+        self.t0: float | None = None
+        self.halted_at: float | None = None
+        self.stuck = False
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def start(self) -> Load:
-        if self.period:
-            self.thread.start()
+        self.t0 = time.perf_counter()
+        self.thread.start()
         return self
 
+    def due(self, k: int) -> float:
+        return self.t0 + k * self.period
+
     def run(self) -> None:
-        due = time.perf_counter()
-        while not self.stop.is_set():
-            delay = due - time.perf_counter()
-            if delay > 0 and self.stop.wait(delay):  # Stop promptly, even mid-wait for a slow schedule.
+        k = 0
+        while True:
+            delay = self.due(k) - time.perf_counter()
+            if (delay > 0 and self.stop.wait(delay)) or self.stop.is_set():
                 break
-            if self.stop.is_set():
-                break
-            self.busy = True
             started = time.perf_counter()
             try:
                 ok = bool(self.call())
             except Exception:
                 ok = False
-            done = time.perf_counter()
-            self.busy = False
-            self.samples.append((due, started, done, ok))
-            due += self.period
+            self.samples.append((k, started, time.perf_counter(), ok))
+            k += 1
+
+    def lag(self) -> float:
+        """Age of the oldest due call that has not completed."""
+        return max(0.0, time.perf_counter() - self.due(len(self.samples)))
 
     def halt(self, timeout: float = 120.0) -> None:
+        self.halted_at = self.halted_at or time.perf_counter()
         self.stop.set()
+        self.thread.join(timeout)
         if self.thread.is_alive():
-            self.thread.join(timeout)
-            if self.thread.is_alive():  # A call is stuck: record where, and move on.
-                import faulthandler
+            import faulthandler
 
-                log(f"load {self.name} still in a call after {timeout:.0f} s")
-                faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+            self.stuck = True
+            log(f"load {self.name} still in a call {timeout:.0f} s after halt")
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
 
     def window(self, spans: list[tuple[float, float]]) -> dict:
-        """Due events inside the spans: offered, completed by span end, successes, latency and service."""
-        hits = [s for s in self.samples if any(a <= s[0] < b for a, b in spans)]
-        on_time = [s for s in hits if any(a <= s[0] < b and s[2] <= b for a, b in spans)]
-        expected = sum(int((b - a) / self.period) for a, b in spans) if self.period else 0
-        return {"expected_by_schedule": expected, "offered": len(hits), "completed_in_span": len(on_time),
-                "ok": sum(s[3] for s in hits),
-                "latency": percentiles([(s[2] - s[0]) * 1000 for s in hits]),
-                "service": percentiles([(s[2] - s[1]) * 1000 for s in hits])}
+        scheduled = started = completed = ok = 0
+        latency, service = [], []
+        by_k = {s[0]: s for s in self.samples}
+        for a, b in spans:
+            end = min(b, self.halted_at or b)
+            first = max(0, math.ceil((a - self.t0) / self.period))
+            last = max(first, math.ceil((end - self.t0) / self.period))
+            scheduled += last - first
+            for k in range(first, last):
+                sample = by_k.get(k)
+                if sample is None:
+                    continue
+                started += 1
+                completed += sample[2] <= b + GRACE_S
+                ok += sample[3]
+                latency.append((sample[2] - self.due(k)) * 1000)
+                service.append((sample[2] - sample[1]) * 1000)
+        return {"scheduled": scheduled, "started": started, "completed": completed, "ok": ok,
+                "sustained": not self.stuck and scheduled == started == completed == ok,
+                "latency": cost.percentiles(latency) if latency else {"n": 0},
+                "service": cost.percentiles(service) if service else {"n": 0}}
 
 
 class Stub:
@@ -179,6 +236,10 @@ class Stub:
         return self.model
 
 
+def digest(ids) -> str:
+    return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()[:16]
+
+
 # ---------------------------------------------------------------- one head, in process
 
 class Head:
@@ -186,7 +247,7 @@ class Head:
         from app.config import AppConfig, EmbeddingProviderConfig, RetentionConfig, SemanticPackageConfig
         from storage.vector_index import VectorIndexConfig
 
-        self.root, self.dims = root, dims
+        self.root, self.dims, self.model = root, dims, model
         self.config = AppConfig(
             storage_backend="sqlite", sqlite_url=f"sqlite:///{root / 'db.sqlite'}", default_use_case="demo_agent_memory",
             semantic_packages={"demo_agent_memory": SemanticPackageConfig(
@@ -197,14 +258,31 @@ class Head:
                                                                   dimensions=dims)},
             retention=RetentionConfig(enabled=True),
         )
-        self.model = model
         self.client = None
+        self.status: Counter[str] = Counter()
+        self.status_lock = threading.Lock()
+        self.text = Texts()
+        self.write_spans: list[tuple[float, float]] = []
 
-    def seed(self, count: int) -> float:
-        from storage.sqlite import SQLiteStorageProvider
+    def disposable(self) -> dict:
+        """Every path the app may write resolves inside this run's root."""
+        inside = lambda path: Path(path).resolve().is_relative_to(self.root.resolve())  # noqa: E731
+        checks = {"home": inside(Path.home()), "db": inside(self.config.sqlite_url[len("sqlite:///"):]),
+                  "relay_db": inside(self.config.resolved_relay_sqlite_url[len("sqlite:///"):]),
+                  "index": inside(self.config.vector_index.index_path),
+                  "no_inherited_overrides": not [k for k in os.environ if k.startswith("PALLIUM_") and k != "PALLIUM_HOME"]}
+        try:
+            from app.claude_wake_binding import binding_for_relay_database
 
+            checks["wake_dir"] = inside(binding_for_relay_database(self.config.resolved_relay_sqlite_url)["wake_dir"])
+        except ImportError:
+            pass
+        return checks
+
+    def seed(self, count: int) -> dict:
         import storage.vector_index as vim
         from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
+        from storage.sqlite import SQLiteStorageProvider
 
         started = time.perf_counter()
         stub = Stub(self.dims, self.model)
@@ -214,30 +292,28 @@ class Head:
             embedding_schema_version=EMBEDDING_SCHEMA_VERSION)
         storage = SQLiteStorageProvider(self.config.sqlite_url, self.config.resolved_relay_sqlite_url)
         raw = storage._engine.raw_connection()
-        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        now = time.strftime("%Y-%m-%d %H:%M:%S")  # Fresh, so the advanced retention clock keeps seed rows.
         try:
             for start in range(0, count, 20000):
-                ids = [str(uuid.uuid4()) for _ in range(min(20000, count - start))]
+                rows = [(entry_id(n), f"seed {entry_id(n)} " + "x" * 560) for n in range(start, min(count, start + 20000))]
                 raw.executemany(
                     "INSERT INTO source_items (id, source_type, source_id, content_type, content, role, container_ref, "
                     "visibility, processing_status, processing_attempts, created_at, occurred_at) "
                     "VALUES (?, 'agent_conversation', ?, 'text/plain', ?, 'user', ?, 'private', 'completed', 0, ?, ?)",
-                    [(i, i, f"seed {i} " + "x" * 560, SCOPE["container_ref"], now, now) for i in ids])
+                    [(i, i, text, SCOPE["container_ref"], now, now) for i, text in rows])
                 raw.executemany(
                     "INSERT INTO index_entries (id, target_kind, target_id, index_type, text_view, text_view_name, "
                     "provider_name, provider_version) VALUES (?, 'source_item', ?, 'vector', ?, 'v', 'p', '1')",
-                    [(i, i, f"seed {i} " + "x" * 560) for i in ids])
+                    [(i, i, text) for i, text in rows])
                 raw.commit()
-                if not legacy:
-                    continue
-                for i in ids:
-                    legacy.add(i, stub.embed([f"seed {i} " + "x" * 560])[0])
+                for i, text in rows if legacy else ():
+                    legacy.add(i, stub.embed([text])[0])
         finally:
             raw.close()
             storage._engine.dispose()
         if legacy:
             legacy.save()
-        return round(time.perf_counter() - started, 1)
+        return {"seconds": round(time.perf_counter() - started, 1), "ids_digest": digest(entry_id(n) for n in range(count))}
 
     def start(self, timeout: float = 3600) -> float:
         import app.dependencies as dependencies
@@ -249,7 +325,6 @@ class Head:
             dependencies.schedule_codex_relay_wake = lambda *args, **kwargs: None
         from app.main import create_app
 
-        self.write_spans: list[tuple[float, float]] = []
         self._time_writes()
         started = time.perf_counter()
         self.client = TestClient(create_app(self.config))
@@ -258,14 +333,13 @@ class Head:
         self.storage = self.service._storage
         log(f"app started; waiting for {len(self.sql_vector_ids())} vector rows in the index")
         if not self.wait_quiescent(timeout):
-            raise RuntimeError(f"vector index has {self.index_count()} of {len(self.sql_vector_ids())} rows "
-                               f"after {timeout:.0f} s (residual {self.residual()})")
+            raise RuntimeError("vector index did not reach the SQLite rows before the timeout")
         for session in ("sender", "receiver", "probe-sink"):
             self.post("/relay/turn", {"runtime": "codex", "session_ref": f"envelope-{session}", **SCOPE})
         return round(time.perf_counter() - started, 1)
 
     def _time_writes(self) -> None:
-        """Record each actual index persistence: the candidate's generation write and commit, main's save."""
+        """Record each actual persistence: the candidate's generation write and commit, main's save."""
         spans = self.write_spans
 
         def timed(function):
@@ -279,21 +353,30 @@ class Head:
 
         try:
             import core.vector_embed as embed
+
             if hasattr(embed, "write_and_publish"):
                 embed.write_and_publish = timed(embed.write_and_publish)
                 return
         except ImportError:
             pass
         from storage.vector_index import VectorIndex
+
         VectorIndex.save = timed(VectorIndex.save)
 
     def stop(self) -> None:
         if self.client is not None:
             self.client.__exit__(None, None, None)
             self.client = None
+        cleaner = getattr(self, "_cleaner", None)
+        if cleaner is not None:  # Release the store's files so the run folder can be removed.
+            for engine in {cleaner._storage._engine, getattr(cleaner._storage, "_relay_engine", None)} - {None}:
+                engine.dispose()
+            del self._cleaner
 
     def post(self, path: str, body) -> dict | None:
         response = self.client.post(path, json=body)
+        with self.status_lock:
+            self.status[f"{path} {response.status_code}"] += 1
         return response.json() if response.status_code == 200 else None
 
     def sql_vector_ids(self) -> set[str]:
@@ -306,12 +389,17 @@ class Head:
         index = self.service._vector_index
         return -1 if index is None else index.entry_count()
 
-    def residual(self) -> int | None:
-        """Dirty changes not yet applied (candidate only)."""
+    def counters(self) -> tuple[int, int] | None:
+        """(dirty revision, applied revision); candidate only."""
         index = self.service._vector_index
         if not hasattr(self.storage, "vector_state") or index is None or not hasattr(index, "applied_rev"):
             return None
-        return max(0, self.storage.vector_state()["rev"] - index.applied_rev)
+        applied = index.applied_rev  # Read first: the revision read after it can only be newer.
+        return self.storage.vector_state()["rev"], applied
+
+    def residual(self) -> int | None:
+        pair = self.counters()
+        return None if pair is None else max(0, pair[0] - pair[1])
 
     def wait_quiescent(self, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
@@ -321,13 +409,14 @@ class Head:
             time.sleep(0.5)
         return False
 
-    def quiescence_check(self) -> dict:
-        """At quiescence, served vectors equal the eligible SQLite rows."""
-        ok = self.wait_quiescent(600)
-        index, sql = self.service._vector_index, self.sql_vector_ids()
-        served = set(index.known_entry_ids()) if hasattr(index, "known_entry_ids") else None
-        return {"quiescent": ok, "sql_rows": len(sql), "served": self.index_count(),
-                "ids_equal": served == sql if served is not None else self.index_count() == len(sql)}
+    def quiescence_check(self, timeout: float = 600) -> dict:
+        """At quiescence, the served IDs equal the eligible SQLite rows exactly."""
+        started = time.perf_counter()
+        ok = self.wait_quiescent(timeout)
+        sql = self.sql_vector_ids()
+        served = set(self.service._vector_index.known_entry_ids())
+        return {"quiescent": ok, "seconds": round(time.perf_counter() - started, 1), "rows": len(sql),
+                "ids_equal": served == sql, "ids_digest": digest(sql)}
 
     # Workload calls.
     def remember(self, text: str) -> str | None:
@@ -340,23 +429,36 @@ class Head:
 
     def search(self, text: str) -> bool:
         result = self.post("/query", {"text": text, "limit": 5, "visibility": "private", **SCOPE})
-        return result is not None and bool(result.get("results"))
+        if result is not None and not result.get("results"):
+            with self.status_lock:
+                self.status["/query empty results"] += 1  # Answered, with no hits: counted, not a failure.
+        return result is not None
+
+    def send(self, recipient: str) -> str | None:
+        sent = self.post("/relay/messages", {"sender_runtime": "codex", "sender_session_ref": "envelope-sender",
+                                             "recipient": f"codex:{recipient}", "payload": "envelope", **SCOPE})
+        ids = [d["delivery_id"] for d in (sent or {}).get("deliveries", [])]
+        return ids[0] if len(ids) == 1 else None
 
     def relay_exchange(self) -> bool:
-        sent = self.post("/relay/messages", {"sender_runtime": "codex", "sender_session_ref": "envelope-sender",
-                                             "recipient": "codex:envelope-receiver", "payload": "envelope", **SCOPE})
-        turn = self.post("/relay/turn", {"runtime": "codex", "session_ref": "envelope-receiver", **SCOPE})
-        acked = True
-        for delivery in (turn or {}).get("deliveries", []):
-            if delivery.get("claim_token"):
-                acked &= self.post("/relay/deliveries/ack", {"delivery_id": delivery["delivery_id"],
-                                                             "claim_token": delivery["claim_token"], **SCOPE}) is not None
-        return sent is not None and turn is not None and acked
+        """Send, then the recipient picks up exactly that delivery with a claim and ACKs it as delivered."""
+        delivery_id = self.send("envelope-receiver")
+        if delivery_id is None:
+            return False
+        turn = self.post("/relay/turn", {"runtime": "codex", "session_ref": "envelope-receiver", "max_messages": 10,
+                                         **SCOPE}) or {}
+        matched = False
+        for delivery in turn.get("deliveries", []):
+            if not delivery.get("claim_token"):
+                continue
+            ack = self.post("/relay/deliveries/ack", {"delivery_id": delivery["delivery_id"],
+                                                      "claim_token": delivery["claim_token"], **SCOPE}) or {}
+            if delivery["delivery_id"] == delivery_id:
+                matched = ack.get("state") == "delivered" and not ack.get("already_delivered")
+        return matched
 
     def relay_probe(self) -> bool:
-        return self.post("/relay/messages", {"sender_runtime": "codex", "sender_session_ref": "envelope-sender",
-                                             "recipient": "codex:envelope-probe-sink", "payload": "probe",
-                                             **SCOPE}) is not None
+        return self.send("envelope-probe-sink") is not None
 
     def retention_pass(self) -> dict:
         """The cleaner's entry point (vectors disabled), with its clock past the superseded TTL."""
@@ -379,13 +481,22 @@ class Head:
             time.sleep(0.01)
         return False
 
+    def correct(self) -> bool:
+        """An ordinary vector write on both heads: correcting a memory replaces its vector."""
+        if getattr(self, "_correct_target", None) is None:
+            self._correct_target = self.remember(self.text("snapshot"))
+        result = self.post(f"/memory/{self._correct_target}/correct",
+                           {"corrected_text": self.text("snapshot"), "reason": "envelope snapshot event"})
+        return bool(result and result.get("corrected"))
+
     def snapshot_event(self) -> dict:
-        """One vector write that persists the index: main saves on write; the candidate checkpoints."""
+        """One correction that persists the index: main saves inside the request; the candidate checkpoints."""
+        if getattr(self, "_correct_target", None) is None:
+            self.correct()  # Create the target outside the measured event.
         started = time.perf_counter()
-        text = f"snapshot event {uuid.uuid4()}"
         if hasattr(self.service, "checkpoint_vector_index"):
             before = self.storage.vector_state()["gen"]
-            self.remember(text)
+            self.correct()
             self.wait_applied_past_checkpoint()
             published = self.service.checkpoint_vector_index()
             after = self.storage.vector_state()["gen"]
@@ -395,7 +506,7 @@ class Head:
         else:
             path = Path(self.config.vector_index.index_path)
             before = path.stat().st_mtime_ns if path.exists() else 0
-            self.remember(text)
+            self.correct()
             deadline = time.perf_counter() + 30
             while time.perf_counter() < deadline and (not path.exists() or path.stat().st_mtime_ns == before):
                 time.sleep(0.005)
@@ -416,52 +527,58 @@ class Head:
                 "p99_ms": round(ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))], 4)}
 
     def preflight(self) -> dict:
-        """Normal surfaces must add and remove vector rows on this head."""
-        rows = len(self.sql_vector_ids())
-        first = self.remember(f"preflight decision {uuid.uuid4()}")
-        added = len(self.sql_vector_ids()) - rows
-        replacement = first and self.supersede(first, f"preflight replacement {uuid.uuid4()}")
+        """The normal surfaces must add and remove vector rows on this head."""
+        before = self.sql_vector_ids()
+        first = self.remember(self.text("preflight"))
+        added = self.sql_vector_ids() - before
+        replacement = first and self.supersede(first, self.text("preflight"))
         removed = self.retention_pass()
-        result = {"remember_ok": bool(first), "vector_rows_added": added, "supersede_ok": bool(replacement),
-                  **removed, **self.quiescence_check()}
-        result["passed"] = bool(first and replacement and added >= 1 and removed["deleted_index_entries"] >= 1
-                                and result["ids_equal"])
+        after = self.sql_vector_ids()
+        result = {"remember_ok": bool(first), "vector_rows_added": len(added), "supersede_ok": bool(replacement),
+                  **removed, "added_row_deleted": bool(added) and not (added & after),
+                  "relay_exchange_ok": self.relay_exchange(), **self.quiescence_check()}
+        result["passed"] = bool(first and replacement and len(added) == 1 and result["added_row_deleted"]
+                                and result["relay_exchange_ok"] and result["ids_equal"])
         return result
 
 
 class Workload:
-    """Background traffic at a per-hour rate, plus the retention pass that turns supersedes into removals."""
+    """Background traffic at a per-hour rate, plus the retention pass that deletes superseded memories."""
 
-    def __init__(self, head: Head, factor: float) -> None:
-        self.head, self.pool, self.lock = head, [], threading.Lock()
+    def __init__(self, head: Head, factor: float, pool: list[str] | None = None) -> None:
+        self.head, self.lock = head, threading.Lock()
+        self.pool = pool if pool is not None else [m for m in (head.remember(head.text("decision")) for _ in range(10)) if m]
+        self.deleted: Counter[str] = Counter()
         rate = {k: v * factor / 3600 for k, v in PROXY_PER_HOUR.items()}
         self.loads = {
             "relay": Load("relay", head.relay_exchange, rate["relay"]),
             "adds": Load("adds", self.add, rate["adds"]),
-            "removals": Load("removals", self.remove, rate["removals"]),
-            "searches": Load("searches", lambda: head.search(f"decision {uuid.uuid4().hex[:6]}"), rate["searches"]),
-            "retention": Load("retention", lambda: head.retention_pass() is not None, 1 / 60),
+            "supersedes": Load("supersedes", self.supersede, rate["removals"]),
+            "searches": Load("searches", lambda: head.search(head.text("decision")), rate["searches"]),
+            "retention": Load("retention", self.retention, 1 / 60),
         }
-        for _ in range(10):
-            self.add()
 
     def add(self) -> bool:
-        memory_id = self.head.remember(f"decision {uuid.uuid4()}")
+        memory_id = self.head.remember(self.head.text("decision"))
         if memory_id:
             with self.lock:
                 self.pool.append(memory_id)
         return bool(memory_id)
 
-    def remove(self) -> bool:
+    def supersede(self) -> bool:
         with self.lock:
             target = self.pool.pop(0) if self.pool else None
-        if target is None:
-            return False
-        replacement = self.head.supersede(target, f"decision {uuid.uuid4()}")
+        replacement = target and self.head.supersede(target, self.head.text("decision"))
         if replacement:
             with self.lock:
                 self.pool.append(replacement)
         return bool(replacement)
+
+    def retention(self) -> bool:
+        stats = self.head.retention_pass()
+        with self.lock:
+            self.deleted.update(stats)
+        return True
 
     def start(self) -> Workload:
         for load in self.loads.values():
@@ -472,188 +589,307 @@ class Workload:
         for load in self.loads.values():
             load.halt()
 
+    def max_lag(self) -> float:
+        return max(load.lag() for load in self.loads.values())
+
     def report(self, spans) -> dict:
-        return {name: {k: v for k, v in load.window(spans).items() if k in ("expected_by_schedule", "offered", "ok")}
-                for name, load in self.loads.items()}
+        return {name: {k: v for k, v in load.window(spans).items() if k not in ("latency", "service")}
+                for name, load in self.loads.items()} | {"retention_deleted": dict(self.deleted)}
 
 
 def probes(head: Head, relay_per_s: float, search_per_s: float) -> dict[str, Load]:
+    count = Counter()
+
+    def search() -> bool:
+        count["n"] += 1
+        return head.search(f"seed {entry_id(count['n'] * 7919 % 1000)}")
     return {"relay_probe": Load("relay_probe", head.relay_probe, relay_per_s).start(),
-            "search_probe": Load("search_probe", lambda: head.search(f"seed {uuid.uuid4().hex[:4]}"),
-                                 search_per_s).start()}
+            "search_probe": Load("search_probe", search, search_per_s).start()}
 
 
 def windows(head: Head, count: int, gap: float, tail: float = 1.0) -> dict:
-    """Snapshot events: in-write spans (actual save or write-and-commit) and the wider matched wall spans."""
+    """Snapshot events: in-write spans (actual save, or write and commit) and the wider matched wall spans."""
     wall, in_write, proofs = [], [], []
-    for _ in range(count):
-        event = head.snapshot_event()
-        wall.append((event["start"], event["end"] + tail))
-        if event["write"]:
-            in_write.append(event["write"])
-        proofs.append({k: event[k] for k in ("kind", "published", "bytes")} | {
-            "wall_seconds": round(event["end"] - event["start"], 3),
-            "write_seconds": round(event["write"][1] - event["write"][0], 3) if event["write"] else None,
-            "residual_after": head.residual()})
-        time.sleep(gap)  # Drain between windows.
-    return {"wall": wall, "in_write": in_write, "proofs": proofs}
+    with Usage() as usage:
+        for _ in range(count):
+            event = head.snapshot_event()
+            wall.append((event["start"], event["end"] + tail))
+            if event["write"]:
+                in_write.append(event["write"])
+            proofs.append({k: event[k] for k in ("kind", "published", "bytes")} | {
+                "wall_seconds": round(event["end"] - event["start"], 3),
+                "write_seconds": round(event["write"][1] - event["write"][0], 3) if event["write"] else None})
+            time.sleep(gap)  # Drain between windows.
+    return {"wall": wall, "in_write": in_write, "proofs": proofs, "usage": usage.result}
 
 
-def event_report(probe: dict[str, Load], events: dict) -> dict:
-    """Probe outcomes in actual writes and in the wider wall windows; thin tails are reported, not judged."""
+def event_report(probe: dict[str, Load], events: dict, problems: list[str], label: str) -> dict:
+    """Probe outcomes in actual writes and in the wider wall windows; thin tails are counted, not judged."""
+    proofs = events["proofs"]
+    if not proofs or not all(p["published"] and p["write_seconds"] is not None for p in proofs):
+        problems.append(f"{label}: a snapshot window has no published write")
     return {"in_write": phase_report(probe, events["in_write"]), "wall": phase_report(probe, events["wall"]),
-            "proofs": events["proofs"], "written_mb_per_window": [round(p["bytes"] / 2**20, 1) for p in events["proofs"]]}
+            "proofs": proofs, "usage": events["usage"], "written_mb": round(sum(p["bytes"] for p in proofs) / 2**20, 1)}
 
 
 def phase_report(loads: dict[str, Load], spans) -> dict:
     return {name: load.window(spans) for name, load in loads.items()}
 
 
+def halt_all(loads, problems: list[str], label: str) -> float:
+    """Stop every load at one instant (no call due after it starts), then join; returns that instant."""
+    loads, end = list(loads), time.perf_counter()
+    for load in loads:
+        load.halted_at = load.halted_at or end
+        load.stop.set()
+    for load in loads:
+        load.halt()
+        if load.stuck:
+            problems.append(f"{label}: {load.name} still in flight after halt")
+    return end
+
+
+def write_report(path: str | None, report: dict) -> None:
+    if path:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps(report, indent=1), encoding="utf-8")
+
+
 # ---------------------------------------------------------------- c1 segment and orchestration
 
 def segment(args) -> dict:
-    head = Head(Path(args.root), args.dims)
-    app_module = __import__("app").__file__
-    if not Path(app_module).resolve().is_relative_to(Path(os.environ[SRC_ENV]).resolve()):
-        raise RuntimeError(f"{args.label} imported app from outside its source folder")
-    result = {"head": args.label, "src": os.environ.get(SRC_ENV), "app_module": app_module,
-              "seed_seconds": head.seed(args.entries)}
+    root = Path(args.root)
+    isolate(root)
+    head = Head(root, args.dims)
+    problems: list[str] = []
+    imported = Path(__import__("app").__file__).resolve().is_relative_to(Path(os.environ[SRC_ENV]).resolve())
+    result = {"head": args.label, "imported_from_src": imported, "disposable": head.disposable(), "problems": problems}
+    if not imported or not all(result["disposable"].values()):
+        problems.append("head import or disposable paths")
+        return result
+    result["seed"] = head.seed(args.entries)
     result["ready_seconds"] = head.start(timeout=args.ready_timeout)
     try:
-        log("ready; preflight")
         result["preflight"] = head.preflight()
-        log(f"preflight {result['preflight']}; workload and quiet control")
-        work = Workload(head, 1.0).start()
+        if not result["preflight"]["passed"]:
+            problems.append("preflight failed")
+        work = Workload(head, 1.0)
+        started = time.perf_counter()
+        work.start()
         probe = probes(head, 4.0, 1.0)
-        cpu, started = time.process_time(), time.perf_counter()
-        quiet = (time.perf_counter(), time.perf_counter() + args.quiet)
-        time.sleep(args.quiet)
-        log("snapshot windows")
+        with Usage() as quiet_usage:
+            quiet = (time.perf_counter(), time.perf_counter() + args.quiet)
+            time.sleep(args.quiet)
         events = windows(head, args.events, gap=10.0)
-        elapsed = time.perf_counter() - started
-        log("stopping loads")
-        for load in probe.values():
-            load.halt()
-        work.halt()
-        log("quiescence and idle cost")
-        quiescence = head.quiescence_check()
+        end = halt_all([*probe.values(), *work.loads.values()], problems, "segment")
+        control = phase_report(probe, [quiet])
+        if not all(r["sustained"] for r in control.values()):
+            problems.append("quiet control did not keep its schedule")
         result.update({
-            "quiet_control": phase_report(probe, [quiet]), "events": event_report(probe, events),
-            "workload": work.report([(started, time.perf_counter())]),
-            "cores_used": round((time.process_time() - cpu) / elapsed, 2), **process_counters(),
-            "quiescence": quiescence, "idle": head.idle_cost(),
+            "quiet_control": control | {"usage": quiet_usage.result},
+            "events": event_report(probe, events, problems, "segment"),
+            "workload": work.report([(started, end)]),
+            "quiescence": head.quiescence_check(), "idle": head.idle_cost(), "http_status": dict(head.status),
         })
-        log("segment done")
+        if not result["quiescence"]["ids_equal"]:
+            problems.append("ids differ at quiescence")
     finally:
         head.stop()
     return result
 
 
-def run_child(src: str | None, argv: list[str], timeout: float) -> subprocess.CompletedProcess:
+def run_child(src: str | None, argv: list[str], timeout: float) -> tuple[int | None, str]:
     env = {**os.environ}
     if src:
         env[SRC_ENV] = str(Path(src).resolve())
-    return subprocess.run([sys.executable, str(Path(__file__).resolve()), *argv], env=env, timeout=timeout,
-                          capture_output=True, text=True)
+    try:
+        proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), *argv], env=env, timeout=timeout,
+                              capture_output=True, text=True)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    if proc.returncode not in (0, 137):
+        sys.stderr.write(proc.stderr[-6000:])  # The job log keeps the detail; the report keeps a category.
+    return proc.returncode, error_category(proc.stderr, proc.returncode)
+
+
+def git_sha(src: str) -> str | None:
+    proc = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True)
+    return proc.stdout.strip() or None
 
 
 def c1(args) -> dict:
+    shas = {"main": git_sha(args.main_src), "candidate": git_sha(args.candidate_src)}
+    problems: list[str] = []
+    if not all(shas.values()) or shas["main"] == shas["candidate"]:
+        problems.append("head SHAs missing or equal")
     parts = []
     for label in ("main", "candidate", "candidate", "main"):
         src = args.main_src if label == "main" else args.candidate_src
         with tempfile.TemporaryDirectory(prefix="envelope-", ignore_cleanup_errors=True) as tmp:
             out = Path(tmp) / "part.json"
             log(f"segment {label}")
-            proc = run_child(src, ["segment", "--label", label, "--ready-timeout", str(args.ready_timeout), "--root", tmp, "--output", str(out),
-                                   "--entries", str(args.entries), "--dims", str(args.dims),
-                                   "--events", str(args.events), "--quiet", str(args.quiet)], timeout=3600)
-            parts.append(json.loads(out.read_text()) if out.exists() else
-                         {"head": label, "error": proc.stderr[-4000:], "returncode": proc.returncode})
-    return {"case": "c1", "entries": args.entries, "segments": parts}
+            code, category = run_child(src, ["segment", "--label", label, "--root", tmp, "--output", str(out),
+                                             "--entries", str(args.entries), "--dims", str(args.dims),
+                                             "--events", str(args.events), "--quiet", str(args.quiet),
+                                             "--ready-timeout", str(args.ready_timeout)], timeout=3600)
+            part = json.loads(out.read_text()) if out.exists() else {"head": label, "error": category}
+            parts.append(part | {"sha": shas[label]})
+            if "error" in part or part.get("problems"):
+                problems.append(f"{label} segment: {part.get('error') or '; '.join(part['problems'])}")
+    seeds = {p.get("seed", {}).get("ids_digest") for p in parts}
+    if len(seeds) != 1:
+        problems.append("segments were not seeded identically")
+    return {"case": "c1", "entries": args.entries, "shas": shas, "segments": parts, "problems": problems}
 
 
 # ---------------------------------------------------------------- c23 and its crash arm
 
-def trace_residual(head: Head, seconds: float, every: float = 10.0) -> list[tuple[float, int | None]]:
-    points, started = [], time.perf_counter()
-    while time.perf_counter() - started < seconds:
-        points.append((round(time.perf_counter() - started, 1), head.residual()))
-        time.sleep(every)
-    return points
+def steady(head: Head, probe: dict[str, Load], factor: float, seconds: float, every: float, lag_limit: float,
+           problems: list[str]) -> dict:
+    """Capacity at ``factor``: counters and trace over one window; stops early when the schedule slips."""
+    work = Workload(head, factor)
+    head.wait_quiescent(600)  # The pool seed is drained before the window opens.
+    rows0, (rev0, applied0) = len(head.sql_vector_ids()), head.counters()
+    start, trace, stopped = time.perf_counter(), [], None
+    work.start()
+    with Usage() as usage:
+        while time.perf_counter() - start < seconds:
+            trace.append((round(time.perf_counter() - start, 1), head.residual()))
+            if work.max_lag() > lag_limit:
+                stopped = f"schedule slipped past {lag_limit:.0f} s"
+                break
+            time.sleep(every)
+        end = halt_all(work.loads.values(), problems, f"steady {factor}x")  # Counts below are then final.
+        rev1, applied1 = head.counters()
+        rows1 = len(head.sql_vector_ids())
+    loads = work.report([(start, end)])
+    drain = head.quiescence_check()
+    xs, ys = [t for t, r in trace], [r for t, r in trace]
+    slope = statistics.linear_regression(xs, ys).slope * 60 if len(trace) >= 3 and len(set(xs)) > 1 else None
+    ops = {"adds_ok": loads["adds"]["ok"], "supersedes_ok": loads["supersedes"]["ok"],
+           "vector_rows_deleted": work.deleted["deleted_memory_objects"]}  # One vector row per memory object.
+    result = {
+        "factor": factor, "usage": usage.result, "stopped_early": stopped, "residual_trace": trace,
+        "residual_slope_per_min": None if slope is None else round(slope, 2),
+        # Revisions count every row change (a superseded row counts its insert and its delete); one ID
+        # changed twice before it is applied is applied once, at the later revision.
+        "revisions": {"dirty": rev1 - rev0, "applied": applied1 - applied0, "residual_start": rev0 - applied0,
+                      "residual_end": rev1 - applied1},
+        "operations": ops, "net_vector_rows": rows1 - rows0,
+        "net_rows_match": rows1 - rows0 == ops["adds_ok"] + ops["supersedes_ok"] - ops["vector_rows_deleted"],
+        "workload": loads, "probes": phase_report(probe, [(start, end)]), "final_drain": drain,
+    }
+    growing = slope is not None and slope * (end - start) / 60 > BATCH
+    result["sustained"] = (not stopped and not growing and drain["quiescent"]
+                           and all(r["sustained"] for k, r in loads.items() if k != "retention_deleted"))
+    if not drain["ids_equal"]:
+        problems.append(f"steady {factor}x: ids differ after the final drain")
+    return result
 
 
 def c23(args) -> dict:
     root = Path(tempfile.mkdtemp(prefix="envelope-c23-"))
+    try:
+        isolate(root)
+        result = c23_foreground(root, args)
+        write_report(args.output, result | {"crash": "pending"})  # Foreground evidence survives a failed crash arm.
+        log("crash arm")
+        result["crash"] = {kill: crash_case(root, args, kill) for kill in ("checkpoint", "shadow")}
+        for kill, case in result["crash"].items():
+            if not case["qualified"]:
+                result["problems"].append(f"crash {kill}: {', '.join(case['failed'])}")
+        return result
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        if root.exists():
+            log("run folder could not be removed")
+
+
+def c23_foreground(root: Path, args) -> dict:
     head = Head(root, args.dims)
-    result = {"case": "c23", "entries": args.entries, "time_scale": args.time_scale, "seed_seconds": head.seed(args.entries)}
-    result["ready_seconds"] = head.start()
-    batch, t = 64, args.time_scale
+    t, problems = args.time_scale, []
+    result = {"case": "c23", "entries": args.entries, "time_scale": args.time_scale, "disposable": head.disposable(),
+              "problems": problems}
+    if not all(result["disposable"].values()):
+        problems.append("disposable paths")
+        return result
+    with Usage() as usage:
+        result["seed"] = head.seed(args.entries)
+        result["ready_seconds"] = head.start()
+    result["startup_usage"] = usage.result
     try:
         result["preflight"] = head.preflight()
-        log(f"preflight {result['preflight']}; baseline rate")
-        # Size effect at the baseline rate.
-        work = Workload(head, 1.0).start()
+        if not result["preflight"]["passed"]:
+            problems.append("preflight failed")
+        log("baseline rate")
         probe = probes(head, 1.0, 0.25)
-        quiet = (time.perf_counter(), time.perf_counter() + 300 * t)
-        time.sleep(300 * t)
+        work = Workload(head, 1.0)
+        base_start = time.perf_counter()
+        work.start()
+        with Usage() as quiet_usage:
+            quiet = (time.perf_counter(), time.perf_counter() + 300 * t)
+            time.sleep(300 * t)
         events = windows(head, args.windows, gap=20.0)
-        result["baseline"] = {"quiet_control": phase_report(probe, [quiet]), "events": event_report(probe, events),
-                              "workload": work.report([(quiet[0], time.perf_counter())])}
-        work.halt()
-        result["drain_after_baseline"] = head.quiescence_check()
+        base_end = halt_all(work.loads.values(), problems, "baseline")
+        control = phase_report(probe, [quiet])
+        if not all(r["sustained"] for r in control.values()):
+            problems.append("quiet control did not keep its schedule")
+        result["baseline"] = {"quiet_control": control | {"usage": quiet_usage.result},
+                              "events": event_report(probe, events, problems, "baseline"),
+                              "workload": work.report([(base_start, base_end)]),
+                              "drain": head.quiescence_check()}
         log("steady 10x")
-        # Steady 10x: capacity, with residual traced at fixed points.
-        rev0, applied0 = head.storage.vector_state()["rev"], head.service._vector_index.applied_rev  # Before the pool seeds.
+        result["steady_10x"] = steady(head, probe, 10.0, 900 * t, 10 * t, max(2.0, 60 * t), problems)
+        log("forced windows at 10x")
         work = Workload(head, 10.0).start()
-        steady_start = time.perf_counter()
-        trace = trace_residual(head, 900 * t, every=10 * t)
-        steady_probes = phase_report(probe, [(steady_start, time.perf_counter())])
         events = windows(head, max(1, args.windows // 2), gap=20.0)
-        index = head.service._vector_index
-        result["steady_10x"] = {
-            "residual_trace": trace, "probes": steady_probes, "events": event_report(probe, events),
-            "workload": work.report([(steady_start, time.perf_counter())]),
-            # Dirty revisions count every row change; a coalesced ID is applied once.
-            "dirty_revisions": head.storage.vector_state()["rev"] - rev0, "applied_revisions": index.applied_rev - applied0}
-        ends = [r for at, r in trace if r is not None and at > 0 and (at % (300 * t)) < 10 * t]
-        result["steady_10x"]["interval_end_residuals"] = ends
-        result["steady_10x"]["no_growth"] = bool(ends) and all(r <= ends[0] + batch for r in ends)
+        halt_all(work.loads.values(), problems, "10x windows")
+        result["windows_10x"] = event_report(probe, events, problems, "10x windows") | {"drain": head.quiescence_check()}
         log("burst")
-        # Overload burst, then drain to the pre-burst residual (deterministic-fixture bound 10 min).
-        before = head.residual()
-        burst_start = time.perf_counter()
-        burst = [Load("burst_adds", work.add, 1000 / 300).start(), Load("burst_removals", work.remove, 500 / 300).start()]
-        time.sleep(300 * t)
-        for load in burst:
-            load.halt()
-        drain, drained_at, started = [], None, time.perf_counter()
-        while time.perf_counter() - started < 600 * max(t, 0.1):
-            residual = head.residual()
-            drain.append((round(time.perf_counter() - started, 1), residual))
-            if residual is not None and residual <= (before or 0) + batch:
-                drained_at = round(time.perf_counter() - started, 1)
-                break
-            time.sleep(5)
-        result["burst"] = {"before": before, "burst_ops": {b.name: b.window([(burst_start, burst_start + 300 * t)]) for b in burst},
-                           "drain_trace": drain, "drained_seconds": drained_at,
-                           "probes": phase_report(probe, [(burst_start, time.perf_counter())])}
-        work.halt()
-        for load in probe.values():
-            load.halt()
+        result["burst"] = burst(head, probe, t, problems)
+        halt_all(probe.values(), problems, "probes")
         result["quiescence"] = head.quiescence_check()
-        old = head.remember(f"correction target {uuid.uuid4()}")
-        new_text = f"corrected decision {uuid.uuid4()}"
+        if not result["quiescence"]["ids_equal"]:
+            problems.append("ids differ at quiescence")
+        old = head.remember(head.text("correction"))
+        new_text = head.text("correction")
         replacement = head.supersede(old, new_text)
         found = head.post("/query", {"text": new_text, "limit": 3, "visibility": "private", **SCOPE}) or {}
-        result["immediate_correction"] = {"replacement_returned": any(
+        result["immediate_correction"] = {"replacement_returned": bool(replacement) and any(
             replacement in json.dumps(r) for r in found.get("results", []))}
         result["idle"] = head.idle_cost()
-        result.update(process_counters())
+        result["http_status"] = dict(head.status)
     finally:
         head.stop()
-    log("crash arm")
-    result["crash"] = {kill: crash_case(root, args, kill) for kill in ("checkpoint", "shadow")}
     return result
+
+
+def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> dict:
+    """Overload above the 10x rate on top of the baseline, then drain (deterministic-fixture bound 10 min)."""
+    work = Workload(head, 1.0)
+    head.wait_quiescent(600)
+    before = head.residual()
+    extra = [Load("burst_adds", work.add, 1000 / 300), Load("burst_supersedes", work.supersede, 500 / 300)]
+    start = time.perf_counter()
+    work.start()
+    with Usage() as usage:
+        for load in extra:
+            load.start()
+        time.sleep(300 * t)
+        end = halt_all(extra, problems, "burst")
+        drain, drained_at = [], None
+        while time.perf_counter() - end < 600 * max(t, 0.1):
+            residual = head.residual()
+            drain.append((round(time.perf_counter() - end, 1), residual))
+            if residual is not None and residual <= (before or 0) + BATCH:
+                drained_at = drain[-1][0]
+                break
+            time.sleep(5 * max(t, 0.1))
+    background_end = halt_all(work.loads.values(), problems, "burst baseline")
+    return {"before": before, "offered": {load.name: load.window([(start, end)]) for load in extra},
+            "background": work.report([(start, background_end)]), "drain_trace": drain,
+            "drained_seconds": drained_at, "usage": usage.result,
+            "probes": phase_report(probe, [(start, time.perf_counter())])}
 
 
 def committed_state(storage) -> dict:
@@ -661,14 +897,42 @@ def committed_state(storage) -> dict:
     return {k: state.get(k) for k in ("gen", "rev", "rebuild_op", "rebuild_gen", "rebuild_cursor")}
 
 
+def sql_ids(storage) -> set[str]:
+    from sqlalchemy import text
+
+    with storage._engine.connect() as connection:
+        return {row[0] for row in connection.execute(text("SELECT id FROM index_entries WHERE index_type = 'vector'"))}
+
+
 def crash_child(args) -> int:
-    """Run the candidate on an existing store and exit abruptly inside a generation write."""
+    """Run the candidate on an existing store and exit abruptly inside the named stage's generation write."""
+    import core.rebuild_coordinator as rc
+    import core.vector_embed as ve
     import storage.vector_index as vim
+    from storage.sqlite import SQLiteStorageProvider
 
+    isolate(Path(args.root))
     model = "envelope-model-2" if args.kill == "shadow" else "envelope-model"
-    if args.kill == "shadow":  # Progress saves every few seconds so one commits before the kill (labelled).
-        import core.rebuild_coordinator as rc
+    stage = {"active": False, "writing": None}
 
+    def staged(function):  # Marks the stage whose write the seam may kill.
+        def wrapper(*a, **k):
+            stage["active"] = True
+            try:
+                return function(*a, **k)
+            finally:
+                stage["active"] = False
+        return wrapper
+
+    write_generation = ve.write_generation
+
+    def recording_write(directory, gen, snapshot):
+        stage["writing"] = gen
+        return write_generation(directory, gen, snapshot)
+    ve.write_generation = recording_write
+    if args.kill == "shadow":
+        rc.RebuildCoordinator._save_progress = staged(rc.RebuildCoordinator._save_progress)
+        # Labelled seam-only settings: progress saves often enough that one commits before the kill.
         rc.write_spacing_seconds = lambda *a, **k: 0.0
         init = rc.RebuildCoordinator.__init__
 
@@ -682,21 +946,20 @@ def crash_child(args) -> int:
             time.sleep(0.05)
             return embed(self, texts, **kwargs)
         Stub.embed = slow_embed
+    else:
+        ve.VectorEmbedder.checkpoint = staged(ve.VectorEmbedder.checkpoint)
     head = Head(Path(args.root), args.dims, model=model)
-    marker = Path(args.root) / f"crash-{args.kill}.json"
-    real_fsync = vim._fsync
-    from storage.sqlite import SQLiteStorageProvider
-
     witness = SQLiteStorageProvider(head.config.sqlite_url, head.config.resolved_relay_sqlite_url)
+    real_fsync = vim._fsync
 
     def killing_fsync(fd):
         state = committed_state(witness)
-        if args.kill == "checkpoint" or state["rebuild_gen"]:  # Shadow: only after one committed progress save.
-            from sqlalchemy import text
-
-            with witness._engine.connect() as connection:
-                rows = connection.execute(text("SELECT count(*) FROM index_entries WHERE index_type = 'vector'")).scalar()
-            marker.write_text(json.dumps({"committed": state, "sql_rows": rows}))
+        ready = stage["active"] and stage["writing"] and stage["writing"] not in (state["gen"], state["rebuild_gen"])
+        if ready and (args.kill == "checkpoint" or state["rebuild_cursor"]):  # Shadow: after one committed save.
+            ids = sql_ids(witness)
+            Path(args.root, f"crash-{args.kill}.json").write_text(json.dumps(
+                {"stage": args.kill, "committed": state, "writing_gen": stage["writing"], "rows": len(ids),
+                 "ids_digest": digest(ids)}))
             os._exit(137)
         real_fsync(fd)
 
@@ -706,13 +969,11 @@ def crash_child(args) -> int:
         deadline = time.monotonic() + 3600
         while time.monotonic() < deadline:
             time.sleep(1)
-        log(f"no kill: {committed_state(witness)}")
         return 1
     head.start()
     for _ in range(20):
-        head.remember(f"pre-crash decision {uuid.uuid4()}")
+        head.remember(head.text("pre-crash"))
     if not head.wait_applied_past_checkpoint():
-        log("no pending changes to checkpoint")
         return 1
     vim._fsync = killing_fsync
     head.service.checkpoint_vector_index()
@@ -720,29 +981,51 @@ def crash_child(args) -> int:
 
 
 def verify_child(args) -> int:
-    model = "envelope-model-2" if args.kill == "shadow" else "envelope-model"
-    head = Head(Path(args.root), args.dims, model=model)
-    marker = json.loads((Path(args.root) / f"crash-{args.kill}.json").read_text())
+    """Restart on the crashed store: committed state kept, resume (not rescan), exact IDs at quiescence."""
+    import core.rebuild_coordinator as rc
     from storage.sqlite import SQLiteStorageProvider
 
+    isolate(Path(args.root))
+    model = "envelope-model-2" if args.kill == "shadow" else "envelope-model"
+    head = Head(Path(args.root), args.dims, model=model)
+    marker = json.loads(Path(args.root, f"crash-{args.kill}.json").read_text())
     storage = SQLiteStorageProvider(head.config.sqlite_url, head.config.resolved_relay_sqlite_url)
-    at_restart = committed_state(storage)
+    at_restart, ids_at_restart = committed_state(storage), sql_ids(storage)
     storage._engine.dispose()
     gen_dir = Path(f"{head.config.vector_index.index_path}.generations")
     named = {at_restart["gen"], at_restart["rebuild_gen"]}
-    orphans = [p for p in gen_dir.glob("*") if p.name.split(".")[0] not in named]
+    orphans = {p: p.stat().st_size for p in gen_dir.glob("*") if p.name.split(".")[0] not in named}
+    scan = {"first_after": "none", "rows": 0}
+    process_one = rc.RebuildCoordinator._process_one_batch
+
+    def witnessed(self):
+        if scan["first_after"] == "none":
+            scan["first_after"] = self._cursor
+        rows = process_one(self)
+        scan["rows"] += rows
+        return rows
+    rc.RebuildCoordinator._process_one_batch = witnessed
     started = time.perf_counter()
     head.start(timeout=3600)
     deadline = time.monotonic() + 3600
-    while args.kill == "shadow" and head.storage.vector_state()["rebuild_op"] and time.monotonic() < deadline:
+    while head.storage.vector_state()["rebuild_op"] and time.monotonic() < deadline:
         time.sleep(1)
-    report = {"kill": args.kill, "rebuild_finished": not head.storage.vector_state()["rebuild_op"], "committed_at_kill": marker["committed"], "committed_at_restart": at_restart,
-              "progress_survived": at_restart == marker["committed"] if args.kill == "checkpoint" else
-              (at_restart["rebuild_gen"], at_restart["rebuild_cursor"]) ==
-              (marker["committed"]["rebuild_gen"], marker["committed"]["rebuild_cursor"]),
-              "orphan_mb": round(sum(p.stat().st_size for p in orphans) / 2**20, 1),
-              "restart_seconds": round(time.perf_counter() - started, 1),
-              "sql_rows_kept": len(head.sql_vector_ids()) >= marker["sql_rows"], **head.quiescence_check()}
+    quiescence = head.quiescence_check()
+    report = {
+        "stage": marker["stage"], "committed_unchanged": at_restart == marker["committed"],
+        "sql_ids_unchanged": digest(ids_at_restart) == marker["ids_digest"],
+        "uncommitted_output_orphaned": any(p.name.startswith(marker["writing_gen"]) for p in orphans),
+        "orphan_mb_before_start": round(sum(orphans.values()) / 2**20, 1),
+        "orphan_mb_after_start": round(sum(p.stat().st_size for p in orphans if p.exists()) / 2**20, 1),
+        "restart_seconds": round(time.perf_counter() - started, 1),
+        "rebuild_finished": not head.storage.vector_state()["rebuild_op"],
+        "scan_rows": scan["rows"], "total_rows": marker["rows"], **quiescence,
+    }
+    if args.kill == "shadow":  # Resumed from the committed cursor, not rescanned from the start.
+        report["resumed_from_cursor"] = (scan["first_after"] == marker["committed"]["rebuild_cursor"] is not None
+                                         and scan["rows"] < marker["rows"])
+    else:  # The committed generation served the restart; no rebuild ran.
+        report["no_rebuild"] = scan["first_after"] == "none"
     head.stop()
     Path(args.output).write_text(json.dumps(report))
     return 0
@@ -750,11 +1033,22 @@ def verify_child(args) -> int:
 
 def crash_case(root: Path, args, kill: str) -> dict:
     common = ["--root", str(root), "--dims", str(args.dims), "--kill", kill]
-    killed = run_child(None, ["crash-child", *common], timeout=7200)
+    marker = root / f"crash-{kill}.json"
+    marker.unlink(missing_ok=True)
+    code, category = run_child(None, ["crash-child", *common], timeout=7200)
+    case = {"child_exit": code if code is not None else category}
+    if code != 137 or not marker.exists() or json.loads(marker.read_text())["stage"] != kill:
+        return case | {"qualified": False, "failed": ["not killed inside the intended write"]}
     out = root / f"verify-{kill}.json"
-    verified = run_child(None, ["verify-child", *common, "--output", str(out)], timeout=7200)
-    report = json.loads(out.read_text()) if out.exists() else {"error": verified.stderr[-4000:]}
-    return {"child_exit": killed.returncode, "killed_in_write": killed.returncode == 137, **report}
+    code, category = run_child(None, ["verify-child", *common, "--output", str(out)], timeout=7200)
+    if code != 0 or not out.exists():
+        return case | {"qualified": False, "failed": [f"verify child {category}"]}
+    case |= json.loads(out.read_text())
+    gates = ["committed_unchanged", "sql_ids_unchanged", "uncommitted_output_orphaned", "rebuild_finished",
+             "quiescent", "ids_equal", "resumed_from_cursor" if kill == "shadow" else "no_rebuild"]
+    case["failed"] = [gate for gate in gates if not case.get(gate)]
+    case["qualified"] = not case["failed"]
+    return case
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -763,26 +1057,23 @@ def main(argv: list[str] | None = None) -> int:
     c1p = sub.add_parser("c1")
     c1p.add_argument("--main-src", required=True)
     c1p.add_argument("--candidate-src", required=True)
-    c1p.add_argument("--entries", type=int, default=26000)
-    c1p.add_argument("--events", type=int, default=25)
-    c1p.add_argument("--quiet", type=float, default=120.0)
-    c1p.add_argument("--ready-timeout", type=float, default=1800.0)
     seg = sub.add_parser("segment")
     seg.add_argument("--label", required=True)
     seg.add_argument("--root", required=True)
-    seg.add_argument("--entries", type=int, default=26000)
-    seg.add_argument("--events", type=int, default=25)
-    seg.add_argument("--quiet", type=float, default=120.0)
-    seg.add_argument("--ready-timeout", type=float, default=1800.0)
+    for p in (c1p, seg):
+        p.add_argument("--entries", type=int, default=26000)
+        p.add_argument("--events", type=int, default=25)
+        p.add_argument("--quiet", type=float, default=120.0)
+        p.add_argument("--ready-timeout", type=float, default=1800.0)
     c23p = sub.add_parser("c23")
     c23p.add_argument("--entries", type=int, default=260000)
     c23p.add_argument("--time-scale", type=float, default=1.0, help="Phase durations; below 1 only for plumbing checks")
     c23p.add_argument("--windows", type=int, default=6, help="Forced checkpoint windows at the baseline rate (half at 10x)")
-    for name in ("crash-child", "verify-child"):
-        child = sub.add_parser(name)
+    children = [sub.add_parser(name) for name in ("crash-child", "verify-child")]
+    for child in children:
         child.add_argument("--root", required=True)
         child.add_argument("--kill", choices=["checkpoint", "shadow"], required=True)
-    for p in (c1p, seg, c23p, *[sub.choices[n] for n in ("crash-child", "verify-child")]):
+    for p in (c1p, seg, c23p, *children):
         p.add_argument("--dims", type=int, default=768)
         p.add_argument("--output")
     args = parser.parse_args(argv)
@@ -791,11 +1082,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verify-child":
         return verify_child(args)
     report = {"segment": segment, "c1": c1, "c23": c23}[args.command](args)
-    report.update({"platform": sys.platform, "python": sys.version.split()[0], "cpus": os.cpu_count()})
-    if args.output:
-        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.output).write_text(json.dumps(report, indent=1), encoding="utf-8")
-    return 0
+    report |= {"valid": not report["problems"], "platform": sys.platform, "python": sys.version.split()[0],
+               "cpus": os.cpu_count()}
+    write_report(args.output, report)
+    return 0 if report["valid"] else 2
 
 
 if __name__ == "__main__":
