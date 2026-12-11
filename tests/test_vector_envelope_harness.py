@@ -231,3 +231,13 @@ def test_burst_drain_covers_replay_after_its_last_retention_delete() -> None:
     assert result["within_batch_seconds"] is not None and result["drained_seconds"] >= result["within_batch_seconds"]
     assert result["drain_trace"][-1][1] == 0  # Back to the pre-burst residual, not just within one batch.
     assert result["verdict"] == "pass", result["why"]
+
+
+def test_one_boundary_tick_is_tolerated_but_a_failure_is_not() -> None:
+    load = envelope.Load("tick", lambda: True, 10)
+    load.t0, load.samples = 0.0, [(k, k / 10, k / 10 + 0.01, True) for k in range(9)]
+    assert load.window([(0.0, 1.0)])["sustained"]  # 10 due, 9 done: the last is at the boundary.
+    load.samples = load.samples[:8]
+    assert not load.window([(0.0, 1.0)])["sustained"]
+    load.samples = [(k, k / 10, k / 10 + 0.01, k != 3) for k in range(10)]
+    assert not load.window([(0.0, 1.0)])["sustained"]

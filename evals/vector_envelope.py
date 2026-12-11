@@ -221,7 +221,8 @@ class Load:
                 latency.append((sample[2] - self.due(k)) * 1000)
                 service.append((sample[2] - sample[1]) * 1000)
         return {"scheduled": scheduled, "started": started, "completed": completed, "ok": ok,
-                "sustained": not self.stuck and scheduled == started == completed == ok,
+                # Completions equal offered within one boundary tick; every started call succeeded.
+                "sustained": not self.stuck and ok == started and scheduled - completed <= 1,
                 "latency": cost.percentiles(latency) if latency else {"n": 0},
                 "service": cost.percentiles(service) if service else {"n": 0}}
 
@@ -436,9 +437,14 @@ class Head:
             time.sleep(0.5)
         return False
 
-    def quiescence_check(self, timeout: float = 600) -> dict:
-        """At quiescence, the served IDs equal the eligible SQLite rows exactly."""
+    def quiescence_check(self, timeout: float | None = None) -> dict:
+        """At quiescence, the served IDs equal the eligible SQLite rows exactly.
+
+        The default timeout covers main's reconcile walk (50 rows per 2 s cycle, in ID order) with margin.
+        """
         started = time.perf_counter()
+        if timeout is None:
+            timeout = max(600.0, len(self.sql_vector_ids()) / 50 * 2 * 1.5)
         ok = self.wait_quiescent(timeout)
         sql = self.sql_vector_ids()
         served = set(self.service._vector_index.known_entry_ids())
