@@ -254,9 +254,32 @@ def test_private_memory_needs_no_owner_and_unresolvable_urls_fail_closed():
                 "sqlite:///file::memory:?uri=true", "sqlite:///file:?uri=true"):
         assert acquire_vector_owner(url) is None, url
     unsupported = ["sqlite:///file://remote/share/main.db?uri=true", "postgresql://localhost/db",
-                   "sqlite:///main.db?uri=true&uri=false"]
+                   "sqlite:///main.db?uri=true&uri=false", "sqlite:///file:/mem?vfs=memdb&uri=true",
+                   "sqlite:///file:shm?mode=memory&cache=shared&uri=true",
+                   "sqlite:///file::memory:?cache=shared&uri=true", "sqlite:///file::memory:?uri=true&cache=shared"]
     if sys.platform == "win32":
         unsupported.append("sqlite:///file:main.db")  # Without uri=true this names an NTFS stream.
     for url in unsupported:
         with pytest.raises(ValueError):
             acquire_vector_owner(url)
+
+
+def test_only_connection_private_memory_bypasses_the_owner():
+    """Two engines in one process: shared-cache memory is one database (rejected), plain memory is two."""
+    from sqlalchemy import create_engine
+
+    def shared(url: str) -> bool:
+        first, second = create_engine(url), create_engine(url)
+        try:
+            with first.connect() as a, second.connect() as b:
+                a.execute(text("CREATE TABLE probe (x INTEGER)"))
+                a.commit()
+                return b.execute(text("SELECT name FROM sqlite_master WHERE name = 'probe'")).first() is not None
+        finally:
+            first.dispose(), second.dispose()
+
+    assert shared("sqlite:///file:owner-probe?mode=memory&cache=shared&uri=true")
+    with pytest.raises(ValueError):
+        acquire_vector_owner("sqlite:///file:owner-probe?mode=memory&cache=shared&uri=true")
+    for url in ("sqlite:///:memory:", "sqlite:///file:owner-private?mode=memory&uri=true"):
+        assert not shared(url) and acquire_vector_owner(url) is None

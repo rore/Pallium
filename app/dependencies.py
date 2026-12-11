@@ -597,7 +597,8 @@ def acquire_vector_owner(sqlite_url: str):
     """Claim the one vector-index owner of a main SQLite database, without blocking.
 
     Returns the held lock, False when another process owns it, or None for a
-    process-private SQLite memory or temporary database. The file is resolved
+    connection-private SQLite memory or temporary database. Shared-cache memory
+    (visible to other engines in this process) and custom VFSes raise. The file is resolved
     as SQLAlchemy's pysqlite dialect and SQLite open it (a plain filename, or a
     file: URI only with uri=true), and the lock file sits beside it, so every
     alias and every home sharing that file meets the same lock. A form that
@@ -623,9 +624,15 @@ def acquire_vector_owner(sqlite_url: str):
         parts = urlsplit(database)
         if parts.netloc not in ("", "localhost") or parts.fragment:
             raise ValueError("unsupported SQLite URI authority")
-        modes = parse_qs(parts.query).get("mode", []) + ([url.query["mode"]] if "mode" in url.query else [])
+        params = parse_qs(parts.query)
+        for key, value in url.query.items():
+            params.setdefault(key, []).append(value)
+        if "vfs" in params:
+            raise ValueError("unsupported SQLite VFS")  # e.g. memdb names are shared across connections.
         path = unquote(parts.path)
-        if "memory" in modes or path in ("", ":memory:"):
+        if "memory" in params.get("mode", []) or path in ("", ":memory:"):
+            if "shared" in params.get("cache", []):
+                raise ValueError("shared-cache SQLite memory is visible to other engines in this process")
             return None
         if sys.platform == "win32" and re.match(r"/[A-Za-z]:", path):
             path = path[1:]
