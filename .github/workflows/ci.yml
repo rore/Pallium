@@ -12,9 +12,9 @@ on:
         type: boolean
         default: false
       vector_cost_diagnose:
-        description: "With vector_cost_only, run one Windows 3.13 diagnostic instead: checkpoint (260k) or envelope (main vs candidate at 26k; 260k growth, load and crash)"
+        description: "With vector_cost_only, run one Windows 3.13 diagnostic instead: checkpoint (260k), envelope (main vs candidate at 26k; 260k growth, load and crash) or envelope-startup (260k seed and first build write attribution only)"
         type: choice
-        options: ["off", "checkpoint", "envelope"]
+        options: ["off", "checkpoint", "envelope", "envelope-startup"]
         default: "off"
   schedule:
     # Nightly full run (incl. the full Windows matrix). Off-peak, off :00.
@@ -310,7 +310,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.vector_cost_diagnose != 'off' && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         python-version: ${{ fromJSON(inputs.vector_cost_diagnose != 'off' && '["3.13"]' || '["3.12", "3.13"]') }}
-        case: ${{ fromJSON(inputs.vector_cost_diagnose == 'envelope' && '["c1", "c23"]' || '["cost"]') }}
+        case: ${{ fromJSON(inputs.vector_cost_diagnose == 'envelope' && '["c1", "c23"]' || inputs.vector_cost_diagnose == 'envelope-startup' && '["startup"]' || '["cost"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -335,6 +335,11 @@ jobs:
         if: inputs.vector_cost_diagnose == 'envelope'
         continue-on-error: true
         run: python evals/vector_envelope.py ${{ matrix.case }} ${{ matrix.case == 'c1' && '--main-src main-src --candidate-src .' || '' }} --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-envelope-${{ matrix.case }}.json
+
+      - name: Startup write attribution at 260k
+        if: inputs.vector_cost_diagnose == 'envelope-startup'
+        continue-on-error: true
+        run: python evals/vector_envelope.py c23 --startup-only --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-envelope-startup.json
 
       - name: Checkpoint diagnostic at 260k
         if: inputs.vector_cost_diagnose == 'checkpoint'

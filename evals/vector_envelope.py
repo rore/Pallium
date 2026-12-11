@@ -1066,11 +1066,17 @@ def c23_foreground(root: Path, args) -> dict:
     with Usage() as build_usage:
         result["ready_seconds"] = head.start()
     # Process write-transfer bytes (all writes, not physical disk), split by phase, with file evidence.
+    # Build includes the three Relay turns start() registers. Publication-window bytes are process-wide over each
+    # generation write, so concurrent writers are included: not physical disk or exact snapshot bytes.
     result["startup_split"] = {"seed": seed_usage.result, "files_after_seed": files_after_seed,
                                "build": build_usage.result, "files_after_build": head.file_sizes(),
                                "publications_in_build": len(head.write_bytes),
-                               "publication_written_mb": round(sum(head.write_bytes) / 2**20, 1)}
+                               "publication_window_process_written_mb_inclusive": round(sum(head.write_bytes) / 2**20, 1)}
     if args.startup_only:
+        result |= {"case": "c23-startup", "mode": "startup write attribution only; not envelope qualification",
+                   "build_committed": build_committed(head)}
+        if not all(v for k, v in result["build_committed"].items() if isinstance(v, bool)):
+            problems.append("build did not reach its committed generation")
         head.stop()
         return result
     probe: dict[str, Load] = {}
@@ -1138,6 +1144,20 @@ def c23_foreground(root: Path, args) -> dict:
         halt_all(probe.values(), [], "probes")
         head.stop()
     return result
+
+
+def build_committed(head: Head) -> dict:
+    """The first build is committed: SQLite names the served generation, its files exist and IDs match exactly."""
+    from storage.vector_index import generation_dir, generation_files
+
+    state, index = committed_state(head.storage), head.service._vector_index
+    vectors, ids = generation_files(generation_dir(Path(head.config.vector_index.index_path)), state["gen"]) \
+        if state["gen"] else (Path(), Path())
+    check = head.quiescence_check()
+    return {"committed_gen": state["gen"], "served_gen": index.generation,
+            "gen_committed": bool(state["gen"]) and state["gen"] == index.generation,
+            "generation_files": vectors.is_file() and ids.is_file(), "no_rebuild_pending": not state["rebuild_op"],
+            "ids_equal": check["ids_equal"], "rows": check["rows"]}
 
 
 def committed_state(storage) -> dict:
@@ -1361,7 +1381,8 @@ def main(argv: list[str] | None = None) -> int:
         return verify_child(args)
     report = {"segment": segment, "c1": c1, "c23": c23}[args.command](args)
     verdicts = {name: phase["verdict"] for name, phase in report.items() if isinstance(phase, dict) and "verdict" in phase}
-    for name in REQUIRED.get(args.command, []):  # An omitted required phase can never read as a pass.
+    required = [] if getattr(args, "startup_only", False) else REQUIRED.get(args.command, [])
+    for name in required:  # An omitted required phase can never read as a pass.
         verdicts.setdefault(name, "missing")
     report |= {"valid": not report["problems"], "verdicts": verdicts, "platform": sys.platform,
                "python": sys.version.split()[0], "cpus": os.cpu_count()}
