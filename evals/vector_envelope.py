@@ -57,7 +57,7 @@ REFS = {"container_ref": "git:example.test/envelope", "actor_ref": "envelope", "
         "agent_ref": "envelope-agent", "visibility": "private"}
 SCOPE = {"container_ref": REFS["container_ref"]}
 RETENTION_ADVANCE = dt.timedelta(days=8)  # Past the 7-day superseded TTL.
-GRACE_S = 5.0  # A call due inside a window counts as completed if it finishes this soon after the window.
+GRACE_S = 5.0  # A call counts as completed on time if it finishes within this of its due time.
 BATCH = 64
 
 
@@ -170,7 +170,9 @@ class Load:
         k = 0
         while True:
             delay = self.due(k) - time.perf_counter()
-            if (delay > 0 and self.stop.wait(delay)) or self.stop.is_set():
+            if delay > 0:
+                self.stop.wait(delay)
+            if self.stop.is_set() and self.due(k) >= self.halted_at:  # Work due before the halt still runs.
                 break
             started = time.perf_counter()
             try:
@@ -185,7 +187,7 @@ class Load:
         return max(0.0, time.perf_counter() - self.due(len(self.samples)))
 
     def halt(self, timeout: float = 120.0) -> None:
-        self.halted_at = self.halted_at or time.perf_counter()
+        self.halted_at = self.halted_at or time.perf_counter()  # Set before stop: run() reads it.
         self.stop.set()
         self.thread.join(timeout)
         if self.thread.is_alive():
@@ -209,7 +211,7 @@ class Load:
                 if sample is None:
                     continue
                 started += 1
-                completed += sample[2] <= b + GRACE_S
+                completed += sample[2] - self.due(k) <= GRACE_S
                 ok += sample[3]
                 latency.append((sample[2] - self.due(k)) * 1000)
                 service.append((sample[2] - sample[1]) * 1000)
@@ -385,6 +387,21 @@ class Head:
         with self.storage._engine.connect() as connection:
             return {row[0] for row in connection.execute(text("SELECT id FROM index_entries WHERE index_type = 'vector'"))}
 
+    def vector_ids_of(self, memory_id: str) -> set[str]:
+        from sqlalchemy import text
+
+        with self.storage._engine.connect() as connection:
+            return {row[0] for row in connection.execute(text(
+                "SELECT id FROM index_entries WHERE index_type = 'vector' AND target_id = :m"), {"m": memory_id})}
+
+    def superseded_vector_ids(self) -> set[str]:
+        from sqlalchemy import text
+
+        with self.storage._engine.connect() as connection:
+            return {row[0] for row in connection.execute(text(
+                "SELECT ie.id FROM index_entries ie JOIN memory_objects mo ON mo.id = ie.target_id "
+                "WHERE ie.index_type = 'vector' AND ie.target_kind = 'memory_object' AND mo.lifecycle = 'superseded'"))}
+
     def index_count(self) -> int:
         index = self.service._vector_index
         return -1 if index is None else index.entry_count()
@@ -454,7 +471,8 @@ class Head:
             ack = self.post("/relay/deliveries/ack", {"delivery_id": delivery["delivery_id"],
                                                       "claim_token": delivery["claim_token"], **SCOPE}) or {}
             if delivery["delivery_id"] == delivery_id:
-                matched = ack.get("state") == "delivered" and not ack.get("already_delivered")
+                matched = (ack.get("delivery_id") == delivery_id and ack.get("state") == "delivered"
+                           and not ack.get("already_delivered"))
         return matched
 
     def relay_probe(self) -> bool:
@@ -466,10 +484,12 @@ class Head:
 
         if not hasattr(self, "_cleaner"):
             self._cleaner = build_service(self.config, enable_vector=False).service
+        candidates = self.superseded_vector_ids()  # Only the pass deletes these rows.
         stats = self._cleaner.run_retention_pass(worker_id="envelope-cleaner",
                                                  now=dt.datetime.now(dt.timezone.utc) + RETENTION_ADVANCE)
         return {"deleted_memory_objects": getattr(stats, "deleted_memory_objects", 0),
-                "deleted_index_entries": getattr(stats, "deleted_index_entries", 0)}
+                "deleted_index_entries": getattr(stats, "deleted_index_entries", 0),
+                "vector_rows_deleted": len(candidates - self.sql_vector_ids())}
 
     def wait_applied_past_checkpoint(self, timeout: float = 60.0) -> bool:
         """Candidate: wait until the index holds changes its last generation does not cover."""
@@ -538,6 +558,7 @@ class Head:
                   **removed, "added_row_deleted": bool(added) and not (added & after),
                   "relay_exchange_ok": self.relay_exchange(), **self.quiescence_check()}
         result["passed"] = bool(first and replacement and len(added) == 1 and result["added_row_deleted"]
+                                and removed["vector_rows_deleted"] >= 1
                                 and result["relay_exchange_ok"] and result["ids_equal"])
         return result
 
@@ -673,6 +694,7 @@ def segment(args) -> dict:
         result["preflight"] = head.preflight()
         if not result["preflight"]["passed"]:
             problems.append("preflight failed")
+            return result
         work = Workload(head, 1.0)
         started = time.perf_counter()
         work.start()
@@ -680,19 +702,21 @@ def segment(args) -> dict:
         with Usage() as quiet_usage:
             quiet = (time.perf_counter(), time.perf_counter() + args.quiet)
             time.sleep(args.quiet)
-        events = windows(head, args.events, gap=10.0)
-        end = halt_all([*probe.values(), *work.loads.values()], problems, "segment")
         control = phase_report(probe, [quiet])
         if not all(r["sustained"] for r in control.values()):
+            halt_all([*probe.values(), *work.loads.values()], problems, "segment")
             problems.append("quiet control did not keep its schedule")
+            return result | {"quiet_control": control}
+        events = windows(head, args.events, gap=10.0)
+        end = halt_all([*probe.values(), *work.loads.values()], problems, "segment")
         result.update({
             "quiet_control": control | {"usage": quiet_usage.result},
             "events": event_report(probe, events, problems, "segment"),
             "workload": work.report([(started, end)]),
             "quiescence": head.quiescence_check(), "idle": head.idle_cost(), "http_status": dict(head.status),
         })
-        if not result["quiescence"]["ids_equal"]:
-            problems.append("ids differ at quiescence")
+        if not drained(result["quiescence"]):
+            problems.append("quiescence not exact")
     finally:
         head.stop()
     return result
@@ -734,8 +758,8 @@ def c1(args) -> dict:
                                              "--ready-timeout", str(args.ready_timeout)], timeout=3600)
             part = json.loads(out.read_text()) if out.exists() else {"head": label, "error": category}
             parts.append(part | {"sha": shas[label]})
-            if "error" in part or part.get("problems"):
-                problems.append(f"{label} segment: {part.get('error') or '; '.join(part['problems'])}")
+            if code != 0 or "error" in part or part.get("problems"):
+                problems.append(f"{label} segment: {part.get('error') or '; '.join(part.get('problems', [])) or category}")
     seeds = {p.get("seed", {}).get("ids_digest") for p in parts}
     if len(seeds) != 1:
         problems.append("segments were not seeded identically")
@@ -743,6 +767,27 @@ def c1(args) -> dict:
 
 
 # ---------------------------------------------------------------- c23 and its crash arm
+
+def judge(phase: dict, **checks: dict[str, bool]) -> dict:
+    """Set the phase verdict from named checks: invalid (evidence broken) > miss (capacity) > inconclusive."""
+    failed = {level: [name for name, ok in named.items() if not ok] for level, named in checks.items()}
+    phase["verdict"] = next((level for level in ("invalid", "miss", "inconclusive") if failed.get(level)), "pass")
+    phase["why"] = failed.get(phase["verdict"], [])
+    return phase
+
+
+def drained(check: dict) -> bool:
+    return check["quiescent"] and check["ids_equal"]
+
+
+def net_rows(rows: int, workload: dict, extra_adds: int = 0, extra_supersedes: int = 0) -> dict:
+    """Vector rows: +1 per add or supersede (its new memory), -1 per row the retention pass deleted."""
+    adds = workload["adds"]["ok"] + extra_adds
+    supersedes = workload["supersedes"]["ok"] + extra_supersedes
+    deleted = workload["retention_deleted"].get("vector_rows_deleted", 0)
+    return {"adds_ok": adds, "supersedes_ok": supersedes, "vector_rows_deleted": deleted, "net_vector_rows": rows,
+            "net_rows_match": rows == adds + supersedes - deleted}
+
 
 def steady(head: Head, probe: dict[str, Load], factor: float, seconds: float, every: float, lag_limit: float,
            problems: list[str]) -> dict:
@@ -766,8 +811,7 @@ def steady(head: Head, probe: dict[str, Load], factor: float, seconds: float, ev
     drain = head.quiescence_check()
     xs, ys = [t for t, r in trace], [r for t, r in trace]
     slope = statistics.linear_regression(xs, ys).slope * 60 if len(trace) >= 3 and len(set(xs)) > 1 else None
-    ops = {"adds_ok": loads["adds"]["ok"], "supersedes_ok": loads["supersedes"]["ok"],
-           "vector_rows_deleted": work.deleted["deleted_memory_objects"]}  # One vector row per memory object.
+    ops = net_rows(rows1 - rows0, loads)
     result = {
         "factor": factor, "usage": usage.result, "stopped_early": stopped, "residual_trace": trace,
         "residual_slope_per_min": None if slope is None else round(slope, 2),
@@ -775,16 +819,71 @@ def steady(head: Head, probe: dict[str, Load], factor: float, seconds: float, ev
         # changed twice before it is applied is applied once, at the later revision.
         "revisions": {"dirty": rev1 - rev0, "applied": applied1 - applied0, "residual_start": rev0 - applied0,
                       "residual_end": rev1 - applied1},
-        "operations": ops, "net_vector_rows": rows1 - rows0,
-        "net_rows_match": rows1 - rows0 == ops["adds_ok"] + ops["supersedes_ok"] - ops["vector_rows_deleted"],
-        "workload": loads, "probes": phase_report(probe, [(start, end)]), "final_drain": drain,
+        "operations": ops, "workload": loads, "probes": phase_report(probe, [(start, end)]), "final_drain": drain,
     }
     growing = slope is not None and slope * (end - start) / 60 > BATCH
-    result["sustained"] = (not stopped and not growing and drain["quiescent"]
-                           and all(r["sustained"] for k, r in loads.items() if k != "retention_deleted"))
-    if not drain["ids_equal"]:
-        problems.append(f"steady {factor}x: ids differ after the final drain")
-    return result
+    return judge(result,
+                 invalid={"net_rows_match": ops["net_rows_match"], "final_drain_exact": drained(drain)},
+                 miss={"schedule_kept": not stopped, "backlog_not_growing": not growing,
+                       **{f"{name}_sustained": r["sustained"] for name, r in loads.items() if name != "retention_deleted"}},
+                 inconclusive={"adds_observed": ops["adds_ok"] > 0, "deletes_observed": ops["vector_rows_deleted"] > 0})
+
+
+def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> dict:
+    """Overload on top of the planned 10x mix (Relay included), then drain under that mix (bound 10 min)."""
+    work = Workload(head, 10.0)
+    head.wait_quiescent(600)
+    rows0, before = len(head.sql_vector_ids()), head.residual()
+    extra = [Load("burst_adds", work.add, 1000 / 300), Load("burst_supersedes", work.supersede, 500 / 300)]
+    start = time.perf_counter()
+    work.start()
+    with Usage() as usage:
+        for load in extra:
+            load.start()
+        time.sleep(300 * t)
+        end = halt_all(extra, problems, "burst")
+        drain, drained_at = [], None
+        while time.perf_counter() - end < 600 * max(t, 0.1):
+            residual = head.residual()
+            drain.append((round(time.perf_counter() - end, 1), residual))
+            if residual is not None and residual <= (before or 0) + BATCH:
+                drained_at = drain[-1][0]
+                break
+            time.sleep(5 * max(t, 0.1))
+        background_end = halt_all(work.loads.values(), problems, "burst background")
+        work.retention()  # Delete what the burst superseded, so removals are witnessed in this phase.
+        rows1 = len(head.sql_vector_ids())
+    offered = {load.name: load.window([(start, end)]) for load in extra}
+    background = work.report([(start, background_end)])
+    ops = net_rows(rows1 - rows0, background, offered["burst_adds"]["ok"], offered["burst_supersedes"]["ok"])
+    final = head.quiescence_check()
+    result = {"before": before, "offered": offered, "background": background, "operations": ops,
+              "drain_trace": drain, "drained_seconds": drained_at, "final_drain": final, "usage": usage.result,
+              "probes": phase_report(probe, [(start, background_end)])}
+    return judge(result,
+                 invalid={"net_rows_match": ops["net_rows_match"], "final_drain_exact": drained(final)},
+                 miss={"burst_adds_delivered": offered["burst_adds"]["sustained"],
+                       "burst_supersedes_delivered": offered["burst_supersedes"]["sustained"],
+                       "relay_10x_sustained": background["relay"]["sustained"],
+                       "drained_within_bound": drained_at is not None},
+                 inconclusive={"deletes_observed": ops["vector_rows_deleted"] > 0})
+
+
+def immediate_correction(head: Head) -> dict:
+    """/memory/{id}/correct swaps the memory's vector in the served index within the request."""
+    memory_id = head.remember(head.text("correction"))
+    head.wait_quiescent(60)
+    before = head.vector_ids_of(memory_id)
+    corrected_text = head.text("correction")
+    response = head.post(f"/memory/{memory_id}/correct", {"corrected_text": corrected_text, "reason": "envelope"})
+    known = head.service._vector_index.known_entry_ids()  # Read straight after the response, before replay.
+    after = head.vector_ids_of(memory_id)
+    found = head.post("/query", {"text": corrected_text, "limit": 5, "visibility": "private", **SCOPE}) or {}
+    result = {"corrected": bool(response and response.get("corrected")), "vector_replaced": bool(after) and after != before,
+              "new_vector_served": bool(after) and after <= known, "old_vector_gone": not ((before - after) & known),
+              "returned_by_search": any(r.get("memory_object_id") == memory_id for r in found.get("results", []))}
+    return judge(result, invalid={"corrected": result["corrected"], "vector_replaced": result["vector_replaced"]},
+                 miss={k: result[k] for k in ("new_vector_served", "old_vector_gone", "returned_by_search")})
 
 
 def c23(args) -> dict:
@@ -792,6 +891,8 @@ def c23(args) -> dict:
     try:
         isolate(root)
         result = c23_foreground(root, args)
+        if result["problems"]:  # Invalid foreground: no crash children on top of broken evidence.
+            return result
         write_report(args.output, result | {"crash": "pending"})  # Foreground evidence survives a failed crash arm.
         log("crash arm")
         result["crash"] = {kill: crash_case(root, args, kill) for kill in ("checkpoint", "shadow")}
@@ -817,10 +918,12 @@ def c23_foreground(root: Path, args) -> dict:
         result["seed"] = head.seed(args.entries)
         result["ready_seconds"] = head.start()
     result["startup_usage"] = usage.result
+    probe: dict[str, Load] = {}
     try:
         result["preflight"] = head.preflight()
         if not result["preflight"]["passed"]:
             problems.append("preflight failed")
+            return result
         log("baseline rate")
         probe = probes(head, 1.0, 0.25)
         work = Workload(head, 1.0)
@@ -829,15 +932,20 @@ def c23_foreground(root: Path, args) -> dict:
         with Usage() as quiet_usage:
             quiet = (time.perf_counter(), time.perf_counter() + 300 * t)
             time.sleep(300 * t)
+        control = phase_report(probe, [quiet]) | {"usage": quiet_usage.result}
+        result["baseline"] = {"quiet_control": control}
+        if not all(control[name]["sustained"] for name in probe):
+            halt_all(work.loads.values(), problems, "baseline")
+            problems.append("quiet control did not keep its schedule")
+            return result
         events = windows(head, args.windows, gap=20.0)
         base_end = halt_all(work.loads.values(), problems, "baseline")
-        control = phase_report(probe, [quiet])
-        if not all(r["sustained"] for r in control.values()):
-            problems.append("quiet control did not keep its schedule")
-        result["baseline"] = {"quiet_control": control | {"usage": quiet_usage.result},
-                              "events": event_report(probe, events, problems, "baseline"),
-                              "workload": work.report([(base_start, base_end)]),
-                              "drain": head.quiescence_check()}
+        result["baseline"] |= {"events": event_report(probe, events, problems, "baseline"),
+                               "workload": work.report([(base_start, base_end)]), "drain": head.quiescence_check()}
+        if not drained(result["baseline"]["drain"]):
+            problems.append("baseline drain not exact")
+        if problems:
+            return result
         log("steady 10x")
         result["steady_10x"] = steady(head, probe, 10.0, 900 * t, 10 * t, max(2.0, 60 * t), problems)
         log("forced windows at 10x")
@@ -845,51 +953,24 @@ def c23_foreground(root: Path, args) -> dict:
         events = windows(head, max(1, args.windows // 2), gap=20.0)
         halt_all(work.loads.values(), problems, "10x windows")
         result["windows_10x"] = event_report(probe, events, problems, "10x windows") | {"drain": head.quiescence_check()}
+        if not drained(result["windows_10x"]["drain"]):
+            problems.append("10x windows drain not exact")
         log("burst")
         result["burst"] = burst(head, probe, t, problems)
         halt_all(probe.values(), problems, "probes")
         result["quiescence"] = head.quiescence_check()
-        if not result["quiescence"]["ids_equal"]:
-            problems.append("ids differ at quiescence")
-        old = head.remember(head.text("correction"))
-        new_text = head.text("correction")
-        replacement = head.supersede(old, new_text)
-        found = head.post("/query", {"text": new_text, "limit": 3, "visibility": "private", **SCOPE}) or {}
-        result["immediate_correction"] = {"replacement_returned": bool(replacement) and any(
-            replacement in json.dumps(r) for r in found.get("results", []))}
+        if not drained(result["quiescence"]):
+            problems.append("final quiescence not exact")
+        result["immediate_correction"] = immediate_correction(head)
         result["idle"] = head.idle_cost()
         result["http_status"] = dict(head.status)
+        for name in ("steady_10x", "burst", "immediate_correction"):
+            if result[name]["verdict"] == "invalid":
+                problems.append(f"{name}: {', '.join(result[name]['why'])}")
     finally:
+        halt_all(probe.values(), [], "probes")
         head.stop()
     return result
-
-
-def burst(head: Head, probe: dict[str, Load], t: float, problems: list[str]) -> dict:
-    """Overload above the 10x rate on top of the baseline, then drain (deterministic-fixture bound 10 min)."""
-    work = Workload(head, 1.0)
-    head.wait_quiescent(600)
-    before = head.residual()
-    extra = [Load("burst_adds", work.add, 1000 / 300), Load("burst_supersedes", work.supersede, 500 / 300)]
-    start = time.perf_counter()
-    work.start()
-    with Usage() as usage:
-        for load in extra:
-            load.start()
-        time.sleep(300 * t)
-        end = halt_all(extra, problems, "burst")
-        drain, drained_at = [], None
-        while time.perf_counter() - end < 600 * max(t, 0.1):
-            residual = head.residual()
-            drain.append((round(time.perf_counter() - end, 1), residual))
-            if residual is not None and residual <= (before or 0) + BATCH:
-                drained_at = drain[-1][0]
-                break
-            time.sleep(5 * max(t, 0.1))
-    background_end = halt_all(work.loads.values(), problems, "burst baseline")
-    return {"before": before, "offered": {load.name: load.window([(start, end)]) for load in extra},
-            "background": work.report([(start, background_end)]), "drain_trace": drain,
-            "drained_seconds": drained_at, "usage": usage.result,
-            "probes": phase_report(probe, [(start, time.perf_counter())])}
 
 
 def committed_state(storage) -> dict:
@@ -949,6 +1030,8 @@ def crash_child(args) -> int:
     else:
         ve.VectorEmbedder.checkpoint = staged(ve.VectorEmbedder.checkpoint)
     head = Head(Path(args.root), args.dims, model=model)
+    if not all(head.disposable().values()):
+        return 3
     witness = SQLiteStorageProvider(head.config.sqlite_url, head.config.resolved_relay_sqlite_url)
     real_fsync = vim._fsync
 
@@ -988,6 +1071,8 @@ def verify_child(args) -> int:
     isolate(Path(args.root))
     model = "envelope-model-2" if args.kill == "shadow" else "envelope-model"
     head = Head(Path(args.root), args.dims, model=model)
+    if not all(head.disposable().values()):
+        return 3
     marker = json.loads(Path(args.root, f"crash-{args.kill}.json").read_text())
     storage = SQLiteStorageProvider(head.config.sqlite_url, head.config.resolved_relay_sqlite_url)
     at_restart, ids_at_restart = committed_state(storage), sql_ids(storage)
@@ -1082,10 +1167,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verify-child":
         return verify_child(args)
     report = {"segment": segment, "c1": c1, "c23": c23}[args.command](args)
-    report |= {"valid": not report["problems"], "platform": sys.platform, "python": sys.version.split()[0],
-               "cpus": os.cpu_count()}
+    verdicts = {name: phase["verdict"] for name, phase in report.items() if isinstance(phase, dict) and "verdict" in phase}
+    report |= {"valid": not report["problems"], "verdicts": verdicts, "platform": sys.platform,
+               "python": sys.version.split()[0], "cpus": os.cpu_count()}
     write_report(args.output, report)
-    return 0 if report["valid"] else 2
+    if not report["valid"]:
+        return 2  # Broken evidence.
+    return 1 if set(verdicts.values()) - {"pass"} else 0  # 1: a measured miss or an inconclusive phase.
 
 
 if __name__ == "__main__":

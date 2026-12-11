@@ -9,7 +9,8 @@ from pathlib import Path
 from evals import vector_envelope as envelope
 
 
-def test_schedule_counts_stalled_and_failed_calls() -> None:
+def test_schedule_counts_stalled_and_failed_calls(monkeypatch) -> None:
+    monkeypatch.setattr(envelope, "GRACE_S", 0.1)
     stalled = envelope.Load("stalled", lambda: time.sleep(0.2) or True, 20).start()
     failing = envelope.Load("failing", lambda: False, 20).start()
     time.sleep(0.5)
@@ -17,7 +18,7 @@ def test_schedule_counts_stalled_and_failed_calls() -> None:
     for load in (stalled, failing):
         load.halt()
     slow = stalled.window([(stalled.t0, end)])
-    assert slow["scheduled"] >= 9 and slow["started"] <= 4 and not slow["sustained"]
+    assert slow["scheduled"] >= 9 and slow["completed"] <= 4 and not slow["sustained"]  # Late, even if run.
     bad = failing.window([(failing.t0, end)])
     assert bad["started"] == bad["scheduled"] and bad["ok"] == 0 and not bad["sustained"]
 
@@ -90,3 +91,51 @@ def test_error_category_keeps_the_class_and_drops_paths() -> None:
     text = 'Traceback:\n  File "C:\\private\\x.py", line 1\nRuntimeError: index under C:\\private failed'
     assert envelope.error_category(text) == "RuntimeError"
     assert envelope.error_category("no exception here", 3) == "exit 3"
+
+
+def test_work_due_before_halt_still_runs() -> None:
+    load = envelope.Load("edge", lambda: True, 10).start()
+    time.sleep(0.25)
+    end = envelope.halt_all([load], [], "edge")
+    assert load.window([(load.t0, end)])["sustained"]
+
+
+def test_relay_ack_must_name_the_sent_delivery() -> None:
+    wrong = {"delivery_id": "other", "state": "delivered", "already_delivered": False}
+    assert not exchange([{"delivery_id": "d1", "claim_token": "c"}], wrong)
+
+
+def test_judge_orders_invalid_over_miss_over_inconclusive() -> None:
+    def verdict(invalid=True, miss=True, inconclusive=True):
+        return envelope.judge({}, invalid={"i": invalid}, miss={"m": miss}, inconclusive={"n": inconclusive})
+    assert verdict()["verdict"] == "pass"
+    assert verdict(inconclusive=False)["verdict"] == "inconclusive"
+    assert verdict(miss=False, inconclusive=False) == {"verdict": "miss", "why": ["m"]}
+    assert verdict(invalid=False, miss=False)["verdict"] == "invalid"
+
+
+def test_net_rows_counts_real_vector_deletions() -> None:
+    workload = {"adds": {"ok": 3}, "supersedes": {"ok": 2}, "retention_deleted": {"vector_rows_deleted": 1,
+                                                                                  "deleted_memory_objects": 4}}
+    assert envelope.net_rows(4, workload)["net_rows_match"]
+    assert not envelope.net_rows(1, workload)["net_rows_match"]  # Memory-object count is not a vector count.
+
+
+def run_c23(monkeypatch, tmp_path: Path, foreground: dict) -> tuple[int, dict, list]:
+    crashed = []
+    monkeypatch.setattr(envelope, "isolate", lambda root: None)
+    monkeypatch.setattr(envelope, "c23_foreground", lambda root, args: foreground)
+    monkeypatch.setattr(envelope, "crash_case", lambda root, args, kill: crashed.append(kill) or
+                        {"qualified": True, "failed": []})
+    out = tmp_path / "report.json"
+    code = envelope.main(["c23", "--output", str(out)])
+    return code, json.loads(out.read_text()), crashed
+
+
+def test_a_failed_phase_cannot_yield_a_valid_report(monkeypatch, tmp_path: Path) -> None:
+    code, report, crashed = run_c23(monkeypatch, tmp_path, {"problems": ["preflight failed"]})
+    assert code == 2 and not report["valid"] and crashed == []  # No crash children on invalid evidence.
+    code, report, crashed = run_c23(monkeypatch, tmp_path, {"problems": [], "steady_10x": {"verdict": "miss"}})
+    assert code == 1 and report["valid"] and report["verdicts"] == {"steady_10x": "miss"} and len(crashed) == 2
+    code, report, _ = run_c23(monkeypatch, tmp_path, {"problems": [], "steady_10x": {"verdict": "pass"}})
+    assert code == 0 and report["valid"]
