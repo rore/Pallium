@@ -23,7 +23,7 @@ DIMS = 4
 
 class Provider(EmbeddingProvider):
     def __init__(self, model: str = "test-model") -> None:
-        self.model, self.calls, self.hook, self.fail = model, 0, None, False
+        self.model, self.calls, self.hook, self.fail, self.short = model, 0, None, False, False
 
     def embed(self, texts, **kwargs):
         self.calls += 1
@@ -31,7 +31,8 @@ class Provider(EmbeddingProvider):
             raise RuntimeError("embedding unavailable")
         if self.hook is not None:
             self.hook()
-        return [[float(len(t) % 7 + 1), 1.0, 0.5, float(i + 1)] for i, t in enumerate(texts)]
+        vectors = [[float(len(t) % 7 + 1), 1.0, 0.5, float(i + 1)] for i, t in enumerate(texts)]
+        return vectors[:-1] if self.short else vectors  # A provider breaking its one-vector-per-input contract.
 
     def dimensions(self) -> int:
         return DIMS
@@ -298,6 +299,27 @@ def test_embedding_failure_does_not_advance_watermark(env):
     embedder._embedding_provider.fail = False
     assert embedder.reconcile() == 1
     assert_exact(holder.index, storage)
+
+
+def test_short_provider_output_never_advances_replay_or_rebuild(env):
+    storage, path = env
+    holder, embedder, _ = start(storage, path, Provider())
+    add_row(storage, "a"), add_row(storage, "bb")
+    embedder._embedding_provider.short = True
+    before = holder.index.applied_rev
+    assert embedder.reconcile() == 0 and holder.index.applied_rev == before
+    embedder._embedding_provider.short = False
+    assert embedder.reconcile() == 2
+    assert_exact(holder.index, storage)
+    # A rebuild fed short output fails instead of publishing a generation with silent holes.
+    provider, rebuild_holder = Provider(), VectorIndexHolder(None, generation_dir=generation_dir(path))
+    provider.short = True
+    coordinator = RebuildCoordinator(
+        storage=storage, embedding_provider=provider, index_holder=rebuild_holder, index_path=path,
+        target_model_name="test-model", target_dimensions=DIMS, target_schema_version=EMBEDDING_SCHEMA_VERSION,
+        reason="test", batch_size=2)
+    coordinator.run_sync()
+    assert coordinator.status()["status"] == "failed" and rebuild_holder.index is None
 
 
 def test_rebuild_catches_writes_behind_cursor_and_deletes_already_scanned(env):

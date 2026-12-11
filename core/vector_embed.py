@@ -41,6 +41,14 @@ def record_provider(storage: StorageProvider, provider: EmbeddingProvider, entry
         storage.vector_record_provider(entry_ids, provider.model_name(), f"dim={provider.dimensions()}")
 
 
+def embed_passages(provider: EmbeddingProvider, texts: list[str]) -> list[list[float]]:
+    """Embed one vector per text; a short or long result raises before any index or watermark change."""
+    vectors = provider.embed(texts, mode="passage") if texts else []
+    if len(vectors) != len(texts):
+        raise ValueError(f"embedding provider returned {len(vectors)} vectors for {len(texts)} texts")
+    return vectors
+
+
 def replay_dirty(
     storage: StorageProvider,
     provider: EmbeddingProvider,
@@ -70,7 +78,7 @@ def replay_dirty(
             return changed
         pending = [(entry_id, rows[entry_id]) for entry_id, _rev in dirty
                    if entry_id in rows and not index.contains(entry_id)]
-        vectors = provider.embed([text for _entry_id, text in pending], mode="passage") if pending else []
+        vectors = embed_passages(provider, [text for _entry_id, text in pending])
         with lock:
             if not is_current():
                 return changed
@@ -170,7 +178,7 @@ class VectorEmbedder:
         index = self._holder.index
         if self._embedding_provider is None or index is None or not entries:
             return False
-        vectors = self._embedding_provider.embed([entry.text_view for entry in entries], mode="passage")
+        vectors = embed_passages(self._embedding_provider, [entry.text_view for entry in entries])
         with self._holder.mutation:
             if self._holder.index is not index:
                 return False

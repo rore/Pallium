@@ -18,7 +18,7 @@ from core.indexing import (
     VECTOR_INDEX_TYPE, build_index_entry, source_item_embedding_text,
 )
 from core.vector_embed import (
-    DAILY_WRITE_BUDGET_BYTES, VectorStateInvalidated, confirmed, replay_dirty, write_and_publish,
+    DAILY_WRITE_BUDGET_BYTES, VectorStateInvalidated, confirmed, embed_passages, replay_dirty, write_and_publish,
     write_spacing_seconds,
 )
 from core.vector_index_holder import VectorIndexHolder
@@ -370,7 +370,7 @@ class RebuildCoordinator:
                 texts.append(text)
                 valid_entries.append(entry)
         if texts:
-            vectors = self._embedding_provider.embed(texts, mode="passage")
+            vectors = embed_passages(self._embedding_provider, texts)
             for entry, vector in zip(valid_entries, vectors):
                 self._shadow.add(entry.id, vector)
         self._cursor = batch[-1].id
