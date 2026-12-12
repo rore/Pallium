@@ -558,8 +558,7 @@ class PalliumService:
             )
             vector_entry = self._vector_embedder.build_source_item_vector_entry(existing_source_item)
             if vector_entry is not None and existing_source_item.processing_status != "pending":
-                if self._vector_embedder.embed_and_persist_vector_entry(vector_entry):
-                    self._vector_embedder.save_vector_index()
+                self._vector_embedder.embed_and_persist_vector_entry(vector_entry)
             return self._build_ingest_result(existing_source_item)
         # Equivalent start retries may use a fresh source ID, but the existing
         # user row remains the single immutable representative of this turn.
@@ -716,8 +715,7 @@ class PalliumService:
         )
         vector_entry = self._vector_embedder.build_source_item_vector_entry(source_item)
         if vector_entry is not None and processing_status != "pending":
-            if self._vector_embedder.embed_and_persist_vector_entry(vector_entry):
-                self._vector_embedder.save_vector_index()
+            self._vector_embedder.embed_and_persist_vector_entry(vector_entry)
 
         return self._build_ingest_result(self._storage.get_source_item(source_item.id))
 
@@ -880,11 +878,15 @@ class PalliumService:
             lease_seconds=lease_seconds,
         )
 
-    def reconcile_vector_index(self, *, raise_errors: bool = False) -> int:
-        """Reconcile SQLite ↔ usearch vector index gaps. Returns count of changes."""
+    def reconcile_vector_index(self, *, raise_errors: bool = False, should_stop=lambda: False) -> int:
+        """Replay SQLite vector changes into the index; returns the count of changes."""
         if raise_errors:
-            return self._vector_embedder.reconcile(batch_size=50, raise_errors=True)
-        return self._vector_embedder.reconcile()
+            return self._vector_embedder.reconcile(batch_size=50, raise_errors=True, should_stop=should_stop)
+        return self._vector_embedder.reconcile(should_stop=should_stop)
+
+    def checkpoint_vector_index(self) -> bool:
+        """Publish the live vector index now (clean close)."""
+        return self._vector_embedder.checkpoint(force=True)
 
     def drain_processing_queue(
         self,
@@ -2076,22 +2078,13 @@ class PalliumService:
             correction_reason=reason,
             index_entries=index_entries,
         )
-        vector_index = self._vector_index
-        vector_index_changed = False
-        if vector_index is not None:
-            for entry_id in old_vector_ids:
-                try:
-                    vector_index.remove(entry_id)
-                    vector_index_changed = True
-                except KeyError:
-                    pass
-                except Exception:  # Correction is already committed.
-                    self._logger.warning("Could not remove stale vector entry %s", entry_id, exc_info=True)
+        try:
+            self._vector_embedder.remove_vector_entries(old_vector_ids)
+        except Exception:  # Correction is already committed; replay removes them.
+            self._logger.warning("Could not remove stale vector entries", exc_info=True)
         for entry in index_entries:
             if entry.index_type == "vector":
-                vector_index_changed |= self._vector_embedder.embed_and_persist_vector_entry(entry)
-        if vector_index_changed:
-            self._vector_embedder.save_vector_index()
+                self._vector_embedder.embed_and_persist_vector_entry(entry)
         return True
 
     def supersede_memory(

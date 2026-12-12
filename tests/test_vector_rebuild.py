@@ -274,34 +274,30 @@ def mock_usearch():
 
 @pytest.mark.xdist_group("vector_rebuild")
 class TestVectorIndexSchemaVersion:
-    @pytestmark_usearch
-    def test_schema_version_in_meta_json(self, mock_usearch, tmp_path: Path):
-        """Schema version is persisted in meta.json on save and loaded back."""
-        from storage.vector_index import VectorIndex
+    def test_schema_version_in_generation_meta(self, tmp_path: Path):
+        """Schema version is carried in the generation metadata and loaded back."""
+        from storage.vector_index import VectorIndex, write_generation
 
-        index_path = tmp_path / "test.index"
-        idx = VectorIndex.create_empty(index_path, dimensions=3, model_name="test-model", embedding_schema_version=2)
+        idx = VectorIndex.create_empty(tmp_path / "test.index", dimensions=3, model_name="test-model", embedding_schema_version=2)
         assert idx.embedding_schema_version == 2
 
-        meta_path = Path(f"{index_path}.meta.json")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        snapshot = idx.capture()
+        digests = write_generation(tmp_path / "gens", "g1", snapshot)
+        meta = idx.generation_meta(snapshot, digests)
         assert meta["embedding_schema_version"] == 2
 
-        loaded = VectorIndex.load(index_path)
+        loaded = VectorIndex.load_generation(tmp_path / "gens", "g1", meta)
         assert loaded.embedding_schema_version == 2
 
-    @pytestmark_usearch
-    def test_schema_version_defaults_to_1(self, mock_usearch, tmp_path: Path):
-        """Loading an old meta.json without embedding_schema_version defaults to 1."""
+    def test_schema_version_defaults_to_1(self, tmp_path: Path):
+        """Loading an old legacy meta.json without embedding_schema_version defaults to 1."""
         from storage.vector_index import VectorIndex
 
         index_path = tmp_path / "test.index"
-        VectorIndex.create_empty(index_path, dimensions=3, model_name="test-model", embedding_schema_version=2)
-
-        meta_path = Path(f"{index_path}.meta.json")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        del meta["embedding_schema_version"]
-        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        Path(f"{index_path}.idmap.json").write_text(json.dumps({"id_to_key": {}}), encoding="utf-8")
+        Path(f"{index_path}.meta.json").write_text(
+            json.dumps({"model_name": "test-model", "dimensions": 3, "entry_count": 0}), encoding="utf-8",
+        )
 
         loaded = VectorIndex.load(index_path)
         assert loaded.embedding_schema_version == 1

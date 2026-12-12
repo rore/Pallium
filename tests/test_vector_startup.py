@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from app.config import AppConfig
-from app.dependencies import build_service, _load_or_create_vector_index
+from app.dependencies import build_service, _load_vector_index
 from providers.embedding.base import EmbeddingProvider
 from retrieval.composite import CompositeRetrievalProvider
 from storage.vector_index import VectorIndexConfig
@@ -194,8 +194,8 @@ class TestBuildServiceVectorEnabled:
             lambda config, *, provider_name: stub_provider,
         )
         monkeypatch.setattr(
-            "app.dependencies._load_or_create_vector_index",
-            lambda config, provider: mock_index,
+            "app.dependencies._load_vector_index",
+            lambda config, provider, storage: (mock_index, ""),
         )
 
         service = build_service(config)
@@ -251,30 +251,35 @@ class TestGracefulDegradation:
         assert service.service._embedding_provider is None
         assert "vector disabled" in caplog.text.lower() or "vector embedding provider failed" in caplog.text.lower()
 
-    def test_usearch_not_installed_disables_vector(self, tmp_path: Path, monkeypatch, caplog) -> None:
-        """If usearch is not installed, _load_or_create_vector_index returns None."""
+    def test_usearch_not_installed_falls_back_to_empty_interim_index(self, tmp_path: Path, caplog) -> None:
+        """Legacy files cannot be read without usearch: startup serves an empty interim index and rebuilds."""
+        from storage.sqlite import SQLiteStorageProvider
+
         index_path = tmp_path / "test.index"
-        vector_config = VectorIndexConfig(
-            enabled=True,
-            index_path=str(index_path),
-            embedding_provider="local",
-        )
-        stub_provider = StubEmbeddingProvider()
+        index_path.write_bytes(b"legacy")
+        Path(f"{index_path}.idmap.json").write_text(json.dumps({"id_to_key": {"a": 0}}), encoding="utf-8")
+        Path(f"{index_path}.meta.json").write_text(json.dumps(
+            {"model_name": "test-model", "dimensions": 4, "entry_count": 1, "embedding_schema_version": 1}
+        ), encoding="utf-8")
+        vector_config = VectorIndexConfig(enabled=True, index_path=str(index_path), embedding_provider="local")
+        storage = SQLiteStorageProvider(f"sqlite:///{tmp_path / 'db.sqlite'}")
 
-        # Simulate usearch ImportError during create_empty
-        from storage import vector_index as vi_module
-        original_create_empty = vi_module.VectorIndex.create_empty
+        with patch.dict("sys.modules", {"usearch": None, "usearch.index": None}), caplog.at_level(logging.WARNING):
+            index, reason = _load_vector_index(vector_config, StubEmbeddingProvider(), storage)
 
-        def mock_create_empty(*args, **kwargs):
-            raise ImportError("No module named 'usearch'")
+        assert index is not None and index.entry_count() == 0
+        assert reason == "no vector checkpoint"
+        assert "legacy vector index not loaded" in caplog.text.lower()
 
-        monkeypatch.setattr(vi_module.VectorIndex, "create_empty", staticmethod(mock_create_empty))
+    def test_numpy_not_installed_disables_vector(self, tmp_path: Path, monkeypatch, caplog) -> None:
+        from storage.sqlite import SQLiteStorageProvider
 
+        monkeypatch.setattr("storage.vector_index.np", None)
+        storage = SQLiteStorageProvider(f"sqlite:///{tmp_path / 'db.sqlite'}")
+        vector_config = VectorIndexConfig(enabled=True, index_path=str(tmp_path / "i"), embedding_provider="local")
         with caplog.at_level(logging.ERROR):
-            result = _load_or_create_vector_index(vector_config, stub_provider)
-
-        assert result is None
-        assert "usearch" in caplog.text.lower()
+            assert _load_vector_index(vector_config, StubEmbeddingProvider(), storage) == (None, "")
+        assert "numpy not installed" in caplog.text.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -320,8 +325,8 @@ class TestModelMismatch:
             lambda config, *, provider_name: stub_provider,
         )
         monkeypatch.setattr(
-            "app.dependencies._load_or_create_vector_index",
-            lambda config, provider: mock_index,
+            "app.dependencies._load_vector_index",
+            lambda config, provider, storage: (mock_index, "model changed: old -> new"),
         )
         monkeypatch.setattr(
             "app.dependencies.build_storage_provider",
@@ -375,8 +380,8 @@ class TestModelMismatch:
             lambda config, *, provider_name: stub_provider,
         )
         monkeypatch.setattr(
-            "app.dependencies._load_or_create_vector_index",
-            lambda config, provider: mock_index,
+            "app.dependencies._load_vector_index",
+            lambda config, provider, storage: (mock_index, ""),
         )
         monkeypatch.setattr(
             "app.dependencies.build_storage_provider",
@@ -389,129 +394,16 @@ class TestModelMismatch:
         assert service.service._vector_index is mock_index
         assert service.service._embedding_provider is stub_provider
 
-    def test_empty_index_skips_model_check(self, tmp_path: Path, monkeypatch) -> None:
-        """If the index is empty, model check is skipped (fresh index created with current model)."""
-        from app.config import EmbeddingProviderConfig
-        from storage.vector_index import VectorIndex
-
-        index_path = tmp_path / "test.index"
-
-        mock_index = MagicMock(spec=VectorIndex)
-        mock_index.entry_count.return_value = 0
-        mock_index.model_name = "whatever-model"
-
-        stub_provider = StubEmbeddingProvider(model="different-model")
-
-        config = _minimal_config(
-            vector_index=VectorIndexConfig(
-                enabled=True,
-                index_path=str(index_path),
-                embedding_provider="local",
-            ),
-            embedding_providers={
-                "local": EmbeddingProviderConfig(
-                    name="local", kind="fastembed", model="different-model",
-                ),
-            },
-        )
-
-        monkeypatch.setattr(
-            "app.dependencies.build_embedding_provider",
-            lambda config, *, provider_name: stub_provider,
-        )
-        monkeypatch.setattr(
-            "app.dependencies._load_or_create_vector_index",
-            lambda config, provider: mock_index,
-        )
-
-        service = build_service(config)
-
-        # Model mismatch ignored because index is empty
-        assert isinstance(service.service._retrieval, CompositeRetrievalProvider)
-        assert service.service._vector_index is mock_index
-
-
 # ---------------------------------------------------------------------------
-# Count mismatch warning
+# _load_vector_index
 # ---------------------------------------------------------------------------
 
-class TestCountMismatch:
+class TestLoadVectorIndex:
 
-    def test_count_mismatch_logs_warning_and_keeps_vector_enabled(self, tmp_path: Path, monkeypatch, caplog) -> None:
-        """When SQLite and index entry counts differ, a warning is logged but vector stays enabled."""
-        from app.config import EmbeddingProviderConfig
-        from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
-        from storage.vector_index import VectorIndex
-
-        index_path = tmp_path / "test.index"
-
-        mock_index = MagicMock(spec=VectorIndex)
-        mock_index.entry_count.return_value = 3
-        mock_index.model_name = "test-model"
-        mock_index.embedding_schema_version = EMBEDDING_SCHEMA_VERSION
-
-        stub_provider = StubEmbeddingProvider(model="test-model")
-
-        # Mock storage to return a different count
-        mock_storage = MagicMock()
-        mock_storage.count_index_entries_by_type.return_value = 5
-
-        config = _minimal_config(
-            vector_index=VectorIndexConfig(
-                enabled=True,
-                index_path=str(index_path),
-                embedding_provider="local",
-            ),
-            embedding_providers={
-                "local": EmbeddingProviderConfig(
-                    name="local", kind="fastembed", model="test-model",
-                ),
-            },
-        )
-
-        monkeypatch.setattr(
-            "app.dependencies.build_embedding_provider",
-            lambda config, *, provider_name: stub_provider,
-        )
-        monkeypatch.setattr(
-            "app.dependencies._load_or_create_vector_index",
-            lambda config, provider: mock_index,
-        )
-        monkeypatch.setattr(
-            "app.dependencies.build_storage_provider",
-            lambda config: mock_storage,
-        )
-
-        with caplog.at_level(logging.WARNING):
-            service = build_service(config)
-
-        # Vector stays enabled despite mismatch
-        assert isinstance(service.service._retrieval, CompositeRetrievalProvider)
-        assert service.service._vector_index is mock_index
-        assert service.service._embedding_provider is stub_provider
-        assert "mismatch" in caplog.text.lower()
-
-
-# ---------------------------------------------------------------------------
-# _load_or_create_vector_index
-# ---------------------------------------------------------------------------
-
-class TestLoadOrCreateVectorIndex:
-
-    def test_usearch_import_error_returns_none(self, tmp_path: Path, caplog) -> None:
-        """When usearch is not installed, _load_or_create_vector_index returns None."""
-        if HAS_USEARCH:
-            pytest.skip("This test requires usearch to NOT be installed")
-
-        index_path = tmp_path / "no_usearch.index"
-        config = VectorIndexConfig(index_path=str(index_path))
-        provider = StubEmbeddingProvider()
-
-        with caplog.at_level(logging.ERROR):
-            result = _load_or_create_vector_index(config, provider)
-
-        assert result is None
-        assert "usearch" in caplog.text.lower()
+    @staticmethod
+    def _storage(tmp_path: Path):
+        from storage.sqlite import SQLiteStorageProvider
+        return SQLiteStorageProvider(f"sqlite:///{tmp_path / 'db.sqlite'}")
 
     @requires_usearch
     def test_creates_empty_when_no_file(self, tmp_path: Path) -> None:
@@ -519,34 +411,45 @@ class TestLoadOrCreateVectorIndex:
         config = VectorIndexConfig(index_path=str(index_path))
         provider = StubEmbeddingProvider(dims=4, model="test-model")
 
-        index = _load_or_create_vector_index(config, provider)
+        index, reason = _load_vector_index(config, provider, self._storage(tmp_path))
 
+        assert reason == "no vector checkpoint"
         assert index is not None
         assert index.entry_count() == 0
         assert index.model_name == "test-model"
         assert index.dimensions == 4
+        assert index.epoch is None  # Interim: never replayed or checkpointed
 
     @requires_usearch
     def test_loads_existing_index(self, tmp_path: Path) -> None:
         from storage.vector_index import VectorIndex
 
+        import numpy as np
+        from usearch.index import Index
+
         index_path = tmp_path / "existing.index"
-        original = VectorIndex.create_empty(index_path, dimensions=4, model_name="saved-model")
-        original.add("entry-1", [0.1, 0.2, 0.3, 0.4])
-        original.save()
+        native = Index(ndim=4, metric="cos", dtype="f32")
+        native.add(0, np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32))
+        native.save(str(index_path))
+        Path(f"{index_path}.idmap.json").write_text(json.dumps({"id_to_key": {"entry-1": 0}}), encoding="utf-8")
+        Path(f"{index_path}.meta.json").write_text(json.dumps(
+            {"model_name": "saved-model", "dimensions": 4, "entry_count": 1, "embedding_schema_version": 1}
+        ), encoding="utf-8")
 
         config = VectorIndexConfig(index_path=str(index_path))
         provider = StubEmbeddingProvider(dims=4, model="saved-model")
 
-        loaded = _load_or_create_vector_index(config, provider)
+        loaded, reason = _load_vector_index(config, provider, self._storage(tmp_path))
 
+        # A legacy file is served as an interim index until the rebuild publishes a generation
+        assert reason == "no vector checkpoint"
         assert loaded is not None
         assert loaded.entry_count() == 1
         assert loaded.model_name == "saved-model"
 
     @requires_usearch
-    def test_returns_none_on_general_error(self, tmp_path: Path, monkeypatch, caplog) -> None:
-        """If loading fails for any reason, returns None gracefully."""
+    def test_returns_empty_interim_on_general_error(self, tmp_path: Path, caplog) -> None:
+        """If loading a legacy file fails, an empty interim index is served."""
         index_path = tmp_path / "bad.index"
         # Create just the meta file with bad data to trigger an error on load
         meta_path = Path(f"{index_path}.meta.json")
@@ -557,16 +460,13 @@ class TestLoadOrCreateVectorIndex:
         config = VectorIndexConfig(index_path=str(index_path))
         provider = StubEmbeddingProvider()
 
-        with caplog.at_level(logging.ERROR):
-            result = _load_or_create_vector_index(config, provider)
+        with caplog.at_level(logging.WARNING):
+            index, reason = _load_vector_index(config, provider, self._storage(tmp_path))
 
-        assert result is None
-        assert "failed to load vector index" in caplog.text.lower()
+        assert index is not None and index.entry_count() == 0
+        assert reason == "no vector checkpoint"
+        assert "legacy vector index not loaded" in caplog.text.lower()
 
-
-# ---------------------------------------------------------------------------
-# CLI commands
-# ---------------------------------------------------------------------------
 
 @requires_usearch
 @pytest.mark.parametrize("vector_exists", [False, True])
@@ -647,11 +547,11 @@ def test_raw_source_backfill_http_startup_and_reopen(tmp_path, monkeypatch, vect
             response = client.get("/status")
             assert response.status_code == 200
             rebuild = response.json()["vector_rebuild"]
-            if vector_exists or reopening:
+            if reopening:
                 assert rebuild is None
             else:
                 assert rebuild["status"] == "completed"
-                assert rebuild["reason"] == "eligible raw sources missing vector entries"
+                assert rebuild["reason"] == "no vector checkpoint"
             response = client.get(
                 f"/source/{source_id}/context", params={"container_ref": "test-container"},
             )
@@ -662,7 +562,7 @@ def test_raw_source_backfill_http_startup_and_reopen(tmp_path, monkeypatch, vect
             )
             assert response.status_code == 200
             assert response.json()["items"][0]["content"] == content
-    assert inventories == ([] if vector_exists else [[source_id]])
+    assert inventories == ([[]] if vector_exists else [[source_id]])
 
 
 class TestCLICommands:
@@ -772,7 +672,10 @@ class TestCLICommands:
             id="si-1",
         )
 
-        mock_storage = MagicMock()
+        from storage.sqlite import SQLiteStorageProvider
+        mock_storage = SQLiteStorageProvider(f"sqlite:///{tmp_path / 'cli.db'}")
+        mock_storage.create_memory_object(memory_obj)
+        mock_storage.create_source_item(source_item)
         entries = [
             IndexEntry(
                 id="e1",
@@ -789,22 +692,8 @@ class TestCLICommands:
                 text_view="other text",
             ),
         ]
-        mock_storage.count_index_entries_by_type.return_value = len(entries)
-
-        def page(index_type, *, after_id=None, limit=None):
-            effective_limit = limit or 128
-            if after_id is None:
-                return entries[:effective_limit]
-            for i, e in enumerate(entries):
-                if e.id == after_id:
-                    return entries[i + 1:i + 1 + effective_limit]
-            return []
-
-        mock_storage.list_index_entries_by_type_page.side_effect = page
-        mock_storage.list_raw_source_vector_backfill_page.return_value = []
-        mock_storage.get_memory_object.return_value = memory_obj
-        mock_storage.get_source_item.return_value = source_item
-        mock_storage.update_index_entry_text_view = MagicMock()
+        for entry in entries:
+            mock_storage.create_index_entry(entry)
 
         monkeypatch.setattr(
             AppConfig,
@@ -824,11 +713,11 @@ class TestCLICommands:
         assert exit_code == 0
 
         # Verify the index was created with the right entries
-        from storage.vector_index import VectorIndex
-        loaded = VectorIndex.load(index_path)
+        from storage.vector_index import VectorIndex, generation_dir
+        state = mock_storage.vector_state()
+        loaded = VectorIndex.load_generation(generation_dir(index_path), state["gen"], state["gen_meta"])
         assert loaded.entry_count() == 2
         assert loaded.known_entry_ids() == frozenset({"e1", "e2"})
-        mock_storage.list_raw_source_vector_backfill_page.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

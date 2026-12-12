@@ -1,4 +1,3 @@
-import json
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -6,9 +5,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from core.models import IndexEntry, SourceItem
-from core.rebuild_coordinator import RebuildCheckpoint, RebuildCoordinator, raw_source_vector_backfill_needed
+from core.rebuild_coordinator import RebuildCoordinator, raw_source_vector_backfill_needed
 from core.vector_index_holder import VectorIndexHolder
-from storage.vector_index import VectorIndex
+from storage.vector_index import VectorIndex, generation_dir
 
 
 def _mock_index() -> VectorIndex:
@@ -85,24 +84,11 @@ def _make_stub_provider(dimensions=8):
     return provider
 
 
-def _make_stub_storage(entries: list[IndexEntry]):
-    storage = MagicMock()
-    storage.list_raw_source_vector_backfill_page = None
-
-    def page(index_type, *, after_id=None, limit=None):
-        effective_limit = limit or 128
-        if after_id is None:
-            return entries[:effective_limit]
-        for i, e in enumerate(entries):
-            if e.id == after_id:
-                return entries[i + 1:i + 1 + effective_limit]
-        return []
-
-    storage.list_index_entries_by_type_page.side_effect = page
-    storage.count_index_entries_by_type.return_value = len(entries)
-    storage.update_index_entry_text_view = MagicMock()
-    storage.get_memory_object = MagicMock(side_effect=KeyError)
-    storage.get_source_item = MagicMock(side_effect=KeyError)
+def _make_stub_storage(entries: list[IndexEntry], tmp_path: Path):
+    from storage.sqlite import SQLiteStorageProvider
+    storage = SQLiteStorageProvider(f"sqlite:///{tmp_path / 'stub.db'}")
+    for entry in entries:
+        storage.create_index_entry(entry)
     return storage
 
 
@@ -110,7 +96,7 @@ def _make_coordinator(tmp_path: Path, entries: list[IndexEntry], **kwargs):
     """Helper to create a coordinator with stubs and a real index path."""
     storage = kwargs.pop("storage", None)
     if storage is None:
-        storage = _make_stub_storage(entries)
+        storage = _make_stub_storage(entries, tmp_path)
     provider = _make_stub_provider(dimensions=kwargs.pop("dimensions", 8))
     holder = VectorIndexHolder()
     index_path = tmp_path / "live.usearch"
@@ -124,96 +110,24 @@ def _make_coordinator(tmp_path: Path, entries: list[IndexEntry], **kwargs):
         target_schema_version=1,
         reason="test rebuild",
         batch_size=kwargs.pop("batch_size", 2),
-        shadow_save_interval=kwargs.pop("shadow_save_interval", 2),
-        on_swap_callback=kwargs.pop("on_swap_callback", None),
     )
     return coordinator, holder, storage, provider
-
-
-class TestRebuildCheckpoint:
-    def test_save_load_roundtrip(self, tmp_path: Path):
-        path = tmp_path / "checkpoint.json"
-        cp = RebuildCheckpoint(
-            status="in_progress",
-            reason="model upgrade",
-            model_name="test-model",
-            dimensions=8,
-            embedding_schema_version=1,
-            temp_index_dir=str(tmp_path / "shadow"),
-            last_processed_entry_id="entry-5",
-            entry_count_total=100,
-            entry_count_processed=50,
-            batch_size=10,
-            started_at="2026-01-01T00:00:00+00:00",
-        )
-        cp.save(path)
-
-        loaded = RebuildCheckpoint.load(path)
-        assert loaded is not None
-        assert loaded.status == "in_progress"
-        assert loaded.reason == "model upgrade"
-        assert loaded.last_processed_entry_id == "entry-5"
-        assert loaded.entry_count_processed == 50
-        assert loaded.entry_count_total == 100
-        assert loaded.updated_at != ""
-
-    def test_load_nonexistent_returns_none(self, tmp_path: Path):
-        path = tmp_path / "nonexistent.json"
-        result = RebuildCheckpoint.load(path)
-        assert result is None
-
-    def test_load_ignores_unknown_fields(self, tmp_path: Path):
-        path = tmp_path / "checkpoint.json"
-        data = {
-            "status": "in_progress",
-            "reason": "test",
-            "model_name": "m",
-            "dimensions": 8,
-            "embedding_schema_version": 1,
-            "temp_index_dir": "/tmp/x",
-            "last_processed_entry_id": None,
-            "entry_count_total": 10,
-            "entry_count_processed": 0,
-            "batch_size": 5,
-            "started_at": "",
-            "updated_at": "",
-            "future_field": "should be ignored",
-        }
-        path.write_text(json.dumps(data), encoding="utf-8")
-        loaded = RebuildCheckpoint.load(path)
-        assert loaded is not None
-        assert loaded.status == "in_progress"
-        assert not hasattr(loaded, "future_field")
 
 
 class TestRebuildCoordinator:
     def test_full_rebuild_completes_and_swaps(self, tmp_path: Path):
         """Full rebuild with 5 entries, batch_size=2 completes and swaps into holder."""
         entries = [_make_entry(f"e-{i}", f"text {i}") for i in range(5)]
-        coordinator, holder, storage, provider = _make_coordinator(
-            tmp_path, entries, batch_size=2, shadow_save_interval=2,
-        )
+        coordinator, holder, storage, provider = _make_coordinator(tmp_path, entries, batch_size=2)
 
         coordinator.run_sync()
 
         assert holder.is_available
         assert holder.index.entry_count() == 5
-        # State file cleaned up
-        state_path = Path(f"{tmp_path / 'live.usearch'}.rebuild_state.json")
-        assert not state_path.exists()
-        # Shadow dir cleaned up
-        shadow_dir = Path(f"{tmp_path / 'live.usearch'}.rebuild")
-        assert not shadow_dir.exists()
-
-    def test_on_swap_callback_invoked(self, tmp_path: Path):
-        """on_swap_callback is called after successful swap."""
-        entries = [_make_entry("e-0", "hello")]
-        callback_called = []
-        coordinator, holder, _, _ = _make_coordinator(
-            tmp_path, entries, on_swap_callback=lambda: callback_called.append(True),
-        )
-        coordinator.run_sync()
-        assert callback_called == [True]
+        # Published generation named in SQLite, rebuild authority released
+        state = storage.vector_state()
+        assert state["gen"] == holder.index.generation is not None
+        assert state["rebuild_op"] is None and state["rebuild_gen"] is None
 
     def test_status_reports_progress(self, tmp_path: Path):
         """Status returns correct progress info."""
@@ -232,7 +146,7 @@ class TestRebuildCoordinator:
         assert status["progress_percent"] == 100.0
 
     def test_stop_before_preparation_skips_work_and_reports_interrupted(self, tmp_path: Path):
-        coordinator, _, _, _ = _make_coordinator(tmp_path, [])
+        coordinator, _, storage, _ = _make_coordinator(tmp_path, [])
         coordinator._stop_event.set()
         prepare = MagicMock()
         rebuild = MagicMock()
@@ -244,7 +158,7 @@ class TestRebuildCoordinator:
         prepare.assert_not_called()
         rebuild.assert_not_called()
         assert coordinator.status()["status"] == "interrupted"
-        assert not coordinator._state_path.exists()
+        assert storage.vector_state()["rebuild_op"] is None
 
     def test_stop_after_thread_start_failure_skips_unstarted_join(self, tmp_path: Path, monkeypatch):
         coordinator, _, _, _ = _make_coordinator(tmp_path, [])
@@ -263,39 +177,37 @@ class TestRebuildCoordinator:
         assert not coordinator._thread.is_alive()
 
     def test_stop_after_preparation_without_checkpoint_skips_rebuild(self, tmp_path: Path):
-        coordinator, _, _, _ = _make_coordinator(tmp_path, [])
+        coordinator, _, storage, _ = _make_coordinator(tmp_path, [])
         prepare = MagicMock(side_effect=coordinator._stop_event.set)
-        rebuild = MagicMock()
         coordinator._start_or_resume = prepare
-        coordinator._rebuild_loop = rebuild
 
         coordinator.run_sync()
 
         prepare.assert_called_once_with()
-        rebuild.assert_not_called()
+        assert coordinator._processed == 0  # The real loop sees the stop and does no work
         assert coordinator.status()["status"] == "interrupted"
-        assert not coordinator._state_path.exists()
+        assert storage.vector_state()["rebuild_op"] is None
 
     def test_stop_after_preparation_preserves_durable_checkpoint(self, tmp_path: Path):
-        coordinator, _, _, _ = _make_coordinator(tmp_path, [])
+        coordinator, _, storage, _ = _make_coordinator(tmp_path, [])
         prepare = coordinator._start_or_resume
-        rebuild = MagicMock()
-        checkpoint_bytes: list[bytes] = []
+        checkpoint_states: list[tuple] = []
 
         def prepare_then_stop() -> None:
             prepare()
-            checkpoint_bytes.append(coordinator._state_path.read_bytes())
+            state = storage.vector_state()
+            checkpoint_states.append((state["rebuild_op"], state["rebuild_r0"]))
             coordinator._stop_event.set()
 
         coordinator._start_or_resume = prepare_then_stop
-        coordinator._rebuild_loop = rebuild
 
         coordinator.run_sync()
 
-        rebuild.assert_not_called()
+        assert coordinator._processed == 0
         assert coordinator.status()["status"] == "interrupted"
-        assert len(checkpoint_bytes) == 1
-        assert coordinator._state_path.read_bytes() == checkpoint_bytes[0]
+        assert len(checkpoint_states) == 1 and checkpoint_states[0][0] is not None
+        state = storage.vector_state()
+        assert (state["rebuild_op"], state["rebuild_r0"]) == checkpoint_states[0]
 
     def test_status_reports_failure_before_checkpoint(self, tmp_path: Path):
         coordinator, _, _, _ = _make_coordinator(tmp_path, [])
@@ -310,12 +222,12 @@ class TestRebuildCoordinator:
         assert "private failure detail" not in str(status)
 
     def test_status_reports_failure_when_checkpoint_save_fails(self, tmp_path: Path, monkeypatch):
-        coordinator, _, _, _ = _make_coordinator(tmp_path, [])
+        coordinator, _, storage, _ = _make_coordinator(tmp_path, [])
 
-        def fail_save(self, path):
+        def fail_begin(op):
             raise OSError("private checkpoint path")
 
-        monkeypatch.setattr(RebuildCheckpoint, "save", fail_save)
+        monkeypatch.setattr(storage, "vector_rebuild_begin", fail_begin)
         coordinator.run_sync()
 
         status = coordinator.status()
@@ -325,54 +237,41 @@ class TestRebuildCoordinator:
         assert "private checkpoint path" not in str(status)
 
     def test_resume_from_checkpoint(self, tmp_path: Path):
-        """Rebuild resumes from a prior checkpoint after simulated crash."""
+        """Rebuild resumes from saved progress after simulated crash."""
         entries = [_make_entry(f"e-{i}", f"text {i}") for i in range(6)]
-        storage = _make_stub_storage(entries)
+        storage = _make_stub_storage(entries, tmp_path)
         provider = _make_stub_provider()
         holder = VectorIndexHolder()
         index_path = tmp_path / "live.usearch"
 
-        # First coordinator: process 1 batch (2 entries), then simulate crash
-        coord1 = RebuildCoordinator(
-            storage=storage,
-            embedding_provider=provider,
-            index_holder=holder,
-            index_path=index_path,
-            target_model_name="test-model",
-            target_dimensions=8,
-            target_schema_version=1,
-            reason="test",
-            batch_size=2,
-            shadow_save_interval=2,
-        )
+        def make():
+            return RebuildCoordinator(
+                storage=storage,
+                embedding_provider=provider,
+                index_holder=holder,
+                index_path=index_path,
+                target_model_name="test-model",
+                target_dimensions=8,
+                target_schema_version=1,
+                reason="test",
+                batch_size=2,
+            )
+
+        # First coordinator: process 1 batch (2 entries), save progress, then simulate crash
+        coord1 = make()
         coord1._start_or_resume()
         coord1._process_one_batch()
-        # Verify checkpoint has progress
-        state_path = Path(f"{index_path}.rebuild_state.json")
-        assert state_path.exists()
-        cp = RebuildCheckpoint.load(state_path)
-        assert cp.entry_count_processed == 2
-        assert cp.last_processed_entry_id == "e-1"
-        # Save the shadow index so resume can load it
-        coord1._shadow_index.save()
+        coord1._save_progress()
+        state = storage.vector_state()
+        assert state["rebuild_cursor"] == "e-1" and state["rebuild_gen"]
 
-        # Second coordinator: resume and complete
-        coord2 = RebuildCoordinator(
-            storage=storage,
-            embedding_provider=provider,
-            index_holder=holder,
-            index_path=index_path,
-            target_model_name="test-model",
-            target_dimensions=8,
-            target_schema_version=1,
-            reason="test",
-            batch_size=2,
-            shadow_save_interval=2,
-        )
+        # Second coordinator: resume and complete without re-embedding the saved batch
+        coord2 = make()
         coord2.run_sync()
 
         assert holder.is_available
         assert holder.index.entry_count() == 6
+        assert provider.embed.call_count == 3  # 1 batch before the crash, 2 after
 
     def test_sqlite_backfill_check_is_bounded_and_handles_states(self, tmp_path: Path):
         from core.indexing import SOURCE_ITEM_CONTENT_TEXT_VIEW, SOURCE_ITEM_VECTOR_TEXT_VIEW, build_index_entry
@@ -653,121 +552,6 @@ class TestRebuildCoordinator:
         assert holder.index.entry_count() == 3
 
 
-class TestCrashRecovery:
-    def test_cleanup_orphaned_rebuild(self, tmp_path: Path):
-        """Shadow dir without state file is cleaned up."""
-        index_path = tmp_path / "live.usearch"
-        shadow_dir = Path(f"{index_path}.rebuild")
-        shadow_dir.mkdir(parents=True)
-        # Create a dummy file in it
-        (shadow_dir / "index.usearch").write_bytes(b"dummy")
-
-        # No state file exists
-        result = RebuildCoordinator.cleanup_orphaned_rebuild(index_path)
-        assert result is True
-        assert not shadow_dir.exists()
-
-    def test_cleanup_does_nothing_when_state_exists(self, tmp_path: Path):
-        """Shadow dir WITH state file is NOT cleaned up."""
-        index_path = tmp_path / "live.usearch"
-        shadow_dir = Path(f"{index_path}.rebuild")
-        shadow_dir.mkdir(parents=True)
-        state_path = Path(f"{index_path}.rebuild_state.json")
-        state_path.write_text("{}", encoding="utf-8")
-
-        result = RebuildCoordinator.cleanup_orphaned_rebuild(index_path)
-        assert result is False
-        assert shadow_dir.exists()
-
-    def test_has_pending_rebuild_returns_checkpoint(self, tmp_path: Path):
-        """Detects a resumable checkpoint file."""
-        index_path = tmp_path / "live.usearch"
-        state_path = Path(f"{index_path}.rebuild_state.json")
-        cp = RebuildCheckpoint(
-            status="in_progress",
-            reason="model change",
-            model_name="test",
-            dimensions=8,
-            embedding_schema_version=1,
-            temp_index_dir=str(tmp_path / "shadow"),
-            last_processed_entry_id="e-10",
-            entry_count_total=50,
-            entry_count_processed=20,
-            batch_size=10,
-        )
-        cp.save(state_path)
-
-        result = RebuildCoordinator.has_pending_rebuild(index_path)
-        assert result is not None
-        assert result.status == "in_progress"
-        assert result.entry_count_processed == 20
-
-    def test_has_pending_rebuild_returns_none(self, tmp_path: Path):
-        """No state file means no pending rebuild."""
-        index_path = tmp_path / "live.usearch"
-        result = RebuildCoordinator.has_pending_rebuild(index_path)
-        assert result is None
-
-    def test_cleanup_does_nothing_when_no_shadow_dir(self, tmp_path: Path):
-        """No shadow dir means nothing to clean."""
-        index_path = tmp_path / "live.usearch"
-        result = RebuildCoordinator.cleanup_orphaned_rebuild(index_path)
-        assert result is False
-
-    def test_recover_interrupted_swap_cleans_old_files(self, tmp_path: Path):
-        """Crash window 2: live files exist + .old remnants → forward cleanup."""
-        from app.main import _recover_interrupted_swap
-
-        index_path = tmp_path / "live.usearch"
-        # Simulate: live files exist + .old remnants from interrupted swap
-        index_path.write_bytes(b"live")
-        Path(f"{index_path}.meta.json").write_text("{}", encoding="utf-8")
-        Path(f"{index_path}.meta.json.old").write_text("{}", encoding="utf-8")
-        Path(f"{index_path}.idmap.json.old").write_text("{}", encoding="utf-8")
-
-        _recover_interrupted_swap(index_path)
-
-        assert not Path(f"{index_path}.meta.json.old").exists()
-        assert not Path(f"{index_path}.idmap.json.old").exists()
-        # Live files untouched
-        assert index_path.exists()
-        assert Path(f"{index_path}.meta.json").exists()
-
-    def test_recover_interrupted_swap_rollback_when_live_missing(self, tmp_path: Path):
-        """Crash window 1: live files missing, .old has good copy → rollback."""
-        from app.main import _recover_interrupted_swap
-
-        index_path = tmp_path / "live.usearch"
-        # Simulate: crash between live→.old rename and shadow→live move
-        # .old files exist but live files do NOT
-        Path(f"{index_path}.old").write_bytes(b"good index data")
-        Path(f"{index_path}.meta.json.old").write_text('{"model_name":"test"}', encoding="utf-8")
-        Path(f"{index_path}.idmap.json.old").write_text('{"entries":{}}', encoding="utf-8")
-
-        _recover_interrupted_swap(index_path)
-
-        # .old files should have been renamed back to live
-        assert index_path.exists()
-        assert index_path.read_bytes() == b"good index data"
-        assert Path(f"{index_path}.meta.json").read_text(encoding="utf-8") == '{"model_name":"test"}'
-        assert Path(f"{index_path}.idmap.json").read_text(encoding="utf-8") == '{"entries":{}}'
-        # .old files should be gone
-        assert not Path(f"{index_path}.old").exists()
-        assert not Path(f"{index_path}.meta.json.old").exists()
-        assert not Path(f"{index_path}.idmap.json.old").exists()
-
-    def test_recover_interrupted_swap_noop_when_no_old_files(self, tmp_path: Path):
-        """No .old files means nothing to recover."""
-        from app.main import _recover_interrupted_swap
-
-        index_path = tmp_path / "live.usearch"
-        index_path.write_bytes(b"live")
-
-        _recover_interrupted_swap(index_path)
-        # No crash, no error
-        assert index_path.exists()
-
-
 class TestFullLifecycle:
     """Integration tests: real VectorIndex, full rebuild lifecycle."""
 
@@ -780,7 +564,6 @@ class TestFullLifecycle:
         old_index = VectorIndex(index_path, dimensions=8, model_name="test-model", embedding_schema_version=1)
         for i in range(10):
             old_index.add(f"entry-{i}", [float(i % 3) / 3.0] * 8)
-        old_index.save()
 
         # 2. Put old index in holder — it's "live"
         holder = VectorIndexHolder(old_index)
@@ -789,7 +572,7 @@ class TestFullLifecycle:
 
         # 3. Set up storage + provider for rebuild
         entries = [_make_entry(f"entry-{i}", text=f"content {i}") for i in range(10)]
-        storage = _make_stub_storage(entries)
+        storage = _make_stub_storage(entries, tmp_path)
         provider = _make_stub_provider(dimensions=8)
 
         # 4. Run rebuild targeting schema_version=2
@@ -803,16 +586,17 @@ class TestFullLifecycle:
             target_schema_version=2,
             reason="schema version: 1 -> 2",
             batch_size=3,
-            shadow_save_interval=3,
         )
         coordinator.run_sync()
 
         # 5. Verify: new index has correct schema and entries
         assert holder.index.embedding_schema_version == 2
         assert holder.index.entry_count() == 10
-        # Old index files replaced
-        reloaded = VectorIndex.load(index_path)
+        # Generation named in SQLite replaces the old index
+        state = storage.vector_state()
+        reloaded = VectorIndex.load_generation(generation_dir(index_path), state["gen"], state["gen_meta"])
         assert reloaded.embedding_schema_version == 2
+        assert reloaded.entry_count() == 10
 
     def test_concurrent_queries_during_background_rebuild(self, tmp_path: Path):
         """Queries against the old index work while rebuild runs in a background thread."""
@@ -823,7 +607,6 @@ class TestFullLifecycle:
         old_index = VectorIndex(index_path, dimensions=8, model_name="test-model", embedding_schema_version=1)
         for i in range(20):
             old_index.add(f"entry-{i}", [0.5] * 8)
-        old_index.save()
 
         holder = VectorIndexHolder(old_index)
 
@@ -837,7 +620,7 @@ class TestFullLifecycle:
         provider.embed.side_effect = slow_embed
 
         entries = [_make_entry(f"entry-{i}", text=f"content {i}") for i in range(20)]
-        storage = _make_stub_storage(entries)
+        storage = _make_stub_storage(entries, tmp_path)
 
         coordinator = RebuildCoordinator(
             storage=storage,
@@ -849,7 +632,6 @@ class TestFullLifecycle:
             target_schema_version=2,
             reason="test",
             batch_size=5,
-            shadow_save_interval=5,
         )
         coordinator.start()
 
@@ -870,7 +652,7 @@ class TestFullLifecycle:
 
     def test_stop_without_timeout_waits_for_worker_and_preserves_checkpoint(self, tmp_path: Path):
         entries = [_make_entry("e-0")]
-        coordinator, _, _, provider = _make_coordinator(tmp_path, entries, batch_size=1)
+        coordinator, _, storage, provider = _make_coordinator(tmp_path, entries, batch_size=1)
         entered = threading.Event()
         release = threading.Event()
 
@@ -896,21 +678,19 @@ class TestFullLifecycle:
         status = coordinator.status()
         assert status is not None
         assert status["status"] == "interrupted"
-        checkpoint = RebuildCheckpoint.load(Path(f"{tmp_path / 'live.usearch'}.rebuild_state.json"))
-        assert checkpoint is not None
-        assert checkpoint.status == "in_progress"
+        assert storage.vector_state()["rebuild_op"] is not None  # Authority kept for resume
 
     def test_stop_without_timeout_waits_during_inventory(self, tmp_path: Path):
         coordinator, holder, storage, _ = _make_coordinator(tmp_path, [])
         entered = threading.Event()
         release = threading.Event()
 
-        def blocked_inventory(index_type, *, after_id=None, limit=None):
+        def blocked_inventory(**kwargs):
             entered.set()
             assert release.wait(timeout=10)
             return []
 
-        storage.list_index_entries_by_type_page.side_effect = blocked_inventory
+        storage.list_raw_source_vector_backfill_page = blocked_inventory
         coordinator.start()
         thread = coordinator._thread
         try:
@@ -928,40 +708,7 @@ class TestFullLifecycle:
         status = coordinator.status()
         assert status is not None
         assert status["status"] == "interrupted"
-        checkpoint = RebuildCheckpoint.load(Path(f"{tmp_path / 'live.usearch'}.rebuild_state.json"))
-        assert checkpoint is None
-
-    def test_on_swap_callback_resets_reconcile(self, tmp_path: Path):
-        """Verify the on_swap_callback mechanism works for reconcile state reset."""
-        index_path = tmp_path / "live.usearch"
-        old_index = VectorIndex(index_path, dimensions=8, model_name="test-model", embedding_schema_version=1)
-        old_index.add("existing-1", [0.5] * 8)
-        old_index.save()
-
-        holder = VectorIndexHolder(old_index)
-        entries = [_make_entry("entry-0", text="hello")]
-        storage = _make_stub_storage(entries)
-        provider = _make_stub_provider(dimensions=8)
-
-        callback_invocations = []
-        coordinator = RebuildCoordinator(
-            storage=storage,
-            embedding_provider=provider,
-            index_holder=holder,
-            index_path=index_path,
-            target_model_name="test-model",
-            target_dimensions=8,
-            target_schema_version=2,
-            reason="test",
-            batch_size=10,
-            shadow_save_interval=10,
-            on_swap_callback=lambda: callback_invocations.append("reset"),
-        )
-        coordinator.run_sync()
-
-        assert callback_invocations == ["reset"]
-        assert holder.index.entry_count() == 1
-
+        assert storage.vector_state()["gen"] is None and storage.vector_state()["rebuild_gen"] is None
 
 def _create_raw_inventory_source(storage, source_id, *, content="é" * 40,
                                  artifact_kind="message", vector_id=None,
@@ -1156,7 +903,6 @@ class TestFilteredRawSourceInventory:
             coordinator, holder, _, provider = _make_coordinator(tmp_path, [], storage=storage)
             old = VectorIndex.create_empty(coordinator._index_path, dimensions=8, model_name="test-model")
             old.add("old", [0.1] * 8)
-            old.save()
             holder.swap(old)
             original_get, hydrated = storage.get_source_item, []
             def get_source(source_id):
@@ -1171,7 +917,7 @@ class TestFilteredRawSourceInventory:
             assert hydrated == ([] if when == "before" else ["a"])
             assert storage.count_index_entries_by_type("vector") == 0
             assert holder.index is old and holder.index.known_entry_ids() == frozenset({"old"})
-            assert coordinator._shadow_index is None and not coordinator._state_path.exists()
+            assert storage.vector_state()["gen"] is None and storage.vector_state()["rebuild_gen"] is None
             provider.embed.assert_not_called()
             # Terminal-state integration is supplied by the separately owned startup slice.
             assert coordinator.status()["status"] == "interrupted"
@@ -1188,12 +934,9 @@ class TestFilteredRawSourceInventory:
             coordinator, holder, _, _ = _make_coordinator(tmp_path, [], storage=storage)
             coordinator._start_or_resume()
             assert coordinator._process_one_batch() == 1
-            coordinator._shadow_index.save()
-            checkpoint_bytes = coordinator._state_path.read_bytes()
-            shadow = coordinator._shadow_dir / "index.usearch"
-            shadow_files = (shadow, Path(f"{shadow}.idmap.json"), Path(f"{shadow}.meta.json"))
-            shadow_bytes = [path.read_bytes() for path in shadow_files]
-            assert RebuildCheckpoint.load(coordinator._state_path).last_processed_entry_id == "z-old"
+            coordinator._save_progress()
+            saved = storage.vector_state()
+            assert saved["rebuild_cursor"] == "z-old"
             _create_raw_inventory_source(storage, "new")
             interrupted, _, _, _ = _make_coordinator(tmp_path, [], storage=storage)
             original_build, original_create = module.build_index_entry, storage.create_index_entry
@@ -1207,15 +950,13 @@ class TestFilteredRawSourceInventory:
                 patch.setattr(storage, "create_index_entry", create)
                 interrupted.run_sync()
             assert storage.find_index_entry("source_item", "new", "vector", "source_content.embedding").id == "a-repaired"
-            assert interrupted._shadow_index is None
-            assert interrupted._state_path.read_bytes() == checkpoint_bytes
-            assert [path.read_bytes() for path in shadow_files] == shadow_bytes
+            state = storage.vector_state()
+            assert (state["rebuild_cursor"], state["rebuild_gen"]) == ("z-old", saved["rebuild_gen"])
             resumed, resumed_holder, _, _ = _make_coordinator(tmp_path, [], storage=storage)
             resumed.run_sync()
             assert resumed.status()["status"] == "completed"
             assert resumed_holder.index.known_entry_ids() == frozenset({"a-repaired", "z-old"})
             assert resumed.status()["entries_total"] == 2
-            assert resumed.status()["entries_processed"] == 2
-            assert not resumed._state_path.exists()
+            assert storage.vector_state()["rebuild_op"] is None
         finally:
             storage.close()

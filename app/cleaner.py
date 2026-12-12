@@ -12,6 +12,7 @@ from app.runtime_logging import emit_runtime_log
 from app.signal_context import graceful_stop
 from core.errors import is_transient_error
 from storage.base import RetentionLeaseLostError, RetentionRunStats
+from storage.sqlite_vector_state import DIRTY_BUDGET_ROWS
 
 _TRANSIENT_MAX_CONSECUTIVE = 10
 
@@ -96,6 +97,7 @@ def run_cleaner(
                 consecutive_transient_errors = 0
                 if stats is not None:
                     _log_retention_stats(cleaner_id, stats)
+                    _enforce_vector_dirty_budget(storage, cleaner_id)
                     # Return the freed pages to the OS after a pass that actually
                     # deleted rows (INCREMENTAL auto-vacuum reclaim; no-op on
                     # legacy auto_vacuum=NONE DBs). Best-effort: never let a reclaim
@@ -131,6 +133,18 @@ def run_cleaner(
                 sleep_fn(run_interval_seconds)
         except KeyboardInterrupt:
             return 0
+
+
+def _enforce_vector_dirty_budget(storage, cleaner_id: str) -> None:
+    """Past the disk budget, revoke the vector checkpoint before dropping replay evidence."""
+    try:
+        if storage.vector_dirty_exceeds(DIRTY_BUDGET_ROWS) and storage.vector_invalidate(DIRTY_BUDGET_ROWS):
+            emit_runtime_log(
+                "cleaner", f"cleaner_id={cleaner_id} vector_dirty_budget_exceeded=1 vector_checkpoint=invalidated",
+                stderr=True,
+            )
+    except Exception as exc:
+        emit_runtime_log("cleaner", f"cleaner_id={cleaner_id} vector_dirty_budget_error={exc}", stderr=True)
 
 
 def _log_retention_stats(cleaner_id: str, stats: RetentionRunStats) -> None:

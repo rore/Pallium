@@ -1179,6 +1179,7 @@ class SQLiteSchemaMixin:
             self._ensure_source_item_workstream_columns()
             self._ensure_memory_object_columns()
             self._ensure_index_entry_columns()
+            self._ensure_vector_state()
             self._ensure_maintenance_state_columns()
             self._ensure_package_processing_columns()
             self._ensure_unique_indexes()

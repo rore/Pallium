@@ -212,7 +212,7 @@ def _run_rebuild_vector_index() -> int:
     from pathlib import Path
 
     from app.config import AppConfig
-    from app.dependencies import build_embedding_provider, build_storage_provider
+    from app.dependencies import acquire_vector_owner, build_embedding_provider, build_storage_provider
     from core.rebuild_coordinator import RebuildCoordinator
     from core.vector_index_holder import VectorIndexHolder
     from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
@@ -236,28 +236,37 @@ def _run_rebuild_vector_index() -> int:
         logger.error("Failed to build embedding provider: %s", exc)
         return 1
 
-    storage = build_storage_provider(config)
-    index_path = Path(vector_config.index_path)
-    holder = VectorIndexHolder()
-
-    coordinator = RebuildCoordinator(
-        storage=storage,
-        embedding_provider=embedding_provider,
-        index_holder=holder,
-        index_path=index_path,
-        target_model_name=embedding_provider.model_name(),
-        target_dimensions=embedding_provider.dimensions(),
-        target_schema_version=EMBEDDING_SCHEMA_VERSION,
-        reason="manual CLI rebuild",
-    )
-    coordinator.run_sync()
-
-    if holder.is_available:
-        logger.info("Rebuild complete: %d entries", holder.index.entry_count())
-        return 0
-    else:
+    # Own the index before opening the store: a running Pallium replays and publishes the same dirty set.
+    try:
+        owner = acquire_vector_owner(config.sqlite_url)
+    except Exception as exc:
+        logger.error("Vector owner lock unavailable: %s", exc)
+        return 1
+    if owner is False:
+        logger.error("The vector index is owned by a running Pallium on this database; stop it before rebuilding.")
+        return 1
+    try:  # The rebuild runs synchronously: nothing publishes after run_sync returns.
+        storage = build_storage_provider(config)
+        holder = VectorIndexHolder()
+        coordinator = RebuildCoordinator(
+            storage=storage,
+            embedding_provider=embedding_provider,
+            index_holder=holder,
+            index_path=Path(vector_config.index_path),
+            target_model_name=embedding_provider.model_name(),
+            target_dimensions=embedding_provider.dimensions(),
+            target_schema_version=EMBEDDING_SCHEMA_VERSION,
+            reason="manual CLI rebuild",
+        )
+        coordinator.run_sync()
+        if holder.is_available:
+            logger.info("Rebuild complete: %d entries", holder.index.entry_count())
+            return 0
         logger.error("Rebuild failed — check logs above")
         return 1
+    finally:
+        if owner:
+            owner.release()
 
 
 def _run_purge_suppressed() -> int:

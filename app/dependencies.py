@@ -51,7 +51,8 @@ from semantic.demo_agent_memory import DemoAgentMemoryPlugin
 from semantic.llm_agent_memory import LLMAgentMemoryPlugin
 from storage.base import StorageProvider
 from storage.sqlite import SQLiteStorageProvider
-from storage.vector_index import VectorIndex, VectorIndexConfig
+import storage.vector_index as vector_index_module
+from storage.vector_index import VectorIndex, VectorIndexConfig, generation_dir
 
 logger = logging.getLogger(__name__)
 
@@ -421,59 +422,24 @@ def _build_service_from_storage(
                 logger.error("Vector embedding provider failed to initialize: %s. Vector disabled.", exc)
                 embedding_provider = None
 
-        # 2. Load or create vector index
+        # 2. Load the generation SQLite names, or serve an interim index while rebuilding
         if embedding_provider is not None:
             with startup_stage("vector_index_load"):
-                vector_index = _load_or_create_vector_index(vector_config, embedding_provider)
+                vector_index, rebuild_reason = _load_vector_index(vector_config, embedding_provider, storage)
+            rebuild_needed = bool(rebuild_reason)
 
-        # Create holder early — rebuild coordinator will swap into it
         if vector_index is not None:
-            index_holder = VectorIndexHolder(vector_index)
+            index_holder = VectorIndexHolder(
+                vector_index, generation_dir=generation_dir(Path(vector_config.index_path)),
+            )
 
-        # 3. Model/schema consistency check — detect need, don't block
-        if vector_index is not None and embedding_provider is not None:
-            from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
-
-            if vector_index.entry_count() > 0:
-                if vector_index.model_name != embedding_provider.model_name():
-                    rebuild_needed = True
-                    rebuild_reason = f"model changed: {vector_index.model_name} -> {embedding_provider.model_name()}"
-                elif vector_index.embedding_schema_version != EMBEDDING_SCHEMA_VERSION:
-                    rebuild_needed = True
-                    rebuild_reason = f"schema version: {vector_index.embedding_schema_version} -> {EMBEDDING_SCHEMA_VERSION}"
-
-        if (
-            not rebuild_needed
-            and vector_index is not None
-            and embedding_provider is not None
-        ):
+        if not rebuild_needed and vector_index is not None and embedding_provider is not None:
             from core.rebuild_coordinator import raw_source_vector_backfill_needed
             with startup_stage("raw_source_backfill_check"):
                 backfill_needed = raw_source_vector_backfill_needed(storage)
             if backfill_needed:
                 rebuild_needed = True
                 rebuild_reason = "eligible raw sources missing vector entries"
-
-        # Check for pending rebuild from prior crash
-        if not rebuild_needed and vector_config.enabled and enable_vector:
-            from core.rebuild_coordinator import RebuildCoordinator
-            pending = RebuildCoordinator.has_pending_rebuild(Path(vector_config.index_path))
-            if pending is not None and pending.status == "in_progress":
-                rebuild_needed = True
-                rebuild_reason = f"resuming: {pending.reason}"
-
-        # 4. Count reconciliation check — warn but continue; runtime reconciliation fills gaps
-        if vector_index is not None and embedding_provider is not None:
-            with startup_stage("vector_counts"):
-                sqlite_count = storage.count_index_entries_by_type("vector")
-                index_count = vector_index.entry_count()
-            if sqlite_count != index_count:
-                logger.warning(
-                    "Vector index count mismatch: SQLite=%d, index=%d. "
-                    "Continuing with reduced recall; runtime reconciliation will backfill.",
-                    sqlite_count,
-                    index_count,
-                )
 
         # 5. Build VectorRetrievalProvider
         if vector_index is not None and embedding_provider is not None:
@@ -572,33 +538,117 @@ def _build_service_from_storage(
     )
 
 
-def _load_or_create_vector_index(
+def _load_vector_index(
     config: VectorIndexConfig,
     embedding_provider: EmbeddingProvider,
-) -> VectorIndex | None:
-    """Load an existing vector index or create a new empty one.
+    storage,
+) -> tuple[VectorIndex | None, str]:
+    """Load the verified generation named by SQLite; otherwise return an interim index and a rebuild reason.
 
-    Returns ``None`` if usearch is not installed or the index cannot be loaded.
+    Returns ``(None, "")`` if numpy (the vector extra) is not installed.
+
+    An interim index (a pre-generation usearch index read once, or an empty
+    index) serves searches but is never replayed or checkpointed; the rebuild
+    publishes its replacement.
     """
     from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
 
     index_path = Path(config.index_path)
-    try:
-        if index_path.exists() and Path(f"{index_path}.meta.json").exists():
-            return VectorIndex.load(index_path)
+    target = (embedding_provider.model_name(), embedding_provider.dimensions(), EMBEDDING_SCHEMA_VERSION)
+    if vector_index_module.np is None:
+        logger.error("numpy not installed. Vector index disabled. pip install 'pallium[vector]'")
+        return None, ""
+    state = storage.vector_state()
+    index: VectorIndex | None = None
+    reason = ""
+    if state["gen"]:
+        try:
+            index = VectorIndex.load_generation(generation_dir(index_path), state["gen"], state["gen_meta"])
+        except Exception as exc:  # Any unreadable checkpoint means a rebuild, never a failed startup.
+            reason = f"vector checkpoint rejected: {exc}"
+            logger.error("Vector checkpoint %s rejected (%s); rebuilding from SQLite", state["gen"], exc)
         else:
-            return VectorIndex.create_empty(
-                index_path,
-                dimensions=embedding_provider.dimensions(),
-                model_name=embedding_provider.model_name(),
-                embedding_schema_version=EMBEDDING_SCHEMA_VERSION,
-            )
-    except ImportError:
-        logger.error("usearch not installed. Vector index disabled. pip install usearch")
+            current = (index.model_name, index.dimensions, index.embedding_schema_version)
+            if current != target:
+                reason = f"model changed: {current} -> {target}"
+                if current[:2] != target[:2]:  # Another model's scores are not comparable; a schema change's are.
+                    index = _empty_target_index(index_path, target)
+            else:
+                index.epoch, index.applied_rev, index.covered_rev = state["epoch"], state["gen_rev"], state["gen_rev"]
+    else:
+        reason = "no vector checkpoint"
+    if not reason and state["rebuild_op"]:
+        reason = "resuming interrupted rebuild"
+    if index is None:
+        try:
+            if index_path.exists() and Path(f"{index_path}.meta.json").exists():
+                index = VectorIndex.load(index_path)  # Pre-generation index, served until the rebuild publishes.
+                if (index.model_name, index.dimensions) != target[:2]:
+                    logger.warning("Legacy vector index is for another model; serving no vectors until the rebuild")
+                    index = None
+        except Exception as exc:
+            logger.warning("Legacy vector index not loaded: %s", exc)
+        if index is None:
+            index = _empty_target_index(index_path, target)
+    return index, reason
+
+
+def acquire_vector_owner(sqlite_url: str):
+    """Claim the one vector-index owner of a main SQLite database, without blocking.
+
+    Returns the held lock, False when another process owns it, or None for a
+    connection-private SQLite memory or temporary database. Shared-cache memory
+    (visible to other engines in this process) and custom VFSes raise. The file is resolved
+    as SQLAlchemy's pysqlite dialect and SQLite open it (a plain filename, or a
+    file: URI only with uri=true), and the lock file sits beside it, so every
+    alias and every home sharing that file meets the same lock. A form that
+    cannot be resolved exactly raises: fail closed.
+    """
+    import re
+    import sys
+    from urllib.parse import parse_qs, unquote, urlsplit
+
+    from sqlalchemy import util
+    from sqlalchemy.engine import make_url
+
+    from app.cli.service import _PalliumLock
+
+    url = make_url(sqlite_url)
+    if url.get_backend_name() != "sqlite" or url.host or url.port or url.username:
+        raise ValueError("unsupported vector owner database URL")
+    if any(not isinstance(value, str) for value in url.query.values()):
+        raise ValueError("repeated SQLite URL parameters")
+    database = url.database or ""
+    if util.asbool(url.query.get("uri", False)) and database.startswith("file:"):
+        # SQLite URI rules: empty or localhost authority, percent-decoded path, Windows "/C:/" drive form.
+        parts = urlsplit(database)
+        if parts.netloc not in ("", "localhost") or parts.fragment:
+            raise ValueError("unsupported SQLite URI authority")
+        params = parse_qs(parts.query)
+        for key, value in url.query.items():
+            params.setdefault(key, []).append(value)
+        if "vfs" in params:
+            raise ValueError("unsupported SQLite VFS")  # e.g. memdb names are shared across connections.
+        path = unquote(parts.path)
+        if "memory" in params.get("mode", []) or path in ("", ":memory:"):
+            if "shared" in params.get("cache", []):
+                raise ValueError("shared-cache SQLite memory is visible to other engines in this process")
+            return None
+        if sys.platform == "win32" and re.match(r"/[A-Za-z]:", path):
+            path = path[1:]
+    elif database in ("", ":memory:"):
         return None
-    except Exception as exc:
-        logger.error("Failed to load vector index: %s. Vector disabled.", exc)
-        return None
+    else:
+        path = database  # Without uri=true even "file:..." is a plain filename.
+    if sys.platform == "win32" and ":" in os.path.splitdrive(path)[1]:
+        raise ValueError("unsupported SQLite filename")  # A stream name, not a file of its own.
+    resolved = Path(os.path.abspath(path)).resolve()
+    lock = _PalliumLock(resolved.with_name(f"{resolved.name}.vector-owner.lock"))
+    return lock if lock.acquire() else False
+
+
+def _empty_target_index(index_path: Path, target: tuple[str, int, int]) -> VectorIndex:
+    return VectorIndex(index_path, target[1], target[0], embedding_schema_version=target[2])
 
 
 def build_claude_wake_registry(relay_sqlite_url: str) -> ClaudeWakeRegistry:

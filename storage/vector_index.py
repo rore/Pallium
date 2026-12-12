@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -8,6 +9,12 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
+
+try:  # The vector extra; configuration imports this module without it.
+    import numpy as np
+except ImportError:
+    np = None
 
 
 @dataclass(frozen=True)
@@ -19,12 +26,12 @@ class VectorIndexConfig:
 
 
 def _require_usearch():
-    """Lazy import guard for usearch. Raises a clear error when not installed."""
+    """Lazy import of usearch, used only to read a pre-generation index once."""
     try:
         from usearch.index import Index
     except ImportError:
         raise ImportError(
-            "usearch is required for vector indexing but is not installed. "
+            "usearch is required to read a pre-generation vector index but is not installed. "
             "Install it with: pip install usearch"
         ) from None
     return Index
@@ -53,205 +60,336 @@ def _atomic_write_json(path: Path, data: dict) -> None:
         raise
 
 
+GENERATION_FORMAT = 3
+_fsync = os.fsync  # Module seam: the cost harness times each flush.
+_CHUNK_ROWS = 8192  # Streaming unit for hash and load: about 25 MB at 768 dimensions.
+# Generation files are written in pieces of this size, each flushed and then followed by an idle
+# pause as long as the flush took. This paces the writer so other commits interleave with small
+# flushes; it is not a bound on their wait (the device and other writers decide that).
+_FLUSH_BYTES = 8 << 20
+
+
+class _View(NamedTuple):
+    """What one search reads. Rows below ``count`` never change in ``matrix``; removal only clears ``valid``."""
+
+    matrix: np.ndarray  # capacity x dimensions, float32, unit-length rows (zero rows stay zero)
+    count: int
+    ids: list[str]  # Row -> entry ID; append-only for this matrix.
+    valid: np.ndarray  # Row -> live flag.
+    rows: dict[str, int]  # Entry ID -> row; replaced with the matrix on compaction.
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """A consistent capture: the shared rows below ``count`` plus a copied live mask and ID list."""
+
+    matrix: np.ndarray
+    count: int
+    valid: np.ndarray
+    ids: list[str]
+
+    @property
+    def entry_count(self) -> int:
+        return int(np.count_nonzero(self.valid))
+
+
+def generation_dir(index_path: Path) -> Path:
+    """Directory of immutable generations; SQLite names the one in use."""
+    return Path(f"{index_path}.generations")
+
+
+def generation_files(directory: Path, gen: str) -> tuple[Path, Path]:
+    return Path(directory) / f"{gen}.f32", Path(directory) / f"{gen}.ids.json"
+
+
+def write_generation(directory: Path, gen: str, snapshot: Snapshot) -> tuple[str, str]:
+    """Stream live rows and IDs to new files, flush them, and return their SHA-256 digests.
+
+    Nothing reads the files until SQLite names them. NumPy slicing, file writes
+    and hashing of large buffers release the GIL, so other threads keep running.
+    """
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    index_file, ids_file = generation_files(directory, gen)
+    rows_hash, live_ids = hashlib.sha256(), []
+    try:
+        step = max(1, _FLUSH_BYTES // max(1, snapshot.matrix.shape[1] * 4))
+        with open(index_file, "xb") as handle:
+            for start in range(0, snapshot.count, step):
+                stop = min(start + step, snapshot.count)
+                keep = snapshot.valid[start:stop]
+                block = np.ascontiguousarray(snapshot.matrix[start:stop][keep])
+                _paced_write(handle, block)
+                rows_hash.update(block)
+                live_ids.extend(snapshot.ids[start + int(i)] for i in np.flatnonzero(keep))
+            handle.flush()
+            _fsync(handle.fileno())
+        ids_bytes = json.dumps(live_ids, separators=(",", ":")).encode()
+        with open(ids_file, "xb") as handle:
+            _paced_write(handle, ids_bytes)
+    except BaseException:
+        delete_generation(directory, gen)
+        raise
+    return rows_hash.hexdigest(), hashlib.sha256(ids_bytes).hexdigest()
+
+
+def _paced_write(handle, data) -> None:
+    view = memoryview(data).cast("B")
+    for start in range(0, len(view), _FLUSH_BYTES):
+        handle.write(view[start:start + _FLUSH_BYTES])
+        handle.flush()
+        flushed = time.perf_counter()
+        _fsync(handle.fileno())
+        time.sleep(time.perf_counter() - flushed)
+
+
+def delete_generation(directory: Path, gen: str | None) -> None:
+    if gen:
+        for path in generation_files(directory, gen):
+            path.unlink(missing_ok=True)
+
+
+def _unit(vector, dimensions: int) -> np.ndarray:
+    row = np.asarray(vector, dtype=np.float32).reshape(-1)
+    if row.shape != (dimensions,) or not np.all(np.isfinite(row)):
+        raise ValueError(f"expected {dimensions} finite values, got shape {row.shape}")
+    norm = float(np.linalg.norm(row))
+    return row / norm if norm > 0.0 else row
+
+
 class VectorIndex:
-    """In-process vector index backed by usearch.
+    """In-process exact cosine vector index on a NumPy float32 matrix.
 
-    Wraps usearch.index.Index(ndim=dims, metric='cos', dtype='f32').
-    Uses exact=True for search (brute-force cosine at current scale).
-
-    Entry ID mapping: bidirectional dict between string UUIDs and usearch
-    integer keys, persisted as {index_path}.idmap.json.
-
-    Metadata file {index_path}.meta.json stores model_name, dimensions,
-    and entry_count.
-
-    Mutations and saves share a per-instance reentrant lock so persistence
-    cannot mix generations while file writes release the GIL. Searches remain
-    concurrent and may briefly miss an entry during an add or remove. Separate
-    instances writing the same path require external coordination.
+    Rows are unit-length (zero vectors stay zero and score 0 in search).
+    Mutations serialize on a per-instance lock; searches take no lock and read
+    one immutable view, so score-to-ID mapping stays coherent while NumPy
+    releases the GIL. A search concurrent with a removal may still see the
+    removed entry once.
     """
 
     def __init__(self, index_path: Path, dimensions: int, model_name: str, embedding_schema_version: int = 1) -> None:
-        Index = _require_usearch()
         self._index_path = Path(index_path)
         self._dimensions = dimensions
         self._model_name = model_name
         self._embedding_schema_version = embedding_schema_version
-        self._index = Index(ndim=dimensions, metric="cos", dtype="f32")
         self._mutation_lock = threading.RLock()
-        self._id_to_key: dict[str, int] = {}
-        self._key_to_id: dict[int, str] = {}
-        self._next_key: int = 0
+        self._view = _View(np.zeros((0, dimensions), dtype=np.float32), 0, [], np.zeros(0, dtype=bool), {})
+        self._dead = 0
+        # Checkpoint position, owned by the index owner: generation, epoch and replayed revision.
+        self.generation: str | None = None
+        self.epoch: int | None = None
+        self.applied_rev: int = 0
+        self.covered_rev: int = 0
+        # When the named generation was committed (load or creation until then): checkpoint pacing anchor.
+        self.committed_at: float = time.monotonic()
+
+    # --- Mutation (serialized) ---
 
     def add(self, entry_id: str, vector: list[float]) -> None:
         """Add or replace a vector for the given entry_id."""
-        import numpy as np
-
+        row = _unit(vector, self._dimensions)  # Validate before any mutation.
         with self._mutation_lock:
-            if entry_id in self._id_to_key:
+            if entry_id in self._view.rows:
                 self.remove(entry_id)
-            key = self._next_key
-            self._next_key += 1
-            self._id_to_key[entry_id] = key
-            self._key_to_id[key] = entry_id
-            self._index.add(key, np.array(vector, dtype=np.float32))
+            view = self._view
+            if view.count == len(view.matrix):
+                view = self._resize(view, max(1024, view.count + view.count // 8))
+            view.matrix[view.count] = row
+            view.valid[view.count] = True
+            view.ids.append(entry_id)
+            view.rows[entry_id] = view.count
+            self._view = view._replace(count=view.count + 1)  # Publish the row last.
+
+    def reserve(self, rows: int) -> None:
+        """Make room for ``rows`` entries up front, so a known-size build never copies the matrix to grow."""
+        with self._mutation_lock:
+            if rows > len(self._view.matrix):
+                self._resize(self._view, rows)
 
     def remove(self, entry_id: str) -> None:
         """Remove a vector by entry_id. Raises KeyError if not found."""
         with self._mutation_lock:
-            if entry_id not in self._id_to_key:
-                raise KeyError(entry_id)
-            key = self._id_to_key.pop(entry_id)
-            del self._key_to_id[key]
-            self._index.remove(key)
+            view = self._view
+            row = view.rows.pop(entry_id)
+            view.valid[row] = False
+            self._dead += 1
+            if self._dead > max(1024, view.count // 4):
+                self._compact()
+
+    def _resize(self, view: _View, capacity: int) -> _View:
+        matrix = np.empty((capacity, self._dimensions), dtype=np.float32)
+        matrix[:view.count] = view.matrix[:view.count]
+        valid = np.zeros(capacity, dtype=bool)
+        valid[:view.count] = view.valid[:view.count]
+        view = view._replace(matrix=matrix, valid=valid)
+        self._view = view  # Earlier views keep the old arrays for searches in flight.
+        return view
+
+    def _compact(self) -> None:
+        view = self._view
+        live = np.flatnonzero(view.valid[:view.count])
+        matrix = np.empty((max(1024, len(live) + len(live) // 8), self._dimensions), dtype=np.float32)
+        for start in range(0, len(live), _CHUNK_ROWS):
+            chunk = live[start:start + _CHUNK_ROWS]
+            matrix[start:start + len(chunk)] = view.matrix[chunk]
+        ids = [view.ids[int(i)] for i in live]
+        valid = np.zeros(len(matrix), dtype=bool)
+        valid[:len(live)] = True
+        self._view = _View(matrix, len(live), ids, valid, {entry_id: row for row, entry_id in enumerate(ids)})
+        self._dead = 0
+
+    # --- Reads (lock-free) ---
 
     def search(self, query_vector: list[float], k: int) -> list[tuple[str, float]]:
-        """Returns (entry_id, cosine_similarity) sorted descending by similarity.
-
-        Uses exact=True for brute-force cosine search at current scale.
-        """
-        if not self._id_to_key:
+        """Returns (entry_id, cosine_similarity) sorted by similarity, then ID."""
+        view = self._view
+        query = _unit(query_vector, self._dimensions)
+        if view.count == 0 or k <= 0:
             return []
-        import numpy as np
+        scores = view.matrix[:view.count] @ query
+        scores[~view.valid[:view.count]] = -np.inf
+        top = min(k, view.count)
+        cutoff = scores[np.argpartition(-scores, top - 1)[top - 1]]
+        rows = np.flatnonzero(scores >= cutoff)  # Every tie at the cutoff, so ID order decides it.
+        hits = [(view.ids[int(row)], float(scores[row])) for row in rows if np.isfinite(scores[row])]
+        hits.sort(key=lambda item: (-item[1], item[0]))
+        return hits[:top]
 
-        effective_k = min(k, len(self._id_to_key))
-        results = self._index.search(np.array(query_vector, dtype=np.float32), effective_k, exact=True)
+    def score_subset(self, query_vector: list[float], entry_ids: list[str]) -> list[tuple[str, float]]:
+        view = self._view
+        query = _unit(query_vector, self._dimensions)
+        query_zero = not query.any()
         hits: list[tuple[str, float]] = []
-        for i in range(len(results.keys)):
-            key = int(results.keys[i])
-            if key in self._key_to_id:
-                # usearch cosine metric returns distance; similarity = 1 - distance
-                distance = float(results.distances[i])
-                similarity = 1.0 - distance
-                hits.append((self._key_to_id[key], similarity))
-        hits.sort(key=lambda x: x[1], reverse=True)
-        return hits
-
-    def score_subset(
-        self, query_vector: list[float], entry_ids: list[str]
-    ) -> list[tuple[str, float]]:
-        import math
-        import numpy as np
-
-        get = getattr(self._index, "get", None)
-        if get is None:
-            raise NotImplementedError("native vector index does not support keyed reads")
-        unique_ids = list(dict.fromkeys(entry_ids))
-        keys = [self._id_to_key.get(entry_id) for entry_id in unique_ids]
-        present = [(entry_id, key) for entry_id, key in zip(unique_ids, keys) if key is not None]
-        if not present:
-            return []
-        vectors = get([key for _entry_id, key in present])
-        if vectors is None:
-            return []
-        if isinstance(vectors, tuple):
-            vectors = vectors if len(vectors) == len(present) else vectors[0]
-        query = np.asarray(query_vector, dtype=np.float32)
-        query_norm = math.sqrt(float(np.dot(query, query)))
-        hits: list[tuple[str, float]] = []
-        for (entry_id, _key), vector in zip(present, vectors):
-            if vector is None:
+        for entry_id in dict.fromkeys(entry_ids):
+            row = view.rows.get(entry_id)
+            if row is None or row >= view.count or not view.valid[row]:
                 continue
-            vector = np.asarray(vector, dtype=np.float32)
-            vector_norm = math.sqrt(float(np.dot(vector, vector)))
+            vector = view.matrix[row]
+            vector_zero = not vector.any()
             similarity = (
-                1.0
-                if query_norm == 0.0 and vector_norm == 0.0
-                else 0.0
-                if query_norm == 0.0 or vector_norm == 0.0
-                else float(np.dot(query, vector) / (query_norm * vector_norm))
+                1.0 if query_zero and vector_zero
+                else 0.0 if query_zero or vector_zero
+                else float(np.dot(query, vector))
             )
             hits.append((entry_id, similarity))
         hits.sort(key=lambda item: (-item[1], item[0]))
         return hits
 
-    def save(self) -> None:
-        """Persist the index, ID map, and metadata to disk.
+    def vector(self, entry_id: str) -> np.ndarray | None:
+        """Return the stored unit-length vector for entry_id, or None."""
+        view = self._view
+        row = view.rows.get(entry_id)
+        return None if row is None or row >= view.count else view.matrix[row].copy()
 
-        JSON sidecar files are written atomically via temp file + os.replace.
-        meta.json is written LAST so its mtime serves as the change indicator.
-        """
-        with self._mutation_lock:
-            self._index_path.parent.mkdir(parents=True, exist_ok=True)
-            # 1. Binary index (atomic via temp + replace)
-            tmp_index = self._index_path.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
-            try:
-                # Native path saving holds the GIL during disk I/O; Python writing releases it.
-                tmp_index.write_bytes(self._index.save())
-                _replace_with_retry(str(tmp_index), str(self._index_path))
-            except BaseException:
-                tmp_index.unlink(missing_ok=True)
-                raise
-            # 2. ID map (atomic)
-            idmap_path = Path(f"{self._index_path}.idmap.json")
-            idmap_data = {
-                "id_to_key": self._id_to_key,
-                "next_key": self._next_key,
-            }
-            _atomic_write_json(idmap_path, idmap_data)
-            # 3. Meta LAST (atomic — its mtime is the freshness signal)
-            meta_path = Path(f"{self._index_path}.meta.json")
-            meta_data = {
-                "model_name": self._model_name,
-                "dimensions": self._dimensions,
-                "entry_count": len(self._id_to_key),
-                "embedding_schema_version": self._embedding_schema_version,
-            }
-            _atomic_write_json(meta_path, meta_data)
+    def contains(self, entry_id: str) -> bool:
+        """Return whether a vector exists for entry_id."""
+        return entry_id in self._view.rows
 
-    @classmethod
-    def load(cls, index_path: Path) -> VectorIndex:
-        """Load a previously saved index from disk."""
-        meta_path = Path(f"{index_path}.meta.json")
-        meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
-        model_name = meta_data["model_name"]
-        dimensions = meta_data["dimensions"]
-        embedding_schema_version = meta_data.get("embedding_schema_version", 1)
-
-        instance = cls(index_path, dimensions, model_name, embedding_schema_version=embedding_schema_version)
-
-        idmap_path = Path(f"{index_path}.idmap.json")
-        idmap_data = json.loads(idmap_path.read_text(encoding="utf-8"))
-        instance._id_to_key = {k: int(v) for k, v in idmap_data["id_to_key"].items()}
-        instance._key_to_id = {v: k for k, v in instance._id_to_key.items()}
-        instance._next_key = idmap_data["next_key"]
-
-        # Loading an empty persisted usearch index can crash the Windows native runtime.
-        if meta_data.get("entry_count", 0) > 0 and index_path.exists() and index_path.stat().st_size > 0:
-            instance._index.load(str(index_path))
-
-        return instance
-
-    @classmethod
-    def create_empty(cls, index_path: Path, dimensions: int, model_name: str, embedding_schema_version: int = 1) -> VectorIndex:
-        """Create a new empty index and persist it immediately."""
-        instance = cls(index_path, dimensions, model_name, embedding_schema_version=embedding_schema_version)
-        instance.save()
-        return instance
+    def known_entry_ids(self) -> frozenset[str]:
+        """Return the set of entry IDs currently in the index."""
+        return frozenset(self._view.rows)
 
     def entry_count(self) -> int:
         """Return the number of entries currently in the index."""
-        return len(self._id_to_key)
+        return len(self._view.rows)
 
     @property
     def model_name(self) -> str:
-        """Return the model name this index was built with."""
         return self._model_name
 
     @property
     def dimensions(self) -> int:
-        """Return the dimensionality of the vectors in this index."""
         return self._dimensions
 
     @property
     def embedding_schema_version(self) -> int:
-        """Return the embedding schema version this index was built with."""
         return self._embedding_schema_version
 
-    def contains(self, entry_id: str) -> bool:
-        """Return whether a vector exists for entry_id."""
-        return entry_id in self._id_to_key
+    # --- Persistence ---
 
-    def known_entry_ids(self) -> frozenset[str]:
-        """Return the set of entry IDs currently in the index."""
-        return frozenset(self._id_to_key.keys())
+    def capture(self) -> Snapshot:
+        """Capture a consistent snapshot without copying vectors: rows below the count never change."""
+        with self._mutation_lock:
+            view = self._view
+            return Snapshot(view.matrix, view.count, view.valid[:view.count].copy(), view.ids[:view.count])
+
+    def generation_meta(self, snapshot: Snapshot, digests: tuple[str, str]) -> dict:
+        return {
+            "format": GENERATION_FORMAT,
+            "model_name": self._model_name,
+            "dimensions": self._dimensions,
+            "embedding_schema_version": self._embedding_schema_version,
+            "entry_count": snapshot.entry_count,
+            "index_sha256": digests[0],
+            "ids_sha256": digests[1],
+        }
+
+    @classmethod
+    def load_generation(cls, directory: Path, gen: str, meta: dict) -> VectorIndex:
+        """Load a generation named by SQLite after verifying it; raises ValueError on any mismatch."""
+        if not isinstance(meta, dict) or meta.get("format") != GENERATION_FORMAT:
+            raise ValueError(f"unsupported generation format {meta.get('format')!r}")
+        index_file, ids_file = generation_files(directory, gen)
+        count, dimensions = int(meta["entry_count"]), int(meta["dimensions"])
+        try:
+            ids_bytes = ids_file.read_bytes()
+            size = index_file.stat().st_size
+        except OSError as exc:
+            raise ValueError(f"generation files unreadable: {exc}") from None
+        if hashlib.sha256(ids_bytes).hexdigest() != meta["ids_sha256"]:
+            raise ValueError("ID list hash mismatch")
+        ids = json.loads(ids_bytes)
+        if not isinstance(ids, list) or len(ids) != count or len(set(ids)) != count:
+            raise ValueError("ID list does not match the recorded count or has duplicates")
+        if size != count * dimensions * 4:
+            raise ValueError("vector file size does not match the recorded count")
+        instance = cls(Path(directory) / gen, dimensions, meta["model_name"],
+                       embedding_schema_version=meta["embedding_schema_version"])
+        matrix = np.empty((max(1024, count + count // 8), dimensions), dtype=np.float32)
+        rows_hash = hashlib.sha256()
+        with open(index_file, "rb") as handle:
+            for start in range(0, count, _CHUNK_ROWS):
+                block = matrix[start:min(start + _CHUNK_ROWS, count)]
+                if handle.readinto(memoryview(block).cast("B")) != block.nbytes:
+                    raise ValueError("vector file is truncated")
+                rows_hash.update(block)
+        if rows_hash.hexdigest() != meta["index_sha256"]:
+            raise ValueError("vector file hash mismatch")
+        valid = np.zeros(len(matrix), dtype=bool)
+        valid[:count] = True
+        instance._view = _View(matrix, count, ids, valid, {entry_id: row for row, entry_id in enumerate(ids)})
+        instance.generation = gen
+        return instance
+
+    @classmethod
+    def load_checkpoint(cls, connection, index_path: Path) -> VectorIndex:
+        """Load the generation that SQLite names (read-only tools; ``connection`` is a sqlite3 connection)."""
+        row = connection.execute("SELECT gen, gen_meta FROM vector_state WHERE id = 1").fetchone()
+        if not row or not row[0]:
+            raise FileNotFoundError("no vector checkpoint is named in SQLite")
+        return cls.load_generation(generation_dir(index_path), row[0], json.loads(row[1]))
+
+    @classmethod
+    def load(cls, index_path: Path) -> VectorIndex:
+        """Read a pre-generation usearch index once, as the interim index during the bootstrap rebuild."""
+        index_path = Path(index_path)
+        meta = json.loads(Path(f"{index_path}.meta.json").read_text(encoding="utf-8"))
+        idmap = json.loads(Path(f"{index_path}.idmap.json").read_text(encoding="utf-8"))
+        instance = cls(index_path, meta["dimensions"], meta["model_name"],
+                       embedding_schema_version=meta.get("embedding_schema_version", 1))
+        id_to_key = {entry_id: int(key) for entry_id, key in idmap["id_to_key"].items()}
+        # Loading an empty usearch index can crash the Windows native runtime.
+        if id_to_key and index_path.exists() and index_path.stat().st_size > 0:
+            native = _require_usearch()(ndim=meta["dimensions"], metric="cos", dtype="f32")
+            native.load(str(index_path))
+            keys = np.fromiter(id_to_key.values(), dtype=np.uint64, count=len(id_to_key))
+            vectors = native.get(keys)
+            for entry_id, vector in zip(id_to_key, vectors):
+                if vector is not None:
+                    instance.add(entry_id, vector)
+        return instance
+
+    @classmethod
+    def create_empty(cls, index_path: Path, dimensions: int, model_name: str,
+                     embedding_schema_version: int = 1) -> VectorIndex:
+        """Create a new empty in-memory index."""
+        return cls(index_path, dimensions, model_name, embedding_schema_version=embedding_schema_version)

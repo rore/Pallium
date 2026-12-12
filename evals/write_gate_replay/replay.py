@@ -139,9 +139,9 @@ def load_memories(con: sqlite3.Connection, types: Optional[set[str]]) -> list[Me
 def attach_vectors(con: sqlite3.Connection, mems: list[MemRow], index_basename_path: Path) -> dict:
     """Attach a single deterministic vector per memory_object. Returns coverage stats.
 
-    `index_basename_path` is the full path to the usearch index file (e.g.
-    `~/.pallium/data/vector_index`). The sidecars are at
-    `<basename>.idmap.json` and `<basename>.meta.json`.
+    `index_basename_path` is the configured vector index path (e.g.
+    `~/.pallium/data/vector_index`); the checkpoint SQLite names lives in
+    `<basename>.generations/`.
     """
     # Pull all vector index entries for memory_objects.
     rows = con.execute(
@@ -162,20 +162,8 @@ def attach_vectors(con: sqlite3.Connection, mems: list[MemRow], index_basename_p
         entries.sort(key=lambda t: (_TEXT_VIEW_RANK.get(t[0], 999), t[1]))
         chosen_iid_by_mid[mid] = entries[0][1]
 
-    # Load idmap.
-    idmap_path = Path(f"{index_basename_path}.idmap.json")
-    with open(idmap_path) as f:
-        idmap = json.load(f)
-    id_to_key = idmap["id_to_key"]
-
-    # Load usearch index.
-    from usearch.index import Index
-    meta_path = Path(f"{index_basename_path}.meta.json")
-    with open(meta_path) as f:
-        meta = json.load(f)
-    ndim = int(meta["dimensions"])
-    idx = Index(ndim=ndim, metric="cos")
-    idx.load(str(index_basename_path))
+    from storage.vector_index import VectorIndex
+    idx = VectorIndex.load_checkpoint(con, index_basename_path)
 
     coverage_total = 0
     coverage_with_vec = 0
@@ -188,10 +176,7 @@ def attach_vectors(con: sqlite3.Connection, mems: list[MemRow], index_basename_p
         iid = chosen_iid_by_mid.get(m.mid)
         if not iid:
             continue
-        key = id_to_key.get(iid)
-        if key is None:
-            continue
-        v = idx.get(int(key))
+        v = idx.vector(iid)
         if v is None:
             continue
         # Defensive normalize (already normalized by provider; cheap to verify).
@@ -848,25 +833,14 @@ def main() -> int:
     # Surface the resolved index path + entry count up front so future
     # path-mismatch bugs (e.g. an orphaned snapshot vs the live index)
     # are visible immediately.
-    meta_for_print = Path(f"{index_basename_path}.meta.json")
-    if not index_basename_path.exists():
+    generations = Path(f"{index_basename_path}.generations")
+    if not generations.is_dir():
         raise SystemExit(
-            f"Vector index file not found: {index_basename_path}\n"
+            f"Vector checkpoint directory not found: {generations}\n"
             f"  --vector-index={args.vector_index!r} --index-basename={args.index_basename!r}\n"
             f"  PALLIUM_VECTOR_INDEX_PATH={os.environ.get('PALLIUM_VECTOR_INDEX_PATH', '<unset>')!r}"
         )
-    if not meta_for_print.exists():
-        raise SystemExit(f"Vector index meta sidecar not found: {meta_for_print}")
-    try:
-        _meta_preview = json.loads(meta_for_print.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        raise SystemExit(f"Could not read meta sidecar {meta_for_print}: {e}")
-    print(
-        f"Resolved vector index: {index_basename_path}  "
-        f"(entries={_meta_preview.get('entry_count', '?')}, "
-        f"model={_meta_preview.get('model_name', '?')}, "
-        f"dims={_meta_preview.get('dimensions', '?')})"
-    )
+    print(f"Resolved vector index: {index_basename_path} (checkpoint named in SQLite)")
 
     # Read-only connection (URI mode).
     con_uri = f"file:{db_path}?mode=ro"

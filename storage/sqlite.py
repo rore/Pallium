@@ -54,6 +54,7 @@ from storage.sqlite_schema import (
     insert_lexical_fts_row,
 )
 from storage.sqlite_search import SQLiteSearchMixin
+from storage.sqlite_vector_state import SQLiteVectorStateMixin
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +115,7 @@ class SQLiteStorageProvider(
     SQLiteSearchMixin,
     SQLiteQueueMixin,
     SQLiteRetentionMixin,
+    SQLiteVectorStateMixin,
     SQLiteSchemaMixin,
     SQLiteCodecMixin,
     StorageProvider,
