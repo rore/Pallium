@@ -13,7 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
@@ -59,7 +59,39 @@ def test_legacy_admitted_anchor_outside_page_settles(client, tmp_path):
     _scenario(client, tmp_path, legacy=False, anchor=True)
 
 
-def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False, anchor=False):
+@pytest.mark.parametrize("baseline", [
+    pytest.param(True, marks=pytest.mark.skipif(
+        os.environ.get("PALLIUM_OPENCODE_IN_PAGE_BASELINE") != "1", reason="requires the pre-2.5.1 plugin")),
+    False,
+])
+def test_stock_251_same_owner_in_page(client, tmp_path, baseline):
+    _stock_251_in_page(client, tmp_path, baseline=baseline)
+
+
+@pytest.mark.parametrize("reload_case", [
+    pytest.param("baseline", marks=pytest.mark.skipif(
+        os.environ.get("PALLIUM_OPENCODE_IN_PAGE_BASELINE") != "1", reason="requires the version-only plugin")),
+    "admitted",
+    "admission-lost",
+])
+def test_stock_251_reload_in_page(client, tmp_path, reload_case):
+    _stock_251_in_page(client, tmp_path, reload_case=reload_case)
+
+
+def _stock_251_in_page(client, tmp_path, *, baseline=False, reload_case=None):
+    from anyio.from_thread import start_blocking_portal
+
+    with start_blocking_portal(**client.async_backend) as portal:
+        client.portal = portal
+        try:
+            _scenario(client, tmp_path, legacy=False, anchor=True, in_page=True, baseline=baseline,
+                      reload_case=reload_case)
+        finally:
+            client.portal = None
+
+
+def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False, anchor=False,
+              in_page=False, baseline=False, reload_case=None):
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -70,10 +102,17 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
     ops = []
     timeline = []  # (monotonic, wall, label)
     prov = {"hold": threading.Event(), "held": threading.Event(), "requests": []}
+    provider_payloads = []
     seen = {"inbox": set(), "msg": {}, "acked": False, "leaks": [], "polls": 0}
     fault = {"n": 0, "first": None, "second": None, "ack_by": None}
     issues = []  # every issue op as the app saw it: marker present, app answer
     acks = []  # successful ordinary ACK responses
+    history_pages = tmp_path / "in-page-evidence.jsonl"
+    hide_observed = tmp_path / "in-page-context-hidden"
+    if in_page:
+        store = client.app.state.pallium_service._storage
+        assert Path(store._engine.url.database).resolve() == (tmp_path / "test.db").resolve()
+        assert Path(store._relay_engine.url.database).resolve() == (tmp_path / "test-relay.db").resolve()
 
     def note(label):
         timeline.append((time.monotonic(), time.time(), label))
@@ -85,6 +124,15 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         def _relay(self, method):
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0))) if method == "POST" else None
             body = json.loads(raw) if raw and self.path.startswith("/relay/opencode/wake") else {}
+            if reload_case == "admission-lost" and body.get("operation") == "admitted" and not fault.get("terminal_open"):
+                ops.append({"op": "admitted", "status": 503, "owner": body["owner_id"], "body": body})
+                data = b'{"detail":{"code":"relay_busy","retryable":true}}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if anchor and body.get("operation") == "terminal" and not fault.get("terminal_open"):
                 ops.append({"op": "terminal-refused", "status": 503, "owner": body.get("owner_id"), "at": time.monotonic()})
                 data = json.dumps({"detail": {"code": "relay_busy", "retryable": True}}).encode()
@@ -121,7 +169,9 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 ops.append({"op": body["operation"], "status": response.status_code, "owner": body.get("owner_id"),
                             "issue": response.json().get("issue") if response.is_success else None,
                             "text": response.text if body["operation"] in ("context", "enroll") else None, "at": time.monotonic(),
-                            "body": body if body["operation"] in ("enroll", "terminal") else None})
+                             "body": body if body["operation"] in ("enroll", "terminal", "admitted") else None,
+                             "wake": response.json().get("wake") if in_page and body["operation"] == "poll"
+                             and response.is_success else None})
                 note(f"relay op {body['operation']} status={response.status_code}" + (
                     f" issue={ops[-1]['issue']}" if body["operation"] == "issue" else ""))
                 if is_issue and nth <= 2:
@@ -166,6 +216,8 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
 
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if in_page or probe:
+                provider_payloads.append(json.dumps(req, ensure_ascii=False))
             msgs = req.get("messages", [])
             last = msgs[-1] if msgs else {}
             users = [m for m in msgs if m.get("role") == "user"]
@@ -195,15 +247,27 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
 
     relay = ThreadingHTTPServer(("localhost", 0), RelayHTTP)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    if in_page:
+        assert {relay.server_port, provider.server_port}.isdisjoint({0, 19836})
     for server in (relay, provider):
         threading.Thread(target=server.serve_forever, daemon=True).start()
+    plugin_source = Path(os.environ.get("PALLIUM_OPENCODE_NATIVE_PLUGIN_DIR", PLUGINS))
     for name in ("pallium-v2.mjs", "pallium-common.mjs"):
-        shutil.copy2(PLUGINS / name, tmp_path / "plugin" / name)
+        shutil.copy2(plugin_source / name, tmp_path / "plugin" / name)
     hide = tmp_path / "hide_from_context"
     (tmp_path / "plugin" / "index.js").write_text("export { default } from './pallium-v2.mjs';\n" if not anchor else (
         # Test-only view: production's context no longer showed the old input. Everything else is the stock host.
-        "import base from './pallium-v2.mjs';\nimport { existsSync, readFileSync } from 'node:fs';\n"
+        "import base from './pallium-v2.mjs';\nimport { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';\n"
         f"const flag = {json.dumps(str(hide))};\n"
+        + ((f"const observed = {json.dumps(str(hide_observed))}, pages = {json.dumps(str(history_pages))};\n"
+            "const fetchOriginal = globalThis.fetch;\n"
+            "globalThis.fetch = async (input, options) => {\n"
+            "  const response = await fetchOriginal(input, options), url = new URL(input?.url ?? input);\n"
+            "  if (response.ok && url.pathname.endsWith('/message') && url.search === '?limit=200&order=desc')\n"
+            "    appendFileSync(pages, JSON.stringify(await response.clone().json()) + '\\n');\n"
+            "  return response;\n"
+            "};\n") if in_page else "const observed = null;\n")
+        +
         "const view = (session) => new Proxy(session, { get(target, key) {\n"
         "  const value = target[key];\n"
         "  if (key !== 'context') return typeof value === 'function' ? value.bind(target) : value;\n"
@@ -212,6 +276,7 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         "    if (!existsSync(flag)) return result;\n"
         "    const hidden = readFileSync(flag, 'utf8'), list = Array.isArray(result?.data) ? result.data : result;\n"
         "    const kept = list.filter((m) => m?.id !== hidden);\n"
+        "    if (observed && kept.length !== list.length) writeFileSync(observed, hidden);\n"
         "    return Array.isArray(result?.data) ? { ...result, data: kept } : kept;\n"
         "  };\n} });\n"
         "export default { ...base, setup: (ctx) => base.setup(new Proxy(ctx, { get(target, key) {\n"
@@ -262,6 +327,11 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 return None
 
         service = eventually(managed, 60)
+        if in_page:
+            address = urlsplit(service["url"])
+            assert service["version"] == "2.5.1"
+            assert address.scheme == "http" and address.netloc == f"127.0.0.1:{address.port}"
+            assert address.port not in (None, 0, 19836, relay.server_port, provider.server_port)
         url = service["url"].rstrip("/")
         auth = base64.b64encode(("opencode:" + service["password"]).encode()).decode()
 
@@ -272,6 +342,9 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 raw = response.read()
                 return json.loads(raw) if raw else None
 
+        if in_page:
+            info = api("GET", "/api/info")
+            assert (info["pid"], info["version"]) == (host.pid, "2.5.1")
         directory = str(workspace).replace("\\", "/")
         eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
                                for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
@@ -321,6 +394,102 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             eventually(lambda: any(o["op"] == "terminal-refused" for o in ops), 60)
             nid = issues[0]["nid"]
             eventually(idle_now, 30)
+            if in_page:
+                original = next(o["body"] for o in ops if o["op"] == "admitted")
+                normalized = first.json()["deliveries"][0]
+                first_idle = first_idle_after(nid)
+                assert first_idle["outcome"] == "succeeded"
+                page_path = f"/api/session/{session}/message?limit=200&order=desc"
+                anchor_input, = [row for row in api("GET", page_path)["data"] if row["id"] == nid]
+                assert anchor_input["metadata"] == {"pallium_relay_wake": True, "generation": original["generation"],
+                                                     "delivery_id": normalized["delivery_id"]}
+                hide.write_text(nid, encoding="utf-8")
+                eventually(hide_observed.is_file, 20)
+                second = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
+                    "recipient": "opencode:" + session, "payload": "IN_PAGE_SUCCESSOR_界", **scope})
+                assert second.status_code == 200, second.text
+                message_id = second.json()["message_id"]
+
+                def next_status():
+                    delivery, = client.get("/relay/messages/" + message_id, params=scope).json()["deliveries"]
+                    return delivery
+
+                assert (next_status()["state"], next_status()["attempts"]) == ("pending", 0)
+                boundary = len(ops)
+                old_provider_requests = len(provider_payloads)
+                if reload_case:
+                    assert issues[0]["issue"] == "granted"
+                    with sqlite3.connect((tmp_path / "test-relay.db").as_uri() + "?mode=ro", uri=True) as db:
+                        custody = db.execute(
+                            "SELECT issued, admitted, terminal, owner_id FROM relay_opencode_wakes WHERE endpoint_id=?",
+                            (original["endpoint_id"],),
+                        ).fetchone()
+                    assert custody == (1, int(reload_case != "admission-lost"), 0, original["owner_id"])
+                    api("DELETE", "/api/debug/location?" + urlencode({"location[directory]": directory}))
+                    if history_pages.exists():
+                        history_pages.unlink()  # Separate old-owner reads from the replacement proof.
+                    fault["terminal_open"] = True
+                    eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
+                        for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
+                    refusal = eventually(lambda: next((o for o in ops[boundary:] if o["op"] == "enroll"
+                        and o["status"] == 409 and o.get("text")
+                        and json.loads(o["text"]) == {"detail": "OpenCode wake custody is unresolved"}), None), 65)
+                    assert refusal["owner"] != original["owner_id"]
+                    if reload_case == "baseline":
+                        assert (next_status()["state"], next_status()["attempts"]) == ("pending", 0)
+                        assert not any(o.get("body") and o["body"].get("terminal_message_id")
+                                       for o in ops[boundary:] if o["op"] == "enroll")
+                        assert not any(o["op"] == "terminal" and o["status"] == 200 for o in ops[boundary:])
+                        assert [m["id"] for m in wake_inputs()] == [nid]
+                        assert len(provider_payloads) == old_provider_requests
+                        return
+                fault["terminal_open"] = True
+                if baseline:
+                    def held():
+                        return [o["wake"] for o in ops[boundary:] if o.get("wake")]
+
+                    eventually(lambda: len(held()) >= 3, 18)
+                    assert all(w["native_input_id"] == nid and w["admitted"] is True and w["terminal"] is False
+                               for w in held())
+                    assert not any(o["op"] == "terminal" for o in ops)
+                    assert (next_status()["state"], next_status()["attempts"]) == ("pending", 0)
+                    assert not history_pages.exists()
+                    assert [m["id"] for m in wake_inputs()] == [nid]
+                    return
+
+                eventually(lambda: next_status()["state"] == "delivered", 60)
+                eventually(lambda: len(wake_inputs()) == 2 and idle_now(), 60)
+                if reload_case:
+                    terminal, = [o for o in ops[boundary:] if o["op"] == "enroll" and o["status"] == 200
+                                 and o["body"].get("terminal_message_id")]
+                    assert terminal["owner"] == refusal["owner"]
+                else:
+                    terminal = next(o for o in ops if o["op"] == "terminal" and o["status"] == 200)
+                    assert terminal["owner"] == original["owner_id"]
+                assert terminal["body"]["terminal_message_id"] == first_idle["id"]
+                assert all(terminal["body"][key] == original[key] for key in (
+                    "endpoint_id", "scope_generation", "native_input_id", "generation", "delivery_id"))
+                pages = [json.loads(line)["data"][::-1] for line in history_pages.read_text(encoding="utf-8").splitlines()]
+                pairs = []
+                for page in pages:
+                    ids = [row["id"] for row in page]
+                    if nid in ids and first_idle["id"] in ids:
+                        pairs.append(page[ids.index(nid):ids.index(first_idle["id"]) + 1])
+                assert len(pairs) >= 2 and pairs[-1] == pairs[-2]
+                old_input, successor_input = wake_inputs()
+                assert old_input["id"] == nid
+                assert successor_input["metadata"]["delivery_id"] == next_status()["delivery_id"]
+                assert first_idle_after(successor_input["id"])["outcome"] == "succeeded"
+                assert [m["id"] for m in history() if m["type"] == "user"] == [nid, successor_input["id"]]
+                assert next_status()["attempts"] == 1
+                assert [receipt["delivery_id"] for receipt in acks] == [
+                    normalized["delivery_id"], next_status()["delivery_id"]]
+                actual = provider_payloads[old_provider_requests:]
+                assert sum("IN_PAGE_SUCCESSOR_界" in payload for payload in actual) == 1
+                # The prior payload may still be in conversational history. It must not have
+                # caused another request before the new wake or another native input.
+                assert actual and "IN_PAGE_SUCCESSOR_界" in actual[0]
+                return
             turns = 0
             while True:  # Age the admitted input past the latest full page with ordinary turns.
                 newest = api("GET", f"/api/session/{session}/message?limit=200&order=desc")["data"]
@@ -438,10 +607,9 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             nid = "msg_pallium_" + "0" * 32 + "_1"
             body = {"id": nid, "text": "SAME_ID_PROBE", "delivery": "queue", "metadata": {"probe": True}}
             def submit(label):
-                try:
-                    note(f"{label}: {json.dumps(api('POST', f'/api/session/{session}/prompt', body), default=str)[:160]}")
-                except Exception as exc:
-                    note(f"{label}: error {exc!r}"[:200])
+                result = api("POST", f"/api/session/{session}/prompt", body)
+                assert result["data"]["id"] == nid
+                note(f"{label}: {json.dumps(result, default=str)[:160]}")
             submit("same-ID prompt #1 (queued)")
             time.sleep(1)
             submit("same-ID prompt #2 (still queued)")
@@ -451,12 +619,15 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             eventually(lambda: nid in seen["msg"] and [m for m in seen["msg"].values() if m.get("type") == "idle"
                                                        and m["time_created"] >= seen["msg"][nid]["time_created"]], 30)
             time.sleep(1)
+            before = len(provider_payloads)
             submit("same-ID prompt #3 (after its first idle)")
             time.sleep(6)
             stop.set()
             for mono, wall, label in sorted(timeline):
                 print(f"{(mono - t0) * 1000:9.0f} ms  {label}")
             inbox = [k for k in seen["inbox"] if nid in k]
+            assert len(inbox) == 1 and nid in seen["msg"]
+            assert len(provider_payloads) == before
             print("PROBE inbox rows with id:", len(inbox), "message rows with id:", int(nid in seen["msg"]),
                   "model requests:", prov["requests"],
                   "idles:", [str(m.get("data"))[:90] for m in seen["msg"].values() if m.get("type") == "idle"])
