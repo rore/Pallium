@@ -9,7 +9,7 @@
 **Requirement baseline:**
 {"source":"work-record-initial","outcome":"The architect considers host responsiveness and realistic growth in every design and review.","scope":"Update roles/architect.md.","constraints":"Preserve the simplest correct solution rule and existing responsibilities.","completion_criteria":"The guide calls for fast operation at realistic loads, minimal host impact and evidence before adding complexity."}
 **Relationships:**
-{"schema_version":1,"sources":[],"pull_requests":[]}
+{"schema_version":1,"sources":[],"pull_requests":["https://github.com/rore/Pallium/pull/480"]}
 **Risk:** Routine
 **Complexity:** Simple
 **Reason:** Both paths are blue. This edits guidance only.
