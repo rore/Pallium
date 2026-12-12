@@ -9,7 +9,7 @@
 **Requirement baseline:**
 {"source":"work-record-initial","outcome":"Pallium teams avoid duplicate requests, status traffic and unnecessary CI runs.","scope":"Revise the manager, developer and architect guides.","constraints":"Keep ownership, approvals, review independence, required checks and incident priority intact.","completion_criteria":"One requester per review, concise handoffs, reuse of valid evidence and local preflight before batched pushes are explicit."}
 **Relationships:**
-{"schema_version":1,"sources":[],"pull_requests":[]}
+{"schema_version":1,"sources":[],"pull_requests":["https://github.com/rore/Pallium/pull/481"]}
 **Risk:** Routine
 **Complexity:** Simple
 **Reason:** Blue guidance and record paths only. No change in authority.
