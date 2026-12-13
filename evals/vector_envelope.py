@@ -1032,12 +1032,79 @@ def status_verdict(status: dict) -> dict:
     return judge({"5xx": errors}, miss={"no_5xx": not errors})
 
 
+def normal_load(head: Head, seconds: float, problems: list[str]) -> dict:
+    from app.main import RECONCILE_INTERVAL_SECONDS
+
+    work = Workload(head, 1.0)
+    before = head.quiescence_check()
+    if not drained(before):
+        return judge({"before": before}, invalid={"exact_start": False})
+    rows0 = before["rows"]
+    index = head.service._vector_index
+    trace = []
+    start = time.perf_counter()
+    phase = "load"
+
+    def sample() -> dict:
+        rev, applied = head.counters()
+        state = head.storage.vector_state()
+        row = {"utc": dt.datetime.now(dt.timezone.utc).isoformat(), "seconds": time.perf_counter() - start,
+               "phase": phase, "epoch": state["epoch"], "rev": rev, "applied_rev": applied,
+               "same_holder": head.service._vector_index is index, "generation": state["gen"]}
+        trace.append(row)
+        return row
+
+    first = sample()
+    checkpoint = None
+    probe = {}
+    loads = []
+    try:
+        work.start()
+        probe = probes(head, 1.0, 0.25)
+        loads = [*work.loads.values(), *probe.values()]
+        while time.perf_counter() < start + seconds:
+            sample()
+            if checkpoint is None and time.perf_counter() >= start + seconds / 2:
+                checkpoint = head.service.checkpoint_vector_index()
+                sample()
+            time.sleep(RECONCILE_INTERVAL_SECONDS)
+    finally:
+        end = halt_all(loads, problems, "normal load")
+    phase = "drain"
+    last = sample()
+    while last["rev"] != last["applied_rev"] and time.perf_counter() < end + 60:
+        time.sleep(RECONCILE_INTERVAL_SECONDS)
+        last = sample()
+    exact = head.quiescence_check()
+    last = sample()
+    workload = work.report([(start, end)])
+    foreground = phase_report(probe, [(start, end)])
+    operations = net_rows(exact["rows"] - rows0, workload)
+    load_lag = [r["rev"] - r["applied_rev"] for r in trace if r["phase"] == "load"]
+    final_third = [r["rev"] - r["applied_rev"] for r in trace
+                   if r["phase"] == "load" and r["seconds"] >= seconds * 2 / 3]
+    return judge(
+        {"before": before, "trace": trace, "checkpoint_published": checkpoint, "operations": operations,
+         "workload": workload, "probes": foreground, "final_drain": exact},
+        invalid={"stable_epoch_and_holder": all(r["same_holder"] and r["epoch"] == first["epoch"] for r in trace),
+                 "net_rows_match": operations["net_rows_match"]},
+        miss={"bounded_lag_under_load": bool(final_third) and min(load_lag) >= 0
+              and max(load_lag) <= BATCH and min(final_third) == 0,
+              "exact_drain": last["rev"] == last["applied_rev"] and drained(exact),
+              **{name: value["scheduled"] > 0 and value["sustained"]
+                 for name, value in (workload | foreground).items() if name != "retention_deleted"}},
+        inconclusive={"published_during_load": checkpoint and last["generation"] != first["generation"],
+                      "adds_observed": operations["adds_ok"] > 0,
+                      "deletes_observed": operations["vector_rows_deleted"] > 0},
+    )
+
+
 def c23(args) -> dict:
     root = Path(tempfile.mkdtemp(prefix="envelope-c23-"))
     try:
         isolate(root)
         result = c23_foreground(root, args)
-        if result["problems"] or args.startup_only:  # Invalid foreground: no crash children on top of broken evidence.
+        if result["problems"] or args.startup_only or args.normal_load_only:
             return result
         write_report(args.output, result | {"crash": "pending"})  # Foreground evidence survives a failed crash arm.
         log("crash arm")
@@ -1084,6 +1151,12 @@ def c23_foreground(root: Path, args) -> dict:
         result["preflight"] = head.preflight()
         if not result["preflight"]["passed"]:
             problems.append("preflight failed")
+            return result
+        if args.normal_load_only:
+            result["case"] = "c23-normal-load"
+            result["normal_load"] = normal_load(head, 300 * t, problems)
+            result["http_status"] = dict(head.status)
+            result["no_5xx"] = status_verdict(head.status)
             return result
         log("baseline rate")
         probe = probes(head, 1.0, 0.25)
@@ -1364,7 +1437,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--ready-timeout", type=float, default=1800.0)
     c23p = sub.add_parser("c23")
     c23p.add_argument("--entries", type=int, default=260000)
-    c23p.add_argument("--startup-only", action="store_true", help="Stop after seed and first build (write attribution)")
+    c23mode = c23p.add_mutually_exclusive_group()
+    c23mode.add_argument("--startup-only", action="store_true", help="Stop after seed and first build (write attribution)")
+    c23mode.add_argument("--normal-load-only", action="store_true", help="Run only sustained 1x load and exact drain")
     c23p.add_argument("--time-scale", type=float, default=1.0, help="Phase durations; below 1 only for plumbing checks")
     c23p.add_argument("--windows", type=int, default=6, help="Forced checkpoint windows at the baseline rate (half at 10x)")
     children = [sub.add_parser(name) for name in ("crash-child", "verify-child")]
@@ -1381,7 +1456,10 @@ def main(argv: list[str] | None = None) -> int:
         return verify_child(args)
     report = {"segment": segment, "c1": c1, "c23": c23}[args.command](args)
     verdicts = {name: phase["verdict"] for name, phase in report.items() if isinstance(phase, dict) and "verdict" in phase}
-    required = [] if getattr(args, "startup_only", False) else REQUIRED.get(args.command, [])
+    if getattr(args, "normal_load_only", False):
+        required = ["normal_load", "no_5xx"]
+    else:
+        required = [] if getattr(args, "startup_only", False) else REQUIRED.get(args.command, [])
     for name in required:  # An omitted required phase can never read as a pass.
         verdicts.setdefault(name, "missing")
     report |= {"valid": not report["problems"], "verdicts": verdicts, "platform": sys.platform,

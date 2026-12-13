@@ -12,9 +12,9 @@ on:
         type: boolean
         default: false
       vector_cost_diagnose:
-        description: "With vector_cost_only, run one Windows 3.13 diagnostic instead: checkpoint (260k), envelope (main vs candidate at 26k; 260k growth, load and crash) or envelope-startup (260k seed and first build write attribution only)"
+        description: "With vector_cost_only: checkpoint, envelope, envelope-startup, or envelope-normal (260k, 1x load and exact drain only)"
         type: choice
-        options: ["off", "checkpoint", "envelope", "envelope-startup"]
+        options: ["off", "checkpoint", "envelope", "envelope-startup", "envelope-normal"]
         default: "off"
   schedule:
     # Nightly full run (incl. the full Windows matrix). Off-peak, off :00.
@@ -310,7 +310,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(inputs.vector_cost_diagnose != 'off' && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         python-version: ${{ fromJSON(inputs.vector_cost_diagnose != 'off' && '["3.13"]' || '["3.12", "3.13"]') }}
-        case: ${{ fromJSON(inputs.vector_cost_diagnose == 'envelope' && '["c1", "c23"]' || inputs.vector_cost_diagnose == 'envelope-startup' && '["startup"]' || '["cost"]') }}
+        case: ${{ fromJSON(inputs.vector_cost_diagnose == 'envelope' && '["c1", "c23"]' || inputs.vector_cost_diagnose == 'envelope-startup' && '["startup"]' || inputs.vector_cost_diagnose == 'envelope-normal' && '["normal"]' || '["cost"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -345,6 +345,10 @@ jobs:
         if: inputs.vector_cost_diagnose == 'checkpoint'
         continue-on-error: true
         run: python -m evals.vector_checkpoint_cost --entries 260000 --diagnose-checkpoint --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-vector-diagnostic.json
+
+      - name: Normal load and exact drain at 260k
+        if: matrix.case == 'normal'
+        run: python evals/vector_envelope.py c23 --normal-load-only --output cost-results/${{ runner.os }}-${{ matrix.python-version }}-envelope-normal.json
 
       - name: Deterministic provider at 26k and 260k
         if: inputs.vector_cost_diagnose == 'off'
