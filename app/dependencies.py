@@ -623,7 +623,8 @@ def acquire_vector_owner(sqlite_url: str):
     if any(not isinstance(value, str) for value in url.query.values()):
         raise ValueError("repeated SQLite URL parameters")
     database = url.database or ""
-    if util.asbool(url.query.get("uri", False)) and database.startswith("file:"):
+    file_uri = util.asbool(url.query.get("uri", False)) and database.startswith("file:")
+    if file_uri:
         # SQLite URI rules: empty or localhost authority, percent-decoded path, Windows "/C:/" drive form.
         parts = urlsplit(database)
         if parts.netloc not in ("", "localhost") or parts.fragment:
@@ -646,7 +647,10 @@ def acquire_vector_owner(sqlite_url: str):
         path = database  # Without uri=true even "file:..." is a plain filename.
     if sys.platform == "win32" and ":" in os.path.splitdrive(path)[1]:
         raise ValueError("unsupported SQLite filename")  # A stream name, not a file of its own.
-    resolved = Path(os.path.abspath(path)).resolve()
+    if file_uri and ".." in Path(path).parts:
+        # SQLite can resolve a symlink before traversing .., unlike the plain pysqlite filename path.
+        raise ValueError("unsupported parent traversal in SQLite file URI")
+    resolved = Path(path if file_uri else os.path.abspath(path)).resolve()
     lock = _PalliumLock(resolved.with_name(f"{resolved.name}.vector-owner.lock"))
     return lock if lock.acquire() else False
 

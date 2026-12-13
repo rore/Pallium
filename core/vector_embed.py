@@ -227,10 +227,10 @@ class VectorEmbedder:
             )]
             if not targets:
                 return False
-            present = self._storage.vector_present_ids([entry.id for entry in entries])
+            current = self._storage.vector_text_views([entry.id for entry in entries])
             added = []
             for entry, vector in zip(entries, vectors):
-                if entry.id in present:
+                if current.get(entry.id) == entry.text_view:
                     for index in targets:
                         index.add(entry.id, vector)
                     added.append(entry.id)
@@ -336,6 +336,7 @@ class VectorEmbedder:
     def reconcile(
         self, batch_size: int = SYNC_BATCH_SIZE, *, raise_errors: bool = False,
         should_stop: Callable[[], bool] = lambda: False,
+        on_replayed: Callable[[], None] | None = None,
     ) -> int:
         """Replay dirty IDs into the live index, then checkpoint when due; a stop leaves the rest dirty."""
         index = self._holder.index
@@ -351,6 +352,10 @@ class VectorEmbedder:
             )
             if not should_stop():
                 self.checkpoint()
+            if on_replayed is not None:
+                with self._holder.mutation:
+                    if self._holder.index is index and not self.publication_pending and not should_stop():
+                        on_replayed()
             return changed
         except VectorStateInvalidated as exc:
             self._degrade(index, f"vector checkpoint invalidated ({exc}); rebuild at next start")

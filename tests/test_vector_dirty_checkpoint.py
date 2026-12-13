@@ -4,6 +4,7 @@ from __future__ import annotations
 import shutil
 import sqlite3
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -49,9 +50,11 @@ def env(tmp_path: Path):
     storage._engine.dispose()
 
 
-def add_row(storage, text_view="vector text", index_type="vector") -> str:
+def add_row(storage, text_view="vector text", index_type="vector", *, entry_id=None) -> str:
     entry = build_index_entry(target_kind="source_item", target_id=text_view, index_type=index_type,
                               text_view=text_view, text_view_name="v", provider_name="p", provider_version="1")
+    if entry_id is not None:
+        entry = replace(entry, id=entry_id)
     storage.create_index_entry(entry)
     return entry.id
 
@@ -341,6 +344,28 @@ def test_foreground_add_is_refused_for_deleted_rows_and_incompatible_holders(env
     assert embedder.embed_and_persist_vector_entry(storage.get_index_entries([live])[live]) is False
 
 
+def test_foreground_embedding_does_not_overwrite_rebuilt_text(env):
+    storage, path = env
+    provider = Provider()
+    holder, embedder, _ = start(storage, path, provider)
+    entry_id = add_row(storage, "old wording")
+    entry = storage.get_index_entries([entry_id])[entry_id]
+    shadow = VectorIndex(path, DIMS, provider.model_name())
+    holder.shadow = shadow
+
+    def rewrite_during_embedding():
+        storage.update_index_entry_text_view(entry_id, "rebuilt wording")
+        shadow.add(entry_id, [1.0, 0.0, 0.0, 0.0])
+
+    provider.hook = rewrite_during_embedding
+    assert not embedder.embed_and_persist_vector_entry(entry)
+    assert shadow.search([1.0, 0.0, 0.0, 0.0], 1) == [(entry_id, 1.0)]
+    assert not holder.index.contains(entry_id)
+    provider.hook = None
+    assert embedder.embed_and_persist_vector_entry(storage.get_index_entries([entry_id])[entry_id])
+    assert holder.index.contains(entry_id) and shadow.contains(entry_id)
+
+
 def test_embedding_failure_does_not_advance_watermark(env):
     storage, path = env
     holder, embedder, _ = start(storage, path, Provider())
@@ -376,7 +401,7 @@ def test_short_provider_output_never_advances_replay_or_rebuild(env):
 
 def test_rebuild_catches_writes_behind_cursor_and_deletes_already_scanned(env):
     storage, path = env
-    ids = [add_row(storage, f"row {i}") for i in range(6)]
+    ids = [add_row(storage, f"row {i}", entry_id=f"row-{i}") for i in range(6)]
     provider = Provider()
     state = {"done": False, "behind": None}
 
@@ -384,10 +409,14 @@ def test_rebuild_catches_writes_behind_cursor_and_deletes_already_scanned(env):
         if provider.calls == 2 and not state["done"]:
             state["done"] = True
             delete_row(storage, sorted(ids)[0])  # Already scanned.
-            state["behind"] = add_row(storage, "inserted during rebuild")
+            state["behind"] = add_row(storage, "inserted during rebuild", entry_id="before-cursor")
+            assert state["behind"] < ids[1]  # Cannot appear on any later scan page.
 
     provider.hook = during_scan
-    holder, _, _ = start(storage, path, provider)
+    holder = VectorIndexHolder()
+    coordinator = coordinator_for(storage, path, provider, holder)
+    coordinator.run_sync()  # Do not let ordinary replay mask a missing rebuild catch-up.
+    assert coordinator.status()["status"] == "completed"
     assert state["behind"] in holder.index.known_entry_ids()
     assert_exact(holder.index, storage)
 
@@ -586,7 +615,7 @@ def test_invalid_rebuild_base_starts_new_scan(env, monkeypatch, invalid_base):
     assert_exact(holder.index, storage)
 
 
-@pytest.mark.parametrize("kind", ["live", "progress", "final"])
+@pytest.mark.parametrize("kind", ["live", "progress", "progress_shutdown", "final"])
 @pytest.mark.parametrize("committed", [True, False])
 def test_unresolved_publication_retains_exact_attempt_until_readback(env, monkeypatch, kind, committed):
     storage, path = env
@@ -597,10 +626,10 @@ def test_unresolved_publication_retains_exact_attempt_until_readback(env, monkey
     old = old_holder.generation
     add_row(storage, "new")
     coordinator = coordinator_for(
-        storage, path, provider, holder, progress_interval=0 if kind == "progress" else 3600,
+        storage, path, provider, holder, progress_interval=0 if kind.startswith("progress") else 3600,
         daily_write_budget=float("inf"),
     )
-    method = "vector_rebuild_progress" if kind == "progress" else "vector_publish"
+    method = "vector_rebuild_progress" if kind.startswith("progress") else "vector_publish"
     original, real_state = getattr(storage, method), storage.vector_state
     attempts, reads = [], []
     unavailable = False
@@ -638,17 +667,23 @@ def test_unresolved_publication_retains_exact_attempt_until_readback(env, monkey
     assert len(reads) == 2 and len(attempts) == 1 and embedder.publication_pending
 
     unavailable = False
+    if kind == "progress_shutdown":
+        coordinator.stop()
     monkeypatch.setattr(storage, method, original)
     embedder._checkpoint_interval = 3600
     embedder.reconcile(raise_errors=True)
     assert not embedder.publication_pending
     state = real_state()
-    if kind == "progress":
+    if kind == "progress_shutdown":
         assert state["rebuild_gen"] == (generation if committed else None)
         if committed:
             assert coordinator._progress_gen == generation
             assert state["rebuild_cursor"] == sorted(sqlite_ids(storage))[-1]
         assert coordinator.status()["status"] == "interrupted"
+        assert holder.index is old_holder
+    elif kind == "progress":
+        assert state["rebuild_op"] is None and state["rebuild_gen"] is None
+        assert coordinator.status()["status"] == "failed"
         assert holder.index is old_holder
     else:
         assert state["gen"] == holder.index.generation == (generation if committed else old)
@@ -656,9 +691,9 @@ def test_unresolved_publication_retains_exact_attempt_until_readback(env, monkey
             assert coordinator.status()["status"] == ("completed" if committed else "failed")
             assert holder.shadow is None
             assert (holder.index is not old_holder) == committed
-    assert all(p.exists() == committed for p in generation_files(directory, generation))
+    assert all(p.exists() == (committed and kind != "progress") for p in generation_files(directory, generation))
     assert_exact(holder.index, storage)
-    if kind != "progress":
+    if kind != "progress_shutdown":
         add_row(storage, "after readback")
         embedder.reconcile(raise_errors=True)
         assert embedder.checkpoint(force=True)
@@ -688,11 +723,52 @@ def test_ambiguous_final_commit_cannot_adopt_invalidated_epoch(env, monkeypatch)
     assert storage.vector_state()["gen"] is None
 
 
+@pytest.mark.parametrize("replacement", ["none", "verified", "corrupt"])
+def test_read_only_checkpoint_retries_only_a_replaced_generation(env, monkeypatch, replacement):
+    from contextlib import closing
+
+    storage, path = env
+    add_row(storage, "first")
+    holder, embedder, _ = start(storage, path, Provider())
+    old = holder.index.generation
+    directory = generation_dir(path)
+    load = VectorIndex.load_generation
+    reads = []
+
+    def load_with_publication(cls, directory, generation, meta):
+        reads.append(generation)
+        if generation == old:
+            if replacement == "none":
+                generation_files(directory, old)[0].unlink()
+            else:
+                add_row(storage, "later")
+                embedder.reconcile(raise_errors=True)
+                assert holder.index.generation != old
+                if replacement == "corrupt":
+                    generation_files(directory, holder.index.generation)[1].write_bytes(b"[]")
+        return load(directory, generation, meta)
+
+    db = Path(storage._engine.url.database)
+    monkeypatch.setattr(VectorIndex, "load_generation", classmethod(load_with_publication))
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as connection:
+        if replacement == "verified":
+            loaded = VectorIndex.load_checkpoint(connection, path)
+            assert loaded.generation == holder.index.generation
+            assert_exact(loaded, storage)
+        else:
+            error = "ID list hash mismatch" if replacement == "corrupt" else "generation files unreadable"
+            with pytest.raises(ValueError, match=error):
+                VectorIndex.load_checkpoint(connection, path)
+    assert reads == ([old] if replacement == "none" else [old, holder.index.generation])
+
+
 def test_failed_durable_revoke_does_not_unlink_named_progress(env, monkeypatch):
     storage, path = env
+    add_row(storage, "initial")
+    holder, embedder, _ = start(storage, path, Provider())
+    old = holder.index.generation
     for i in range(4):
         add_row(storage, f"row {i}")
-    holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
     provider = Provider()
     coordinator = coordinator_for(
         storage, path, provider, holder, progress_interval=0, daily_write_budget=float("inf"),
@@ -709,9 +785,18 @@ def test_failed_durable_revoke_does_not_unlink_named_progress(env, monkeypatch):
     monkeypatch.setattr(storage, "vector_rebuild_revoke", failed_revoke)
     coordinator.run_sync()
     state = storage.vector_state()
-    assert coordinator.status()["status"] == "failed" and holder.index is None
+    assert coordinator.status()["status"] == "failed" and holder.index.generation == old
     assert state["rebuild_cursor"] and state["rebuild_op"]
-    assert all(file.exists() for file in generation_files(generation_dir(path), state["rebuild_gen"]))
+    progress = generation_files(generation_dir(path), state["rebuild_gen"])
+    assert all(file.exists() for file in progress)
+    monkeypatch.undo()
+    assert coordinator.check_stall()
+    assert storage.vector_state()["rebuild_op"] is None
+    assert not any(file.exists() for file in progress)
+    embedder._checkpoint_interval = 3600
+    embedder.reconcile(raise_errors=True)
+    assert embedder.checkpoint(force=True)
+    assert holder.index.generation != old
 
 
 @pytest.mark.parametrize("winner", ["stall", "publish"])
@@ -756,8 +841,8 @@ def test_rebuild_publication_orders_stall_after_sqlite_writer_admission(env, mon
     coordinator.start()
     try:
         assert entered.wait(10)
-        coordinator._stall_seconds = -1
         if winner == "stall":
+            coordinator._stall_seconds = -1
             with storage._vector_txn():
                 release.set()
                 assert decision_reached.wait(10)
@@ -766,6 +851,7 @@ def test_rebuild_publication_orders_stall_after_sqlite_writer_admission(env, mon
         else:
             release.set()
             assert decision_reached.wait(10)
+            coordinator._stall_seconds = -1
             assert not coordinator.check_stall() and not coordinator._revoked.is_set()
             assert revokes == []
     finally:
@@ -784,6 +870,27 @@ def test_rebuild_publication_orders_stall_after_sqlite_writer_admission(env, mon
         assert coordinator.status()["status"] == "completed" and holder.index is not old
         assert storage.vector_state()["gen"] == holder.index.generation
         assert storage.vector_dirty_after(old.covered_rev, 10)[1] == []
+
+
+def test_expired_rebuild_cannot_publish_before_watchdog_runs(env, monkeypatch):
+    storage, path = env
+    add_row(storage, "initial")
+    holder, _, _ = start(storage, path, Provider())
+    old = holder.index
+    later = add_row(storage, "later")
+    coordinator = coordinator_for(storage, path, Provider(), holder)
+    real_publish = storage.vector_publish
+
+    def publish(**kwargs):
+        coordinator._stall_seconds = -1
+        return real_publish(**kwargs)
+
+    monkeypatch.setattr(storage, "vector_publish", publish)
+    coordinator.run_sync()
+    assert coordinator.status()["status"] == "failed"
+    assert holder.index is old and holder.shadow is None
+    assert storage.vector_state()["gen"] == old.generation
+    assert storage.vector_dirty_after(old.covered_rev, 10)[1][0][0] == later
 
 
 def test_rebuild_catchup_batches_extend_stall_deadline_until_progress_stops(env, monkeypatch):

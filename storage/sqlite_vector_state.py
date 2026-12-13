@@ -109,8 +109,12 @@ class SQLiteVectorStateMixin:
 
     def vector_present_ids(self, entry_ids: list[str]) -> set[str]:
         """Return the IDs that are current vector rows."""
+        return set(self.vector_text_views(entry_ids))
+
+    def vector_text_views(self, entry_ids: list[str]) -> dict[str, str]:
+        """Return the current text for these vector rows, omitting deleted IDs."""
         with self._engine.connect() as connection:
-            return set(self._vector_rows(connection, entry_ids))
+            return self._vector_rows(connection, entry_ids)
 
     def _vector_rows(self, connection, entry_ids: list[str]) -> dict[str, str]:
         rows: dict[str, str] = {}

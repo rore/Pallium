@@ -113,7 +113,7 @@ def _start_reconcile_thread(
     owned_threads: list[threading.Thread] | None = None,
     rebuild_coordinator=None,
 ) -> threading.Event:
-    """Start a daemon thread that periodically reconciles SQLite → usearch.
+    """Start a daemon thread that periodically reconciles SQLite into the vector index.
 
     The server process is the sole vector index owner. This thread syncs
     IndexEntry records (written by processor subprocesses to SQLite) into
@@ -121,6 +121,23 @@ def _start_reconcile_thread(
     view, so they run alongside replay and checkpoints.
     """
     stop = threading.Event()
+
+    def replayed() -> None:
+        if reconcile_failed is not None:
+            reconcile_failed.clear()
+        if reconcile_done is not None:
+            reconcile_done.set()
+
+    def reconcile() -> None:
+        startup = reconcile_done is not None and not reconcile_done.is_set()
+        try:
+            service.reconcile_vector_index(
+                raise_errors=startup, should_stop=stop.is_set, on_replayed=replayed,
+            )
+        except Exception:
+            if startup and reconcile_failed is not None:
+                reconcile_failed.set()
+            logger.exception("Vector reconciliation failed")
 
     def loop() -> None:
         rebuild_thread = getattr(rebuild_coordinator, "_thread", None)
@@ -130,25 +147,11 @@ def _start_reconcile_thread(
                 rebuild_thread.join(interval)
                 rebuild_coordinator.check_stall()
         if bootstrap and not stop.is_set():
-            try:
-                service.reconcile_vector_index(raise_errors=True, should_stop=stop.is_set)
-                if reconcile_done is not None:
-                    reconcile_done.set()
-            except Exception:
-                if reconcile_failed is not None:
-                    reconcile_failed.set()
-                logger.exception("Initial vector reconciliation failed")
+            reconcile()
         while not stop.wait(interval):
             if rebuild_coordinator is not None:
                 rebuild_coordinator.check_stall()
-            try:
-                service.reconcile_vector_index(should_stop=stop.is_set)
-                if reconcile_done is not None and not (
-                    reconcile_failed is not None and reconcile_failed.is_set()
-                ):
-                    reconcile_done.set()
-            except Exception:
-                logger.debug("Vector reconciliation error in daemon thread", exc_info=True)
+            reconcile()
 
     thread = threading.Thread(target=loop, daemon=True, name="vector-reconcile")
     if owned_threads is not None:
@@ -403,23 +406,35 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 vector_owner = acquire_vector_owner(resolved_config.sqlite_url)
             except Exception:
                 logger.exception("Vector owner lock unavailable")
-                vector_owner = False
+                app_instance.state._vector_owner_problem = "vector_owner_lock_unavailable"
+                service._vector_embedder._degrade(holder.index, "vector owner lock unavailable")
+                return False, ""
             if vector_owner is False:
+                app_instance.state._vector_owner_problem = "vector_owner_conflict"
                 service._vector_embedder._degrade(holder.index, "vector index owned by another process")
                 return False, ""
             # Construction loaded before this lock: another owner may have published, invalidated or rebuilt since.
-            state = service._storage.vector_state()
-            key = ("gen", "gen_rev", "epoch", "rebuild_op")
-            if vector_state_seen is None or any(state[k] != vector_state_seen[k] for k in key):
-                logger.warning("Vector checkpoint changed before ownership; reloading generation %s", state["gen"])
-                reloaded, rebuild_reason = _load_vector_index(resolved_config.vector_index, provider, service._storage)
-                if not rebuild_reason:
-                    from core.rebuild_coordinator import raw_source_vector_backfill_needed
-                    if raw_source_vector_backfill_needed(service._storage):
-                        rebuild_reason = "eligible raw sources missing vector entries"
-                with holder.mutation:
-                    holder.swap(reloaded)
-                rebuild_needed = bool(rebuild_reason)
+            try:
+                state = service._storage.vector_state()
+                key = ("gen", "gen_rev", "epoch", "rebuild_op")
+                if vector_state_seen is None or any(state[k] != vector_state_seen[k] for k in key):
+                    logger.warning("Vector checkpoint changed before ownership; reloading generation %s", state["gen"])
+                    reloaded, rebuild_reason = _load_vector_index(resolved_config.vector_index, provider, service._storage)
+                    if not rebuild_reason:
+                        from core.rebuild_coordinator import raw_source_vector_backfill_needed
+                        if raw_source_vector_backfill_needed(service._storage):
+                            rebuild_reason = "eligible raw sources missing vector entries"
+                    with holder.mutation:
+                        holder.swap(reloaded)
+                    rebuild_needed = bool(rebuild_reason)
+            except Exception:
+                logger.exception("Vector checkpoint could not be revalidated after acquiring ownership")
+                app_instance.state._vector_owner_problem = "vector_checkpoint_revalidation_failed"
+                service._vector_embedder._degrade(holder.index, "vector checkpoint revalidation failed")
+                if vector_owner:
+                    vector_owner.release()
+                    vector_owner = None
+                return False, ""
             vector_owned = True
             return rebuild_needed, rebuild_reason
 
@@ -558,7 +573,8 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         # Vector was expected (configured on) but the embedding provider failed
         # to initialize (index is None) → functional but impaired, not "not configured".
         vector_expected = bool(resolved_config.vector_index.enabled)
-        embedding_provider_ok = (not vector_expected) or vector_index_configured
+        owner_problem = getattr(app.state, "_vector_owner_problem", None)
+        embedding_provider_ok = not vector_expected or vector_index_configured or owner_problem is not None
         publication_pending = service._vector_embedder.publication_pending
 
         # Ready when: index present + reconciled, OR vector genuinely not expected.
@@ -570,7 +586,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
 
         ready = lifespan_ok and vector_index_ready
 
-        if not embedding_provider_ok or publication_pending:
+        if not embedding_provider_ok or publication_pending or owner_problem:
             # Impaired: keep HTTP 200 so orchestration doesn't hard-fail; the
             # signal is the status/reasons fields.
             body = {
@@ -578,7 +594,9 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 "vector_index_ready": vector_index_ready,
                 "embedding_provider_ok": embedding_provider_ok,
                 "degraded_reasons": [
-                    "vector_publication_pending" if publication_pending else "vector_embedding_provider_unavailable"
+                    owner_problem or (
+                        "vector_publication_pending" if publication_pending else "vector_embedding_provider_unavailable"
+                    )
                 ],
             }
             if claude_binding:
@@ -689,7 +707,9 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         reconcile_done = reconcile_done_event is not None and reconcile_done_event.is_set()
         # Expected-but-failed embedding provider: configured on, yet index is None.
         vector_expected = bool(resolved_config.vector_index.enabled)
-        embedding_provider_ok = (not vector_expected) or vector_index_configured
+        embedding_provider_ok = (
+            not vector_expected or vector_index_configured or getattr(app.state, "_vector_owner_problem", None) is not None
+        )
         vector_index_ready = not service._vector_embedder.publication_pending and (
             reconcile_done if vector_index_configured else not vector_expected
         )
@@ -708,10 +728,10 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             storage_info["sqlite_mb"] = _file_size_mb(sqlite_path)
             relay_path = resolve_live_db_path(resolved_config.resolved_relay_sqlite_url)
             storage_info["relay_sqlite_mb"] = _file_size_mb(relay_path)
-            if vector_index_configured:  # Every generation file, including any left by a forced kill.
+            if vector_expected:  # Include persisted generations even if no holder is serving.
                 from storage.vector_index import generation_dir
                 gen_dir = generation_dir(Path(resolved_config.vector_index.index_path))
-                sizes = [path.stat().st_size for path in gen_dir.iterdir()] if gen_dir.is_dir() else []
+                sizes = [path.stat().st_size for path in gen_dir.iterdir() if path.is_file()] if gen_dir.is_dir() else []
                 storage_info["vector_index_mb"] = round(sum(sizes) / (1024 * 1024), 2) if sizes else None
         except Exception:
             logger.warning("status: storage size failed", exc_info=True)

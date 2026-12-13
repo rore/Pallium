@@ -167,31 +167,43 @@ class RebuildCoordinator:
         self._run_safe()
 
     def check_stall(self) -> bool:
-        """Revoke an active rebuild that made no progress within the stall window.
+        """Revoke a stalled rebuild or retry an earlier failed revoke.
 
         The local fence applies at once; a durable revoke that fails is retried
         on the next call instead of raising into the reconcile loop.
         """
         with self._decision:
-            op = self._op
-            if op is None or self._publishing:
+            if self._op is None or self._publishing:
                 return False
             if not self._revoked.is_set():
-                if self._status != "in_progress" or time.monotonic() - self._last_progress <= self._stall_seconds:
+                if self._status != "in_progress" or not self._stall_expired():
                     return False
                 logger.error("Vector rebuild stalled for over %.0fs; revoking its authority", self._stall_seconds)
                 self._revoked.set()
                 self._status = "failed"
                 self._revoke_pending = True
-            if not self._revoke_pending:
-                return False
-        try:
-            self._storage.vector_rebuild_revoke(op)
-        except Exception:
-            logger.error("Could not revoke the stalled vector rebuild; retrying next cycle", exc_info=True)
-            return False
+        return self._release_failed_authority()
+
+    def _release_failed_authority(self) -> bool:
         with self._decision:
+            op = self._op
+            if op is None or not self._revoke_pending:
+                return False
             self._revoke_pending = False
+        try:
+            revoked = self._storage.vector_rebuild_revoke(op)
+            progress = self._progress_gen
+            if progress is not None and not revoked:
+                state = self._storage.vector_state()
+                if progress in (state["rebuild_gen"], state["gen"]):
+                    return True
+        except Exception:
+            with self._decision:
+                self._revoke_pending = True
+            logger.error("Could not release vector rebuild authority; retrying next cycle", exc_info=True)
+            return False
+        remove_superseded_generation(self._dir, progress)
+        self._progress_gen = None
         return True
 
     def status(self) -> dict | None:
@@ -236,27 +248,21 @@ class RebuildCoordinator:
         with self._decision:
             self._status = "failed"
             self._publishing = False
-        revoked = False
-        progress = self._progress_gen
-        try:
-            if self._op is not None:
-                revoked = self._storage.vector_rebuild_revoke(self._op)
-        except Exception:
-            logger.error("Could not release vector rebuild authority", exc_info=True)
-        if progress is not None and not revoked:
-            try:
-                state = self._storage.vector_state()
-                if progress in (state["rebuild_gen"], state["gen"]):
-                    return
-            except Exception:
-                logger.warning("Could not verify that rebuild progress is unreferenced", exc_info=True)
-                return
-        remove_superseded_generation(self._dir, progress)
-        self._progress_gen = None
+            if not self._revoked.is_set():
+                self._revoked.set()
+                self._revoke_pending = True
+        self._release_failed_authority()
+
+    def _stall_expired(self) -> bool:
+        return time.monotonic() - self._last_progress > self._stall_seconds
 
     def _admit_publication(self, *, allow_stop: bool = False) -> bool:
         with self._decision:
-            if self._revoked.is_set() or (self._stop_event.is_set() and not allow_stop):
+            if self._revoked.is_set() or self._stall_expired():
+                self._revoked.set()
+                self._revoke_pending = True
+                return False
+            if self._stop_event.is_set() and not allow_stop:
                 return False
             self._publishing = True
             return True
@@ -425,18 +431,23 @@ class RebuildCoordinator:
             previous = None
             if gen is not None:
                 previous, self._progress_gen = self._progress_gen, gen
-            with self._decision:
-                self._publishing = False
             remove_superseded_generation(self._dir, previous)
+            if self._status == "publication_pending" and not self._stop_event.is_set():
+                self._fail()  # The scan exited when readback failed; no worker can resume it.
+            elif self._status == "publication_pending":
+                self._interrupt()
+            else:
+                with self._decision:
+                    self._publishing = False
 
         def pending() -> None:
             with self._decision:
-                self._status = "interrupted"  # The existing loop can adopt the saved pair but cannot resume the scan.
+                self._status = "publication_pending"
 
         with holder.publication:
             if holder.pending is not None:
-                self._status = "interrupted"
-                self._stop_event.set()
+                if not self._stop_event.is_set():
+                    raise _Revoked("another vector publication is unresolved")
                 return
             gen = write_and_publish(
                 holder, self._storage, self._dir, self._shadow, self._shadow.capture(),
@@ -506,6 +517,8 @@ class RebuildCoordinator:
 
         with holder.publication:
             if holder.pending is not None:
+                if not self._stop_event.is_set():
+                    raise _Revoked("another vector publication is unresolved")
                 self._interrupt()
                 return
             with holder.mutation:

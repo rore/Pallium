@@ -199,16 +199,25 @@ class VectorIndex:
         """Add or replace a vector for the given entry_id."""
         row = _unit(vector, self._dimensions)  # Validate before any mutation.
         with self._mutation_lock:
-            if entry_id in self._view.rows:
-                self.remove(entry_id)
             view = self._view
+            previous = view.rows.get(entry_id)
             if view.count == len(view.matrix):
                 view = self._resize(view, max(1024, view.count + view.count // 8))
             view.matrix[view.count] = row
-            view.valid[view.count] = True
+            updated = view._replace(count=view.count + 1)
             view.ids.append(entry_id)
-            view.rows[entry_id] = view.count
-            self._view = view._replace(count=view.count + 1)  # Publish the row last.
+            try:
+                view.rows[entry_id] = view.count
+            except BaseException:
+                view.ids.pop()
+                raise
+            view.valid[view.count] = True
+            if previous is not None:
+                view.valid[previous] = False
+                self._dead += 1
+            self._view = updated  # Publish the row last.
+            if previous is not None and self._dead > max(1024, view.count // 4):
+                self._compact()
 
     def reserve(self, rows: int) -> None:
         """Make room for ``rows`` entries up front, so a known-size build never copies the matrix to grow."""
@@ -337,7 +346,9 @@ class VectorIndex:
     @classmethod
     def load_generation(cls, directory: Path, gen: str, meta: dict) -> VectorIndex:
         """Load a generation named by SQLite after verifying it; raises ValueError on any mismatch."""
-        if not isinstance(meta, dict) or meta.get("format") != GENERATION_FORMAT:
+        if not isinstance(meta, dict):
+            raise ValueError("generation metadata is not an object")
+        if meta.get("format") != GENERATION_FORMAT:
             raise ValueError(f"unsupported generation format {meta.get('format')!r}")
         index_file, ids_file = generation_files(directory, gen)
         count, dimensions = int(meta["entry_count"]), int(meta["dimensions"])
@@ -373,11 +384,19 @@ class VectorIndex:
 
     @classmethod
     def load_checkpoint(cls, connection, index_path: Path) -> VectorIndex:
-        """Load the generation that SQLite names (read-only tools; ``connection`` is a sqlite3 connection)."""
-        row = connection.execute("SELECT gen, gen_meta FROM vector_state WHERE id = 1").fetchone()
+        """Load the named generation, retrying once if a publisher retired it during the read."""
+        query = "SELECT gen, gen_meta FROM vector_state WHERE id = 1"
+        row = connection.execute(query).fetchone()
         if not row or not row[0]:
             raise FileNotFoundError("no vector checkpoint is named in SQLite")
-        return cls.load_generation(generation_dir(index_path), row[0], json.loads(row[1]))
+        directory = generation_dir(index_path)
+        try:
+            return cls.load_generation(directory, row[0], json.loads(row[1]))
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            replacement = connection.execute(query).fetchone()
+            if not replacement or not replacement[0] or replacement[0] == row[0]:
+                raise
+        return cls.load_generation(directory, replacement[0], json.loads(replacement[1]))
 
     @classmethod
     def load(cls, index_path: Path) -> VectorIndex:

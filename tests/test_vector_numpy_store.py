@@ -94,6 +94,35 @@ def test_duplicates_replace_and_deletes_compact():
         index.remove("id-00001")
 
 
+@pytest.mark.parametrize("replace_existing", [False, True])
+def test_failed_registration_keeps_vector_and_id_mapping_coherent(tmp_path, replace_existing):
+    class FailOnce(dict):
+        def __setitem__(self, key, value):
+            if not self.failed:
+                self.failed = True
+                raise MemoryError("row registration failed")
+            super().__setitem__(key, value)
+
+        failed = False
+
+    index = VectorIndex(tmp_path / "index", 2, "m")
+    index.add("first", [1.0, 0.0])
+    index._view = index._view._replace(rows=FailOnce(index._view.rows))
+    entry_id = "first" if replace_existing else "new"
+    with pytest.raises(MemoryError):
+        index.add(entry_id, [0.0, 1.0])
+    assert index.search([1.0, 0.0], 3) == [("first", 1.0)]
+    assert index.capture().ids == ["first"]
+
+    index.add(entry_id, [0.0, 1.0])
+    index.add("last", [-1.0, 0.0])
+    snapshot = index.capture()
+    meta = index.generation_meta(snapshot, write_generation(tmp_path, "g", snapshot))
+    reloaded = VectorIndex.load_generation(tmp_path, "g", meta)
+    assert reloaded.search([0.0, 1.0], 3)[0] == (entry_id, 1.0)
+    assert reloaded.search([-1.0, 0.0], 3)[0] == ("last", 1.0)
+
+
 def test_generation_round_trip_preserves_scores(tmp_path):
     index, data = filled(1500)
     for i in range(0, 1500, 3):
@@ -169,22 +198,24 @@ def test_concurrent_searches_stay_coherent_during_mutation_growth_and_capture(tm
     for thread in threads:
         thread.start()
     rng = np.random.default_rng(3)
-    for step in range(6000):  # Growth, removals (compaction), replacements and captures.
-        entry_id = f"new-{step:05d}"
-        vector = rng.standard_normal(D).astype(np.float32)
-        with lock:
-            data[entry_id] = vector
-        index.add(entry_id, vector.tolist())
-        if step % 3 == 0:
-            victim = f"id-{step % 2000:05d}"
-            if index.contains(victim):
-                index.remove(victim)
-        if step % 1000 == 0:
-            snapshot = index.capture()
-            write_generation(generation_dir(tmp_path / "x"), f"g{step}", snapshot)
-    stop.set()
-    for thread in threads:
-        thread.join()
+    try:
+        for step in range(6000):  # Growth, removals (compaction), replacements and captures.
+            entry_id = f"new-{step:05d}"
+            vector = rng.standard_normal(D).astype(np.float32)
+            with lock:
+                data[entry_id] = vector
+            index.add(entry_id, vector.tolist())
+            if step % 3 == 0:
+                victim = f"id-{step % 2000:05d}"
+                if index.contains(victim):
+                    index.remove(victim)
+            if step % 1000 == 0:
+                snapshot = index.capture()
+                write_generation(generation_dir(tmp_path / "x"), f"g{step}", snapshot)
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
     assert errors == []
 
 

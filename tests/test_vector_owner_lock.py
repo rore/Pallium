@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -15,7 +14,7 @@ from sqlalchemy import text
 from app import run as app_run
 from app.config import AppConfig, EmbeddingProviderConfig
 from app.dependencies import acquire_vector_owner
-from app.main import create_app
+from app.main import _start_reconcile_thread, create_app
 from core.indexing import build_index_entry
 from core.rebuild_coordinator import RebuildCoordinator
 from storage.sqlite import SQLiteStorageProvider
@@ -53,6 +52,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr("app.dependencies.build_embedding_provider", lambda config, *, provider_name: provider)
     monkeypatch.setattr(AppConfig, "from_env", staticmethod(lambda: config))
     monkeypatch.setattr(RebuildCoordinator, "start", RebuildCoordinator.run_sync)  # Deterministic API rebuilds.
+    # Drive replay explicitly; publication faults must not race a background tick.
+    monkeypatch.setattr("app.main._start_reconcile_thread", lambda *_args, **_kwargs: threading.Event())
     storage = SQLiteStorageProvider(url, config.resolved_relay_sqlite_url)
     for i in range(5):
         add_vector_row(storage, f"row {i}")
@@ -86,10 +87,8 @@ def served_ids(client) -> set[str]:
 
 
 def wait_exact(client, storage) -> None:
-    deadline = time.monotonic() + 15
-    while served_ids(client) != sql_ids(storage):
-        assert time.monotonic() < deadline, "served vectors never matched SQLite"
-        time.sleep(0.1)
+    client.app.state.pallium_service.reconcile_vector_index(raise_errors=True)
+    assert served_ids(client) == sql_ids(storage)
 
 
 def test_live_api_refuses_cli_rebuild_without_store_change(env, monkeypatch):
@@ -109,6 +108,9 @@ def test_live_api_refuses_cli_rebuild_without_store_change(env, monkeypatch):
 
 def test_rebuilding_cli_excludes_a_second_publisher(env):
     config, provider, storage, root = env
+    with TestClient(create_app(config)) as client:
+        memory_id = remember_lexical_probe(client)
+        wait_exact(client, storage)
     provider.gate_thread = "cli-rebuild"
     result = {}
     cli = threading.Thread(target=lambda: result.setdefault("code", app_run.run(["rebuild-vector-index"])),
@@ -122,7 +124,12 @@ def test_rebuilding_cli_excludes_a_second_publisher(env):
             assert service._vector_embedder.degraded_reason == "vector index owned by another process"
             assert service._vector_embedder._holder.index is None
             assert client.app.state._rebuild_coordinator is None and client.app.state._reconcile_done is None
-            assert client.get("/health").status_code == 200  # Lexical retrieval and Relay stay up.
+            health = client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["degraded_reasons"] == ["vector_owner_conflict"]
+            assert health.json()["embedding_provider_ok"] and not health.json()["vector_index_ready"]
+            assert client.get("/status").json()["storage"]["vector_index_mb"] is not None
+            assert_lexical_and_relay(client, memory_id)
         assert store_snapshot(storage, root) == before  # The losing API published nothing, at shutdown too.
     finally:
         provider.release.set()
@@ -151,6 +158,141 @@ def test_generation_published_between_load_and_start_is_reloaded(env, monkeypatc
         assert rebuilds == []  # The verified current generation is served; no redundant rebuild starts.
         wait_exact(client, storage)
         assert late in served_ids(client)
+
+
+def remember_lexical_probe(client):
+    response = client.post("/memory/remember", json={
+        "container_ref": "git:test", "actor_ref": "test-actor", "visibility": "private",
+        "thread_ref": "test-session", "agent_ref": "test-agent", "type": "decision",
+        "text": "Quartz lantern remains in vault",
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["memory_object_id"]
+
+
+def assert_lexical_and_relay(client, memory_id):
+    query = client.post("/query", json={
+        "container_ref": "git:test", "actor_ref": "test-actor", "visibility": "private",
+        "thread_ref": "next-session", "text": "quartz lantern",
+    })
+    assert query.status_code == 200, query.text
+    assert memory_id in {hit["memory_object_id"] for hit in query.json()["results"]}
+    assert client.get("/relay/sessions", params={"container_ref": "git:test"}).status_code == 200
+
+
+def test_postclaim_vector_revalidation_failure_leaves_lexical_and_relay_running(env, monkeypatch):
+    config, _provider, storage, root = env
+    with TestClient(create_app(config)) as client:
+        memory_id = remember_lexical_probe(client)
+        wait_exact(client, storage)
+    app = create_app(config)
+    service = app.state.pallium_service
+    assert service._index_holder.index.generation == storage.vector_state()["gen"]
+    before = store_snapshot(storage, root)
+
+    def unavailable():
+        raise OSError("vector state read failed after taking the lock")
+
+    monkeypatch.setattr(service._storage, "vector_state", unavailable)
+    with TestClient(app) as client:
+        assert not service._index_holder.is_available
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["degraded_reasons"] == ["vector_checkpoint_revalidation_failed"]
+        assert not health.json()["vector_index_ready"]
+        assert_lexical_and_relay(client, memory_id)
+        lock = acquire_vector_owner(config.sqlite_url)
+        assert lock
+        lock.release()
+    assert store_snapshot(storage, root) == before
+
+
+@pytest.mark.parametrize("issue", ["short_embedding", "publication_pending"])
+def test_bootstrap_becomes_ready_only_after_current_holder_replays(env, monkeypatch, issue):
+    config, provider, storage, _root = env
+    with TestClient(create_app(config)):
+        pass  # Publish a starting generation.
+    late = None
+    if issue == "publication_pending":
+        storage.vector_rebuild_begin("interrupted")
+    else:
+        late = add_vector_row(storage, "late")
+
+    app = create_app(config)
+    app.state._production_bootstrap = True
+    service = app.state.pallium_service
+    real_replay = service.reconcile_vector_index
+    selected = service._storage
+    real_state, real_publish, real_dirty = selected.vector_state, selected.vector_publish, selected.vector_dirty_after
+    first, retry_waiting, retry, replay_entered, finish = (threading.Event() for _ in range(5))
+    committed = False
+
+    def publish(**kwargs):
+        nonlocal committed, late
+        assert real_publish(**kwargs)
+        committed = True
+        late = add_vector_row(storage, "post-fence")
+        raise OSError("commit response lost")
+
+    def state():
+        if committed and not retry.is_set():
+            raise OSError("pointer read unavailable")
+        return real_state()
+
+    real_embed = provider.embed
+
+    def embed(texts, **kwargs):
+        if threading.current_thread().name == "vector-reconcile" and not first.is_set():
+            return []  # One short response, before retry is admitted.
+        return real_embed(texts, **kwargs)
+
+    def dirty(*args, **kwargs):
+        if threading.current_thread().name == "vector-reconcile" and first.is_set():
+            replay_entered.set()
+            assert finish.wait(10)
+        return real_dirty(*args, **kwargs)
+
+    def reconcile(**kwargs):
+        if first.is_set():
+            retry_waiting.set()
+            assert retry.wait(10)
+        try:
+            return real_replay(**kwargs)
+        finally:
+            first.set()
+
+    def start_reconcile(*args, **kwargs):
+        return _start_reconcile_thread(*args, interval=0.01, **kwargs)
+
+    if issue == "publication_pending":
+        monkeypatch.setattr(selected, "vector_publish", publish)
+        monkeypatch.setattr(selected, "vector_state", state)
+    else:
+        monkeypatch.setattr(provider, "embed", embed)
+    monkeypatch.setattr(selected, "vector_dirty_after", dirty)
+    monkeypatch.setattr(service, "reconcile_vector_index", reconcile)
+    monkeypatch.setattr("app.main._start_reconcile_thread", start_reconcile)
+
+    with TestClient(app) as client:
+        try:
+            assert retry_waiting.wait(10)
+            assert app.state._reconcile_failed.is_set() == (issue == "short_embedding")
+            assert not app.state._reconcile_done.is_set()
+            assert not client.get("/health").json()["vector_index_ready"]
+            assert late is not None and late not in served_ids(client)
+            retry.set()
+            assert replay_entered.wait(10)
+            assert not service._vector_embedder.publication_pending
+            assert not client.get("/health").json()["vector_index_ready"]
+            assert late not in served_ids(client)
+            finish.set()
+            assert app.state._reconcile_done.wait(10)
+            assert not app.state._reconcile_failed.is_set()
+            assert client.get("/health").json()["vector_index_ready"]
+            assert late in served_ids(client)
+        finally:
+            retry.set()
+            finish.set()
 
 
 @pytest.mark.parametrize("column", ["gen_meta", "rebuild_meta", "gen_rev"])
@@ -203,7 +345,6 @@ def test_http_correction_survives_rebuild_handoff(env, monkeypatch, overlap):
         wait_exact(client, storage)
         service = client.app.state.pallium_service
         holder = service._index_holder
-        client.app.state._reconcile_stop.set()
 
         def vector_id():
             return next(entry.id for entry in storage.list_index_entries_for_target("memory_object", mid)
@@ -318,7 +459,6 @@ def test_unresolved_api_publication_reports_degraded_and_preserves_files_on_shut
     config, _provider, storage, root = env
     with TestClient(create_app(config)) as client:
         wait_exact(client, storage)
-        client.app.state._reconcile_stop.set()
         service = client.app.state.pallium_service
         real_publish, real_state = service._storage.vector_publish, service._storage.vector_state
         committed = []
@@ -458,7 +598,8 @@ def test_private_memory_needs_no_owner_and_unresolvable_urls_fail_closed():
     unsupported = ["sqlite:///file://remote/share/main.db?uri=true", "postgresql://localhost/db",
                    "sqlite:///main.db?uri=true&uri=false", "sqlite:///file:/mem?vfs=memdb&uri=true",
                    "sqlite:///file:shm?mode=memory&cache=shared&uri=true",
-                   "sqlite:///file::memory:?cache=shared&uri=true", "sqlite:///file::memory:?uri=true&cache=shared"]
+                   "sqlite:///file::memory:?cache=shared&uri=true", "sqlite:///file::memory:?uri=true&cache=shared",
+                   "sqlite:///file:parent/../main.db?uri=true", "sqlite:///file:parent/%2e%2e/main.db?uri=true"]
     if sys.platform == "win32":
         unsupported.append("sqlite:///file:main.db")  # Without uri=true this names an NTFS stream.
     for url in unsupported:
