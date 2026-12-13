@@ -356,13 +356,17 @@ class Head:
         started = time.perf_counter()
         self.client = TestClient(create_app(self.config))
         self.client.__enter__()
-        self.service = self.client.app.state.pallium_service
-        self.storage = self.service._storage
-        log(f"app started; waiting for {len(self.sql_vector_ids())} vector rows in the index")
-        if not self.wait_quiescent(timeout):
-            raise RuntimeError("vector index did not reach the SQLite rows before the timeout")
-        for session in ("sender", "receiver", "probe-sink"):
-            self.post("/relay/turn", {"runtime": "codex", "session_ref": f"envelope-{session}", **SCOPE})
+        try:
+            self.service = self.client.app.state.pallium_service
+            self.storage = self.service._storage
+            log(f"app started; waiting for {len(self.sql_vector_ids())} vector rows in the index")
+            if not self.wait_quiescent(timeout):
+                raise RuntimeError("vector index did not reach the SQLite rows before the timeout")
+            for session in ("sender", "receiver", "probe-sink"):
+                self.post("/relay/turn", {"runtime": "codex", "session_ref": f"envelope-{session}", **SCOPE})
+        except BaseException:
+            self.stop()
+            raise
         return round(time.perf_counter() - started, 1)
 
     def _time_writes(self) -> None:
@@ -1091,7 +1095,7 @@ def normal_load(head: Head, seconds: float, problems: list[str]) -> dict:
         miss={"bounded_lag_under_load": bool(final_third) and min(load_lag) >= 0
               and max(load_lag) <= BATCH and min(final_third) == 0,
               "exact_drain": last["rev"] == last["applied_rev"] and drained(exact),
-              **{name: value["scheduled"] > 0 and value["sustained"]
+               **{name: value["sustained"] and 0 < value["scheduled"] == value["completed"] == value["ok"]
                  for name, value in (workload | foreground).items() if name != "retention_deleted"}},
         inconclusive={"published_during_load": checkpoint and last["generation"] != first["generation"],
                       "adds_observed": operations["adds_ok"] > 0,
@@ -1458,6 +1462,8 @@ def main(argv: list[str] | None = None) -> int:
     verdicts = {name: phase["verdict"] for name, phase in report.items() if isinstance(phase, dict) and "verdict" in phase}
     if getattr(args, "normal_load_only", False):
         required = ["normal_load", "no_5xx"]
+        if verdicts.get("normal_load") == "invalid":
+            report["problems"].append("normal load: invalid evidence")
     else:
         required = [] if getattr(args, "startup_only", False) else REQUIRED.get(args.command, [])
     for name in required:  # An omitted required phase can never read as a pass.

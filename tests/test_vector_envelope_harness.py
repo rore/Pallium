@@ -24,14 +24,21 @@ def test_schedule_counts_stalled_and_failed_calls(monkeypatch) -> None:
 
 
 def test_halt_flags_a_call_still_in_flight() -> None:
+    entered = threading.Event()
     release = threading.Event()
-    load = envelope.Load("blocked", release.wait, 50).start()
-    time.sleep(0.05)
-    load.halt(timeout=0.1)
+
+    def block() -> bool:
+        entered.set()
+        return release.wait()
+
+    load = envelope.Load("blocked", block, 50).start()
     try:
+        assert entered.wait(timeout=2)
+        load.halt(timeout=0.1)
         assert load.stuck and not load.window([(load.t0, time.perf_counter())])["sustained"]
     finally:
         release.set()
+        load.halt()
 
 
 class FakeRelay:
@@ -121,14 +128,14 @@ def test_net_rows_counts_real_vector_deletions() -> None:
     assert not envelope.net_rows(1, workload)["net_rows_match"]  # Memory-object count is not a vector count.
 
 
-def run_c23(monkeypatch, tmp_path: Path, foreground: dict) -> tuple[int, dict, list]:
+def run_c23(monkeypatch, tmp_path: Path, foreground: dict, *args: str) -> tuple[int, dict, list]:
     crashed = []
     monkeypatch.setattr(envelope, "isolate", lambda root: None)
     monkeypatch.setattr(envelope, "c23_foreground", lambda root, args: foreground)
     monkeypatch.setattr(envelope, "crash_case", lambda root, args, kill: crashed.append(kill) or
                         {"qualified": True, "failed": []})
     out = tmp_path / "report.json"
-    code = envelope.main(["c23", "--output", str(out)])
+    code = envelope.main(["c23", "--output", str(out), *args])
     return code, json.loads(out.read_text()), crashed
 
 
@@ -150,6 +157,27 @@ def test_c1_without_verdicts_is_not_a_pass(monkeypatch, tmp_path: Path) -> None:
     code = envelope.main(["c1", "--main-src", ".", "--candidate-src", ".", "--output", str(out)])
     report = json.loads(out.read_text())
     assert code == 1 and set(report["verdicts"].values()) == {"missing"}
+
+
+def test_normal_load_distinguishes_invalid_evidence_from_a_miss(monkeypatch, tmp_path: Path) -> None:
+    for verdict, exit_code in (("invalid", 2), ("miss", 1), ("pass", 0)):
+        code, report, crashed = run_c23(
+            monkeypatch, tmp_path,
+            {"problems": [], "normal_load": {"verdict": verdict}, "no_5xx": {"verdict": "pass"}},
+            "--normal-load-only",
+        )
+        assert code == exit_code and report["valid"] is (verdict != "invalid")
+        assert crashed == []
+
+
+def test_replay_resolves_a_migrated_extensionless_basename(monkeypatch, tmp_path: Path) -> None:
+    from evals.write_gate_replay.replay import _resolve_index_basename_path
+
+    monkeypatch.delenv("PALLIUM_VECTOR_INDEX_PATH", raising=False)
+    basename = tmp_path / "vector_index"
+    basename.with_name("vector_index.generations").mkdir()
+    assert _resolve_index_basename_path(str(basename), "vector_index") == basename.resolve()
+    assert _resolve_index_basename_path(str(tmp_path), "vector_index") == basename.resolve()
 
 
 def probe_latency(n: int, p99: float) -> dict:

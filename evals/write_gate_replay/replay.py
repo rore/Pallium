@@ -741,9 +741,9 @@ def _resolve_index_basename_path(vector_index_arg: str, index_basename: str) -> 
       1. Env var `PALLIUM_VECTOR_INDEX_PATH` (matches the runtime override at
          `app/cli/service.py`). When set, its value wins outright so the eval
          always points at whatever the live service is using.
-      2. `--vector-index` value: if it points at an existing file or ends in
-         `.index` (legacy form like `pallium_vector.index`), treat it as the
-         full basename path. Otherwise treat it as a directory and resolve
+      2. `--vector-index` value: an existing file, an `.index` path, or a
+         basename with a sibling `.generations` directory is a full basename.
+         Otherwise treat it as a directory and resolve
          `<dir>/<index_basename>` (default basename `vector_index`, matching
          the production runtime default at `app/cli/service.py:40`).
     """
@@ -752,9 +752,7 @@ def _resolve_index_basename_path(vector_index_arg: str, index_basename: str) -> 
         return Path(env_path).expanduser().resolve()
 
     p = Path(vector_index_arg).expanduser()
-    # If the arg points at an existing file, or its basename ends in .index,
-    # treat it as a full basename path.
-    if p.is_file() or p.name.endswith(".index"):
+    if p.is_file() or p.name.endswith(".index") or Path(f"{p}.generations").is_dir():
         return p.resolve()
     # Otherwise it's a directory.
     return (p / index_basename).resolve()
@@ -770,10 +768,9 @@ def main() -> int:
         "--vector-index",
         default=str(Path.home() / ".pallium" / "data"),
         help=(
-            "Path to the usearch vector index. Accepts either a directory "
-            "(in which case `--index-basename` picks the file inside) or a "
-            "full file path (a value ending in `.index` or pointing at an "
-            "existing file is treated as a full basename path). Overridden "
+            "Vector checkpoint basename or its containing directory. An existing "
+            "file, an `.index` path, or a basename with a sibling `.generations` "
+            "directory is treated as a full basename. Overridden "
             "by env var PALLIUM_VECTOR_INDEX_PATH if set."
         ),
     )
@@ -781,7 +778,7 @@ def main() -> int:
         "--index-basename",
         default="vector_index",
         help=(
-            "Basename of the usearch index file inside `--vector-index` when "
+            "Checkpoint basename inside `--vector-index` when "
             "that arg is a directory. Default `vector_index` matches the "
             "production runtime (app/cli/service.py)."
         ),
