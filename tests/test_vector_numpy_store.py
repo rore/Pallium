@@ -62,6 +62,24 @@ def test_zero_vectors_ties_and_dimension_errors():
     assert index.entry_count() == 3 and not index.contains("bad")
 
 
+def test_exact_cosine_for_large_tiny_and_zero_vectors():
+    index = VectorIndex(Path("unused"), 2, "m")
+    vectors_by_id = {"large": [1e20, 0.0], "tiny": [1e-30, 0.0], "zero": [0.0, 0.0]}
+    for entry_id, vector in vectors_by_id.items():
+        index.add(entry_id, vector)
+
+    aligned = [("large", 1.0), ("tiny", 1.0), ("zero", 0.0)]
+    for entry_id in ("large", "tiny"):
+        query = vectors_by_id[entry_id]
+        assert index.search(query, 3) == aligned
+        assert index.score_subset(query, list(vectors_by_id)) == aligned
+        assert index.vector(entry_id).dtype == np.float32
+
+    zero = vectors_by_id["zero"]
+    assert index.search(zero, 3) == [("large", 0.0), ("tiny", 0.0), ("zero", 0.0)]
+    assert index.score_subset(zero, list(vectors_by_id)) == [("zero", 1.0), ("large", 0.0), ("tiny", 0.0)]
+
+
 def test_duplicates_replace_and_deletes_compact():
     index, data = filled(3000)
     index.add("id-00000", (-data["id-00001"]).tolist())  # Replace: only the new vector remains.

@@ -161,8 +161,10 @@ def _unit(vector, dimensions: int) -> np.ndarray:
     row = np.asarray(vector, dtype=np.float32).reshape(-1)
     if row.shape != (dimensions,) or not np.all(np.isfinite(row)):
         raise ValueError(f"expected {dimensions} finite values, got shape {row.shape}")
-    norm = float(np.linalg.norm(row))
-    return row / norm if norm > 0.0 else row
+    # Squaring finite float32 values can overflow or underflow in float32.
+    wide = row.astype(np.float64)
+    norm = np.linalg.norm(wide)
+    return (wide / norm).astype(np.float32) if norm > 0.0 else row
 
 
 class VectorIndex:
