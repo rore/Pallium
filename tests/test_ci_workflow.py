@@ -884,7 +884,8 @@ def test_vector_cost_benchmark_mode_is_opt_in_isolated_and_never_a_ci_pass() -> 
     block = _job("vector-cost", "result")
     assert "if: github.event_name == 'workflow_dispatch' && inputs.vector_cost_only" in block
     # A diagnostic narrows to one Windows lane and replaces, not adds to, the cost steps.
-    assert 'options: ["off", "checkpoint", "envelope", "envelope-startup"]' in workflow and 'default: "off"' in workflow
+    assert 'options: ["off", "checkpoint", "envelope", "envelope-startup", "envelope-normal"]' in workflow
+    assert 'default: "off"' in workflow
     assert "inputs.vector_cost_diagnose != 'off' && '[\"windows-latest\"]'" in block
     assert block.count("if: inputs.vector_cost_diagnose == 'off'") == 2
     assert block.count("if: inputs.vector_cost_diagnose == 'checkpoint'") == 1
@@ -895,6 +896,10 @@ def test_vector_cost_benchmark_mode_is_opt_in_isolated_and_never_a_ci_pass() -> 
     assert "inputs.vector_cost_diagnose == 'envelope-startup' && '[\"startup\"]'" in block
     assert block.count("if: inputs.vector_cost_diagnose == 'envelope-startup'") == 1
     assert "vector_envelope.py c23 --startup-only" in block
+    # Normal qualification runs one Windows job and skips the growth and crash arms.
+    assert "inputs.vector_cost_diagnose == 'envelope-normal' && '[\"normal\"]'" in block
+    assert block.count("if: matrix.case == 'normal'") == 1
+    assert "vector_envelope.py c23 --normal-load-only" in block
     for job, after in (("test", "windows-smoke"), ("windows-smoke", "windows-full"), ("windows-full", "nightly-slow-smoke")):
         assert "&& !inputs.vector_cost_only" in _job(job, after), job
     # Even with every lane green, a benchmark-only run fails CI result.
