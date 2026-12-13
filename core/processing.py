@@ -322,7 +322,6 @@ class ItemProcessor:
 
         source_vector_entry = self._vector_embedder.build_source_item_vector_entry(source_item)
 
-        memory_vectors_added = False
         try:
             with model_call_guard(claim_is_current):
                 direct_result = plugin.process_item(source_item)
@@ -414,7 +413,7 @@ class ItemProcessor:
                 )
                 if supersession_pairs is None:
                     return
-            memory_vectors_added = self._vector_embedder.embed_process_result(direct_result)
+            self._vector_embedder.embed_process_result(direct_result)
             memory_provenance = build_memory_provenance(
                 direct_result,
                 default_source_item_id=source_item.id,
@@ -483,12 +482,8 @@ class ItemProcessor:
                 error=error,
             )
 
-        source_vector_added = False
         if source_vector_entry is not None:
-            source_vector_added = self._vector_embedder.embed_and_persist_vector_entry(source_vector_entry)
-
-        if memory_vectors_added or source_vector_added:
-            self._vector_embedder.save_vector_index()
+            self._vector_embedder.embed_and_persist_vector_entry(source_vector_entry)
 
     def _should_force_rebuild_by_threshold(
         self,

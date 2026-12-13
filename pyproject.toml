@@ -42,7 +42,8 @@ pallium-mcp = "app.mcp.server:main"
 
 [project.optional-dependencies]
 vector = [
-    "usearch>=2.9,<3.0",
+    "numpy>=1.26,<3.0",
+    "usearch>=2.9,<3.0",  # Reads a pre-generation index once, for the bootstrap rebuild.
     "onnxruntime>=1.17,<2.0",
     "tokenizers>=0.21,<1.0",
 ]

@@ -5,7 +5,7 @@ near-duplicate cards without losing useful content. Measure cost and gain
 of each threshold against the current production memory store.
 
 For each active memory_object M ordered by created_at:
-  1. Resolve M's vector V via index_entries -> idmap -> usearch.
+  1. Resolve M's vector V via index_entries and the checkpoint named by SQLite.
   2. Compute max cosine to its prior same-type same-container neighbors,
      under two pool definitions:
         - pool_recent_N (N=20, default)
@@ -139,9 +139,9 @@ def load_memories(con: sqlite3.Connection, types: Optional[set[str]]) -> list[Me
 def attach_vectors(con: sqlite3.Connection, mems: list[MemRow], index_basename_path: Path) -> dict:
     """Attach a single deterministic vector per memory_object. Returns coverage stats.
 
-    `index_basename_path` is the full path to the usearch index file (e.g.
-    `~/.pallium/data/vector_index`). The sidecars are at
-    `<basename>.idmap.json` and `<basename>.meta.json`.
+    `index_basename_path` is the configured vector index path (e.g.
+    `~/.pallium/data/vector_index`); the checkpoint SQLite names lives in
+    `<basename>.generations/`.
     """
     # Pull all vector index entries for memory_objects.
     rows = con.execute(
@@ -162,20 +162,8 @@ def attach_vectors(con: sqlite3.Connection, mems: list[MemRow], index_basename_p
         entries.sort(key=lambda t: (_TEXT_VIEW_RANK.get(t[0], 999), t[1]))
         chosen_iid_by_mid[mid] = entries[0][1]
 
-    # Load idmap.
-    idmap_path = Path(f"{index_basename_path}.idmap.json")
-    with open(idmap_path) as f:
-        idmap = json.load(f)
-    id_to_key = idmap["id_to_key"]
-
-    # Load usearch index.
-    from usearch.index import Index
-    meta_path = Path(f"{index_basename_path}.meta.json")
-    with open(meta_path) as f:
-        meta = json.load(f)
-    ndim = int(meta["dimensions"])
-    idx = Index(ndim=ndim, metric="cos")
-    idx.load(str(index_basename_path))
+    from storage.vector_index import VectorIndex
+    idx = VectorIndex.load_checkpoint(con, index_basename_path)
 
     coverage_total = 0
     coverage_with_vec = 0
@@ -188,10 +176,7 @@ def attach_vectors(con: sqlite3.Connection, mems: list[MemRow], index_basename_p
         iid = chosen_iid_by_mid.get(m.mid)
         if not iid:
             continue
-        key = id_to_key.get(iid)
-        if key is None:
-            continue
-        v = idx.get(int(key))
+        v = idx.vector(iid)
         if v is None:
             continue
         # Defensive normalize (already normalized by provider; cheap to verify).
@@ -207,9 +192,9 @@ def attach_vectors(con: sqlite3.Connection, mems: list[MemRow], index_basename_p
         "with_vector": coverage_with_vec,
         "without_vector": coverage_total - coverage_with_vec,
         "multi_entry_memories": multi_entry_count,
-        "ndim": ndim,
-        "model": meta.get("model_name", ""),
-        "index_entry_count": meta.get("entry_count", 0),
+        "ndim": idx.dimensions,
+        "model": idx.model_name,
+        "index_entry_count": idx.entry_count(),
     }
 
 
@@ -756,9 +741,9 @@ def _resolve_index_basename_path(vector_index_arg: str, index_basename: str) -> 
       1. Env var `PALLIUM_VECTOR_INDEX_PATH` (matches the runtime override at
          `app/cli/service.py`). When set, its value wins outright so the eval
          always points at whatever the live service is using.
-      2. `--vector-index` value: if it points at an existing file or ends in
-         `.index` (legacy form like `pallium_vector.index`), treat it as the
-         full basename path. Otherwise treat it as a directory and resolve
+      2. `--vector-index` value: an existing file, an `.index` path, or a
+         basename with a sibling `.generations` directory is a full basename.
+         Otherwise treat it as a directory and resolve
          `<dir>/<index_basename>` (default basename `vector_index`, matching
          the production runtime default at `app/cli/service.py:40`).
     """
@@ -767,9 +752,7 @@ def _resolve_index_basename_path(vector_index_arg: str, index_basename: str) -> 
         return Path(env_path).expanduser().resolve()
 
     p = Path(vector_index_arg).expanduser()
-    # If the arg points at an existing file, or its basename ends in .index,
-    # treat it as a full basename path.
-    if p.is_file() or p.name.endswith(".index"):
+    if p.is_file() or p.name.endswith(".index") or Path(f"{p}.generations").is_dir():
         return p.resolve()
     # Otherwise it's a directory.
     return (p / index_basename).resolve()
@@ -785,10 +768,9 @@ def main() -> int:
         "--vector-index",
         default=str(Path.home() / ".pallium" / "data"),
         help=(
-            "Path to the usearch vector index. Accepts either a directory "
-            "(in which case `--index-basename` picks the file inside) or a "
-            "full file path (a value ending in `.index` or pointing at an "
-            "existing file is treated as a full basename path). Overridden "
+            "Vector checkpoint basename or its containing directory. An existing "
+            "file, an `.index` path, or a basename with a sibling `.generations` "
+            "directory is treated as a full basename. Overridden "
             "by env var PALLIUM_VECTOR_INDEX_PATH if set."
         ),
     )
@@ -796,7 +778,7 @@ def main() -> int:
         "--index-basename",
         default="vector_index",
         help=(
-            "Basename of the usearch index file inside `--vector-index` when "
+            "Checkpoint basename inside `--vector-index` when "
             "that arg is a directory. Default `vector_index` matches the "
             "production runtime (app/cli/service.py)."
         ),
@@ -848,25 +830,14 @@ def main() -> int:
     # Surface the resolved index path + entry count up front so future
     # path-mismatch bugs (e.g. an orphaned snapshot vs the live index)
     # are visible immediately.
-    meta_for_print = Path(f"{index_basename_path}.meta.json")
-    if not index_basename_path.exists():
+    generations = Path(f"{index_basename_path}.generations")
+    if not generations.is_dir():
         raise SystemExit(
-            f"Vector index file not found: {index_basename_path}\n"
+            f"Vector checkpoint directory not found: {generations}\n"
             f"  --vector-index={args.vector_index!r} --index-basename={args.index_basename!r}\n"
             f"  PALLIUM_VECTOR_INDEX_PATH={os.environ.get('PALLIUM_VECTOR_INDEX_PATH', '<unset>')!r}"
         )
-    if not meta_for_print.exists():
-        raise SystemExit(f"Vector index meta sidecar not found: {meta_for_print}")
-    try:
-        _meta_preview = json.loads(meta_for_print.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        raise SystemExit(f"Could not read meta sidecar {meta_for_print}: {e}")
-    print(
-        f"Resolved vector index: {index_basename_path}  "
-        f"(entries={_meta_preview.get('entry_count', '?')}, "
-        f"model={_meta_preview.get('model_name', '?')}, "
-        f"dims={_meta_preview.get('dimensions', '?')})"
-    )
+    print(f"Resolved vector index: {index_basename_path} (checkpoint named in SQLite)")
 
     # Read-only connection (URI mode).
     con_uri = f"file:{db_path}?mode=ro"

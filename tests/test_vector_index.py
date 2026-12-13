@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-import threading
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 try:
@@ -13,97 +13,33 @@ try:
 except ImportError:
     HAS_USEARCH = False
 
-pytestmark = [
-    pytest.mark.skipif(
-        not HAS_USEARCH,
-        reason="usearch not installed — mock fixture unreliable under xdist",
-    ),
-    # Force all tests in this module into the same xdist worker.
-    # The mock_usearch fixture patches sys.modules for usearch, and numpy's
-    # native C extension cannot be re-loaded in a process that already imported
-    # it.  Grouping prevents xdist from scattering these tests across workers
-    # where the patching collides with numpy's one-load-per-process constraint.
-    pytest.mark.xdist_group("vector_index"),
-]
+requires_usearch = pytest.mark.skipif(not HAS_USEARCH, reason="usearch not installed")
 
 
-class FakeResults:
-    """Mock for usearch search results."""
-
-    def __init__(self, keys, distances):
-        self.keys = keys
-        self.distances = distances
-
-
-class FakeIndex:
-    """Mock for usearch.index.Index that tracks add/remove/search/save/load calls."""
-
-    def __init__(self, ndim: int = 0, metric: str = "cos", dtype: str = "f32"):
-        self.ndim = ndim
-        self.metric = metric
-        self.dtype = dtype
-        self._vectors: dict[int, list[float]] = {}
-
-    def add(self, key: int, vector) -> None:
-        self._vectors[key] = vector.tolist() if hasattr(vector, "tolist") else list(vector)
-
-    def remove(self, key: int) -> None:
-        self._vectors.pop(key, None)
-
-    def get(self, keys):
-        if isinstance(keys, int):
-            return self._vectors.get(keys)
-        return [self._vectors.get(key) for key in keys]
-
-    def search(self, query_vector, k: int, exact: bool = False) -> FakeResults:
-        """Brute-force cosine distance search over stored vectors."""
-        import math
-
-        results: list[tuple[int, float]] = []
-        qv = list(query_vector)
-        for key, vec in self._vectors.items():
-            dot = sum(a * b for a, b in zip(qv, vec))
-            mag_q = math.sqrt(sum(a * a for a in qv))
-            mag_v = math.sqrt(sum(a * a for a in vec))
-            if mag_q == 0 or mag_v == 0:
-                cos_sim = 0.0
-            else:
-                cos_sim = dot / (mag_q * mag_v)
-            # usearch cosine metric returns distance = 1 - similarity
-            distance = 1.0 - cos_sim
-            results.append((key, distance))
-        results.sort(key=lambda x: x[1])
-        results = results[:k]
-        return FakeResults(
-            keys=[r[0] for r in results],
-            distances=[r[1] for r in results],
-        )
-
-    def save(self, path: str | None = None) -> bytearray | None:
-        # Write a marker so load can detect the file; convert numpy arrays to lists for JSON
-        vecs = {str(k): (v.tolist() if hasattr(v, "tolist") else v) for k, v in self._vectors.items()}
-        data = bytearray(json.dumps({"vectors": vecs}).encode("utf-8"))
-        if path is None:
-            return data
-        Path(path).write_bytes(data)
-
-    def load(self, path: str) -> None:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        self._vectors = {int(k): v for k, v in data["vectors"].items()}
+def _reload(idx, tmp_path: Path):
+    """Persist through capture/write_generation/generation_meta and load the generation back."""
+    from storage.vector_index import VectorIndex, write_generation
+    snapshot = idx.capture()
+    digests = write_generation(tmp_path / "gens", "g1", snapshot)
+    meta = idx.generation_meta(snapshot, digests)
+    return VectorIndex.load_generation(tmp_path / "gens", "g1", meta), meta
 
 
-@pytest.fixture()
-def mock_usearch():
-    """Patch usearch.index.Index with FakeIndex for all tests in this module.
-
-    Only patches the Index class, not the whole usearch module tree.
-    Replacing the top-level ``usearch`` entry in sys.modules with a MagicMock
-    poisons numpy's C-extension loader (numpy cannot be re-imported in a
-    process that already loaded it), causing spurious ImportErrors under
-    pytest-xdist and even in sequential runs.
-    """
-    with patch("usearch.index.Index", FakeIndex):
-        yield
+def _write_legacy(index_path: Path, ids_vectors: dict, dimensions: int = 3, model_name: str = "test-model") -> None:
+    """Create a pre-generation usearch index (binary + idmap + meta) directly."""
+    from usearch.index import Index
+    native = Index(ndim=dimensions, metric="cos", dtype="f32")
+    id_to_key = {}
+    for key, (entry_id, vector) in enumerate(ids_vectors.items()):
+        native.add(key, np.asarray(vector, dtype=np.float32))
+        id_to_key[entry_id] = key
+    if ids_vectors:
+        native.save(str(index_path))
+    Path(f"{index_path}.idmap.json").write_text(json.dumps({"id_to_key": id_to_key}), encoding="utf-8")
+    Path(f"{index_path}.meta.json").write_text(json.dumps({
+        "model_name": model_name, "dimensions": dimensions,
+        "entry_count": len(ids_vectors), "embedding_schema_version": 1,
+    }), encoding="utf-8")
 
 
 def test_import_guard_when_usearch_missing():
@@ -116,36 +52,30 @@ def test_import_guard_when_usearch_missing():
             _require_usearch()
 
 
-def test_create_empty_and_entry_count(mock_usearch, tmp_path: Path):
+def test_create_empty_and_entry_count(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
     idx = VectorIndex.create_empty(index_path, dimensions=3, model_name="test-model")
     assert idx.entry_count() == 0
-
-    # Verify metadata file was written
-    meta_path = Path(f"{index_path}.meta.json")
-    assert meta_path.exists()
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    assert meta["model_name"] == "test-model"
-    assert meta["dimensions"] == 3
-    assert meta["entry_count"] == 0
-
-    # Verify idmap file was written
-    idmap_path = Path(f"{index_path}.idmap.json")
-    assert idmap_path.exists()
+    assert idx.model_name == "test-model" and idx.dimensions == 3
+    # In-memory only: nothing is written
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_load_empty_index_skips_native_load(mock_usearch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_load_empty_legacy_index_skips_native_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
-    VectorIndex.create_empty(index_path, dimensions=3, model_name="test-model")
+    Path(f"{index_path}.idmap.json").write_text(json.dumps({"id_to_key": {}}), encoding="utf-8")
+    Path(f"{index_path}.meta.json").write_text(json.dumps(
+        {"model_name": "test-model", "dimensions": 3, "entry_count": 0, "embedding_schema_version": 1}
+    ), encoding="utf-8")
 
-    def _unexpected_load(self, path: str) -> None:
-        raise AssertionError("empty vector index should not call native load")
+    def _unexpected(*_args):
+        raise AssertionError("empty vector index should not touch the native library")
 
-    monkeypatch.setattr(FakeIndex, "load", _unexpected_load)
+    monkeypatch.setattr("storage.vector_index._require_usearch", _unexpected)
 
     loaded = VectorIndex.load(index_path)
 
@@ -154,7 +84,20 @@ def test_load_empty_index_skips_native_load(mock_usearch, tmp_path: Path, monkey
     assert loaded.dimensions == 3
 
 
-def test_add_and_search(mock_usearch, tmp_path: Path):
+@requires_usearch
+def test_load_reads_legacy_usearch_files(tmp_path: Path):
+    from storage.vector_index import VectorIndex
+
+    index_path = tmp_path / "legacy.index"
+    _write_legacy(index_path, {"é-שלום": [1.0, 0.0, 0.0], "other": [0.0, 1.0, 0.0]})
+
+    loaded = VectorIndex.load(index_path)
+
+    assert loaded.known_entry_ids() == frozenset({"é-שלום", "other"})
+    assert loaded.search([1.0, 0.0, 0.0], 1)[0] == ("é-שלום", pytest.approx(1.0, abs=1e-5))
+
+
+def test_add_and_search(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
@@ -172,7 +115,7 @@ def test_add_and_search(mock_usearch, tmp_path: Path):
     assert results[0][1] == pytest.approx(1.0, abs=0.01)
 
 
-def test_score_subset_uses_keyed_vectors_and_deterministic_cosine(mock_usearch, tmp_path: Path):
+def test_score_subset_uses_keyed_vectors_and_deterministic_cosine(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     idx = VectorIndex(tmp_path / "test.index", dimensions=2, model_name="test-model")
@@ -191,7 +134,7 @@ def test_score_subset_uses_keyed_vectors_and_deterministic_cosine(mock_usearch, 
     ]
 
 
-def test_score_subset_handles_negative_missing_duplicates_and_dimension_errors(mock_usearch, tmp_path: Path):
+def test_score_subset_handles_negative_missing_duplicates_and_dimension_errors(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     idx = VectorIndex(tmp_path / "test.index", dimensions=2, model_name="test-model")
@@ -243,7 +186,7 @@ def test_score_subset_matches_real_usearch_zero_and_cosine_semantics(tmp_path: P
     assert subset_scores == pytest.approx(native_scores, abs=1e-6)
 
 
-def test_add_replaces_existing(mock_usearch, tmp_path: Path):
+def test_add_replaces_existing(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
@@ -258,7 +201,7 @@ def test_add_replaces_existing(mock_usearch, tmp_path: Path):
     assert results[0][1] == pytest.approx(1.0, abs=0.01)
 
 
-def test_remove(mock_usearch, tmp_path: Path):
+def test_remove(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
@@ -276,7 +219,7 @@ def test_remove(mock_usearch, tmp_path: Path):
     assert results[0][0] == "entry-2"
 
 
-def test_remove_nonexistent_raises(mock_usearch, tmp_path: Path):
+def test_remove_nonexistent_raises(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
@@ -286,7 +229,7 @@ def test_remove_nonexistent_raises(mock_usearch, tmp_path: Path):
         idx.remove("nonexistent")
 
 
-def test_search_empty_index(mock_usearch, tmp_path: Path):
+def test_search_empty_index(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
@@ -296,40 +239,34 @@ def test_search_empty_index(mock_usearch, tmp_path: Path):
     assert results == []
 
 
-def test_save_and_load_round_trip(mock_usearch, tmp_path: Path):
+def test_generation_round_trip(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
-    index_path = tmp_path / "test.index"
-    idx = VectorIndex(index_path, dimensions=3, model_name="test-model")
+    idx = VectorIndex(tmp_path / "test.index", dimensions=3, model_name="test-model")
     idx.add("entry-1", [1.0, 0.0, 0.0])
     idx.add("entry-2", [0.0, 1.0, 0.0])
     idx.add("entry-3", [0.0, 0.0, 1.0])
-    idx.save()
 
-    # Load from disk
-    loaded = VectorIndex.load(index_path)
+    loaded, _meta = _reload(idx, tmp_path)
     assert loaded.entry_count() == 3
-    assert loaded._model_name == "test-model"
-    assert loaded._dimensions == 3
+    assert loaded.model_name == "test-model"
+    assert loaded.dimensions == 3
 
-    # Search should still work
     results = loaded.search([1.0, 0.0, 0.0], k=2)
     assert len(results) == 2
     assert results[0][0] == "entry-1"
     assert results[0][1] == pytest.approx(1.0, abs=0.01)
 
 
-def test_save_and_load_after_remove(mock_usearch, tmp_path: Path):
+def test_generation_round_trip_after_remove(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
-    index_path = tmp_path / "test.index"
-    idx = VectorIndex(index_path, dimensions=3, model_name="test-model")
+    idx = VectorIndex(tmp_path / "test.index", dimensions=3, model_name="test-model")
     idx.add("entry-1", [1.0, 0.0, 0.0])
     idx.add("entry-2", [0.0, 1.0, 0.0])
     idx.remove("entry-1")
-    idx.save()
 
-    loaded = VectorIndex.load(index_path)
+    loaded, _meta = _reload(idx, tmp_path)
     assert loaded.entry_count() == 1
 
     results = loaded.search([1.0, 0.0, 0.0], k=5)
@@ -337,23 +274,22 @@ def test_save_and_load_after_remove(mock_usearch, tmp_path: Path):
     assert results[0][0] == "entry-2"
 
 
-def test_metadata_file_contents(mock_usearch, tmp_path: Path):
-    from storage.vector_index import VectorIndex
+def test_generation_meta_contents(tmp_path: Path):
+    from storage.vector_index import GENERATION_FORMAT, VectorIndex
 
-    index_path = tmp_path / "test.index"
-    idx = VectorIndex(index_path, dimensions=128, model_name="text-embedding-ada-002")
+    idx = VectorIndex(tmp_path / "test.index", dimensions=128, model_name="text-embedding-ada-002")
     idx.add("a", [0.1] * 128)
     idx.add("b", [0.2] * 128)
-    idx.save()
 
-    meta_path = Path(f"{index_path}.meta.json")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    assert meta == {
+    _loaded, meta = _reload(idx, tmp_path)
+    assert {key: value for key, value in meta.items() if not key.endswith("sha256")} == {
+        "format": GENERATION_FORMAT,
         "model_name": "text-embedding-ada-002",
         "dimensions": 128,
         "entry_count": 2,
         "embedding_schema_version": 1,
     }
+    assert set(meta) >= {"index_sha256", "ids_sha256"}
 
 
 def test_vector_index_config_defaults():
@@ -381,7 +317,7 @@ def test_vector_index_config_custom():
     assert config.min_similarity == 0.5
 
 
-def test_search_k_larger_than_entries(mock_usearch, tmp_path: Path):
+def test_search_k_larger_than_entries(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
@@ -393,7 +329,7 @@ def test_search_k_larger_than_entries(mock_usearch, tmp_path: Path):
     assert results[0][0] == "only-one"
 
 
-def test_search_results_sorted_by_similarity_descending(mock_usearch, tmp_path: Path):
+def test_search_results_sorted_by_similarity_descending(tmp_path: Path):
     from storage.vector_index import VectorIndex
 
     index_path = tmp_path / "test.index"
@@ -410,154 +346,14 @@ def test_search_results_sorted_by_similarity_descending(mock_usearch, tmp_path: 
     assert results[0][0] == "exact"
 
 
-def test_save_uses_native_buffer_without_copy_and_publishes_metadata_last(mock_usearch, tmp_path, monkeypatch):
-    import storage.vector_index as module
-    index = module.VectorIndex(tmp_path / "snapshot.index", 2, "generic")
-    index.add("שלום-α", [1., 0.])
-    serialize, write, replace = index._index.save, Path.write_bytes, module._replace_with_retry
-    buffers, published = [], []
-    def buffered():
-        value = serialize()
-        buffers.append(value)
-        return value
-    def writing(path, value):
-        assert value is buffers[-1] and isinstance(value, bytearray)
-        return write(path, value)
-    def replacing(source, target):
-        published.append(Path(target).name)
-        return replace(source, target)
-    monkeypatch.setattr(index._index, "save", buffered)
-    monkeypatch.setattr(Path, "write_bytes", writing)
-    monkeypatch.setattr(module, "_replace_with_retry", replacing)
-    index.save()
-    assert len(buffers) == 1
-    assert published == ["snapshot.index", "snapshot.index.idmap.json", "snapshot.index.meta.json"]
-    assert module.VectorIndex.load(index._index_path).search([1., 0.], 1)[0][0] == "שלום-α"
-
-
-@pytest.mark.parametrize("stage", ["serialize", "binary-write", "binary-replace", "idmap-write", "idmap-replace", "meta-write", "meta-replace"])
-def test_save_failure_preserves_cleanup_metadata_and_releases_mutation_lock(mock_usearch, tmp_path, monkeypatch, stage):
-    import storage.vector_index as module
-    index = module.VectorIndex.create_empty(tmp_path / "snapshot.index", 2, "generic")
-    index.add("old", [1., 0.])
-    index.save()
-    binary_before = index._index_path.read_bytes()
-    meta_path = Path(str(index._index_path) + ".meta.json")
-    meta_before = meta_path.read_bytes()
-    index.add("new", [0., 1.])
-    original = OSError("controlled persistence failure")
-    write_bytes, write_text, replace = Path.write_bytes, Path.write_text, module._replace_with_retry
-    def fail_serialize():
-        raise original
-    def failing_bytes(path, value):
-        write_bytes(path, value[:4])
-        raise original
-    def failing_text(path, value, *args, **kwargs):
-        if (stage == "idmap-write" and ".idmap." in path.name
-                or stage == "meta-write" and ".meta." in path.name):
-            write_text(path, value[:4], *args, **kwargs)
-            raise original
-        return write_text(path, value, *args, **kwargs)
-    def failing_replace(source, target):
-        if (stage == "binary-replace" and Path(target) == index._index_path
-                or stage == "idmap-replace" and str(target).endswith(".idmap.json")
-                or stage == "meta-replace" and str(target).endswith(".meta.json")):
-            raise original
-        return replace(source, target)
-    with monkeypatch.context() as patcher:
-        if stage == "serialize":
-            patcher.setattr(index._index, "save", fail_serialize)
-        if stage == "binary-write":
-            patcher.setattr(Path, "write_bytes", failing_bytes)
-        patcher.setattr(Path, "write_text", failing_text)
-        patcher.setattr(module, "_replace_with_retry", failing_replace)
-        with pytest.raises(OSError) as caught:
-            index.save()
-        assert caught.value is original
-    assert meta_path.read_bytes() == meta_before
-    if stage in {"serialize", "binary-write", "binary-replace"}:
-        assert index._index_path.read_bytes() == binary_before
-    assert list(tmp_path.glob("*.tmp")) == []
-    errors = []
-    def retry_from_another_thread():
-        try:
-            index.add("new", [0., 1.])  # Reentrant add-to-remove after failed save.
-            index.save()
-        except BaseException as exc:
-            errors.append(exc)
-    worker = threading.Thread(target=retry_from_another_thread, daemon=True)
-    worker.start(); worker.join(3)
-    assert not worker.is_alive() and not errors
-    loaded = module.VectorIndex.load(index._index_path)
-    assert loaded.entry_count() == 2 and loaded.search([0., 1.], 1)[0][0] == "new"
-
-
-@pytest.mark.parametrize("operation", ["add", "remove", "save"])
-def test_slow_binary_write_serializes_mutations_and_saves_but_not_search(mock_usearch, tmp_path, monkeypatch, operation):
-    from storage.vector_index import VectorIndex
-    index = VectorIndex.create_empty(tmp_path / "snapshot.index", 2, "generic")
-    index.add("old", [1., 0.])
-    index.save()
-    entered, release, attempted, done = (threading.Event() for _ in range(4))
-    write = Path.write_bytes
-    calls, errors = [], []
-    def slow_write(path, value):
-        calls.append(path)
-        if len(calls) == 1:
-            entered.set()
-            assert release.wait(5)
-        return write(path, value)
-    monkeypatch.setattr(Path, "write_bytes", slow_write)
-    def first_save():
-        try:
-            index.save()
-        except BaseException as exc:
-            errors.append(exc)
-    def overlap():
-        attempted.set()
-        try:
-            if operation == "add":
-                index.add("old", [0., 1.])
-            elif operation == "remove":
-                index.remove("old")
-            else:
-                index.save()
-        except BaseException as exc:
-            errors.append(exc)
-        finally:
-            done.set()
-    saver = threading.Thread(target=first_save, daemon=True)
-    worker = threading.Thread(target=overlap, daemon=True)
-    try:
-        saver.start()
-        assert entered.wait(3)
-        worker.start()
-        assert attempted.wait(3) and not done.wait(.05)
-        assert index.search([1., 0.], 1)[0][0] == "old"
-    finally:
-        release.set()
-        saver.join(3)
-        if worker.ident is not None:
-            worker.join(3)
-    assert not saver.is_alive() and not worker.is_alive() and not errors
-    index.save()
-    loaded = VectorIndex.load(index._index_path)
-    if operation == "remove":
-        assert loaded.entry_count() == 0
-    else:
-        assert loaded.entry_count() == 1
-        assert loaded.search([0., 1.] if operation == "add" else [1., 0.], 1)[0][1] == pytest.approx(1.)
-
-
 @pytest.mark.parametrize("populated", [False, True])
-def test_buffer_saved_native_index_round_trip(populated, tmp_path):
+def test_generation_round_trip_unicode_ids_and_empty(populated, tmp_path):
     from storage.vector_index import VectorIndex
     index = VectorIndex.create_empty(tmp_path / "native.index", 2, "generic")
     if populated:
         index.add("é-שלום", [1., 0.])
         index.add("removed", [0., 1.])
         index.remove("removed")
-    index.save()
-    loaded = VectorIndex.load(index._index_path)
+    loaded, _meta = _reload(index, tmp_path)
     assert loaded.entry_count() == int(populated)
     assert (loaded.search([1., 0.], 1)[0][0] if populated else loaded.search([1., 0.], 1)) == ("é-שלום" if populated else [])

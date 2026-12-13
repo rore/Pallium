@@ -740,7 +740,10 @@ class TestRetrievalIntegration:
         from retrieval.vector import VectorRetrievalProvider
 
         class Index:
-            saved_ids: set[str] = set()
+            epoch = None
+            applied_rev = 0
+            covered_rev = 0
+            generation = None
 
             def __init__(self, ids=()):
                 self.ids = set(ids)
@@ -762,9 +765,6 @@ class TestRetrievalIntegration:
 
             def remove(self, entry_id):
                 self.ids.remove(entry_id)
-
-            def save(self):
-                type(self).saved_ids = set(self.ids)
 
         class Embedding:
             def embed(self, texts, *, mode="passage"):
@@ -797,8 +797,6 @@ class TestRetrievalIntegration:
             if entry.index_type == "vector"
         )
         assert service._vector_embedder.embed_and_persist_vector_entry(old_entry)
-        service._vector_embedder.save_vector_index()
-        assert Index.saved_ids == {old_entry.id}
         service._vector_embedder._embedding_provider = FailingEmbedding()
 
         service.correct_memory(
@@ -814,12 +812,13 @@ class TestRetrievalIntegration:
         assert new_entry.id not in vector_index.known_entry_ids()
         assert storage.count_index_entries_by_type("vector") == 1
         assert vector_index.entry_count() == 0
-        assert Index.saved_ids == set()
 
-        reloaded_index = Index(Index.saved_ids)
+        # Restart from a checkpoint that still holds the old vector: replay applies the dirty rows.
+        reloaded_index = Index({old_entry.id})
+        reloaded_index.epoch = storage.vector_state()["epoch"]
         service._index_holder.swap(reloaded_index)
         service._vector_embedder._embedding_provider = embedding
-        assert service._vector_embedder.reconcile() == 1
+        assert service._vector_embedder.reconcile() == 2  # Remove the old vector, add the new one
         provider = VectorRetrievalProvider(
             storage, embedding, index_holder=service._index_holder,
         )

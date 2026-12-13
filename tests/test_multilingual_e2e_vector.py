@@ -246,7 +246,7 @@ class TestEndToEndMultilingualVectorRetrieval:
 
     def test_vector_index_persists_and_reloads(self, setup):
         """Vector index can be saved and reloaded, and still finds results."""
-        from storage.vector_index import VectorIndex
+        from storage.vector_index import VectorIndex, write_generation
 
         storage, vector_index, retrieval = setup
 
@@ -258,12 +258,13 @@ class TestEndToEndMultilingualVectorRetrieval:
             memory_payload={"decision": "use PostgreSQL for the database"},
         )
 
-        # Save index to disk
-        vector_index.save()
-        index_path = vector_index._index_path
+        # Write a generation to disk
+        gens = Path(tempfile.mkdtemp()) / "gens"
+        snapshot = vector_index.capture()
+        digests = write_generation(gens, "g1", snapshot)
 
         # Reload from disk
-        reloaded_index = VectorIndex.load(index_path)
+        reloaded_index = VectorIndex.load_generation(gens, "g1", vector_index.generation_meta(snapshot, digests))
         assert reloaded_index.entry_count() == 1
         assert reloaded_index.model_name == "intfloat/multilingual-e5-small"
 

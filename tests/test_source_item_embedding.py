@@ -340,7 +340,7 @@ class TestBackgroundProcessorCreatesVectorEntry:
         assert len(embedding.embed_calls) >= 1
         # Vector index should have at least one entry
         assert len(vector_idx.entries) >= 1
-        assert vector_idx.save_count >= 1
+        assert vector_idx.save_count == 0  # Checkpoints, not per-item saves, persist the index.
 
     def test_no_vector_entry_for_non_qualifying_item(self, test_db_url):
         embedding = FakeEmbeddingProvider()
@@ -450,14 +450,12 @@ class TestRetryIdempotency:
 
 
 # ---------------------------------------------------------------------------
-# Vector index save frequency: one save per processing cycle, not per phase
+# Vector index saves: processing never rewrites the index; checkpoints persist it
 # ---------------------------------------------------------------------------
 
 class TestVectorIndexSaveFrequency:
-    def test_single_item_saves_vector_index_once(self, test_db_url):
-        """Processing one item that produces both source item AND memory object
-        vector entries should save the vector index exactly once, not once per
-        embedding phase."""
+    def test_single_item_does_not_save_vector_index(self, test_db_url):
+        """One item with source and memory vectors adds both and saves nothing."""
         embedding = FakeEmbeddingProvider()
         vector_idx = FakeVectorIndex()
         service = _build_service(
@@ -481,12 +479,10 @@ class TestVectorIndexSaveFrequency:
 
         # Both memory object vector + source item vector should be in the index
         assert len(vector_idx.entries) == 2
-        # But save should only be called once (batched), not twice
-        assert vector_idx.save_count == 1
+        assert vector_idx.save_count == 0
 
-    def test_multiple_items_save_once_per_item(self, test_db_url):
-        """Processing N items should save the vector index N times (once per item),
-        not 2N times."""
+    def test_multiple_items_do_not_save_vector_index(self, test_db_url):
+        """N items add all their vectors and never rewrite the index."""
         embedding = FakeEmbeddingProvider()
         vector_idx = FakeVectorIndex()
         service = _build_service(
@@ -511,8 +507,7 @@ class TestVectorIndexSaveFrequency:
 
         # 3 items × 2 vectors each = 6 entries
         assert len(vector_idx.entries) == 6
-        # 3 saves (one per item), not 6
-        assert vector_idx.save_count == 3
+        assert vector_idx.save_count == 0
 
     def test_non_qualifying_item_does_not_save(self, test_db_url):
         """Items that don't qualify for source embedding and produce no memory

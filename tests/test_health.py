@@ -780,7 +780,7 @@ async def test_production_factory_serves_lexical_and_relay_before_vector_ready(
     index.model_name = "startup-test"
     index.entry_count.return_value = 0
     monkeypatch.setattr("app.dependencies.build_embedding_provider", lambda *_args, **_kwargs: provider)
-    monkeypatch.setattr("app.dependencies._load_or_create_vector_index", lambda *_args, **_kwargs: index)
+    monkeypatch.setattr("app.dependencies._load_vector_index", lambda *_args, **_kwargs: (index, ""))
 
     reconcile_started, release_reconcile, reconcile_finished = threading.Event(), threading.Event(), threading.Event()
     reconcile_done_events = []
@@ -876,7 +876,7 @@ async def test_production_factory_drains_real_rebuild_inventory_before_storage_c
     index.entry_count.return_value = 1
     index.search.return_value = []
     monkeypatch.setattr("app.dependencies.build_embedding_provider", lambda *_args, **_kwargs: provider)
-    monkeypatch.setattr("app.dependencies._load_or_create_vector_index", lambda *_args, **_kwargs: index)
+    monkeypatch.setattr("app.dependencies._load_vector_index", lambda *_args, **_kwargs: (index, "model changed: prior-test-model -> startup-test"))
 
     inventory_started, release_inventory, inventory_finished = threading.Event(), threading.Event(), threading.Event()
     worker_threads, pre_checkpoint = [], []
@@ -884,12 +884,11 @@ async def test_production_factory_drains_real_rebuild_inventory_before_storage_c
     drain_started = threading.Event()
     real_drain = main.drain_claude_relay_wakes
     real_inventory = RebuildCoordinator._inventory_raw_source_vectors
-    create_shadow = threading.Event()
 
     def held_inventory(coordinator):
         worker_threads.append(threading.current_thread())
         pre_checkpoint.append(
-            coordinator._checkpoint is None and not coordinator._state_path.exists()
+            coordinator._storage.vector_state()["gen"] is None
         )
         inventory_started.set()
         if not release_inventory.wait(10):
@@ -899,11 +898,7 @@ async def test_production_factory_drains_real_rebuild_inventory_before_storage_c
         finally:
             inventory_finished.set()
 
-    def no_native_shadow_index(_coordinator):
-        create_shadow.set()
-
     monkeypatch.setattr(RebuildCoordinator, "_inventory_raw_source_vectors", held_inventory)
-    monkeypatch.setattr(RebuildCoordinator, "_create_shadow_index", no_native_shadow_index)
 
     if stop_failure == "rebuild":
         def fail_rebuild_stop(coordinator, *_args, **_kwargs):
@@ -1012,7 +1007,6 @@ async def test_production_factory_drains_real_rebuild_inventory_before_storage_c
         assert pre_checkpoint == [True]
         assert worker_threads[0].name == "vector-rebuild"
         assert worker_threads[0].is_alive()
-        assert not create_shadow.is_set()
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=application), base_url="http://test",
@@ -1061,7 +1055,6 @@ async def test_production_factory_drains_real_rebuild_inventory_before_storage_c
             release_inventory.set()
             await asyncio.wait_for(owner, timeout=5)
             assert await asyncio.to_thread(inventory_finished.wait, 1)
-            assert not create_shadow.is_set()
             assert not worker_threads[0].is_alive()
             assert len(wake_reconcilers) == 1
             assert not wake_reconcilers[0]._thread.is_alive()
@@ -1115,7 +1108,7 @@ async def test_production_factory_closes_resources_after_rebuild_thread_start_fa
     index.entry_count.return_value = 1
     index.search.return_value = []
     monkeypatch.setattr("app.dependencies.build_embedding_provider", lambda *_args, **_kwargs: provider)
-    monkeypatch.setattr("app.dependencies._load_or_create_vector_index", lambda *_args, **_kwargs: index)
+    monkeypatch.setattr("app.dependencies._load_vector_index", lambda *_args, **_kwargs: (index, "model changed: prior-test-model -> startup-test"))
 
     storage_close_calls: dict[int, int] = {}
     storages: list[SQLiteStorageProvider] = []
@@ -1751,6 +1744,7 @@ class TestStatusResponseShape:
             "ingestion",
             "vector_expected",
             "vector_rebuild",
+            "vector_degraded_reason",
             "uptime_seconds",
             "query",
             "derived_memory",

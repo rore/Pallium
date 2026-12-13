@@ -33,6 +33,8 @@ from app.claude_wake import (
 )
 from app.claude_wake_binding import binding_fingerprint, binding_for_relay_database, service_marker_path, write_json_atomic
 from app.dependencies import (
+    _load_vector_index,
+    acquire_vector_owner,
     build_claude_wake_registry,
     build_router,
     build_service,
@@ -109,73 +111,53 @@ def _start_reconcile_thread(
     reconcile_failed: threading.Event | None = None,
     bootstrap: bool = False,
     owned_threads: list[threading.Thread] | None = None,
-    rebuild_thread: threading.Thread | None = None,
+    rebuild_coordinator=None,
 ) -> threading.Event:
-    """Start a daemon thread that periodically reconciles SQLite → usearch.
+    """Start a daemon thread that periodically reconciles SQLite into the vector index.
 
     The server process is the sole vector index owner. This thread syncs
     IndexEntry records (written by processor subprocesses to SQLite) into
-    the in-memory usearch index. usearch is concurrent by design, so
-    search() and add() can run simultaneously without locks.
+    the in-memory vector index. Searches take no lock and read an immutable
+    view, so they run alongside replay and checkpoints.
     """
     stop = threading.Event()
 
+    def replayed() -> None:
+        if reconcile_failed is not None:
+            reconcile_failed.clear()
+        if reconcile_done is not None:
+            reconcile_done.set()
+
+    def reconcile() -> None:
+        startup = reconcile_done is not None and not reconcile_done.is_set()
+        try:
+            service.reconcile_vector_index(
+                raise_errors=startup, should_stop=stop.is_set, on_replayed=replayed,
+            )
+        except Exception:
+            if startup and reconcile_failed is not None:
+                reconcile_failed.set()
+            logger.exception("Vector reconciliation failed")
+
     def loop() -> None:
+        rebuild_thread = getattr(rebuild_coordinator, "_thread", None)
         if bootstrap and rebuild_thread is not None:
             # Reconcile the replacement index, not new-model vectors into the old index.
-            rebuild_thread.join()
+            while rebuild_thread.is_alive() and not stop.is_set():
+                rebuild_thread.join(interval)
+                rebuild_coordinator.check_stall()
         if bootstrap and not stop.is_set():
-            try:
-                service.reconcile_vector_index(raise_errors=True)
-                if reconcile_done is not None:
-                    reconcile_done.set()
-            except Exception:
-                if reconcile_failed is not None:
-                    reconcile_failed.set()
-                logger.exception("Initial vector reconciliation failed")
+            reconcile()
         while not stop.wait(interval):
-            try:
-                service.reconcile_vector_index()
-                if reconcile_done is not None and not (
-                    reconcile_failed is not None and reconcile_failed.is_set()
-                ):
-                    reconcile_done.set()
-            except Exception:
-                logger.debug("Vector reconciliation error in daemon thread", exc_info=True)
+            if rebuild_coordinator is not None:
+                rebuild_coordinator.check_stall()
+            reconcile()
 
     thread = threading.Thread(target=loop, daemon=True, name="vector-reconcile")
     if owned_threads is not None:
         owned_threads.append(thread)
     thread.start()
     return stop
-
-
-def _recover_interrupted_swap(index_path: Path) -> None:
-    """Recover from a crash during atomic file swap.
-
-    Two crash windows exist:
-    1. After live→.old rename but before shadow→live: live files missing, .old has good copy → rollback
-    2. After shadow→live but before .old cleanup: both live and .old exist → forward (delete .old)
-    """
-    old_meta = Path(f"{index_path}.meta.json.old")
-    if not old_meta.exists():
-        return
-
-    live_meta = Path(f"{index_path}.meta.json")
-    if not live_meta.exists():
-        # Crash window 1: live files gone, .old is the only good copy → rollback
-        from storage.vector_index import _replace_with_retry
-        for suffix in ["", ".meta.json", ".idmap.json"]:
-            old_path = Path(f"{index_path}{suffix}.old")
-            live_path = Path(f"{index_path}{suffix}") if suffix else index_path
-            if old_path.exists():
-                _replace_with_retry(str(old_path), str(live_path))
-        logger.info("Rolled back interrupted swap at %s (restored from .old)", index_path)
-    else:
-        # Crash window 2: swap completed, .old is stale backup → forward cleanup
-        for suffix in ["", ".meta.json", ".idmap.json"]:
-            Path(f"{index_path}{suffix}.old").unlink(missing_ok=True)
-        logger.info("Cleaned interrupted swap remnants at %s", index_path)
 
 
 def _build_mcp(bind_host: str | None, *, tool_adapter=None):
@@ -213,6 +195,10 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         logger.warning("MetricsStore could not be initialized; metrics persistence disabled", exc_info=True)
 
     query_stats = QueryStats(metrics_store=metrics_store)
+    vector_state_seen = None  # What construction's vector load can have seen; ownership revalidates against it.
+    if early_storage is not None:
+        with contextlib.suppress(Exception):
+            vector_state_seen = early_storage.vector_state()
     try:
         with startup_stage("build_service"):
             build_result = build_service(resolved_config, routing_overrides=routing_overrides, query_stats=query_stats, metrics_store=metrics_store, storage=early_storage)
@@ -342,7 +328,8 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         token_path = (None if getattr(app_instance.state, "_production_bootstrap", False)
                       else _write_launch_token())
         app_instance.state._launch_token_path = token_path
-        stop = rebuild_coordinator = None
+        stop = rebuild_coordinator = vector_owner = None
+        vector_owned = False
         claude_wake_reconciler = shadow_service = inventory_service = retained_service = relay_service = None
         owned_threads: list[threading.Thread] = []
         cleaned = False
@@ -395,20 +382,70 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 if thread.ident is not None:
                     thread.join()
             wait_for_operations()
+            if vector_owned:  # Only an established owner publishes; a lost or unfinished claim never does.
+                try:  # Clean close: publish replayed changes so the next start replays less.
+                    service.checkpoint_vector_index()
+                except Exception:
+                    logger.warning("Vector checkpoint at shutdown failed", exc_info=True)
             drain_claude_relay_wakes(claude_wake_registry)
             codex_wake.drain_codex_relay_wakes(codex_wake_registry)
-            close_resources()
+            try:
+                close_resources()
+            finally:
+                if vector_owner:  # Publishers are joined and the final checkpoint is written.
+                    vector_owner.release()
+
+        def claim_vector_owner() -> tuple[bool, str]:
+            """Own the vector index before any replay, rebuild or checkpoint; reload a superseded generation."""
+            nonlocal vector_owner, vector_owned
+            holder, provider = build_result.index_holder, build_result.embedding_provider
+            rebuild_needed, rebuild_reason = build_result.rebuild_needed, build_result.rebuild_reason
+            if provider is None or not holder.is_available:
+                return rebuild_needed, rebuild_reason
+            try:
+                vector_owner = acquire_vector_owner(resolved_config.sqlite_url)
+            except Exception:
+                logger.exception("Vector owner lock unavailable")
+                app_instance.state._vector_owner_problem = "vector_owner_lock_unavailable"
+                service._vector_embedder._degrade(holder.index, "vector owner lock unavailable")
+                return False, ""
+            if vector_owner is False:
+                app_instance.state._vector_owner_problem = "vector_owner_conflict"
+                service._vector_embedder._degrade(holder.index, "vector index owned by another process")
+                return False, ""
+            # Construction loaded before this lock: another owner may have published, invalidated or rebuilt since.
+            try:
+                state = service._storage.vector_state()
+                key = ("gen", "gen_rev", "epoch", "rebuild_op")
+                if vector_state_seen is None or any(state[k] != vector_state_seen[k] for k in key):
+                    logger.warning("Vector checkpoint changed before ownership; reloading generation %s", state["gen"])
+                    reloaded, rebuild_reason = _load_vector_index(resolved_config.vector_index, provider, service._storage)
+                    if not rebuild_reason:
+                        from core.rebuild_coordinator import raw_source_vector_backfill_needed
+                        if raw_source_vector_backfill_needed(service._storage):
+                            rebuild_reason = "eligible raw sources missing vector entries"
+                    with holder.mutation:
+                        holder.swap(reloaded)
+                    rebuild_needed = bool(rebuild_reason)
+            except Exception:
+                logger.exception("Vector checkpoint could not be revalidated after acquiring ownership")
+                app_instance.state._vector_owner_problem = "vector_checkpoint_revalidation_failed"
+                service._vector_embedder._degrade(holder.index, "vector checkpoint revalidation failed")
+                if vector_owner:
+                    vector_owner.release()
+                    vector_owner = None
+                return False, ""
+            vector_owned = True
+            return rebuild_needed, rebuild_reason
 
         def initialize_runtime() -> None:
             nonlocal stop, rebuild_coordinator, claude_wake_reconciler
             nonlocal shadow_service, inventory_service, retained_service, relay_service
+            rebuild_needed, rebuild_reason = claim_vector_owner()
             # Start background rebuild if needed
-            if build_result.rebuild_needed and build_result.embedding_provider is not None:
+            if rebuild_needed and build_result.embedding_provider is not None:
                 from core.rebuild_coordinator import RebuildCoordinator
                 from semantic.agent_conversation_memory_embedding import EMBEDDING_SCHEMA_VERSION
-
-                _recover_interrupted_swap(build_result.index_path)
-                RebuildCoordinator.cleanup_orphaned_rebuild(build_result.index_path)
 
                 rebuild_coordinator = RebuildCoordinator(
                     storage=service._storage,
@@ -418,8 +455,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                     target_model_name=build_result.embedding_provider.model_name(),
                     target_dimensions=build_result.embedding_provider.dimensions(),
                     target_schema_version=EMBEDDING_SCHEMA_VERSION,
-                    reason=build_result.rebuild_reason,
-                    on_swap_callback=service._vector_embedder.reset_reconcile_state,
+                    reason=rebuild_reason,
                 )
                 rebuild_coordinator.start()
                 app_instance.state._rebuild_coordinator = rebuild_coordinator
@@ -432,7 +468,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                     service, reconcile_done=reconcile_done, owned_threads=owned_threads,
                     bootstrap=bool(getattr(app_instance.state, "_production_bootstrap", False)),
                     reconcile_failed=app_instance.state._reconcile_failed,
-                    rebuild_thread=getattr(rebuild_coordinator, "_thread", None),
+                    rebuild_coordinator=rebuild_coordinator,
                 )
                 app_instance.state._reconcile_stop = stop
             else:
@@ -537,25 +573,31 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         # Vector was expected (configured on) but the embedding provider failed
         # to initialize (index is None) → functional but impaired, not "not configured".
         vector_expected = bool(resolved_config.vector_index.enabled)
-        embedding_provider_ok = (not vector_expected) or vector_index_configured
+        owner_problem = getattr(app.state, "_vector_owner_problem", None)
+        embedding_provider_ok = not vector_expected or vector_index_configured or owner_problem is not None
+        publication_pending = service._vector_embedder.publication_pending
 
         # Ready when: index present + reconciled, OR vector genuinely not expected.
         # An expected-but-absent index (provider failed) is NOT ready — don't let
         # "index is None" masquerade as "not configured, therefore ready".
-        vector_index_ready = (
+        vector_index_ready = not publication_pending and (
             reconcile_done if vector_index_configured else not vector_expected
         )
 
         ready = lifespan_ok and vector_index_ready
 
-        if not embedding_provider_ok:
+        if not embedding_provider_ok or publication_pending or owner_problem:
             # Impaired: keep HTTP 200 so orchestration doesn't hard-fail; the
             # signal is the status/reasons fields.
             body = {
                 "status": "degraded",
                 "vector_index_ready": vector_index_ready,
-                "embedding_provider_ok": False,
-                "degraded_reasons": ["vector_embedding_provider_unavailable"],
+                "embedding_provider_ok": embedding_provider_ok,
+                "degraded_reasons": [
+                    owner_problem or (
+                        "vector_publication_pending" if publication_pending else "vector_embedding_provider_unavailable"
+                    )
+                ],
             }
             if claude_binding:
                 body["claude_wake_relay_id"] = claude_binding["relay_id"]
@@ -665,8 +707,10 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         reconcile_done = reconcile_done_event is not None and reconcile_done_event.is_set()
         # Expected-but-failed embedding provider: configured on, yet index is None.
         vector_expected = bool(resolved_config.vector_index.enabled)
-        embedding_provider_ok = (not vector_expected) or vector_index_configured
-        vector_index_ready = (
+        embedding_provider_ok = (
+            not vector_expected or vector_index_configured or getattr(app.state, "_vector_owner_problem", None) is not None
+        )
+        vector_index_ready = not service._vector_embedder.publication_pending and (
             reconcile_done if vector_index_configured else not vector_expected
         )
 
@@ -684,8 +728,11 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             storage_info["sqlite_mb"] = _file_size_mb(sqlite_path)
             relay_path = resolve_live_db_path(resolved_config.resolved_relay_sqlite_url)
             storage_info["relay_sqlite_mb"] = _file_size_mb(relay_path)
-            vector_path = resolved_config.vector_index.index_path
-            storage_info["vector_index_mb"] = _file_size_mb(vector_path) if vector_index_configured else None
+            if vector_expected:  # Include persisted generations even if no holder is serving.
+                from storage.vector_index import generation_dir
+                gen_dir = generation_dir(Path(resolved_config.vector_index.index_path))
+                sizes = [path.stat().st_size for path in gen_dir.iterdir() if path.is_file()] if gen_dir.is_dir() else []
+                storage_info["vector_index_mb"] = round(sum(sizes) / (1024 * 1024), 2) if sizes else None
         except Exception:
             logger.warning("status: storage size failed", exc_info=True)
 
@@ -776,6 +823,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             "ingestion": ingestion_info,
             "vector_expected": vector_expected,
             "vector_rebuild": rebuild_info,
+            "vector_degraded_reason": service._vector_embedder.degraded_reason,
             "uptime_seconds": uptime,
             "query": query_info,
             "derived_memory": derived_memory_info,
@@ -999,7 +1047,7 @@ def app(*, on_retained_terminal: Callable[[], None] | None = None,
                 body["status"] = "degraded"
                 body["initialization_error"] = "vector_bootstrap_failed"
                 response.status_code = 200
-            elif body.get("embedding_provider_ok"):
+            elif body.get("embedding_provider_ok") and body.get("status") != "degraded":
                 body["status"] = "ok" if ready else "initializing"
                 response.status_code = 200 if ready else 503
         elif failed:

@@ -427,8 +427,8 @@ def _build_vector_client(monkeypatch, test_db_url: str) -> tuple[TestClient, _Co
         lambda config, *, provider_name: embedding,
     )
     monkeypatch.setattr(
-        "app.dependencies._load_or_create_vector_index",
-        lambda config, provider: vector_index,
+        "app.dependencies._load_vector_index",
+        lambda config, provider, storage: (vector_index, ""),
     )
     config = replace(
         build_llm_test_config(

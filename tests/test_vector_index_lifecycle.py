@@ -84,11 +84,12 @@ def test_atomic_write_json_overwrites_existing(tmp_path):
     assert json.loads(path.read_text()) == {"version": 2}
 
 
-def test_vector_index_save_creates_all_three_files(vector_index_path):
+def test_vector_index_create_empty_writes_nothing(vector_index_path):
     idx = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="test")
-    assert vector_index_path.exists()
-    assert Path(f"{vector_index_path}.idmap.json").exists()
-    assert Path(f"{vector_index_path}.meta.json").exists()
+    assert idx.entry_count() == 0
+    assert not vector_index_path.exists()
+    assert not Path(f"{vector_index_path}.idmap.json").exists()
+    assert not Path(f"{vector_index_path}.meta.json").exists()
 
 
 # ── Tests: Reconcile picks up SQLite-only entries ─────────────────────────
@@ -98,6 +99,7 @@ def test_reconcile_picks_up_sqlite_only_entries(test_db_url, vector_index_path):
     storage = SQLiteStorageProvider(test_db_url)
     embedding = StubEmbeddingProvider()
     vector_index = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="stub-embed")
+    vector_index.epoch = storage.vector_state()["epoch"]
     embedder = VectorEmbedder(storage, embedding, index_holder=VectorIndexHolder(vector_index))
 
     # Simulate processor: write IndexEntry to SQLite without touching usearch
@@ -128,6 +130,7 @@ def test_reconcile_is_idempotent(test_db_url, vector_index_path):
     storage = SQLiteStorageProvider(test_db_url)
     embedding = StubEmbeddingProvider()
     vector_index = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="stub-embed")
+    vector_index.epoch = storage.vector_state()["epoch"]
     embedder = VectorEmbedder(storage, embedding, index_holder=VectorIndexHolder(vector_index))
 
     entry = build_index_entry(
@@ -145,6 +148,7 @@ def test_reconcile_sets_provider_metadata(test_db_url, vector_index_path):
     storage = SQLiteStorageProvider(test_db_url)
     embedding = StubEmbeddingProvider()
     vector_index = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="stub-embed")
+    vector_index.epoch = storage.vector_state()["epoch"]
     embedder = VectorEmbedder(storage, embedding, index_holder=VectorIndexHolder(vector_index))
 
     entry = build_index_entry(
@@ -261,6 +265,7 @@ def test_reconcile_daemon_thread_fires(test_db_url, vector_index_path):
     storage = SQLiteStorageProvider(test_db_url)
     embedding = StubEmbeddingProvider()
     vector_index = VectorIndex.create_empty(vector_index_path, dimensions=8, model_name="stub-embed")
+    vector_index.epoch = storage.vector_state()["epoch"]
     plugins = {"demo_agent_memory": DemoAgentMemoryPlugin()}
 
     service = PalliumService(
