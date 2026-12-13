@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -36,6 +37,10 @@ class VectorStateInvalidated(RuntimeError):
     """The SQLite epoch moved: this index can no longer publish or replay."""
 
 
+class VectorPublicationPending(RuntimeError):
+    """SQLite could not confirm whether a generation was committed."""
+
+
 def record_provider(storage: StorageProvider, provider: EmbeddingProvider, entry_ids: list[str]) -> None:
     if entry_ids:
         storage.vector_record_provider(entry_ids, provider.model_name(), f"dim={provider.dimensions()}")
@@ -59,6 +64,7 @@ def replay_dirty(
     until_rev: int | None = None,
     batch_size: int = SYNC_BATCH_SIZE,
     should_stop: Callable[[], bool] = lambda: False,
+    on_batch: Callable[[], None] | None = None,
 ) -> int:
     """Apply dirty IDs above ``index.applied_rev`` by current SQLite presence.
 
@@ -95,51 +101,74 @@ def replay_dirty(
             changed += len(added)
             index.applied_rev = dirty[-1][1]
         record_provider(storage, provider, added)
+        if on_batch is not None:
+            on_batch()
         if not more:
             return changed
     return changed
 
 
-def confirmed(storage: StorageProvider, publish: Callable[[], bool], gen: str, *, pointer: str = "gen") -> bool:
-    """Run a SQLite publish; one that raises after committing ``gen`` still counts as done."""
+def remove_superseded_generation(directory: Path, generation: str | None) -> None:
     try:
-        return publish()
-    except Exception:
-        if storage.vector_state()[pointer] != gen:
-            raise
-        logger.warning("Vector publish raised after naming generation %s; adopting it", gen, exc_info=True)
-        return True
+        delete_generation(directory, generation)
+    except OSError:
+        logger.warning("Superseded vector generation not removed", exc_info=True)
+
+
+@dataclass(frozen=True)
+class PendingVectorPublication:
+    directory: Path
+    generation: str
+    expected: dict
+    settle: Callable[[str | None], None]
+
+    def finish(self, landed: bool, *, still_named: bool = False) -> None:
+        self.settle(self.generation if landed else None)
+        if not landed and not still_named:
+            remove_superseded_generation(self.directory, self.generation)
+
+    def readback(self, storage: StorageProvider) -> tuple[bool, bool]:
+        state = storage.vector_state()
+        landed = all(state[key] == value for key, value in self.expected.items())
+        return landed, self.generation in (state["gen"], state["rebuild_gen"])
 
 
 def write_and_publish(
+    holder: VectorIndexHolder,
     storage: StorageProvider,
     directory: Path,
     index: VectorIndex,
     snapshot: Snapshot,
     commit: Callable[[str, dict], bool],
     *,
+    fence: dict,
+    settle: Callable[[str | None], None],
+    on_pending: Callable[[], None] | None = None,
     pointer: str = "gen",
 ) -> str | None:
-    """Write a new generation and let ``commit`` name it in SQLite.
-
-    Returns the generation on success. A refused commit deletes the files. A
-    commit that raises is adopted when SQLite reads back this generation, so
-    ``commit`` must finish its in-memory transition through ``confirmed``.
-    """
+    """Publish under holder.publication, preserving one uncertain result for later readback."""
+    if holder.pending is not None:
+        raise VectorPublicationPending("an earlier vector publication is unresolved")
     gen = uuid.uuid4().hex
     meta = index.generation_meta(snapshot, write_generation(directory, gen, snapshot))
+    attempt = PendingVectorPublication(directory, gen, {pointer: gen, **fence}, settle)
     try:
         ok = commit(gen, meta)
-    except Exception:
-        if storage.vector_state()[pointer] != gen:
-            delete_generation(directory, gen)
+    except Exception as commit_error:
+        try:
+            ok, still_named = attempt.readback(storage)
+        except Exception as read_error:
+            holder.pending = attempt
+            if on_pending is not None:
+                on_pending()
+            raise VectorPublicationPending(f"could not confirm vector generation {gen}") from read_error
+        attempt.finish(ok, still_named=still_named)
+        if not ok:
             raise
-        logger.warning("Vector commit raised after naming generation %s; adopting it", gen, exc_info=True)
-        ok = True
-    if not ok:
-        delete_generation(directory, gen)
-        return None
-    return gen
+        logger.warning("Vector commit raised after naming generation %s; adopting it", gen, exc_info=commit_error)
+    else:
+        attempt.finish(ok)
+    return gen if ok else None
 
 
 class VectorEmbedder:
@@ -168,27 +197,44 @@ class VectorEmbedder:
         self._checkpoint_interval = checkpoint_interval
         self._daily_write_budget = daily_write_budget
         self._refused_at = float("-inf")  # A failed publication wrote its bytes too; retries are spaced.
-        self.degraded_reason: str | None = None
+        self._degraded_reason: str | None = None
+
+    @property
+    def publication_pending(self) -> bool:
+        return self._holder.pending is not None
+
+    @property
+    def degraded_reason(self) -> str | None:
+        if self.publication_pending:
+            return "vector publication outcome unresolved"
+        return self._degraded_reason
 
     @property
     def _vector_index(self) -> VectorIndex | None:
         return self._holder.index
 
     def _add_current(self, entries: list[IndexEntry]) -> bool:
-        index = self._holder.index
-        if self._embedding_provider is None or index is None or not entries:
+        holder = self._holder
+        original = holder.index
+        provider = self._embedding_provider
+        if provider is None or not entries or (original is None and holder.shadow is None):
             return False
-        vectors = embed_passages(self._embedding_provider, [entry.text_view for entry in entries])
-        with self._holder.mutation:
-            if self._holder.index is not index:
+        vectors = embed_passages(provider, [entry.text_view for entry in entries])
+        model = provider.model_name(), provider.dimensions()
+        with holder.mutation:
+            targets = [index for index in (holder.index, holder.shadow) if index is not None and (
+                index is original or (index.model_name, index.dimensions) == model
+            )]
+            if not targets:
                 return False
             present = self._storage.vector_present_ids([entry.id for entry in entries])
             added = []
             for entry, vector in zip(entries, vectors):
                 if entry.id in present:
-                    index.add(entry.id, vector)
+                    for index in targets:
+                        index.add(entry.id, vector)
                     added.append(entry.id)
-        record_provider(self._storage, self._embedding_provider, added)
+        record_provider(self._storage, provider, added)
         return bool(added)
 
     def embed_process_result(self, process_result: ProcessResult) -> bool:
@@ -245,9 +291,10 @@ class VectorEmbedder:
 
     def embed_and_persist_vector_entry(self, index_entry: IndexEntry) -> bool:
         """Embed one committed entry into the live index. Returns True if added."""
-        index = self._holder.index
-        if index is None or index.contains(index_entry.id):
-            return False
+        with self._holder.mutation:
+            index, shadow = self._holder.index, self._holder.shadow
+            if shadow is None and (index is None or index.contains(index_entry.id)):
+                return False
         try:
             return self._add_current([index_entry])
         except Exception:
@@ -256,16 +303,35 @@ class VectorEmbedder:
 
     def remove_vector_entries(self, entry_ids: list[str]) -> bool:
         """Remove deleted entries from the live index now; their dirty rows also remove them."""
-        index = self._holder.index
-        if index is None:
+        if not entry_ids:
             return False
         removed = False
         with self._holder.mutation:
-            for entry_id in entry_ids:
-                if self._holder.index is index and index.contains(entry_id):
-                    index.remove(entry_id)
-                    removed = True
+            present = self._storage.vector_present_ids(entry_ids)
+            for index in (self._holder.index, self._holder.shadow):
+                if index is not None:
+                    for entry_id in entry_ids:
+                        if entry_id not in present and index.contains(entry_id):
+                            index.remove(entry_id)
+                            removed = True
         return removed
+
+    def _resolve_publication(self) -> None:
+        holder = self._holder
+        if not holder.publication.acquire(blocking=False):
+            return
+        try:
+            pending = holder.pending
+            if pending is not None:
+                try:
+                    landed, still_named = pending.readback(self._storage)
+                except Exception:
+                    self._logger.warning("Vector publication readback still unavailable", exc_info=True)
+                    return
+                pending.finish(landed, still_named=still_named)
+                holder.pending = None
+        finally:
+            holder.publication.release()
 
     def reconcile(
         self, batch_size: int = SYNC_BATCH_SIZE, *, raise_errors: bool = False,
@@ -273,9 +339,12 @@ class VectorEmbedder:
     ) -> int:
         """Replay dirty IDs into the live index, then checkpoint when due; a stop leaves the rest dirty."""
         index = self._holder.index
-        if self._embedding_provider is None or index is None or index.epoch is None:
-            return 0
         try:
+            if self.publication_pending and not should_stop():
+                self._resolve_publication()
+                index = self._holder.index  # Resolution may have installed the rebuilt holder.
+            if self.publication_pending or self._embedding_provider is None or index is None or index.epoch is None:
+                return 0
             changed = replay_dirty(
                 self._storage, self._embedding_provider, index, lock=self._holder.mutation,
                 is_current=lambda: self._holder.index is index, batch_size=batch_size, should_stop=should_stop,
@@ -285,6 +354,9 @@ class VectorEmbedder:
             return changed
         except VectorStateInvalidated as exc:
             self._degrade(index, f"vector checkpoint invalidated ({exc}); rebuild at next start")
+            return 0
+        except VectorPublicationPending:
+            self._logger.warning("Vector publication unresolved; retaining both generations", exc_info=True)
             return 0
         except Exception:
             self._logger.warning("Vector replay failed; will retry next cycle", exc_info=True)
@@ -310,23 +382,44 @@ class VectorEmbedder:
 
     def checkpoint(self, *, force: bool = False) -> bool:
         """Publish the live index as a new generation when due and changed (always when forced)."""
-        index, directory = self._holder.index, self._holder.generation_dir
+        holder = self._holder
+        if not holder.publication.acquire(blocking=False):
+            return False
+        try:
+            if holder.pending is not None:  # Includes forced shutdown checkpoints.
+                return False
+            return self._checkpoint(force=force)
+        finally:
+            holder.publication.release()
+
+    def _checkpoint(self, *, force: bool) -> bool:
+        holder = self._holder
+        index, directory = holder.index, holder.generation_dir
         if index is None or index.epoch is None or directory is None:
             return False
         if index.generation is not None and index.applied_rev <= index.covered_rev:
             return False
         if not force and not self.checkpoint_due(index):
             return False
-        with self._holder.mutation:
-            if self._holder.index is not index:
+        with holder.mutation:
+            if holder.index is not index:
                 return False
             snapshot, rev, prev_gen = index.capture(), index.applied_rev, index.generation
+
+        def settle(gen: str | None) -> None:
+            if gen is None:
+                return
+            with holder.mutation:
+                index.generation, index.covered_rev, index.committed_at = gen, rev, time.monotonic()
+            remove_superseded_generation(directory, prev_gen)
+
         try:
             gen = write_and_publish(
-                self._storage, directory, index, snapshot,
+                holder, self._storage, directory, index, snapshot,
                 lambda gen, meta: self._storage.vector_publish(
                     epoch=index.epoch, prev_gen=prev_gen, gen=gen, rev=rev, meta=meta,
                 ),
+                fence={"epoch": index.epoch, "gen_rev": rev}, settle=settle,
             )
         except Exception:  # A failed write or commit is spaced like a refusal.
             self._refused_at = time.monotonic()
@@ -335,13 +428,11 @@ class VectorEmbedder:
             self._refused_at = time.monotonic()
             self._logger.warning("Vector checkpoint refused: epoch, pointer or rebuild authority changed")
             return False
-        index.generation, index.covered_rev, index.committed_at = gen, rev, time.monotonic()
-        delete_generation(directory, prev_gen)
         return True
 
-    def _degrade(self, index: VectorIndex, reason: str) -> None:
+    def _degrade(self, index: VectorIndex | None, reason: str) -> None:
         self._logger.error("Vector index degraded: %s", reason)
-        self.degraded_reason = reason
+        self._degraded_reason = reason
         with self._holder.mutation:
             if self._holder.index is index:
                 self._holder.swap(None)

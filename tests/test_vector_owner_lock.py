@@ -153,6 +153,208 @@ def test_generation_published_between_load_and_start_is_reloaded(env, monkeypatc
         assert late in served_ids(client)
 
 
+@pytest.mark.parametrize("column", ["gen_meta", "rebuild_meta", "gen_rev"])
+def test_api_recovers_damaged_vector_state_and_serves_requests(env, column):
+    config, _provider, storage, _root = env
+    scope = {"container_ref": "git:test", "actor_ref": "test-actor", "visibility": "private"}
+    with TestClient(create_app(config)) as client:
+        remembered = client.post("/memory/remember", json={
+            **scope, "thread_ref": "test-session", "agent_ref": "test-agent",
+            "type": "decision", "text": "Quartz lantern remains in vault",
+        })
+        assert remembered.status_code == 200, remembered.text
+        memory_id = remembered.json()["memory_object_id"]
+        wait_exact(client, storage)
+    before = storage.vector_state()
+    if column == "rebuild_meta":
+        storage.vector_rebuild_begin("interrupted")
+    value = before["rev"] + 100 if column == "gen_rev" else "[" * 10_000 + "0" + "]" * 10_000
+    with storage._engine.begin() as connection:
+        connection.execute(text(f"UPDATE vector_state SET {column} = :value"), {"value": value})
+
+    with TestClient(create_app(config)) as client:
+        wait_exact(client, storage)
+        repaired = storage.vector_state()
+        assert repaired["gen"] != before["gen"] and repaired["rebuild_op"] is None
+        assert 0 <= repaired["gen_rev"] <= repaired["rev"]
+        query = client.post("/query", json={**scope, "text": "quartz lantern", "thread_ref": "next-session"})
+        assert query.status_code == 200, query.text
+        assert memory_id in {hit["memory_object_id"] for hit in query.json()["results"]}
+        assert client.get("/relay/sessions", params={"container_ref": scope["container_ref"]}).status_code == 200
+        late = add_vector_row(storage, "a later worker row")
+        wait_exact(client, storage)
+        assert late in served_ids(client)
+
+
+@pytest.mark.parametrize("overlap", ["embedding", "snapshot"])
+def test_http_correction_survives_rebuild_handoff(env, monkeypatch, overlap):
+    import core.vector_embed as vector_embed
+
+    config, provider, storage, _root = env
+    scope = {"container_ref": "git:test", "actor_ref": "test-actor", "visibility": "private"}
+    original_text, corrected_text = "Quartz lantern in vault", "Opal compass in archive"
+    with TestClient(create_app(config)) as client:
+        response = client.post("/memory/remember", json={
+            **scope, "thread_ref": "test-session", "agent_ref": "test-agent",
+            "type": "decision", "text": original_text,
+        })
+        assert response.status_code == 200, response.text
+        mid = response.json()["memory_object_id"]
+        wait_exact(client, storage)
+        service = client.app.state.pallium_service
+        holder = service._index_holder
+        client.app.state._reconcile_stop.set()
+
+        def vector_id():
+            return next(entry.id for entry in storage.list_index_entries_for_target("memory_object", mid)
+                        if entry.index_type == "vector")
+
+        def query_vector_ids():
+            response = client.post("/query/debug", json={
+                **scope, "thread_ref": "next-session", "text": corrected_text,
+            })
+            assert response.status_code == 200, response.text
+            return {hit["index_entry_id"] for stage in response.json()["trace"]["stages"]
+                    if stage["stage_name"] == "vector" for hit in stage["selected_hits"]}
+
+        old_id = vector_id()
+        assert old_id in query_vector_ids()
+        old = holder.index
+        writing, release_write, embedding, release_embed = (threading.Event() for _ in range(4))
+        real_embed, real_write = provider.embed, vector_embed.write_generation
+
+        def embed(texts, **kwargs):
+            if (overlap == "embedding" and threading.current_thread() is not rebuild
+                    and kwargs.get("mode") == "passage" and any("Opal compass" in t for t in texts)):
+                embedding.set()
+                assert release_embed.wait(10)
+            return real_embed(texts, **kwargs)
+
+        def write(directory, generation, snapshot):
+            writing.set()
+            assert release_write.wait(10)
+            return real_write(directory, generation, snapshot)
+
+        monkeypatch.setattr(provider, "embed", embed)
+        monkeypatch.setattr(vector_embed, "write_generation", write)
+        coordinator = RebuildCoordinator(
+            storage=service._storage, embedding_provider=provider, index_holder=holder,
+            index_path=Path(config.vector_index.index_path), target_model_name=provider.model_name(),
+            target_dimensions=provider.dimensions(), target_schema_version=old.embedding_schema_version,
+            reason="handoff witness", progress_interval=3600,
+        )
+        responses = []
+        request = threading.Thread(target=lambda: responses.append(client.post(
+            f"/memory/{mid}/correct", json={"corrected_text": corrected_text, "reason": "updated"},
+        )))
+        rebuild = threading.Thread(target=coordinator.run_sync)
+        rebuild.start()
+        try:
+            assert writing.wait(10)
+            request.start()
+            if overlap == "snapshot":
+                request.join(10)
+                assert not request.is_alive(), "snapshot I/O blocked correction"
+                assert responses[0].status_code == 200, responses[0].text
+                assert holder.index is old
+            else:
+                assert embedding.wait(10)
+                release_write.set()
+                rebuild.join(10)
+                assert not rebuild.is_alive(), "foreground embedding blocked swap"
+                assert coordinator.status()["status"] == "completed"
+                assert holder.index is not old and vector_id() not in served_ids(client)
+        finally:
+            release_write.set()
+            release_embed.set()
+            rebuild.join(10)
+            if request.ident is not None:
+                request.join(10)
+        assert not rebuild.is_alive() and not request.is_alive()
+        assert responses[0].status_code == 200, responses[0].text
+        assert coordinator.status()["status"] == "completed"
+        assert holder.index is not old
+        new_id = vector_id()
+        assert new_id in query_vector_ids() and old_id not in query_vector_ids()
+        assert new_id in served_ids(client) and old_id not in served_ids(client)
+        if overlap == "snapshot":
+            state = storage.vector_state()
+            dirty = storage.vector_dirty_after(state["gen_rev"], 10)[1]
+            assert {entry_id for entry_id, _rev in dirty} >= {old_id, new_id}
+
+    with TestClient(create_app(config)) as client:
+        wait_exact(client, storage)
+        assert new_id in served_ids(client) and old_id not in served_ids(client)
+
+
+def test_unresolved_cli_publication_returns_failure_and_next_api_adopts_generation(env, monkeypatch):
+    config, _provider, storage, root = env
+    real_publish = SQLiteStorageProvider.vector_publish
+    real_state = SQLiteStorageProvider.vector_state
+    committed = []
+
+    def publish(self, **kwargs):
+        assert real_publish(self, **kwargs)
+        committed.append(kwargs["gen"])
+        raise OSError("commit response lost")
+
+    def state(self):
+        if committed:
+            raise OSError("readback unavailable")
+        return real_state(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteStorageProvider, "vector_publish", publish)
+        patch.setattr(SQLiteStorageProvider, "vector_state", state)
+        assert app_run.run(["rebuild-vector-index"]) == 1
+    assert committed == [storage.vector_state()["gen"]]
+    assert len(list(generation_dir(root / "vectors.index").iterdir())) == 2
+    with TestClient(create_app(config)) as client:
+        assert client.app.state.pallium_service._index_holder.index.generation == committed[0]
+        wait_exact(client, storage)
+
+
+def test_unresolved_api_publication_reports_degraded_and_preserves_files_on_shutdown(env, monkeypatch):
+    config, _provider, storage, root = env
+    with TestClient(create_app(config)) as client:
+        wait_exact(client, storage)
+        client.app.state._reconcile_stop.set()
+        service = client.app.state.pallium_service
+        real_publish, real_state = service._storage.vector_publish, service._storage.vector_state
+        committed = []
+
+        def publish(**kwargs):
+            assert real_publish(**kwargs)
+            committed.append(kwargs["gen"])
+            raise OSError("commit response lost")
+
+        def state():
+            if committed:
+                raise OSError("readback unavailable")
+            return real_state()
+
+        old = service._index_holder.index.generation
+        monkeypatch.setattr(service._storage, "vector_publish", publish)
+        monkeypatch.setattr(service._storage, "vector_state", state)
+        row = add_vector_row(storage, "new")
+        service._vector_embedder._checkpoint_interval = 0
+        service.reconcile_vector_index(raise_errors=True)
+        assert committed == [storage.vector_state()["gen"]]
+        assert row in served_ids(client)
+        health = client.get("/health")
+        assert health.status_code == 200 and health.json()["status"] == "degraded"
+        assert health.json()["degraded_reasons"] == ["vector_publication_pending"]
+        assert not client.get("/status").json()["vector_index_ready"]
+        assert client.post("/query", json={"text": "search", "container_ref": "git:test"}).status_code == 200
+        assert client.get("/relay/sessions", params={"container_ref": "git:test"}).status_code == 200
+    generations = generation_dir(root / "vectors.index")
+    assert len(committed) == 1
+    assert {path.name.split(".")[0] for path in generations.iterdir()} == {old, committed[0]}
+    with TestClient(create_app(config)) as client:
+        wait_exact(client, storage)
+        assert row in served_ids(client)
+
+
 def test_owner_is_held_until_publishers_stop(env, monkeypatch):
     config, _provider, storage, _root = env
     held = []

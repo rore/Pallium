@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from storage.vector_index import VectorIndex, generation_dir, write_generation
+from storage.vector_index import VectorIndex, generation_dir, generation_files, write_generation
 
 D = 32
 
@@ -86,6 +86,32 @@ def test_generation_round_trip_preserves_scores(tmp_path):
     assert loaded.known_entry_ids() == index.known_entry_ids()
     query = vectors(1, seed=5)[0].tolist()
     assert loaded.search(query, 20) == index.search(query, 20)
+
+
+def test_generation_with_empty_first_block_preserves_later_rows(tmp_path, monkeypatch):
+    index, _ = filled(2)
+    index.remove("id-00000")
+    monkeypatch.setattr("storage.vector_index._FLUSH_BYTES", D * 4)
+    snapshot = index.capture()
+    meta = index.generation_meta(snapshot, write_generation(tmp_path, "g", snapshot))
+    loaded = VectorIndex.load_generation(tmp_path, "g", meta)
+    assert loaded.known_entry_ids() == {"id-00001"}
+
+
+@pytest.mark.parametrize("collision", [0, 1])
+def test_exclusive_write_collision_preserves_unowned_files(tmp_path, collision):
+    index, _ = filled(1)
+    files = generation_files(tmp_path, "g")
+    files[collision].write_bytes(b"previous generation")
+    if collision == 0:  # Failing the first open must not remove either file.
+        files[1].write_bytes(b"previous IDs")
+    with pytest.raises(FileExistsError):
+        write_generation(tmp_path, "g", index.capture())
+    assert files[collision].read_bytes() == b"previous generation"
+    if collision == 0:
+        assert files[1].read_bytes() == b"previous IDs"
+    else:
+        assert not files[0].exists()
 
 
 def test_legacy_usearch_files_load_once_as_interim(tmp_path):

@@ -5,7 +5,7 @@ near-duplicate cards without losing useful content. Measure cost and gain
 of each threshold against the current production memory store.
 
 For each active memory_object M ordered by created_at:
-  1. Resolve M's vector V via index_entries -> idmap -> usearch.
+  1. Resolve M's vector V via index_entries and the checkpoint named by SQLite.
   2. Compute max cosine to its prior same-type same-container neighbors,
      under two pool definitions:
         - pool_recent_N (N=20, default)
@@ -192,9 +192,9 @@ def attach_vectors(con: sqlite3.Connection, mems: list[MemRow], index_basename_p
         "with_vector": coverage_with_vec,
         "without_vector": coverage_total - coverage_with_vec,
         "multi_entry_memories": multi_entry_count,
-        "ndim": ndim,
-        "model": meta.get("model_name", ""),
-        "index_entry_count": meta.get("entry_count", 0),
+        "ndim": idx.dimensions,
+        "model": idx.model_name,
+        "index_entry_count": idx.entry_count(),
     }
 
 

@@ -559,24 +559,27 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         # to initialize (index is None) → functional but impaired, not "not configured".
         vector_expected = bool(resolved_config.vector_index.enabled)
         embedding_provider_ok = (not vector_expected) or vector_index_configured
+        publication_pending = service._vector_embedder.publication_pending
 
         # Ready when: index present + reconciled, OR vector genuinely not expected.
         # An expected-but-absent index (provider failed) is NOT ready — don't let
         # "index is None" masquerade as "not configured, therefore ready".
-        vector_index_ready = (
+        vector_index_ready = not publication_pending and (
             reconcile_done if vector_index_configured else not vector_expected
         )
 
         ready = lifespan_ok and vector_index_ready
 
-        if not embedding_provider_ok:
+        if not embedding_provider_ok or publication_pending:
             # Impaired: keep HTTP 200 so orchestration doesn't hard-fail; the
             # signal is the status/reasons fields.
             body = {
                 "status": "degraded",
                 "vector_index_ready": vector_index_ready,
-                "embedding_provider_ok": False,
-                "degraded_reasons": ["vector_embedding_provider_unavailable"],
+                "embedding_provider_ok": embedding_provider_ok,
+                "degraded_reasons": [
+                    "vector_publication_pending" if publication_pending else "vector_embedding_provider_unavailable"
+                ],
             }
             if claude_binding:
                 body["claude_wake_relay_id"] = claude_binding["relay_id"]
@@ -687,7 +690,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         # Expected-but-failed embedding provider: configured on, yet index is None.
         vector_expected = bool(resolved_config.vector_index.enabled)
         embedding_provider_ok = (not vector_expected) or vector_index_configured
-        vector_index_ready = (
+        vector_index_ready = not service._vector_embedder.publication_pending and (
             reconcile_done if vector_index_configured else not vector_expected
         )
 
@@ -1024,7 +1027,7 @@ def app(*, on_retained_terminal: Callable[[], None] | None = None,
                 body["status"] = "degraded"
                 body["initialization_error"] = "vector_bootstrap_failed"
                 response.status_code = 200
-            elif body.get("embedding_provider_ok"):
+            elif body.get("embedding_provider_ok") and body.get("status") != "degraded":
                 body["status"] = "ok" if ready else "initializing"
                 response.status_code = 200 if ready else 503
         elif failed:

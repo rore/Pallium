@@ -51,6 +51,7 @@ from semantic.demo_agent_memory import DemoAgentMemoryPlugin
 from semantic.llm_agent_memory import LLMAgentMemoryPlugin
 from storage.base import StorageProvider
 from storage.sqlite import SQLiteStorageProvider
+from storage.sqlite_vector_state import valid_vector_revision
 import storage.vector_index as vector_index_module
 from storage.vector_index import VectorIndex, VectorIndexConfig, generation_dir
 
@@ -563,6 +564,9 @@ def _load_vector_index(
     reason = ""
     if state["gen"]:
         try:
+            revision = state["gen_rev"]
+            if not valid_vector_revision(revision, state["rev"]):
+                raise ValueError(f"invalid checkpoint revision {revision!r} at SQLite revision {state['rev']}")
             index = VectorIndex.load_generation(generation_dir(index_path), state["gen"], state["gen_meta"])
         except Exception as exc:  # Any unreadable checkpoint means a rebuild, never a failed startup.
             reason = f"vector checkpoint rejected: {exc}"
@@ -574,7 +578,7 @@ def _load_vector_index(
                 if current[:2] != target[:2]:  # Another model's scores are not comparable; a schema change's are.
                     index = _empty_target_index(index_path, target)
             else:
-                index.epoch, index.applied_rev, index.covered_rev = state["epoch"], state["gen_rev"], state["gen_rev"]
+                index.epoch, index.applied_rev, index.covered_rev = state["epoch"], revision, revision
     else:
         reason = "no vector checkpoint"
     if not reason and state["rebuild_op"]:

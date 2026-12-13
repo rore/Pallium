@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -111,9 +112,11 @@ def write_generation(directory: Path, gen: str, snapshot: Snapshot) -> tuple[str
     Path(directory).mkdir(parents=True, exist_ok=True)
     index_file, ids_file = generation_files(directory, gen)
     rows_hash, live_ids = hashlib.sha256(), []
+    created = []
     try:
         step = max(1, _FLUSH_BYTES // max(1, snapshot.matrix.shape[1] * 4))
         with open(index_file, "xb") as handle:
+            created.append(index_file)
             for start in range(0, snapshot.count, step):
                 stop = min(start + step, snapshot.count)
                 keep = snapshot.valid[start:stop]
@@ -125,15 +128,21 @@ def write_generation(directory: Path, gen: str, snapshot: Snapshot) -> tuple[str
             _fsync(handle.fileno())
         ids_bytes = json.dumps(live_ids, separators=(",", ":")).encode()
         with open(ids_file, "xb") as handle:
+            created.append(ids_file)
             _paced_write(handle, ids_bytes)
     except BaseException:
-        delete_generation(directory, gen)
+        for path in created:
+            with suppress(OSError):  # Keep the original write error even if cleanup fails.
+                path.unlink(missing_ok=True)
         raise
     return rows_hash.hexdigest(), hashlib.sha256(ids_bytes).hexdigest()
 
 
 def _paced_write(handle, data) -> None:
-    view = memoryview(data).cast("B")
+    view = memoryview(data)
+    if view.nbytes == 0:
+        return
+    view = view.cast("B")
     for start in range(0, len(view), _FLUSH_BYTES):
         handle.write(view[start:start + _FLUSH_BYTES])
         handle.flush()

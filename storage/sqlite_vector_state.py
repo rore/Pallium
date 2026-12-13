@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from typing import Callable
 
 # Retained dirty rows are about 70 bytes each; past this the checkpoint is invalidated and rebuilt.
 DIRTY_BUDGET_ROWS = 1_000_000
@@ -89,7 +90,7 @@ class SQLiteVectorStateMixin:
         for key in ("gen_meta", "rebuild_meta"):  # Damaged metadata reads as absent: callers rebuild or rescan.
             try:
                 value = json.loads(state[key]) if state[key] else None
-            except ValueError:
+            except (TypeError, ValueError, RecursionError):
                 value = None
             state[key] = value if isinstance(value, dict) else None
         return state
@@ -134,7 +135,7 @@ class SQLiteVectorStateMixin:
                 )
 
     def vector_publish(self, *, epoch: int, prev_gen: str | None, gen: str, rev: int, meta: dict,
-                       rebuild_op: str | None = None) -> bool:
+                       rebuild_op: str | None = None, admit: Callable[[], bool] | None = None) -> bool:
         """Name a written generation as the checkpoint and trim the dirty rows it covers.
 
         Fails closed when the epoch moved, another checkpoint was published, or
@@ -149,6 +150,8 @@ class SQLiteVectorStateMixin:
                     (gen, rev, json.dumps(meta), epoch, prev_gen),
                 )
             else:
+                if not self._vector_rebuild_admitted(connection, epoch, rebuild_op, admit):
+                    return False
                 result = connection.exec_driver_sql(
                     f"UPDATE vector_state SET gen = ?, gen_rev = ?, gen_meta = ?, {_REBUILD_CLEAR} "
                     "WHERE id = 1 AND epoch = ? AND rebuild_op = ?",
@@ -171,15 +174,27 @@ class SQLiteVectorStateMixin:
             ).one()
         return epoch, r0
 
-    def vector_rebuild_progress(self, *, op: str, epoch: int, gen: str, meta: dict, cursor: str | None) -> bool:
+    def vector_rebuild_progress(self, *, op: str, epoch: int, gen: str, meta: dict, cursor: str | None,
+                                admit: Callable[[], bool] | None = None) -> bool:
         """Pair a written shadow generation with its scan cursor, if ``op`` still has authority."""
         with self._vector_txn() as connection:
+            if not self._vector_rebuild_admitted(connection, epoch, op, admit):
+                return False
             result = connection.exec_driver_sql(
                 "UPDATE vector_state SET rebuild_gen = ?, rebuild_meta = ?, rebuild_cursor = ?, rebuild_at = ? "
                 "WHERE id = 1 AND epoch = ? AND rebuild_op = ?",
                 (gen, json.dumps(meta), cursor, _now(), epoch, op),
             )
             return result.rowcount == 1
+
+    @staticmethod
+    def _vector_rebuild_admitted(connection, epoch: int, op: str, admit: Callable[[], bool] | None) -> bool:
+        """Let the owning process decide only after the SQLite writer and durable fence are held."""
+        if admit is None:
+            return True
+        return connection.exec_driver_sql(
+            "SELECT 1 FROM vector_state WHERE id = 1 AND epoch = ? AND rebuild_op = ?", (epoch, op),
+        ).scalar_one_or_none() is not None and admit()
 
     def vector_rebuild_revoke(self, op: str) -> bool:
         with self._vector_txn() as connection:
@@ -212,6 +227,11 @@ class SQLiteVectorStateMixin:
             )
             connection.exec_driver_sql("DELETE FROM vector_dirty")
         return True
+
+
+def valid_vector_revision(revision: object, current_rev: int) -> bool:
+    """A persisted watermark must be an integer within the same SQLite snapshot."""
+    return type(revision) is int and 0 <= revision <= current_rev
 
 
 def _now() -> str:

@@ -6,7 +6,6 @@ import shutil
 import threading
 import time
 import uuid
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,14 +17,14 @@ from core.indexing import (
     VECTOR_INDEX_TYPE, build_index_entry, source_item_embedding_text,
 )
 from core.vector_embed import (
-    DAILY_WRITE_BUDGET_BYTES, VectorStateInvalidated, confirmed, embed_passages, replay_dirty, write_and_publish,
-    write_spacing_seconds,
+    DAILY_WRITE_BUDGET_BYTES, VectorPublicationPending, VectorStateInvalidated, embed_passages,
+    remove_superseded_generation, replay_dirty, write_and_publish, write_spacing_seconds,
 )
 from core.vector_index_holder import VectorIndexHolder
 from core.vector_rebuild import _recompute_embedding_text
 from providers.embedding.base import EmbeddingProvider
 from storage.base import StorageProvider
-from storage.sqlite_vector_state import DIRTY_BUDGET_ROWS
+from storage.sqlite_vector_state import DIRTY_BUDGET_ROWS, valid_vector_revision
 from storage.vector_index import VectorIndex, delete_generation, generation_dir
 
 logger = logging.getLogger(__name__)
@@ -134,6 +133,8 @@ class RebuildCoordinator:
         self._daily_write_budget = daily_write_budget
         self._stop_event = threading.Event()
         self._revoked = threading.Event()
+        self._decision = threading.Lock()
+        self._publishing = False
         self._revoke_pending = False
         self._thread: threading.Thread | None = None
         self._status: str | None = None
@@ -156,7 +157,7 @@ class RebuildCoordinator:
 
     def stop(self, timeout: float | None = 5.0) -> None:
         """Signal stop and wait for thread to finish; serialized with the final publication."""
-        with self._index_holder.mutation:
+        with self._decision:
             self._stop_event.set()
         if self._thread is not None and self._thread.ident is not None:
             self._thread.join(timeout=timeout)
@@ -171,24 +172,26 @@ class RebuildCoordinator:
         The local fence applies at once; a durable revoke that fails is retried
         on the next call instead of raising into the reconcile loop.
         """
-        op = self._op
-        if op is None:
-            return False
-        if not self._revoked.is_set():
-            if self._status != "in_progress" or time.monotonic() - self._last_progress <= self._stall_seconds:
+        with self._decision:
+            op = self._op
+            if op is None or self._publishing:
                 return False
-            logger.error("Vector rebuild stalled for over %.0fs; revoking its authority", self._stall_seconds)
-            self._revoked.set()
-            self._status = "failed"
-            self._revoke_pending = True
-        if not self._revoke_pending:
-            return False
+            if not self._revoked.is_set():
+                if self._status != "in_progress" or time.monotonic() - self._last_progress <= self._stall_seconds:
+                    return False
+                logger.error("Vector rebuild stalled for over %.0fs; revoking its authority", self._stall_seconds)
+                self._revoked.set()
+                self._status = "failed"
+                self._revoke_pending = True
+            if not self._revoke_pending:
+                return False
         try:
             self._storage.vector_rebuild_revoke(op)
         except Exception:
             logger.error("Could not revoke the stalled vector rebuild; retrying next cycle", exc_info=True)
             return False
-        self._revoke_pending = False
+        with self._decision:
+            self._revoke_pending = False
         return True
 
     def status(self) -> dict | None:
@@ -218,20 +221,49 @@ class RebuildCoordinator:
         except (_Revoked, VectorStateInvalidated) as exc:
             logger.error("Vector rebuild lost its authority: %s", exc)
             self._fail()
+        except VectorPublicationPending:
+            logger.warning("Vector rebuild publication unresolved; retaining its files", exc_info=True)
         except Exception:
             logger.error("Rebuild failed", exc_info=True)
             self._fail()
 
     def _fail(self) -> None:
         """Release authority and remove this rebuild's files; the next owner start may try again."""
-        self._status = "failed"
-        if self._op is not None:
+        holder = self._index_holder
+        with holder.mutation:
+            if holder.shadow is self._shadow:
+                holder.shadow = None
+        with self._decision:
+            self._status = "failed"
+            self._publishing = False
+        revoked = False
+        progress = self._progress_gen
+        try:
+            if self._op is not None:
+                revoked = self._storage.vector_rebuild_revoke(self._op)
+        except Exception:
+            logger.error("Could not release vector rebuild authority", exc_info=True)
+        if progress is not None and not revoked:
             try:
-                self._storage.vector_rebuild_revoke(self._op)
+                state = self._storage.vector_state()
+                if progress in (state["rebuild_gen"], state["gen"]):
+                    return
             except Exception:
-                logger.error("Could not release vector rebuild authority", exc_info=True)
-        delete_generation(self._dir, self._progress_gen)
+                logger.warning("Could not verify that rebuild progress is unreferenced", exc_info=True)
+                return
+        remove_superseded_generation(self._dir, progress)
         self._progress_gen = None
+
+    def _admit_publication(self, *, allow_stop: bool = False) -> bool:
+        with self._decision:
+            if self._revoked.is_set() or (self._stop_event.is_set() and not allow_stop):
+                return False
+            self._publishing = True
+            return True
+
+    def _progress(self) -> None:
+        with self._decision:
+            self._last_progress = time.monotonic()
 
     def _check_authority(self) -> None:
         if self._revoked.is_set():
@@ -242,8 +274,9 @@ class RebuildCoordinator:
         self._total = self._storage.count_index_entries_by_type(VECTOR_INDEX_TYPE)
         self._started_at = datetime.now(timezone.utc).isoformat()
         self._shadow = None
-        if state["rebuild_op"]:
-            self._op, self._epoch, r0 = state["rebuild_op"], state["epoch"], state["rebuild_r0"]
+        r0 = state["rebuild_r0"]
+        if state["rebuild_op"] and valid_vector_revision(r0, state["rev"]):
+            self._op, self._epoch = state["rebuild_op"], state["epoch"]
             self._progress_gen = state["rebuild_gen"]
             meta = state["rebuild_meta"] or {}
             target = (self._target_model_name, self._target_dimensions, self._target_schema_version)
@@ -257,8 +290,11 @@ class RebuildCoordinator:
                     logger.warning("Rebuild progress rejected (%s); restarting the scan", exc)
             logger.info("Resuming vector rebuild (%s)", "from saved progress" if self._shadow else "from the start")
         else:
-            self._op = uuid.uuid4().hex
-            self._epoch, r0 = self._storage.vector_rebuild_begin(self._op)
+            if state["rebuild_op"]:
+                logger.warning("Invalid saved rebuild revision %r; restarting the scan", r0)
+            op = uuid.uuid4().hex
+            self._epoch, r0 = self._storage.vector_rebuild_begin(op)
+            self._op = op
             logger.info("Starting vector rebuild: %d entries, reason=%s", self._total, self._reason)
         if self._shadow is None:
             self._cursor = None
@@ -269,7 +305,7 @@ class RebuildCoordinator:
         self._shadow.reserve(self._total + self._total // 64)  # Room for writes during the scan, without copies.
         self._shadow.epoch, self._shadow.applied_rev = self._epoch, r0
         self._processed = self._shadow.entry_count()
-        self._last_progress = time.monotonic()
+        self._progress()
         self._inventory_raw_source_vectors()
 
     def _inventory_raw_source_vectors(self) -> int:
@@ -294,7 +330,7 @@ class RebuildCoordinator:
                 )
             if not batch:
                 return created
-            self._last_progress = time.monotonic()
+            self._progress()
             for lexical_entry in batch:
                 if self._stop_event.is_set():
                     return created
@@ -375,7 +411,7 @@ class RebuildCoordinator:
                 self._shadow.add(entry.id, vector)
         self._cursor = batch[-1].id
         self._processed += len(batch)
-        self._last_progress = time.monotonic()
+        self._progress()
         logger.info("Rebuild progress: %d/%d entries (%.1f%%)", self._processed, self._total,
                     self._processed / max(self._total, 1) * 100)
         return len(batch)
@@ -383,61 +419,116 @@ class RebuildCoordinator:
     def _save_progress(self) -> None:
         """Commit the shadow generation and its cursor together."""
         cursor = self._cursor
-        gen = write_and_publish(
-            self._storage, self._dir, self._shadow, self._shadow.capture(),
-            lambda gen, meta: self._storage.vector_rebuild_progress(
-                op=self._op, epoch=self._epoch, gen=gen, meta=meta, cursor=cursor,
-            ),
-            pointer="rebuild_gen",
-        )
-        if gen is None:
+        holder = self._index_holder
+
+        def settled(gen: str | None) -> None:
+            previous = None
+            if gen is not None:
+                previous, self._progress_gen = self._progress_gen, gen
+            with self._decision:
+                self._publishing = False
+            remove_superseded_generation(self._dir, previous)
+
+        def pending() -> None:
+            with self._decision:
+                self._status = "interrupted"  # The existing loop can adopt the saved pair but cannot resume the scan.
+
+        with holder.publication:
+            if holder.pending is not None:
+                self._status = "interrupted"
+                self._stop_event.set()
+                return
+            gen = write_and_publish(
+                holder, self._storage, self._dir, self._shadow, self._shadow.capture(),
+                lambda gen, meta: self._storage.vector_rebuild_progress(
+                    op=self._op, epoch=self._epoch, gen=gen, meta=meta, cursor=cursor,
+                    admit=lambda: self._admit_publication(allow_stop=True),
+                ),
+                pointer="rebuild_gen", fence={"epoch": self._epoch, "rebuild_op": self._op, "rebuild_cursor": cursor},
+                settle=settled, on_pending=pending,
+            )
+        if gen is None and (self._revoked.is_set() or not self._stop_event.is_set()):
             raise _Revoked("progress commit refused")
-        delete_generation(self._dir, self._progress_gen)
-        self._progress_gen = gen
 
     def _finalize(self) -> None:
         """Catch up to a fixed fence, then publish and swap under the owner boundary."""
         if (self._storage.vector_dirty_exceeds(self._dirty_budget)
                 and self._storage.vector_invalidate(self._dirty_budget)):
             raise _Revoked("dirty-row budget exceeded")
-        fence = self._storage.vector_state()["rev"]
-        replay_dirty(self._storage, self._embedding_provider, self._shadow, lock=nullcontext(),
-                     is_current=lambda: True, until_rev=fence, should_stop=self._stop_event.is_set)
+        shadow = self._shadow
+        holder = self._index_holder
+        with holder.mutation:
+            holder.shadow = shadow  # Start mirroring before capturing the durable fence.
+        state = self._storage.vector_state()
+        fence, prev_live = state["rev"], state["gen"]
+        replay_dirty(
+            self._storage, self._embedding_provider, shadow, lock=holder.mutation,
+            is_current=lambda: holder.shadow is shadow and not self._revoked.is_set() and not self._stop_event.is_set(),
+            until_rev=fence,
+            should_stop=lambda: self._stop_event.is_set() or self._revoked.is_set(), on_batch=self._progress,
+        )
         self._check_authority()
         if self._stop_event.is_set():
-            self._status = "interrupted"  # Saved progress stays for the next owner start.
+            self._interrupt()
             return
-        shadow = self._shadow
-        shadow.applied_rev = fence  # Every dirty row at or below the fence is applied.
-        prev_live = self._storage.vector_state()["gen"]
-        holder = self._index_holder
 
-        def commit(gen: str, meta: dict) -> bool:
-            with holder.mutation:  # stop() takes this lock too: shutdown sees all or none of it.
-                if self._revoked.is_set() or self._stop_event.is_set() or not confirmed(
-                    self._storage, lambda: self._storage.vector_publish(
-                        epoch=self._epoch, prev_gen=None, gen=gen, rev=fence, meta=meta, rebuild_op=self._op,
-                    ), gen,
-                ):
-                    return False
+        def settled(gen: str | None) -> None:
+            if gen is None:
+                if self._stop_event.is_set() and not self._revoked.is_set():
+                    self._interrupt()
+                elif self._status == "publication_pending":
+                    self._fail()  # The worker has exited; resolution owns this transition.
+                else:
+                    with self._decision:
+                        self._publishing = False
+                return
+            with holder.mutation:
                 shadow.generation, shadow.covered_rev, shadow.committed_at = gen, fence, time.monotonic()
                 holder.swap(shadow)
-                return True
-
-        gen = write_and_publish(self._storage, self._dir, shadow, shadow.capture(), commit)
-        if gen is None:
-            if self._stop_event.is_set():
-                self._status = "interrupted"
-                return
-            raise _Revoked("publication refused")
-        self._op = None
-        self._status = "completed"
-        old_progress, self._progress_gen = self._progress_gen, None
-        try:  # Published and live; leftover files are only disk.
+                holder.shadow = None
+            with self._decision:
+                self._op = None
+                self._status = "completed"
+                self._publishing = False
+            old_progress, self._progress_gen = self._progress_gen, None
             for old in (prev_live, old_progress):
                 if old != gen:
-                    delete_generation(self._dir, old)
-            remove_legacy_index_files(self._index_path)
-        except OSError:
-            logger.warning("Superseded vector index files not removed", exc_info=True)
-        logger.info("Rebuild complete: published generation %s with %d entries", gen, shadow.entry_count())
+                    remove_superseded_generation(self._dir, old)
+            try:
+                remove_legacy_index_files(self._index_path)
+            except OSError:
+                logger.warning("Legacy vector index files not removed", exc_info=True)
+            logger.info("Rebuild complete: published generation %s with %d entries", gen, shadow.entry_count())
+
+        def pending() -> None:
+            with self._decision:
+                self._status = "publication_pending"
+
+        with holder.publication:
+            if holder.pending is not None:
+                self._interrupt()
+                return
+            with holder.mutation:
+                shadow.applied_rev = fence  # A coalesced revision above the fence stays dirty.
+                snapshot = shadow.capture()
+            gen = write_and_publish(
+                holder, self._storage, self._dir, shadow, snapshot,
+                lambda gen, meta: self._storage.vector_publish(
+                    epoch=self._epoch, prev_gen=None, gen=gen, rev=fence, meta=meta,
+                    rebuild_op=self._op, admit=self._admit_publication,
+                ),
+                fence={"epoch": self._epoch, "gen_rev": fence, "rebuild_op": None},
+                settle=settled, on_pending=pending,
+            )
+        if gen is None:
+            if self._status != "interrupted":
+                raise _Revoked("publication refused")
+
+    def _interrupt(self) -> None:
+        """Leave the last committed progress for the next owner."""
+        with self._index_holder.mutation:
+            if self._index_holder.shadow is self._shadow:
+                self._index_holder.shadow = None
+        with self._decision:
+            self._status = "interrupted"
+            self._publishing = False
