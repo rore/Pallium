@@ -1417,8 +1417,21 @@ the first idle and provider continuation. This tests a concrete gap
 in the narrow #460 retry path without assigning either live failure
 that cause.
 
-The architect was asked to run this isolated discriminator while the
-outside-page custody plan awaits approval.
+The isolated stock 2.5.1 run reproduced a narrower retry gap on
+`07b87a18`. With the admission report held, the exact wake ACKed once
+and ran a tool. Its continuation retried after real connection refusal
+but stopped on the service's typed startup 503. Its first idle failed.
+A test-side repeat against the ready service restored the same attempt
+without a claim token. That control establishes availability, not
+plugin recovery. The observed error differs from the installed reports;
+their cause is still unknown.
+
+Qualify the existing exact startup-error predicate in the pending-ACK
+retry path, including when startup 503 is the first result. Preserve the
+current deadline and binding checks; require exact same-attempt restoration
+without reenrollment or replay. Test generic and malformed refusals, then
+verify provider continuation and the first successful idle on stock
+2.5.1. This is separate from outside-page custody and mixed enrollment.
 
 A later screenshot included the exact delivery ID. On stock 2.4.4
 before the stagger hotfix restart, the native wake started at
