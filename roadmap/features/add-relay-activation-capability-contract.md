@@ -31,7 +31,7 @@ Codex, and OpenCode behavior must remain truthful and compatible.
 
 ## Priority and Dependencies
 
-- Follow the active correctness slices in `add-wake-first-relay-delivery` and
+- Follow the active correctness slices in `harden-relay-wake-reliability` and
   `add-relay-retention-and-lifecycle-hardening`; do not delay incident fixes for
   this normalization work. Wake-first S2 owns terminal-versus-retryable transport
   decisions; this item represents and exposes those decisions consistently.

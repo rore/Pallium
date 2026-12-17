@@ -1,6 +1,6 @@
 # First · Relay Reliability
-- add-wake-first-relay-delivery
 - fix-opencode-plugin-reliability
+- harden-relay-wake-reliability
 - add-relay-retention-and-lifecycle-hardening
 
 # Parallel · Session History
@@ -52,6 +52,7 @@
 - idea-multi-vector-long-text-embedding
 
 # Done
+- add-wake-first-relay-delivery
 - fix-opencode-mcp-session-identity
 - improve-session-history-search-quality
 - add-global-relay-recipient-discovery
