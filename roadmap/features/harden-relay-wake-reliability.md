@@ -31,25 +31,31 @@ fix gate redesign rollout. Developers own any implementation.
 
 ## First Qualification
 
-Reuse the disposable stock 2.5.1 fixture. Hold A's terminal update and
-disable old history reads for settlement. Compare a finished A with a
-held post-ACK tool continuation, including plugin replacement on the same
-managed server, shutdown and resumption, and a delayed former-owner call.
-Look for a present-time drain signal that starts after A's exact native
-admission and durable ACK of its own claim. Native idle or an empty
-active-session list on a replacement server may still leave resumable
-work. PID, timestamps, and an expired Relay lease do not establish
-continuous host authority. If the stock host cannot distinguish those
-states, keep #484 recovery for that cohort.
+The disposable stock Windows 2.5.1 comparison passed with A's terminal
+report held and no historical proof used for the decision. A fresh wait
+distinguished a finished A from a held post-ACK tool continuation on the
+same managed server, including after plugin replacement. After a server
+restart, the new server reported A inactive and returned from wait
+before resuming A's durable claim. In a separate case, the chat looked
+idle with an empty inbox while a former owner's native submission was
+still outstanding. That call later inserted the original input. A wait
+or active-session check alone cannot establish drain across restart or
+while submission remains uncertain.
 
-If the comparison qualifies a path, review a scheduling-only change.
-Reuse the exact held input for lookup and the existing writer checks for
-binding, owner, lease, generation, admission and claim attempt. The
-wake's claim must match its delivered receipt; an ordinary or sibling
-ACK is insufficient. An observed move, revert, or disposal invalidates
-pending proof and local adoption. This release affects scheduling only;
-it does not record A's outcome or grant move or close authority. Reuse
-the existing mailbox, wait and sweep, with bounded retry tied to work.
+Review a scheduling-only path for one continuously verified managed
+server. Bind its non-secret launch ID at the original grant; never
+backfill it from a later observer. Require exact native admission,
+durable ACK of that wake's own claim, and a fresh wait under the same
+authority. Recheck the existing binding, owner, lease, generation and
+claim attempt in the writer. An ordinary or sibling ACK is insufficient.
+Preserve active continuation and invalidate pending proof on observed
+move, revert, or disposal. Qualify graceful shutdown and delayed-call
+races before enabling the path. Keep #484 recovery for legacy or
+unproven bindings and keep unresolved submission fenced. Cross-restart
+recovery needs a host signal that also accounts for resumable work.
+Scheduling release does not establish A's outcome or grant move or
+close authority. Reuse the existing mailbox, wait and sweep, with
+bounded retry tied to work.
 
 Keep the first rollout to an isolated comparison, then one authorized
 same-host canary and the qualified cohort. Preserve pending rows and
