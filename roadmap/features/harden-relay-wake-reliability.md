@@ -1,7 +1,7 @@
 ---
 id: harden-relay-wake-reliability
 title: Harden Relay wake reliability
-status: queued
+status: active
 priority: high
 commitment: committed
 milestone: pallium-relay
@@ -23,13 +23,37 @@ fallen out of native history.
 
 ## Sequencing
 
-Production fixes come first. Dev2 owns the
-[stock OpenCode 2.5.1 incident fix](fix-opencode-plugin-reliability.md);
-the task owner approved the reviewed custody plan. After
-verified recovery, the manager hands the accepted revision, test evidence,
-and remaining constraints to the architect, who owns the structural plan
-and phased rollout proposal. Developers own implementation and tests once
-that work is approved. This item does not start a second implementation.
+The architect owns the structural plan and is advancing it in parallel
+with [the OpenCode 2.5.1 fix](https://github.com/rore/Pallium/pull/484).
+Its [stock witness](https://github.com/rore/Pallium/pull/484#issuecomment-7806760514)
+is the comparison baseline. Merge and installed verification of that
+fix gate redesign rollout. Developers own any implementation.
+
+## First Qualification
+
+Reuse the disposable stock 2.5.1 fixture. Hold A's terminal update and
+disable old history reads for settlement. Compare a finished A with a
+held post-ACK tool continuation, including plugin replacement on the same
+managed server, shutdown and resumption, and a delayed former-owner call.
+Look for a present-time drain signal that starts after A's exact native
+admission and durable ACK of its own claim. Native idle or an empty
+active-session list on a replacement server may still leave resumable
+work. PID, timestamps, and an expired Relay lease do not establish
+continuous host authority. If the stock host cannot distinguish those
+states, keep #484 recovery for that cohort.
+
+If the comparison qualifies a path, review a scheduling-only change.
+Reuse the exact held input for lookup and the existing writer checks for
+binding, owner, lease, generation, admission and claim attempt. The
+wake's claim must match its delivered receipt; an ordinary or sibling
+ACK is insufficient. An observed move, revert, or disposal invalidates
+pending proof and local adoption. This release affects scheduling only;
+it does not record A's outcome or grant move or close authority. Reuse
+the existing mailbox, wait and sweep, with bounded retry tied to work.
+
+Keep the first rollout to an isolated comparison, then one authorized
+same-host canary and the qualified cohort. Preserve pending rows and
+native IDs so #484 remains a rollback path.
 
 ## In Scope
 
