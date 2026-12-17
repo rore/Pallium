@@ -1938,6 +1938,26 @@ native input, one ACK, and first successful idle. This isolates custody
 from a broken reply path or a dead listener. The baseline is complete;
 reuse it for the reviewed plan. No production state changed.
 
+### Dec 17 follow-up: stock 2.6.1 in-page custody
+
+Two idle Windows OpenCode chats each missed two unattended wakes. The
+originals stayed unclaimed and then ACKed once on ordinary turns. The
+architect matched both chats to distinct expired owners with issued,
+admitted, nonterminal custody. The current stock 2.6.1 host returned
+each old input and its first successful idle within the newest 200
+messages; effective context corroborated the idle and omitted the old
+input. Why the terminal updates were missed is still unknown.
+
+Installation preflight confirmed stock 2.6.1. The installed revision and
+[#484](https://github.com/rore/Pallium/pull/484) both exclude it from
+in-page recovery, so installing #484 alone would leave these holds in
+place. The rollout was paused before changing the installation. Qualify
+the existing same-owner and replacement in-page proof on disposable
+stock 2.6.1. Preserve the separate outside-page version guard. Require
+recovery of the exact held input without replay, then one fresh reply
+through the intended chat, durable ACK, and its first successful idle.
+Treat notification retry and the 2.5.1 outside-page fix separately.
+
 The owner's real-HTTP reproduction did not reproduce the production
 stall. At 143 simulated pollers, writer hold p95 was 9 ms on empty
 data, 10.5 ms on an isolated production-size copy with managed expiry,
