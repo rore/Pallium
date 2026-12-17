@@ -42,20 +42,21 @@ still outstanding. That call later inserted the original input. A wait
 or active-session check alone cannot establish drain across restart or
 while submission remains uncertain.
 
-Review a scheduling-only path for one continuously verified managed
-server. Bind its non-secret launch ID at the original grant; never
-backfill it from a later observer. Require exact native admission,
-durable ACK of that wake's own claim, and a fresh wait under the same
-authority. Recheck the existing binding, owner, lease, generation and
-claim attempt in the writer. An ordinary or sibling ACK is insufficient.
-Preserve active continuation and invalidate pending proof on observed
-move, revert, or disposal. Qualify graceful shutdown and delayed-call
-races before enabling the path. Keep #484 recovery for legacy or
-unproven bindings and keep unresolved submission fenced. Cross-restart
-recovery needs a host signal that also accounts for resumable work.
-Scheduling release does not establish A's outcome or grant move or
-close authority. Reuse the existing mailbox, wait and sweep, with
-bounded retry tied to work.
+The architecture review ruled out history-independent settlement even
+within one managed server on stock 2.5.1. A matching launch ID confirms
+process continuity when observed, and a fresh wait can detect current
+activity. Neither guarantees durable drain: the execution coordinator
+can finish waiting even if persisting the terminal state fails, and
+shutdown can begin after the final host check. Keep #484's settlement
+path and existing submission fences. Revisit history-independent
+settlement only when the host can establish durable drain and preserve
+the relevant authority through handoff.
+
+Proceed independently with a smaller notification and recovery slice.
+Reuse the mailbox, post-commit hints, wait and bounded sweep. Verify a
+live path, a retry tied to eligible work, or an accurate fallback for
+missed or unavailable enrollment. This slice cannot grant native
+submission authority or release unresolved custody.
 
 Keep the first rollout to an isolated comparison, then one authorized
 same-host canary and the qualified cohort. Preserve pending rows and
