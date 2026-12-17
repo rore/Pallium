@@ -187,6 +187,7 @@ const outside251=mode.startsWith('r251-o-');
 if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefined});
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
 let tick,cleanup,compacted=false,historyReads=0,waits=0,exactReads=0;
+let targetLookups=0;
 let corroborations=0,replaced=false,retired=false,moved=false,emit;
 let releasePage;
 const heldPage=new Promise(resolve=>{releasePage=resolve});
@@ -225,8 +226,13 @@ const calls=[],dispatched=[],enrollRequests=[],originalFetch=globalThis.fetch;
 globalThis.fetch=async(input,options)=>{
  const url=new URL(input?.url??input);
   assert.ok([origin,origin.replace('localhost','127.0.0.1')].includes(url.origin));
-  const body=options?.body?JSON.parse(options.body):null;
-  if(url.pathname.startsWith('/relay/opencode/wake')&&body)dispatched.push(body);
+   const body=options?.body?JSON.parse(options.body):null;
+   if(url.pathname.startsWith('/relay/opencode/wake')&&body)dispatched.push(body);
+   if(mode==='r251-o-success'&&replaced&&url.pathname==='/relay/opencode/wake/wait'){
+    // The positive control must exercise the cached wake without receiving a hint.
+    return new Promise((_,reject)=>options.signal.addEventListener('abort',
+     ()=>reject(options.signal.reason),{once:true}));
+   }
  if(replaced&&mode==='r251-context-timeout'&&options?.body){
    if(body?.operation==='enroll')enrollRequests.push(body);
  }
@@ -264,10 +270,19 @@ globalThis.fetch=async(input,options)=>{
  return response;
 };
 const terminals=()=>calls.filter(c=>c.body?.operation==='terminal'&&c.status===200);
-const nativeGet=async({sessionID})=>({id:mode==='native-delete'&&historyReads?'ses_other':sessionID,
+ const nativeGet=async({sessionID})=>{
+  if(sessionID===id)targetLookups++;
+  return {id:mode==='native-delete'&&historyReads?'ses_other':sessionID,
   location:{directory:(moved||mode==='native-move'&&historyReads||mode==='native-final-move'&&historyReads>=2||
    mode==='r251-o-final-move'&&exactReads===2)?cwd+'/moved':cwd},
-  revert:(mode==='native-revert'||mode==='o-revert')&&historyReads||['r251-revert','r251-o-revert'].includes(mode)&&replaced?{}:null});
+   revert:(mode==='native-revert'||mode==='o-revert')&&historyReads||['r251-revert','r251-o-revert'].includes(mode)&&replaced?{}:null};
+ };
+ const tickStartsTargetPoll=()=>{
+  const before=targetLookups;
+  tick();
+  // poll() enters native ownership synchronously, before its first await or Git lookup.
+  return targetLookups>before;
+ };
 const history=async args=>{
  historyReads++;
  if(mode==='error')throw Error('isolated range error');
@@ -459,13 +474,17 @@ try{
      'observed move prevents proof submission');
     if(positives.includes(mode)){
     const [proof]=proofs();
-    assert.equal(proof.status,200);
-    assert.equal(proof.body.terminal_message_id,'msg_terminal_history');
+     assert.equal(proof.status,200);
+     assert.equal(proof.body.terminal_message_id,'msg_terminal_history');
+     if(mode==='r251-o-success'){
+      await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
+      assert.equal(tickStartsTargetPoll(),true,'the adopted wake starts a poll without a hint');
+     }
     } else if(['r251-late-response','r251-o-late','r251-o-revert-event'].includes(mode)){
      assert.equal(proofs().length,1);
      assert.equal(proofs()[0].status,200);
-     moved=false; // Restore ownership without a hint or lifecycle retry.
-     tick();
+      moved=false; // Restore ownership without a hint or lifecycle retry.
+      assert.equal(tickStartsTargetPoll(),false,'the rejected wake does not start a poll');
      await turn();
      assert.ok(!dispatched.some(body=>body.owner_id===rival().body.owner_id&&
       (body.wait_token||body.operation==='poll')), 'no stale token or poll dispatched');
