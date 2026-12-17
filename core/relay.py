@@ -47,6 +47,12 @@ class RelayConflictError(RelayError):
     pass
 
 
+class OpenCodeWakeCustodyError(RelayConflictError):
+    def __init__(self, native_input_id: str):
+        super().__init__("OpenCode wake custody is unresolved")
+        self.native_input_id = native_input_id
+
+
 class RelayUnavailableError(RelayError):
     pass
 

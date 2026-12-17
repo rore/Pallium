@@ -40,6 +40,9 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "r251-intervening", "r251-no-idle", "r251-idle-changed", "r251-revert",
     "r251-context-failed", "r251-context-invalid", "r251-visible", "r251-live-owner",
     "r251-generic", "r251-dispose", "r251-peer", "r251-late-response", "r251-context-timeout",
+    "r251-o-success", "r251-o-no-hint", "r251-o-bad-hint", "r251-o-missing", "r251-o-queued",
+    "r251-o-short", "r251-o-changed", "r251-o-no-idle", "r251-o-uncorroborated", "r251-o-revert",
+    "r251-o-final-move", "r251-o-late", "r251-o-peer", "r251-o-move-event", "r251-o-revert-event",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeypatch, case):
     workspace = tmp_path / "workspace"
@@ -152,6 +155,8 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
             payload = response.content
             self.send_response(response.status_code)
             self.send_header("Content-Length", str(len(payload)))
+            if hint := response.headers.get("Pallium-OpenCode-Wake-Input"):
+                self.send_header("Pallium-OpenCode-Wake-Input", hint)
             self.end_headers()
             self.wfile.write(payload)
 
@@ -163,6 +168,7 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
     program = tmp_path / "history.mjs"
     program.write_text(r"""import assert from 'node:assert/strict';
 import {writeFileSync,mkdirSync} from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
@@ -177,13 +183,32 @@ for(const name of ['exec','execFile','spawnSync','execSync','execFileSync']){
 syncBuiltinESMExports();
 const mode=process.env.HISTORY_CASE,cwd=process.env.HISTORY_DIRECTORY,id='ses_history_wake';
 const reload251=mode.startsWith('r251-');
+const outside251=mode.startsWith('r251-o-');
 if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefined});
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
 let tick,cleanup,compacted=false,historyReads=0,waits=0,exactReads=0;
+let targetLookups=0;
 let corroborations=0,replaced=false,retired=false,moved=false,emit;
 let releasePage;
 const heldPage=new Promise(resolve=>{releasePage=resolve});
 let pageHeld=false,responseHeld=false,contextHeld=false,expireProof;
+let proofCommitted=false, finalContextRead=false, registrationHeld=false, registrationReleased=false;
+ const moveEvent=mode==='r251-o-move-event', revertEvent=mode==='r251-o-revert-event';
+ let plainEnrollments=0, latePlainReady=false, releasePlain;
+ const heldPlain=new Promise(resolve=>{releasePlain=resolve});
+const originalRead=fsPromises.readFile;
+if(moveEvent||revertEvent){
+ fsPromises.readFile=async(name,...args)=>{
+  const value=await originalRead(name,...args);
+  if(name===serviceFile&&finalContextRead&&(!revertEvent||proofCommitted)&&!registrationHeld){
+   registrationHeld=true;
+   await heldPage;
+   registrationReleased=true;
+  }
+  return value;
+ };
+ syncBuiltinESMExports();
+}
 if(mode==='r251-context-timeout'){
  const schedule=globalThis.setTimeout;
  globalThis.setTimeout=(callback,ms,...args)=>{
@@ -199,17 +224,23 @@ globalThis.clearInterval=()=>{};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 const until=async check=>{const end=Date.now()+10000;while(!check()){
  assert.ok(Date.now()<end,JSON.stringify(logs));await new Promise(r=>setTimeout(r,5));}await turn();};
-const calls=[],enrollRequests=[],originalFetch=globalThis.fetch;
+const calls=[],dispatched=[],enrollRequests=[],originalFetch=globalThis.fetch;
 globalThis.fetch=async(input,options)=>{
  const url=new URL(input?.url??input);
- assert.ok([origin,origin.replace('localhost','127.0.0.1')].includes(url.origin));
+  assert.ok([origin,origin.replace('localhost','127.0.0.1')].includes(url.origin));
+   const body=options?.body?JSON.parse(options.body):null;
+   if(url.pathname.startsWith('/relay/opencode/wake')&&body)dispatched.push(body);
+   if(mode==='r251-o-success'&&replaced&&url.pathname==='/relay/opencode/wake/wait'){
+    // The positive control must exercise the cached wake without receiving a hint.
+    return new Promise((_,reject)=>options.signal.addEventListener('abort',
+     ()=>reject(options.signal.reason),{once:true}));
+   }
  if(replaced&&mode==='r251-context-timeout'&&options?.body){
-  const body=JSON.parse(options.body);
-  if(body.operation==='enroll')enrollRequests.push(body);
+   if(body?.operation==='enroll')enrollRequests.push(body);
  }
   if(url.pathname.endsWith('/message')){
    assert.equal(url.search,'?limit=200&order=desc');
-   if(replaced&&(mode==='r251-dispose'||mode==='r251-peer')&&!pageHeld){
+    if(replaced&&['r251-dispose','r251-peer','r251-o-peer'].includes(mode)&&!pageHeld){
     pageHeld=true;
     await heldPage;
    }
@@ -218,24 +249,52 @@ globalThis.fetch=async(input,options)=>{
  if(url.pathname.includes('/message/')){
   assert.equal(decodeURIComponent(url.pathname.split('/message/')[1]),native[0].id);
   exactReads++;
-  const exact=mode==='o-exact-404'?null:structuredClone(native[0]);
-  if(mode==='o-exact-wrong')exact.metadata.generation++;
+   const exact=['o-exact-404','r251-o-missing'].includes(mode)?null:structuredClone(native[0]);
+   if(mode==='o-exact-wrong')exact.metadata.generation++;
+   if(mode==='r251-o-queued')exact.type='inbox';
   await originalFetch(origin+'/fixture/exact',{method:'POST',body:JSON.stringify(exact)});
  }
-  const response=await originalFetch(input,options);
-  const body=options?.body?JSON.parse(options.body):null;
-  if(mode==='r251-late-response'&&replaced&&body?.terminal_message_id&&body.operation==='enroll'&&response.ok){
+    const plain = revertEvent&&replaced&&body?.operation==='enroll'&&!body.terminal_message_id
+     ? ++plainEnrollments : 0;
+    if(plain===2)await until(()=>proofCommitted);
+    let response=await originalFetch(input,options);
+    if(plain===1)await until(()=>plainEnrollments===2);
+    if(plain===2){
+     assert.equal(response.status,200,'overlapping plain enrollment commits after proof');
+     response=new Response(await response.text(),{status:response.status,headers:response.headers});
+     latePlainReady=true;
+     await heldPlain;
+    }
+    if(replaced&&body?.operation==='enroll'&&body.terminal_message_id&&response.ok)proofCommitted=true;
+   const header='Pallium-OpenCode-Wake-Input', heldInput=response.headers.get(header);
+   if(heldInput&&['r251-o-no-hint','r251-o-bad-hint'].includes(mode)){
+    const headers=new Headers(response.headers);
+    if(mode==='r251-o-no-hint')headers.delete(header);
+    else headers.set(header,'msg_wrong_endpoint');
+    response=new Response(response.body,{status:response.status,headers});
+   }
+   if(['r251-late-response','r251-o-late'].includes(mode)&&replaced&&body?.terminal_message_id&&body.operation==='enroll'&&response.ok){
    responseHeld=true;
    await heldPage;
   }
-  calls.push({body,status:response.status,detail:reload251&&body?.operation==='enroll'&&response.status===409?
+   calls.push({body,status:response.status,heldInput,detail:reload251&&body?.operation==='enroll'&&response.status===409?
    (await response.clone().json()).detail:null});
  return response;
 };
 const terminals=()=>calls.filter(c=>c.body?.operation==='terminal'&&c.status===200);
-const nativeGet=async({sessionID})=>({id:mode==='native-delete'&&historyReads?'ses_other':sessionID,
- location:{directory:(moved||mode==='native-move'&&historyReads||mode==='native-final-move'&&historyReads>=2)?cwd+'/moved':cwd},
- revert:(mode==='native-revert'||mode==='o-revert')&&historyReads||mode==='r251-revert'&&replaced?{}:null});
+ const nativeGet=async({sessionID})=>{
+  if(sessionID===id)targetLookups++;
+  return {id:mode==='native-delete'&&historyReads?'ses_other':sessionID,
+  location:{directory:(moved||mode==='native-move'&&historyReads||mode==='native-final-move'&&historyReads>=2||
+   mode==='r251-o-final-move'&&exactReads===2)?cwd+'/moved':cwd},
+   revert:(mode==='native-revert'||mode==='o-revert')&&historyReads||['r251-revert','r251-o-revert'].includes(mode)&&replaced?{}:null};
+ };
+ const tickStartsTargetPoll=()=>{
+  const before=targetLookups;
+  tick();
+  // poll() enters native ownership synchronously, before its first await or Git lookup.
+  return targetLookups>before;
+ };
 const history=async args=>{
  historyReads++;
  if(mode==='error')throw Error('isolated range error');
@@ -265,8 +324,12 @@ const history=async args=>{
   if(mode==='r251-duplicate')data.unshift(structuredClone(anchor));
   if(mode==='r251-intervening')data.unshift({type:'user',id:'msg_competitor',text:'another input'});
   if(mode==='r251-no-idle')data=data.filter(m=>m.type!=='idle');
-  if(mode==='r251-outside')return {data:Array.from({length:200},(_,n)=>({type:'synthetic',id:'msg_older_range_'+n})),
-   cursor:{previous:'p',next:'n'}};
+   if(outside251||mode==='r251-outside'){
+    if(['r251-outside','r251-o-no-idle'].includes(mode))data[data.length-1]={type:'synthetic',id:'msg_no_idle'};
+    if(mode==='r251-o-short')data.shift();
+    if(mode==='r251-o-changed'&&exactReads===2)data[0].text='changed';
+    return {data:data.reverse(),cursor:{previous:'p',next:'n'}};
+   }
   if(mode==='r251-changed'&&historyReads%2===0)data[0].text='changed';
  if(mode==='o-partial')return{data:[anchor,...data].reverse().slice(0,199),cursor:{previous:'p',next:'n'}};
  if(mode==='empty-page')return{data:[],cursor:{previous:null,next:null}};
@@ -306,8 +369,9 @@ const session={
   if(mode==='r251-context-failed')throw new Error('isolated rejected context');
   if(mode==='r251-context-invalid')return {data:[null]};
   if(mode==='r251-visible')return native.filter(m=>m.type!=='idle');
-  const result=native.slice(1).map(row=>({...row}));
-  if(mode==='native-idle-missing')return result.filter(row=>row.type!=='idle');
+   const result=native.slice(1).map(row=>({...row}));
+   if(outside251&&exactReads===2&&historyReads===3)finalContextRead=true;
+   if(['native-idle-missing','r251-o-uncorroborated'].includes(mode))return result.filter(row=>row.type!=='idle');
   if(mode==='native-idle-outcome'&&++corroborations>1)result.at(-1).outcome='failed';
   if(mode==='r251-idle-changed'&&++corroborations>=3)result.at(-1).outcome='failed';
   return result;
@@ -324,7 +388,8 @@ const session={
  wait:async()=>{
   waits++;
   if(compacted)return;
-  const length=['199','200','201'].includes(mode)?Number(mode)-1:mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
+   const length=['199','200','201'].includes(mode)?Number(mode)-1:
+    outside251||mode==='r251-outside'||mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
   for(let n=0;n<length-1;n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
   native.push({type:'idle',id:'msg_terminal_history',outcome:['failed','interrupted'].includes(mode)?mode:'succeeded'});
   compacted=true;
@@ -353,12 +418,17 @@ try{
    await originalFetch(origin+'/fixture/reload',{method:'POST',body:JSON.stringify({owner:enrolled})});
    replaced=true;
    cleanup=await production.setup(ctx);
-   const rival=()=>calls.find(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.status===409);
-   const proofs=()=>calls.filter(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.body.terminal_message_id);
+    const rival=()=>calls.find(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.status===409);
+    const proofs=()=>calls.filter(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.body.terminal_message_id);
+    if(revertEvent){
+     await until(()=>plainEnrollments===1);
+     emit({type:'session.created',data:{sessionID:id}});
+    }
    await until(rival);
    const expected=mode==='r251-live-owner'?'OpenCode endpoint already has a live native owner':
     mode==='r251-generic'?'different conflict':'OpenCode wake custody is unresolved';
-   assert.equal(rival().detail,expected);
+    assert.equal(rival().detail,expected);
+    assert.equal(rival().heldInput,expected==='OpenCode wake custody is unresolved'?native[0].id:null);
    if(mode==='r251-context-timeout'){
     await until(()=>contextHeld&&expireProof);
     expireProof();
@@ -370,14 +440,14 @@ try{
     assert.equal(enrollRequests.length,1,'late context proof must not write after its deadline');
     emit({type:'session.idle',data:{sessionID:id}});
    }
-   if(mode==='r251-late-response'){
+    if(['r251-late-response','r251-o-late'].includes(mode)){
     await until(()=>responseHeld);
     moved=true;
     releasePage();
    }
-   if(mode==='r251-dispose'||mode==='r251-peer'){
+    if(['r251-dispose','r251-peer','r251-o-peer'].includes(mode)){
     await until(()=>pageHeld);
-    if(mode==='r251-peer'){
+     if(mode!=='r251-dispose'){
      await originalFetch(origin+'/fixture/peer',{method:'POST',body:'{}'});
      emit({type:'session.idle',data:{sessionID:id}});
      await turn();
@@ -389,25 +459,64 @@ try{
      await cleanup();
      retired=true;
     }
-    releasePage();
-   }
-   if(['r251-context','r251-peer','r251-context-timeout'].includes(mode))await until(()=>proofs().length===1);
+     releasePage();
+    }
+    if(moveEvent||revertEvent){
+     await until(()=>registrationHeld);
+     if(revertEvent)await until(()=>latePlainReady);
+     const before=dispatched.filter(c=>c.operation==='enroll').length;
+     emit(moveEvent
+      ? {type:'session.moved',data:{sessionID:id},location:{directory:cwd+'/moved'}}
+      : {type:'session.revert.staged',data:{sessionID:id}});
+     await turn();
+     emit({type:'session.idle',data:{sessionID:id}});
+     await turn();
+     assert.equal(dispatched.filter(c=>c.operation==='enroll').length,before);
+     releasePage();
+     await until(()=>registrationReleased);
+    }
+    const positives=['r251-context','r251-peer','r251-context-timeout','r251-o-success','r251-o-peer'];
+    if(positives.includes(mode))await until(()=>proofs().length===1);
    else if(mode==='r251-stale')await until(()=>proofs().length===1&&proofs()[0].status===409);
    else if(!['r251-context-failed','r251-context-invalid','r251-visible','r251-live-owner','r251-generic'].includes(mode))
     await until(()=>logs.some(line=>line.includes('stock successor proof unavailable')));
-   else if(mode==='r251-context-failed')await until(()=>logs.some(line=>line.includes('successor proof deferred')));
+    else if(mode==='r251-context-failed')await until(()=>logs.some(line=>line.includes('successor proof deferred')));
    await turn();
-   assert.equal(exactReads,0);
-   assert.equal(prompts.length,1);
-   if(['r251-context','r251-peer','r251-context-timeout'].includes(mode)){
+    const twoReads=['r251-o-success','r251-o-changed','r251-o-final-move','r251-o-late','r251-o-peer',
+     'r251-o-move-event','r251-o-revert-event'];
+    const oneRead=['r251-outside','r251-o-missing','r251-o-queued','r251-o-no-idle','r251-o-uncorroborated'];
+    assert.equal(exactReads,twoReads.includes(mode)?2:oneRead.includes(mode)?1:0);
+    assert.equal(prompts.length,1);
+    if(moveEvent)assert.ok(!dispatched.some(body=>body.operation==='enroll'&&body.terminal_message_id),
+     'observed move prevents proof submission');
+    if(positives.includes(mode)){
     const [proof]=proofs();
-    assert.equal(proof.status,200);
-    assert.equal(proof.body.terminal_message_id,'msg_terminal_history');
-   } else if(mode==='r251-late-response'){
-    assert.equal(proofs().length,1);
-    assert.equal(proofs()[0].status,200);
-    assert.equal(calls.some(c=>c.body?.owner_id===rival().body.owner_id&&c.body.wait_token),false);
-   } else if(mode!=='r251-stale')assert.equal(proofs().length,0);
+     assert.equal(proof.status,200);
+     assert.equal(proof.body.terminal_message_id,'msg_terminal_history');
+     if(mode==='r251-o-success'){
+      await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
+      assert.equal(tickStartsTargetPoll(),true,'the adopted wake starts a poll without a hint');
+     }
+    } else if(['r251-late-response','r251-o-late','r251-o-revert-event'].includes(mode)){
+     assert.equal(proofs().length,1);
+     assert.equal(proofs()[0].status,200);
+     if(revertEvent){
+      releasePlain();
+      await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.body.owner_id===rival().body.owner_id&&
+       !c.body.terminal_message_id&&c.status===200));
+     }
+      moved=false; // Restore ownership without a hint or lifecycle retry.
+      assert.equal(tickStartsTargetPoll(),false,'the rejected wake does not start a poll');
+     await turn();
+     assert.ok(!dispatched.some(body=>body.owner_id===rival().body.owner_id&&
+      (body.wait_token||body.operation==='poll')), 'no stale token or poll dispatched');
+     if(revertEvent){
+      emit({type:'session.created',data:{sessionID:id}});
+      await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
+      assert.equal(plainEnrollments,3,'fresh enrollment is accepted after the event');
+     }
+    } else if(mode!=='r251-stale')assert.equal(proofs().length,0);
+    assert.ok(proofs().every(proof=>proof.heldInput===null));
    if(['r251-context','r251-context-failed','r251-context-invalid','r251-visible','r251-revert','r251-live-owner','r251-generic','r251-context-timeout'].includes(mode))
     assert.equal(historyReads,0);
    writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,prompts,proofs:proofs(),logs}));
@@ -435,7 +544,7 @@ try{
  assert.equal(prompts.length,1);
  assert.equal(calls.filter(c=>c.body?.delivery_id&&c.body?.claim_token).length,1,'one public ACK');
  writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,waits,prompts,terminals:terminals(),logs}));
- }finally{releasePage();if(!retired)await cleanup?.()}
+  }finally{releasePage();releasePlain();if(!retired)await cleanup?.()}
 })();
 """, encoding="utf-8")
     root = Path(__file__).resolve().parents[1]
@@ -461,13 +570,13 @@ try{
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
         assert len(terminals) == int(positive)
         report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
-        if reload_251 and case not in ("r251-context", "r251-peer", "r251-context-timeout"):
+        if reload_251 and case not in ("r251-context", "r251-peer", "r251-context-timeout", "r251-o-success", "r251-o-peer"):
             next_sent, = successor
             next_delivery, = client.get("/relay/messages/" + next_sent["message_id"], params=SCOPE).json()["deliveries"]
             assert (next_delivery["state"], next_delivery["attempts"]) == ("pending", 0)
             with sqlite3.connect((tmp_path / "test-relay.db").as_uri() + "?mode=ro", uri=True) as db:
                 held = db.execute("SELECT owner_id, issued, admitted, terminal FROM relay_opencode_wakes").fetchone()
-            if case == "r251-late-response":
+            if case in ("r251-late-response", "r251-o-late", "r251-o-revert-event"):
                 proof, = report["proofs"]
                 assert any((row["body"] or {}).get("operation") == "detach"
                            and row["body"]["owner_id"] == proof["body"]["owner_id"]
@@ -492,7 +601,7 @@ try{
             assert report["exactReads"] == 2, report  # Exact read before the page, in both proofs.
         elif case == "o-no-idle":
             assert report["exactReads"] >= 1, report  # Reached the outside-page guard, which holds.
-        elif not case.startswith("o-"):
+        elif not case.startswith(("o-", "r251-")):
             assert report["exactReads"] == 0, report  # In-page and 2.4.3 behavior never read outside the page.
         if case in ("backend-close", "terminal-close"):
             closes = [row for row in calls if row["path"] == "/fixture/close"]

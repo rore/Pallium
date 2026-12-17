@@ -267,16 +267,21 @@ export default {
       const signal = item?.abort.signal;
       const current = scopeCurrent(id, item, signal);
       const guard = recovery?.guard;
-      const available = () => recovery || !item?.successorProof;
+      const invalidation = item?.enrollmentInvalidation;
+      const available = () => item?.enrollmentInvalidation === invalidation && (recovery || !item?.successorProof);
       if (!available() || !current() || !scope(id) || !item.endpointId ||
           !await owned(id, item, signal, undefined, guard) || !current() || !available()) return;
       if (recovery && !recovery.current()) return;
       const request = wakeResponseContext(id, item);
       let deferred = false;
-      const response = await wakeRequest(id, item, "enroll", {}, (status, error) => {
+      let heldInput;
+      const response = await wakeRequest(id, item, "enroll", {}, (status, error, headers) => {
         if (!current() || !available()) return;
         // The intentional custody defer: retried on this chat's next idle or lifecycle event.
-        if (status === 409 && error?.detail === "OpenCode wake custody is unresolved") item.custodyDeferred = deferred = true;
+        if (status === 409 && error?.detail === "OpenCode wake custody is unresolved") {
+          item.custodyDeferred = deferred = true;
+          if (!recovery) heldInput = headers?.get("Pallium-OpenCode-Wake-Input");
+        }
         // A reload's successor: retried on this chat's next idle (see the event loop).
         if (deferred || status === 409 && error?.detail === "OpenCode endpoint already has a live native owner") item.enrollRefused = true;
         recovery?.onHttpError?.(status, error);
@@ -285,7 +290,7 @@ export default {
       if (deferred && !recovery) {
         // A successor (plugin reload) settles only with exact native proof: this endpoint's wake
         // input followed by its own terminal record. Relay checks it against the unsettled snapshot.
-        if (item.wakeRevision === request.revision) void settleSuccessor(id, item, request, current);
+        if (item.wakeRevision === request.revision) void settleSuccessor(id, item, request, current, heldInput);
         return;
       }
       publishEnrollment(item, response);
@@ -341,11 +346,11 @@ export default {
     };
     const usableStockContext = (messages) => messages.length > 0 &&
       messages.every((m) => typeof m?.type === "string" && validInput(m.id));
-    const settleSuccessor = async (id, item, request, current) => {
-      const flight = {};
-      item.successorProof = flight;
+    const settleSuccessor = async (id, item, request, current, heldInput) => {
       const controller = new AbortController();
       const cancel = () => controller.abort();
+      const flight = { cancel };
+      item.successorProof = flight;
       const valid = () => !controller.signal.aborted && current() && item.successorProof === flight &&
         item.wakeRevision === request.revision &&
         Object.entries(request.binding).every(([key, value]) => base(id, item)[key] === value);
@@ -378,6 +383,7 @@ export default {
         // Native history can take several round trips; the next chat need not wait for it.
         await settleStockHistory(id, item, null, valid, null, {
           history,
+          heldInput: validInput(heldInput) && heldInput.startsWith(markerPrefix) ? heldInput : null,
           signal: controller.signal,
           async enroll(fields, recheck) {
             const response = await wakeRequest(id, item, "enroll", fields, undefined, { signal: controller.signal });
@@ -625,7 +631,7 @@ export default {
             cancel();
           }
         };
-        const proof = async () => {
+         const proof = async (outside = false) => {
           const info = await get("/api/info");
           if (info?.pid !== process.pid || info.version !== owner.service.version) throw new Error();
           // A later poll must not adopt a registration rejected during a proof.
@@ -646,30 +652,45 @@ export default {
             m.metadata?.pallium_relay_wake === true && m.metadata.generation === fields.generation &&
             m.metadata.delivery_id === fields.delivery_id;
           // Never walk cursors or filter away an interfering user/idle.
-          let messages = await readPage();
-          if (successor) {
+          let messages = outside ? null : await readPage();
+          if (successor && messages) {
             const candidate = settledWakeProof(messages, binding.endpoint_id);
-            if (!candidate || !Number.isSafeInteger(candidate.generation) || candidate.generation < 1 ||
-                successor.history.some((m) => m.id === candidate.native_input_id)) throw new Error();
-            const start = messages.findIndex((m) => m.id === candidate.native_input_id);
-            const end = messages.findIndex((m) => m.id === candidate.terminal_message_id);
-            return { id: candidate.terminal_message_id, outcome: messages[end].outcome, fields: candidate,
-              prefix: JSON.stringify(messages.slice(start, end + 1)) };
+            if (candidate) {
+              if (!Number.isSafeInteger(candidate.generation) || candidate.generation < 1 ||
+                  successor.history.some((m) => m.id === candidate.native_input_id)) throw new Error();
+              const start = messages.findIndex((m) => m.id === candidate.native_input_id);
+              const end = messages.findIndex((m) => m.id === candidate.terminal_message_id);
+              return { id: candidate.terminal_message_id, outcome: messages[end].outcome, fields: candidate,
+                prefix: JSON.stringify(messages.slice(start, end + 1)) };
+            }
+            if (messages.length !== 200 || messages.some((m) => m.id === successor.heldInput ||
+                m.metadata?.pallium_relay_wake === true)) throw new Error();
           }
-          const index = messages.findIndex((m) => m.id === fields.native_input_id);
+          const inputId = successor ? successor.heldInput : fields.native_input_id;
+          const index = successor ? -1 : messages.findIndex((m) => m.id === inputId);
           if (index < 0) {
             // Outside the page: the exact read (delivered history only) precedes a full newest page that
             // excludes the input, so every idle on that page ended a run after the input was delivered.
             // This proves the input drained; its own first idle is not identified.
-            if (!OUTSIDE_PAGE_HOSTS.has(owner.service.version)) throw new Error();
-            const exact = await get(`/api/session/${encodeURIComponent(id)}/message/${encodeURIComponent(fields.native_input_id)}`);
-            if (!exactAnchor(exact?.data)) throw new Error();
+            if (successor ? !inputId || successor.history.some((m) => m.id === inputId) :
+                !OUTSIDE_PAGE_HOSTS.has(owner.service.version)) throw new Error();
+            const exact = (await get(`/api/session/${encodeURIComponent(id)}/message/${encodeURIComponent(inputId)}`))?.data;
+            const generation = exact?.metadata?.generation, deliveryId = exact?.metadata?.delivery_id;
+            if (successor ? exact?.type !== "user" || exact.id !== inputId || exact.text !== WAKE_TEXT ||
+                exact.metadata?.pallium_relay_wake !== true || !validDelivery(deliveryId) ||
+                !Number.isSafeInteger(generation) || generation < 1 ||
+                inputId !== `msg_pallium_${binding.endpoint_id.slice(14)}_${generation}` : !exactAnchor(exact))
+              throw new Error();
             messages = await readPage();
-            if (messages.length !== 200 || messages.some((m) => m.id === fields.native_input_id)) throw new Error();
+            if (messages.length !== 200 || messages.some((m) => m.id === inputId ||
+                successor && m.metadata?.pallium_relay_wake === true)) throw new Error();
             const idle = messages.findIndex((m) => m.type === "idle");
             if (idle < 0 || !["succeeded", "failed", "interrupted"].includes(messages[idle].outcome)) throw new Error();
-            return { id: messages[idle].id, outcome: messages[idle].outcome,
-              prefix: JSON.stringify([exact.data, ...messages.slice(0, idle + 1)]) };
+            const terminal = messages[idle];
+            return { id: terminal.id, outcome: terminal.outcome, outside: true,
+              fields: successor ? { generation, delivery_id: deliveryId, native_input_id: inputId,
+                terminal_message_id: terminal.id } : undefined,
+              prefix: JSON.stringify([exact, ...messages.slice(0, idle + 1)]) };
           }
           // Both bounds in this page: the input and its own first idle.
           const anchor = messages[index];
@@ -701,8 +722,9 @@ export default {
               session.state !== "recent" || session.destination_health !== "active") return;
         }
         await native();
-        const final = await proof();
-        if (final.id !== selected.id || final.outcome !== selected.outcome || final.prefix !== selected.prefix)
+        const final = await proof(!!successor && selected.outside);
+        if (final.outside !== selected.outside || final.id !== selected.id ||
+            final.outcome !== selected.outcome || final.prefix !== selected.prefix)
           throw new Error();
         await native();
         await corroborate(selected);
@@ -710,7 +732,12 @@ export default {
         if (!valid()) return;
         // Backend commit fences backend authority; this is not an atomic cross-service snapshot.
         if (successor) {
-          await successor.enroll(selected.fields, async () => { await native(); await sameOwner(); return valid(); });
+          await successor.enroll(selected.fields, async () => {
+            await native();
+            if (selected.outside) await corroborate(selected);
+            await sameOwner();
+            return valid();
+          });
         } else {
           await wakeRequest(id, item, "terminal", { ...fields, terminal_message_id: selected.id });
         }
@@ -1437,7 +1464,15 @@ export default {
               event.type?.startsWith("session.compaction.") ||
               event.type === "session.execution.interrupted" && event.data.reason === "shutdown") {
             const item = sessions.get(id);
-            if (item) item.witness = null;
+            if (item) {
+              item.witness = null;
+              if (item.successorProof) {
+                // Revoke overlapping enrollments even after the cancelled proof releases its slot.
+                // Ordinary wake revisions can advance without invalidating a current wait token.
+                item.enrollmentInvalidation = {};
+                item.successorProof.cancel();
+              }
+            }
           }
           if (event.location?.directory && !sameLocation(event.location.directory, cwd)) continue;
           if (event.type === "session.deleted") {
