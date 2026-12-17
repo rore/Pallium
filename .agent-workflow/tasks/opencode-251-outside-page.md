@@ -71,6 +71,14 @@ Result-review candidate at `07b87a18` (Git blob IDs):
 | `tests/test_opencode_queued_stale_wake_e2e.py` | `d58a2f0a3cc74146834e78da67c5e340c81face6` |
 | `tests/test_opencode_stock_history_wake_e2e.py` | `b2f018e2d6d3be6af1ba2cdaff1974990e716c8f` |
 
+## Result review
+
+Agent technical review: Independent High result review GO on December 17. The reviewer closed all three findings: observed native invalidation cancels proof without releasing its flight slot, stale adoption is checked at synchronous poll entry and request dispatch, and the stock sibling finishes while target proof is held.
+
+Reviewed revision: `080ef66f18136514dfbd1351992112aca9c6cd8f`, comprising `8ac4b8ac14fb5c01b796d4f76a57be1f21a84abd` plus only the controlled test blob `d4a25adc3bd150a672db307b855ec7ff02109da5`.
+
+Verification adequacy: Four final affected cases passed with zero skips. The no-hint positive control detects adoption; stale cases reject it. Runtime bytes match the stock 2.5.1 witness that proved sibling progress, one exact unattended reply, one ACK, and the first successful idle. Fresh terminal-report persistence was not tested. Full hosted checks and human result review remain pending.
+
 ## Task-owner decision
 
 The current completion criterion's final sentence is: “Missing, incomplete, queued, reverted, changed, or rival-owner evidence never transfers custody.”
