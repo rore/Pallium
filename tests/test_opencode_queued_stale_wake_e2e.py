@@ -159,6 +159,8 @@ def _outside_page_reply(api, client, scope, session, sibling, directory, native_
     history_pages.unlink(missing_ok=True)
     reads = history_pages.with_suffix(".reads")
     reads.unlink(missing_ok=True)
+    proof_gate = history_pages.with_suffix(".gate")
+    proof_gate.write_text(session, encoding="utf-8")
     target_payload, sibling_payload = "OUTSIDE_TARGET_界", "HEALTHY_SIBLING_界"
     target = reply(session, target_payload)
     assert (status(target)["state"], status(target)["attempts"]) == ("pending", 0)
@@ -174,10 +176,18 @@ def _outside_page_reply(api, client, scope, session, sibling, directory, native_
     refusal = eventually(lambda: next((op for op in successor_enrollments()
                                       if op["held_input"] == native_id), None), 65)
     assert refusal["status"] == 409 and json.loads(refusal["text"]) == {"detail": "OpenCode wake custody is unresolved"}
-    eventually(lambda: [op for op in ops[boundary:] if op["op"] == "enroll" and op["status"] == 200
-                        and op["body"]["session_ref"] == sibling and op["owner"] == refusal["owner"]])
-    control = reply(sibling, sibling_payload)
-    assert_reply(control, sibling_payload, lambda: api("GET", f"/api/session/{sibling}/message?order=asc&limit=200")["data"])
+    try:
+        eventually(proof_gate.with_suffix(".held").is_file)
+        eventually(lambda: [op for op in ops[boundary:] if op["op"] == "enroll" and op["status"] == 200
+                            and op["body"]["session_ref"] == sibling and op["owner"] == refusal["owner"]])
+        control = reply(sibling, sibling_payload)
+        assert_reply(control, sibling_payload, lambda: api("GET", f"/api/session/{sibling}/message?order=asc&limit=200")["data"])
+        assert not reads.exists()  # Target proof is still stopped at its initial context read.
+        assert not any(op["op"] == "poll" and op["owner"] == refusal["owner"]
+                       and op["body"]["session_ref"] == session for op in ops[boundary:])
+        assert (status(target)["state"], status(target)["attempts"]) == ("pending", 0)
+    finally:
+        proof_gate.unlink(missing_ok=True)
     assert_reply(target, target_payload, history)
     proof, = [op for op in successor_enrollments() if op["status"] == 200 and op["body"].get("terminal_message_id")]
     assert proof["held_input"] is None
@@ -274,7 +284,8 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                             "issue": response.json().get("issue") if response.is_success else None,
                              "text": response.text if body["operation"] in ("context", "enroll") else None, "at": time.monotonic(),
                              "held_input": response.headers.get("Pallium-OpenCode-Wake-Input"),
-                             "body": body if body["operation"] in ("enroll", "terminal", "admitted") else None,
+                             "body": body if body["operation"] in ("enroll", "terminal", "admitted") or
+                             outside_page and body["operation"] == "poll" else None,
                              "wake": response.json().get("wake") if in_page and body["operation"] == "poll"
                              and response.is_success else None})
                 note(f"relay op {body['operation']} status={response.status_code}" + (
@@ -388,6 +399,8 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         # Test-only view: production's context no longer showed the old input. Everything else is the stock host.
         "import base from './pallium-v2.mjs';\nimport { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';\n"
         f"const flag = {json.dumps(str(hide))};\n"
+        + (f"const gate = {json.dumps(str(history_pages.with_suffix('.gate')))};\n"
+           f"const held = {json.dumps(str(history_pages.with_suffix('.held')))};\n" if outside_page else "")
         + ((f"const observed = {json.dumps(str(hide_observed))}, pages = {json.dumps(str(history_pages))};\n"
             "const observer = Symbol.for(pages);\n"
             "if (!globalThis.fetch[observer]) {\n"
@@ -408,6 +421,12 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         "  const value = target[key];\n"
         "  if (key !== 'context') return typeof value === 'function' ? value.bind(target) : value;\n"
         "  return async (...args) => {\n"
+        + ("    if (existsSync(gate) && !existsSync(held) && args[0]?.sessionID === readFileSync(gate, 'utf8')) {\n"
+           "      writeFileSync(held, '');\n"
+           "      const deadline = performance.now() + 16000;\n"
+           "      while (existsSync(gate) && performance.now() < deadline) await new Promise(r => setTimeout(r, 20));\n"
+           "      if (existsSync(gate)) throw new Error('target proof gate timed out');\n"
+           "    }\n" if outside_page else "") +
         "    const result = await value.apply(target, args);\n"
         "    if (!existsSync(flag)) return result;\n"
         "    const hidden = readFileSync(flag, 'utf8'), list = Array.isArray(result?.data) ? result.data : result;\n"

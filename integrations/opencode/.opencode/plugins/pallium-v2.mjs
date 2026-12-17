@@ -346,10 +346,10 @@ export default {
     const usableStockContext = (messages) => messages.length > 0 &&
       messages.every((m) => typeof m?.type === "string" && validInput(m.id));
     const settleSuccessor = async (id, item, request, current, heldInput) => {
-      const flight = {};
-      item.successorProof = flight;
       const controller = new AbortController();
       const cancel = () => controller.abort();
+      const flight = { cancel };
+      item.successorProof = flight;
       const valid = () => !controller.signal.aborted && current() && item.successorProof === flight &&
         item.wakeRevision === request.revision &&
         Object.entries(request.binding).every(([key, value]) => base(id, item)[key] === value);
@@ -1463,7 +1463,11 @@ export default {
               event.type?.startsWith("session.compaction.") ||
               event.type === "session.execution.interrupted" && event.data.reason === "shutdown") {
             const item = sessions.get(id);
-            if (item) item.witness = null;
+            if (item) {
+              item.witness = null;
+              // Revoke authority, but keep the slot until the outstanding proof settles.
+              item.successorProof?.cancel();
+            }
           }
           if (event.location?.directory && !sameLocation(event.location.directory, cwd)) continue;
           if (event.type === "session.deleted") {

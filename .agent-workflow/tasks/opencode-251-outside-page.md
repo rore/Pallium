@@ -42,6 +42,23 @@ The first stock batch passed the admitted and admission-lost in-page controls. T
 
 The corrected stock 2.5.1 outside-page witness passed in 119.07 s. After owner replacement, the original atomic reply reached the provider through one distinct marked input, ACKed once as `delivered/1`, and reached its own first successful idle. The sibling also received its reply once. The observer recorded exactly five reads: one newest page followed by two exact-anchor/newest-page pairs, with no cursor walk. The old input was not replayed. A proxy connection reset during teardown did not fail the test; no matching stock process remained. `git diff --check` passed. Full off-machine qualification and result review remain pending.
 
+Independent result review held `99949c50`: observed native invalidations during the final registration await did not revoke a successor proof; the stale-response oracle recorded completed requests only; and the stock sibling was not forced to finish while target proof was held. Address these findings in the same scope, reusing the baseline. The stock result proves provider delivery and first idle. The test did not establish that the fresh wake's terminal update persisted at teardown.
+
+## Result review corrections
+
+- A native invalidation event now cancels the affected successor proof before location filtering. Cancellation revokes authority without releasing the per-chat slot while a native call remains pending. The controlled move case holds the last registration read before submission and asserts no proof enroll is dispatched. The revert case holds the post-commit registration read and asserts the committed transfer remains durable, but no wait token or poll is dispatched. Both check that an idle while the slot is held cannot overlap the proof.
+- Capture wait and poll at dispatch so a held wait is visible. After stale response rejection, restore native ownership without a hint and drive a tick. Four affected controls passed: outside-page late response, in-page late response, proof timeout, and outside-page sibling enrollment. Both event race cases passed in a targeted rerun after correcting the fixture's event barrier placement. The first batch's two fixture failures are retained.
+- Stock 2.5.1 passed in 119.66 s with the sibling's provider payload, single ACK and successful first idle all observed while the target proof was held at its initial context read. The target stayed `pending/0` with no successor poll during the hold. After release the original target reply reached the provider through one marked input, ACKed once, and reached its first successful idle. Exactly five history reads, including two exact reads, were recorded. The stock plugin blob matches the candidate below; no matching test host remained. This witness does not assert persistence of the fresh wake's terminal report.
+- Four focused JavaScript enrollment tests and `git diff --check` passed. Reuse the existing baseline and unaffected checks. The same architect's delta review and full off-machine qualification remain pending.
+
+Delta against `99949c50` (Git blob IDs):
+
+| File | Blob |
+| --- | --- |
+| `integrations/opencode/.opencode/plugins/pallium-v2.mjs` | `13e3a05e2ec6c5e1d7ad4a616e94d276f7df45d0` |
+| `tests/test_opencode_queued_stale_wake_e2e.py` | `e0f81b839457758124a4982e93e5c9056bbadd1c` |
+| `tests/test_opencode_stock_history_wake_e2e.py` | `6d7a99117d0f449149cd5164e189a51420b15675` |
+
 Result-review candidate at `07b87a18` (Git blob IDs):
 
 | File | Blob |

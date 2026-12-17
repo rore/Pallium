@@ -42,7 +42,7 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "r251-generic", "r251-dispose", "r251-peer", "r251-late-response", "r251-context-timeout",
     "r251-o-success", "r251-o-no-hint", "r251-o-bad-hint", "r251-o-missing", "r251-o-queued",
     "r251-o-short", "r251-o-changed", "r251-o-no-idle", "r251-o-uncorroborated", "r251-o-revert",
-    "r251-o-final-move", "r251-o-late", "r251-o-peer",
+    "r251-o-final-move", "r251-o-late", "r251-o-peer", "r251-o-move-event", "r251-o-revert-event",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeypatch, case):
     workspace = tmp_path / "workspace"
@@ -168,6 +168,7 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
     program = tmp_path / "history.mjs"
     program.write_text(r"""import assert from 'node:assert/strict';
 import {writeFileSync,mkdirSync} from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
@@ -190,6 +191,21 @@ let corroborations=0,replaced=false,retired=false,moved=false,emit;
 let releasePage;
 const heldPage=new Promise(resolve=>{releasePage=resolve});
 let pageHeld=false,responseHeld=false,contextHeld=false,expireProof;
+let proofCommitted=false, finalContextRead=false, registrationHeld=false, registrationReleased=false;
+const moveEvent=mode==='r251-o-move-event', revertEvent=mode==='r251-o-revert-event';
+const originalRead=fsPromises.readFile;
+if(moveEvent||revertEvent){
+ fsPromises.readFile=async(name,...args)=>{
+  const value=await originalRead(name,...args);
+  if(name===serviceFile&&finalContextRead&&(!revertEvent||proofCommitted)&&!registrationHeld){
+   registrationHeld=true;
+   await heldPage;
+   registrationReleased=true;
+  }
+  return value;
+ };
+ syncBuiltinESMExports();
+}
 if(mode==='r251-context-timeout'){
  const schedule=globalThis.setTimeout;
  globalThis.setTimeout=(callback,ms,...args)=>{
@@ -205,13 +221,14 @@ globalThis.clearInterval=()=>{};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 const until=async check=>{const end=Date.now()+10000;while(!check()){
  assert.ok(Date.now()<end,JSON.stringify(logs));await new Promise(r=>setTimeout(r,5));}await turn();};
-const calls=[],enrollRequests=[],originalFetch=globalThis.fetch;
+const calls=[],dispatched=[],enrollRequests=[],originalFetch=globalThis.fetch;
 globalThis.fetch=async(input,options)=>{
  const url=new URL(input?.url??input);
- assert.ok([origin,origin.replace('localhost','127.0.0.1')].includes(url.origin));
+  assert.ok([origin,origin.replace('localhost','127.0.0.1')].includes(url.origin));
+  const body=options?.body?JSON.parse(options.body):null;
+  if(url.pathname.startsWith('/relay/opencode/wake')&&body)dispatched.push(body);
  if(replaced&&mode==='r251-context-timeout'&&options?.body){
-  const body=JSON.parse(options.body);
-  if(body.operation==='enroll')enrollRequests.push(body);
+   if(body?.operation==='enroll')enrollRequests.push(body);
  }
   if(url.pathname.endsWith('/message')){
    assert.equal(url.search,'?limit=200&order=desc');
@@ -230,7 +247,7 @@ globalThis.fetch=async(input,options)=>{
   await originalFetch(origin+'/fixture/exact',{method:'POST',body:JSON.stringify(exact)});
  }
    let response=await originalFetch(input,options);
-   const body=options?.body?JSON.parse(options.body):null;
+    if(replaced&&body?.operation==='enroll'&&body.terminal_message_id&&response.ok)proofCommitted=true;
    const header='Pallium-OpenCode-Wake-Input', heldInput=response.headers.get(header);
    if(heldInput&&['r251-o-no-hint','r251-o-bad-hint'].includes(mode)){
     const headers=new Headers(response.headers);
@@ -325,7 +342,8 @@ const session={
   if(mode==='r251-context-failed')throw new Error('isolated rejected context');
   if(mode==='r251-context-invalid')return {data:[null]};
   if(mode==='r251-visible')return native.filter(m=>m.type!=='idle');
-  const result=native.slice(1).map(row=>({...row}));
+   const result=native.slice(1).map(row=>({...row}));
+   if(outside251&&exactReads===2&&historyReads===3)finalContextRead=true;
    if(['native-idle-missing','r251-o-uncorroborated'].includes(mode))return result.filter(row=>row.type!=='idle');
   if(mode==='native-idle-outcome'&&++corroborations>1)result.at(-1).outcome='failed';
   if(mode==='r251-idle-changed'&&++corroborations>=3)result.at(-1).outcome='failed';
@@ -410,27 +428,47 @@ try{
      await cleanup();
      retired=true;
     }
-    releasePage();
-   }
+     releasePage();
+    }
+    if(moveEvent||revertEvent){
+     await until(()=>registrationHeld);
+     const before=dispatched.filter(c=>c.operation==='enroll').length;
+     emit(moveEvent
+      ? {type:'session.moved',data:{sessionID:id},location:{directory:cwd+'/moved'}}
+      : {type:'session.revert.staged',data:{sessionID:id}});
+     await turn();
+     emit({type:'session.idle',data:{sessionID:id}});
+     await turn();
+     assert.equal(dispatched.filter(c=>c.operation==='enroll').length,before);
+     releasePage();
+     await until(()=>registrationReleased);
+    }
     const positives=['r251-context','r251-peer','r251-context-timeout','r251-o-success','r251-o-peer'];
     if(positives.includes(mode))await until(()=>proofs().length===1);
    else if(mode==='r251-stale')await until(()=>proofs().length===1&&proofs()[0].status===409);
    else if(!['r251-context-failed','r251-context-invalid','r251-visible','r251-live-owner','r251-generic'].includes(mode))
     await until(()=>logs.some(line=>line.includes('stock successor proof unavailable')));
-   else if(mode==='r251-context-failed')await until(()=>logs.some(line=>line.includes('successor proof deferred')));
+    else if(mode==='r251-context-failed')await until(()=>logs.some(line=>line.includes('successor proof deferred')));
    await turn();
-    const twoReads=['r251-o-success','r251-o-changed','r251-o-final-move','r251-o-late','r251-o-peer'];
+    const twoReads=['r251-o-success','r251-o-changed','r251-o-final-move','r251-o-late','r251-o-peer',
+     'r251-o-move-event','r251-o-revert-event'];
     const oneRead=['r251-outside','r251-o-missing','r251-o-queued','r251-o-no-idle','r251-o-uncorroborated'];
     assert.equal(exactReads,twoReads.includes(mode)?2:oneRead.includes(mode)?1:0);
-   assert.equal(prompts.length,1);
+    assert.equal(prompts.length,1);
+    if(moveEvent)assert.ok(!dispatched.some(body=>body.operation==='enroll'&&body.terminal_message_id),
+     'observed move prevents proof submission');
     if(positives.includes(mode)){
     const [proof]=proofs();
     assert.equal(proof.status,200);
     assert.equal(proof.body.terminal_message_id,'msg_terminal_history');
-    } else if(['r251-late-response','r251-o-late'].includes(mode)){
-    assert.equal(proofs().length,1);
-    assert.equal(proofs()[0].status,200);
-    assert.equal(calls.some(c=>c.body?.owner_id===rival().body.owner_id&&c.body.wait_token),false);
+    } else if(['r251-late-response','r251-o-late','r251-o-revert-event'].includes(mode)){
+     assert.equal(proofs().length,1);
+     assert.equal(proofs()[0].status,200);
+     moved=false; // Restore ownership without a hint or lifecycle retry.
+     tick();
+     await turn();
+     assert.ok(!dispatched.some(body=>body.owner_id===rival().body.owner_id&&
+      (body.wait_token||body.operation==='poll')), 'no stale token or poll dispatched');
     } else if(mode!=='r251-stale')assert.equal(proofs().length,0);
     assert.ok(proofs().every(proof=>proof.heldInput===null));
    if(['r251-context','r251-context-failed','r251-context-invalid','r251-visible','r251-revert','r251-live-owner','r251-generic','r251-context-timeout'].includes(mode))
@@ -492,7 +530,7 @@ try{
             assert (next_delivery["state"], next_delivery["attempts"]) == ("pending", 0)
             with sqlite3.connect((tmp_path / "test-relay.db").as_uri() + "?mode=ro", uri=True) as db:
                 held = db.execute("SELECT owner_id, issued, admitted, terminal FROM relay_opencode_wakes").fetchone()
-            if case in ("r251-late-response", "r251-o-late"):
+            if case in ("r251-late-response", "r251-o-late", "r251-o-revert-event"):
                 proof, = report["proofs"]
                 assert any((row["body"] or {}).get("operation") == "detach"
                            and row["body"]["owner_id"] == proof["body"]["owner_id"]
