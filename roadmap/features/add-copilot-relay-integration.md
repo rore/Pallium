@@ -21,8 +21,9 @@ call a Copilot model as a generic inference provider.
 ## Sequencing
 
 Do not start this item until the three primary runtime integrations satisfy
-`add-wake-first-relay-delivery`. Copilot must adopt that proven contract rather
-than changing it. Reuse the dependency, decision-round-trip, and cross-model
+the remaining [Relay wake reliability gates](harden-relay-wake-reliability.md).
+Copilot must adopt the [shipped wake contract](add-wake-first-relay-delivery.md)
+rather than changing it. Reuse the dependency, decision-round-trip, and cross-model
 review catalog from `validate-relay-dependency-workflows` when writing examples;
 do not require a separate synthetic proof campaign before implementing the adapter.
 

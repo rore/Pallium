@@ -206,7 +206,7 @@ drift after reset and duplicate actions or paid turns after ambiguous acceptance
   → reply round trip, using disposable data and a local provider stub. Branch
   `feat/hermes-e2e-slice1` owns that experiment. No live setup is authorized.
   Broader rollout remains behind the release/rollout/real-delivery gates owned by
-  `add-wake-first-relay-delivery`; this experiment does not satisfy those
+   [Harden Relay wake reliability](harden-relay-wake-reliability.md); this experiment does not satisfy those
   gates. Hermes precedes Copilot in runtime
   expansion without changing Copilot's existing prerequisites.
 - The user subsequently approved slice 2 on 2026-10-19: installable skill and

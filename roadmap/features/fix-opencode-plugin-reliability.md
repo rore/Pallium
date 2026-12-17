@@ -35,7 +35,8 @@ The desktop updater reported current/latest 2.0.24. This item must preserve the
 native installation and update paths. It does not authorize another installation,
 upgrade, database migration, live fault injection or application restart.
 
-Related umbrella: [Add wake-first Relay delivery](add-wake-first-relay-delivery.md).
+Foundation: [Add wake-first Relay delivery](add-wake-first-relay-delivery.md).
+Successor for shared reliability: [Harden Relay wake reliability](harden-relay-wake-reliability.md).
 Its unfinished Codex recovery and shared native-wake incident remain separately
 owned; do not absorb, reopen or claim them fixed here.
 
@@ -54,7 +55,7 @@ re-resolve them before implementing remaining work.
 | OC-1 wake-anchor liveness | Hosted-qualified and merged in [PR410](https://github.com/rore/Pallium/pull/410), `9a885914`. Ninth released 2.3.0 journey passed all13 checks and HTTP25 with independent review. All eight earlier failures remain. Installed recovery is not established. |
 | OC-2 retired callbacks | Implemented, independently reviewed and merged in [PR302](https://github.com/rore/Pallium/pull/302), merge `e9eb3956ce4990f9dc15d0a24520f40d67246883`. Installed deployment is not established by that merge. |
 | OC-3 capture idempotence | Independently reviewed, qualified and merged in [PR306](https://github.com/rore/Pallium/pull/306), merge `2ac9e2b66b9cd72ff7af9e7aeda9ecf061360b1f`. Installed deployment remains separate. |
-| OC-4 aggregate optional latency | Open; preserve the caller-visible budget and fail-open requirements below. |
+| OC-4 aggregate optional latency | [PR #454](https://github.com/rore/Pallium/pull/454) merged and installed at `10d1dc59`; loaded plugin revision remains unverified. |
 | OC-5 bounded disposal | Implemented, independently reviewed and merged with OC-2 in PR302. Its isolated native 2.0.22/2.0.24 evidence does not establish installed deployment or arbitrary-version support. |
 | OC-6 synchronous discovery | Next source fix. Read-only call-graph investigation is complete; asynchronous entry/lifetime plan and implementation remain pending. |
 | OC-7 directory ownership | Independently reviewed, qualified and merged in [PR297](https://github.com/rore/Pallium/pull/297), merge `178fea16e36946ffed68fb4bdd93da76056d5f73`. Installed deployment remains separate. |
@@ -874,6 +875,13 @@ one underlying write.
 
 ### OC-4 — Optional requests stack delays on ordinary turns (P2)
 
+**Disposition:** [PR #454](https://github.com/rore/Pallium/pull/454) shares
+one six-second allowance across optional Relay and History HTTP. Seven
+focused cases passed; the hung-request comparison measured 12,070 ms
+before and 6,059 ms after. The [rollout evidence](https://github.com/rore/Pallium/pull/454#issuecomment-7349090601)
+confirms the installed source and service checks. Agent hosts stayed
+running, so that evidence does not establish their loaded plugin revision.
+
 **Location:** `pallium-v2.mjs:160-166,201-205`;
 `pallium-common.mjs:25,432-485`. V1 has the same aggregate-latency class.
 
@@ -995,6 +1003,981 @@ If reachable, require recorded ownership before destructive lifecycle actions
 If unreachable by contract, retain the native evidence and document why no
 production defect is claimed. Do not silently promote this concern to a proven
 bug or discard it without evidence.
+
+### OC-9 — Relay tools stay unavailable after Pallium starts (urgent)
+
+Stock OpenCode 2.4.3 attempted to connect during Pallium startup and received
+HTTP 503 `service not initialized` from `/mcp`. After Pallium became ready,
+two existing workspace locations still reported that failure, and the active
+session had no callable Pallium tools. A connected log entry for another
+location was insufficient to establish recovery.
+
+An explicit reconnect for each affected location restored all 32 tools. A
+current-session Relay address lookup then succeeded in the affected Pallium
+session. This restored access without restarting either service.
+
+The approved fix prevents the startup refusal while the MCP listener is
+reachable. Stock OpenCode must keep its catalog through startup and call
+Relay after initialization in the same location and session. No prompt,
+manual reconnect, or host restart is needed for this journey. Existing cached
+failures and attempts made before the listener opens are outside this fix.
+
+An isolated stock 2.4.3 probe held an MCP fixture at the exact startup 503
+until the location reported failure. After the fixture became available,
+`ctx.mcp.reload()` left the failure in place and made no MCP request. A second
+probe temporarily disabled only the failed `pallium` entry with a plugin
+transform and disposed the transform. OpenCode performed one fresh
+initialization and fetched `tools/list` in the same location. Independent
+review held the adapter design on configuration and disposal races. The
+native status exposes no definition or revision to bind the failed entry to
+the current configuration, so the transform is not a release candidate.
+
+The local Pallium fix uses its existing stateless catalog during startup and
+refuses tool execution until the runtime is initialized. On stock OpenCode
+2.4.3, the old production factory reproduced the startup 503. The fixed
+factory let the same isolated location list the catalog during startup, then
+an already-created session called Relay after initialization with one
+handshake and exact session metadata. Independent result review gave GO.
+[#456](https://github.com/rore/Pallium/pull/456) merged as `54c75d1b`.
+The reconciled head passed the stock OpenCode 2.4.3 witness, Linux 3.12,
+Windows smoke, and workflow checks. The Linux 3.13 run failed in the
+unchanged Claude scope-move fixture before the test exercised wake
+behavior. Installed at `116e8ffc`; service health and an unattended
+post-restart stock OpenCode 2.4.6 Relay witness passed. Catalog access
+during initialization was verified in the isolated startup witness.
+
+The first [hosted run](https://github.com/rore/Pallium/actions/runs/47068134307)
+passed Linux 3.13, Windows smoke, Redline, and Agent Workflow. Linux 3.12
+failed the unchanged Codex retained-wake callback test after its claim
+returned HTTP 200 but before the callback observed an ACK response
+within one second. The test's error text attributes this to a held lock,
+but the trace does not identify which part of ACK execution or response
+cleanup was late. The exact node passed serially on both base and PR
+head. The first full run remains failed. Requested one retry of the
+failed Linux 3.12 job in that same run; the passing lanes were reused.
+The [retry](https://github.com/rore/Pallium/actions/runs/47068134307/attempts/2)
+failed at a different precondition: Hermes's unobserved-delivery test
+`[scheduled]` received `503 relay_busy` on a setup turn, with 2,078 ms
+in `session_connection`, 1,952 ms acquisition-and-cleanup thread CPU,
+and no native SQLite error. This is a separate phase from the earlier
+Codex callback failure. Preserve both attempts; no second retry requested.
+The independently reviewed follow-up isolates only sender enrollment in
+the host-boundary test. Both variants and a default helper caller passed
+(3 tests); [fresh CI](https://github.com/rore/Pallium/actions/runs/47073446383)
+is running on the new head.
+The next Linux 3.12 result failed the valid-owner readback after a
+wrong-owner request had correctly returned 409. The readback refused
+before its transaction. The independently reviewed test-only follow-up
+keeps the rejection native and audits only the readback writer. All
+21 variants passed locally; [CI on `c8cfc8b1`](https://github.com/rore/Pallium/actions/runs/47081846797)
+is running.
+
+On `c8cfc8b1` combined with installed `main` at `979fa81d`, Windows smoke
+failed the unchanged Codex SessionStart released-lock case. It emitted
+the payload, but the test measured 2.029 s against its 2 s wall-clock
+assertion and stopped before checking ACK custody. This does not identify
+which part of the hook or in-process HTTP fixture ran long. The exact
+case passed on both `979fa81d` and `c8cfc8b1`. Keep the timing assertion
+and first failure. If both Linux lanes pass, retry only Windows smoke
+in the existing run; otherwise inspect the Linux failures first.
+
+The same run's [Linux 3.13 job](https://github.com/rore/Pallium/actions/runs/47081846797/job/144167636728)
+failed the exact Codex claim after all four messages were queued. The
+claim returned `503 relay_busy` before `BEGIN IMMEDIATE`: 1,933 ms in
+`setup_pragma`, 1,923 ms acquisition-and-cleanup thread CPU, and no
+native SQLite error. Both the test and its acquisition paths match the
+installed base. The exact case passed locally on GitHub's merge
+candidate `0b74aa4d` (1.89 s); the lane remains failed. This failure
+hit the claim under test, so seed-only isolation does not address it.
+
+The [Linux 3.12 job](https://github.com/rore/Pallium/actions/runs/47081846797/job/144167636764)
+also failed, in the Codex committed-response-loss test. Its claim
+returned `503 relay_busy` at `pre_attempt_deadline`, with 1,983 ms
+acquisition-and-cleanup thread CPU, no recorded acquisition phase,
+and no native SQLite error. The fixture never reached its intended
+response loss after commit. Keep this distinct from the Linux 3.13
+claim's measured setup phase. The exact case also passed locally on
+`0b74aa4d` (1.84 s). Neither Linux lane qualified; no Windows-only retry
+was dispatched.
+
+Do not spend another full run on a fixture-only guess. The existing
+bounded acquisition recorder can split the Linux 3.13 setup phase into
+SQLAlchemy execute and driver-call spans, but its current selector does
+not arm either failed node. Use the exact-claim case as the candidate
+for one reviewed Linux target on a warranted hosted run. Keep its claim
+deadline and ordering assertions native. A passing run without a refusal
+does not explain the CPU cost.
+
+Separately, the installed service's monitor saw connection failures
+at 10:08 UTC. The supervisor logged two failed probes, then restarted
+the unresponsive API and reported it ready at 10:09 UTC. Health, status,
+and queue health then returned HTTP 200, with embeddings healthy. Slow
+and refused OpenCode wake requests preceded the restart, including one
+43 s completion. The role of request execution, scheduling, and storage
+in the unresponsiveness is unknown. Preserve this as a separate
+availability incident; #456 was not installed.
+
+The installed log window around that restart records 14 OpenCode wake
+refusals at `local_gate`, eight at `pre_attempt_deadline`, and one at
+`late_begin`. The local-gate samples reported a writer in its transaction
+eight times, in settlement five times, and unknown once. The 43 s value
+includes scheduling and operation time; it does not measure a 43 s lock.
+These observations do not explain the hosted Codex setup refusal.
+
+All 13 identified gate holders were OpenCode polls. In the longest
+observed sample, the poll had held the writer gate for at least 9,228 ms
+and had only just entered settlement. Its completed candidate-execute
+span accounted for at least 7,180 ms wall time and measured 15 ms of
+thread CPU. The sample narrows the installed investigation to the
+candidate-execute path while the writer gate is held. It does not
+distinguish SQLite I/O, scheduling, or other waiting inside that span.
+
+An immutable read of the paired backup selected an endpoint index and a
+message primary-key lookup for the candidate SQL, with a temporary sort.
+The largest endpoint history in the backup had 991 delivery rows. A
+SELECT for its busiest scope found no eligible rows and took 0.5 ms.
+This is an empty-result backup control, separate from the stalled live
+transaction. The poll updates the owner expiry and session last-seen time
+before `Session.execute()`, so the measured `candidate_execute` span can
+also include SQLAlchemy's automatic flush of those writes. Distinguish
+flush from SELECT execution before changing the query or indexes.
+
+A disposable SQLite control confirmed the actual statement order within
+`candidate_execute`: `UPDATE relay_opencode_wakes`, `UPDATE relay_sessions`,
+then the candidate SELECT. The poll returned the exact queued delivery.
+The live log's 7.18 s span cannot be assigned to the SELECT alone.
+
+[#456 run 47085567833](https://github.com/rore/Pallium/actions/runs/47085567833)
+on `42ec266c` armed the recorder on the exact Linux 3.13 claim. The claim
+passed in 0.697 s, so there is no split refusal sample. Windows smoke
+passed; both Linux lanes failed later in Claude tests. The exact-tree
+local controls passed. The PR remains blocked on hosted qualification;
+see its Work Record for the separate Claude failure stages.
+
+[#456 run 47098695016](https://github.com/rore/Pallium/actions/runs/47098695016)
+at `9edef026` passed Linux 3.12, Windows smoke and governance. The
+exact tree passed 9,712 local tests and the stock 2.4.3 startup witness.
+Linux 3.13 passed the armed claim and corrected Claude batch, then
+failed a separate Codex unresolved-owner case before its native check:
+`retry_target` returned `setup_deadline` in SQLite setup. The new test
+control checks that this exact refusal changes neither delivery nor
+custody before one subsequent native-timed recovery. No split timing
+sample was captured for the new refusal.
+
+[#456 run 47109548448](https://github.com/rore/Pallium/actions/runs/47109548448)
+at `2d180e63` passed Linux 3.13 and Windows smoke. Linux 3.12 failed
+in managed-expiry setup: a seed registration returned `503 relay_busy`
+before message creation or cleaner execution. The exact test passed
+locally. The reviewed fixture correction scopes just its two seed
+registrations; all 32 managed-expiry tests passed. SQLite setup CPU
+cost remains unexplained.
+
+## Installed OpenCode wake after durable ACK
+
+An installed stock OpenCode 2.4.3 session showed the wake marker and
+then failed in `SessionModelRequest.prepare` at the plugin's exact
+delivery check. The delivery trace recorded one claim and a durable ACK
+76.504 s before the failure. It had no activation events. This is a live
+witness of the post-ACK missing-delivery error, consistent with the
+obsolete-input reproduction. It does not identify which turn claimed
+the delivery or establish payload visibility, action, or first idle.
+
+Keep the pre-model guard. The [plugin cancellation request](https://github.com/anomalyco/opencode/issues/56115)
+and [ambiguous cancellation result](https://github.com/anomalyco/opencode/issues/56735)
+remain open. OpenCode 2.4.4 is released, but the public plugin context
+hook still documents no typed no-model result for an ordinary agent
+step. The public inbox cancel endpoint still returns an untyped 204.
+This is separate from #456's MCP startup handshake.
+
+The existing two plugin/HTTP controls passed on `979fa81d`. They
+preserve delivery custody when the ordinary turn wins and verify later
+progress with controlled native events. They do not qualify stock-host
+retirement of the promoted input.
+
+A second installed witness on the same OpenCode 2.4.3 host reached
+`delivered/1` and was acted on. The queued wake then failed in
+`SessionModelRequest.prepare` 68.740 s after that ACK. The Relay trace
+had no activation events. This pins the order: the action already
+happened before the stale wake errored. Do not resend or treat the
+error as a failed delivery.
+
+The temporary two-session overlay reproduced this on installed
+OpenCode 2.4.6. Relay durably acknowledged the exact delivery once.
+About 48 seconds later, the host recorded one native wake for that
+same delivery; its first idle failed with the missing-delivery error.
+The delivery stayed `delivered/1`. This is the existing post-ACK
+failure class. Include it in the permanent wake fix.
+
+After #466, #468, and the dashboard rollout, the same error recurred
+on stock OpenCode 2.4.6 with installed Pallium `cb26876e`. An ordinary
+turn was active when Relay ACKed the delivery (`delivered/1`). One
+native wake input for that exact delivery appeared 79.676 s after the
+ACK, and its first idle failed with the missing-delivery error. The
+live trace does not establish when Pallium authorized submission.
+#466 skips an already-ACKed wake only before its first authorization;
+#468 changes what triggers a wake. Neither fences a previously
+authorized input at stock native admission. Keep this incident open
+and do not resend the settled delivery.
+
+A separate stock reproduction lost the first grant response before
+the plugin called OpenCode. An ordinary turn ACKed the message. The
+retry then submitted the exact native input, and its first idle failed.
+[#472](https://github.com/rore/Pallium/pull/472) merged as `296ddd51`.
+Relay checks the ACK and authorizes or skips the retry in one SQLite
+transaction. The plugin provides proof only for an exact wake it
+never submitted. On stock OpenCode 2.4.4, this prevented the redundant
+model call and failed turn. The next addressed delivery ACKed once
+and reached its first successful idle without a nudge. The test also
+confirmed that a submitted wake keeps custody on retry. The live
+trace does not establish whether it followed the reproduced sequence.
+Installed at `36b2c520` after verifying the paired SQLite backup.
+The supported restart wrapper stopped on surviving old processes on the
+first attempt and completed on retry. All three health checks passed.
+After refreshing the installed Pallium plugin in stock OpenCode 2.4.6,
+an exact normal Relay send woke the intended idle session. It produced
+one native input, one durable ACK, the expected reply, and a successful
+first idle without user input. The lost-grant fault itself was tested
+only in isolation.
+
+A separate user screenshot shows an OpenCode wake marker followed by
+a response saying no Relay body or delivery ID was visible. This
+establishes the visible symptom only. There is no exact ID for this
+wake, so it cannot be matched to a claim, ACK, or the two post-ACK
+errors above. Keep the report open without replaying any delivery.
+A later report described the same bare marker while self-address and
+read-only status still worked. It likewise supplied no exact delivery
+or native input ID. Keep it with the uncorrelated bare-wake reports.
+
+After the `36b2c520` rollout, an installed stock OpenCode 2.4.6 turn
+showed the bare marker and produced a model response without visible
+Relay content. Native history identifies an exact wake whose delivery
+was already `delivered/1` about 87 seconds before the input appeared.
+The turn reached `succeeded`. A separate rollout witness reply arrived
+on the next ordinary turn; it was a different delivery. This ties the
+bare-marker symptom to a stale wake in this case, but does not identify
+the grant timing, the loaded plugin revision for that turn, or the
+context path that let the marker reach the model.
+
+Read-only follow-up found the exact wake still granted and nonterminal
+under the pre-refresh owner. The replacement could not enroll while that
+binding was unsettled; later mail arrived on ordinary turns.
+[#474](https://github.com/rore/Pallium/pull/474) reproduced the reload
+failure and uses proof of the exact native input and its first idle
+before handing off custody. The installed candidate recovered the
+stranded chat. Its next addressed delivery woke it, ACKed once, and
+reached its first successful idle without a nudge. #474 merged and was
+installed at `48dfc6d8`. Both SQLite backups verified, all three health
+checks passed, and a fresh stock OpenCode 2.4.6 witness delivered once
+and reached its first successful idle after the plugin refresh.
+The obsolete queued marker still needs separate proof that it can be
+cancelled before admission; lease expiry and a same-ID retry do not prove
+native settlement.
+
+On stock OpenCode 2.4.6, another idle chat missed a wake and picked up
+the message on an ordinary turn about ten minutes later. Its current
+owner was still renewing an older, acknowledged wake marked admitted
+but nonterminal. That wake predates the `issued` column. Its exact
+native input exists and is no longer queued, but its terminal has not
+been correlated. The existing same-owner history check accepts only
+2.4.3 and reads at most the latest 200 messages; the older input is
+outside that page. This is separate from #474's reload handoff.
+[#477](https://github.com/rore/Pallium/pull/477) merged as `bdb5a59e`.
+The fix proves that the exact old input drained without walking
+history. The isolated stock 2.4.6 witness used a plugin-context
+fixture to exercise that path and proved the next unattended wake.
+The installed host then reported 2.5.0. [#478](https://github.com/rore/Pallium/pull/478)
+qualified that release in isolation and proposed adding it to both measured-host sets.
+At `320e75ec`, independent review, workflow and Windows smoke passed.
+The Linux jobs failed in the Hermes host-state test and in the first
+Claude registration of the pending-candidate test. Neither exercised the
+OpenCode change. The installed host moved to 2.5.1. #482 now carries
+#477 and the qualified 2.5.1 in-page recovery; #478 was closed without
+merging after that rollout. Keep its branch and stock 2.5.0 evidence if
+support for that release is needed again. #482 adds neither the 2.5.0
+allowlist entries nor outside-page recovery on 2.5.1.
+
+CI evidence, 2026-12-12: of the latest 100 pull-request runs of `ci.yml`
+sampled across the repository, 47 were cancelled, 47 failed and six
+passed. In [#479](https://github.com/rore/Pallium/pull/479), 10 of 37
+runs followed only Work Record changes since the previous run. Six
+failed and four were cancelled. Batch updates and check the record
+locally before pushing. These counts measure churn, not wake failures.
+
+A later report from stock OpenCode 2.5.1 on Windows found a pending
+delivery with zero attempts and no activation events. An ordinary turn
+about five minutes later acknowledged the original delivery once. The
+recipient was absent from the native active-session list when checked;
+its readiness and enrollment at send time are unknown. The trace records
+observed native admission, so its absence cannot distinguish an unloaded
+target, missed enrollment, or a submission that never reached admission.
+This report does not establish the mixed-enrollment bug or the older
+history-anchor condition. A disposable 2.5.1 check must verify one loaded,
+idle, enrolled recipient before sending, then observe the exact delivery
+through native admission, hook ACK and first successful idle. Use ordinary
+pickup as the fallback control.
+
+A separate 2.5.1 incident now confirms a live custody stall. The
+installed service at `48dfc6d8` kept renewing an older wake that Relay
+had already ACKed. The exact native input was present in the newest
+200-message page. Its first following idle was `succeeded` with no
+intervening user input, before the next reply was queued. Relay still
+marked the old wake nonterminal (`issued=1`, `admitted=1`) and the
+reply remained pending with zero attempts and no new admission. This
+rules out missing enrollment for that incident. The installed history
+proof excludes 2.5.1, as does #478. The in-page proof needs its own
+stock 2.5.1 qualification and installed recovery witness; keep the
+outside-page proof closed unless qualified separately. Preserve the
+original queued reply and old wake custody.
+
+After one operator-authorized ordinary turn, the original reply was
+ACKed once. That recovered the message, not unattended wake. A later
+read-only check on the same host found that native history still
+contained the exact input and its successful idle, while the effective
+context omitted the input and retained the matching typed idle. This
+matches the in-page history fallback's evidence shape. Qualify 2.5.1
+in a separate in-page-only slice from #477, preserving #478's 2.5.0
+evidence. Same-owner qualification does not establish recovery after a
+plugin reload: successor enrollment can stop on the old issued wake
+before the history fallback runs. Prove that transition separately
+before claiming an installed fix.
+
+Production priority: qualify the in-page 2.5.1 path first. Dev2 owns
+implementation; the architect owns independent triage. The architect
+confirmed that a second chat with pending replies was still running
+its admitted wake, without a following idle. That queue is distinct
+from the first chat's proven stale custody. Four or five concurrent
+chats is the reported setting, not a reproduced cause.
+
+An update loads a new owner. With the old issued wake absent from
+effective context, the new owner cannot pass the existing
+context-only enrollment proof, so the version allowlist alone
+cannot recover the installed stall. The owner approved work on
+production recovery. Reuse the bounded exact in-page proof only
+after the specific custody refusal, and pass the result through the
+existing proof-bearing enrollment and its lease and binding checks.
+Verify this on a disposable stock host before rollout. On the
+installed host, verify that the candidate is loaded, the exact old
+anchor settles without replay, and the next exact delivery gets one
+native input, one durable ACK, and a first successful idle unattended.
+
+Production recovery also requires reconciling the pre-rollout backlog
+and all unresolved wake anchors in the affected chats. A read-only
+inventory found two idle chats matching the in-page proof, one chat
+still running, and one whose terminal followed an intervening user
+input. The last case is outside the strict proof. Preserve exact IDs
+privately, refresh the inventory just before rollout, and check each
+original delivery and native anchor after it. Record ordinary pickup
+separately from unattended recovery. An empty queue, expiry, or ACK
+alone cannot close an unresolved anchor. Keep the incident open for
+any item still blocked and record what proof is missing.
+
+[PR #482](https://github.com/rore/Pallium/pull/482) carries the reviewed
+2.5.1 same-owner and reload fixes. The stock reload tests recovered
+both admitted and admission-lost wakes with a controlled context
+omission. After a verified paired backup and restart, both original
+held wakes cleared on the installed host. One chat needed an ordinary
+turn to trigger enrollment. A subsequent fresh delivery to that exact
+idle chat produced one native input, one durable ACK, the expected
+reply and its first successful idle without a nudge. The two later
+queued wakes each reached one native input, one ACK and their first
+successful idle. A subsequent project inventory found no unexpired
+pending or claimed OpenCode deliveries and no unresolved wake
+anchors. Keep the earlier post-ACK continuation failures separate.
+#482 merged at `761c742a`. The final head passed Linux 3.13,
+Windows smoke, Redline and Agent Workflow. Linux 3.12 stopped on a
+Relay setup deadline in an unchanged Claude test; the prior head
+passed that lane with identical production code. The failed aggregate
+check remains recorded in the PR. Both clean checkouts now match
+`main`, with the same plugin as the installed witness. The final
+restart passed all three health checks after a verified paired backup.
+A fresh stock 2.5.1 delivery again woke the intended idle chat
+unattended, with one native input, one durable ACK, the expected
+reply and its first successful idle. The final project inventory
+found no pending deliveries or unresolved OpenCode wakes.
+
+On installed stock 2.5.1, a separate wake was ACKed once, ran an
+assistant step, then reached its first native idle `failed` with the
+wake context lookup error about 12 seconds after ACK. Its generation
+no longer held the endpoint when checked. This is a post-ACK turn
+failure. The exact context HTTP outcome and cause are unknown;
+neither the enrollment fix nor the history settlement fix proves
+continuation. Record it with the post-ACK incident and do not replay
+the original delivery.
+
+A second 2.5.1 wake also ended at its first failed idle after one
+tool call and a durable ACK. A different request encountered a
+connection reset and refusal during that interval. This corroborates
+listener disruption but does not identify the wake's response or
+prove that the plugin had locally confirmed ACK and admission.
+The next isolated check should hold admission, observe the real ACK
+and local confirmation, then drive the same wake context request
+through connection refusal, startup `503`, and exact same-attempt
+restoration. Reuse the real-HTTP stock provider fixture and observe
+the first idle and provider continuation. This tests a concrete gap
+in the narrow #460 retry path without assigning either live failure
+that cause.
+
+The architect was asked to run this isolated discriminator while the
+outside-page custody plan awaits approval.
+
+A later screenshot included the exact delivery ID. On stock 2.4.4
+before the stagger hotfix restart, the native wake started at
+17:18:37.133 UTC and Relay recorded `delivered/1` at 17:18:38.626.
+The assistant ran tools within that wake. The API exited at
+17:18:57.029; 527 ms later the first native idle was `failed` with
+“wake context lookup did not return a usable result.” A replacement
+API process started at 17:18:58.457. Ordinary input preceded the next
+successful idle, so this is not unattended recovery. The timing ties
+the failure to the API exit window, but no exact HTTP response was
+captured. This is a continuation failure after an admitted wake and
+ACK, distinct from an obsolete wake's missing-delivery response.
+Keep custody and the pre-model guard. Reproduce the exact continuation
+through an API outage on stock 2.4.4 before changing the recovery rule.
+The owner directed production recovery first and a proper PR afterward.
+Carry the exact fix, stock regression and independent review into a
+separate PR against `main`. The architect accepted the review role.
+The OpenCode developer accepted the fix and its separate PR on December 3.
+First, run one failing stock 2.4.4 reproduction after a durable ACK
+using the existing real-HTTP/native harness. Verify the test-owned
+listener, disposable database pair and isolated profile before launch.
+Record the context request during transport loss and the first native
+idle. Record whether the plugin received the ACK response as well as
+whether SQLite committed it. Those are separate: the existing
+continuation rule checks local confirmation and the same wake binding.
+The native test must observe the lookup in the outage window; swapping
+two ready app instances does not exercise it. Review that evidence
+before changing recovery code.
+
+The staged Windows x64 OpenCode 2.4.4 archive matches the official
+release SHA-256 (`17b89085…a7ffa2d`), and the extracted executable
+matches the archive entry (`09325dec…c11db824`). The existing wake
+harness inherits Windows application-data paths. Before launch, use
+the allowlisted child environment and resolved-path checks from
+`tests/test_opencode_mcp_native_e2e.py`. The native run still needs to
+identify the launched executable and record the outage and first idle.
+
+The existing real-HTTP control already recovers a short transport loss
+with confirmed custody. The stock run may pass that case. If it does,
+retain the pass as a control and check whether native admission and ACK
+confirmation were both present at the failing lookup. The ACK client
+uses a 500 ms timeout and only records local confirmation after parsing
+a successful exact response. Durable delivery alone cannot establish
+that response arrived. Keep any lost-ACK-response control separate and
+leave the current guard in place until an exact failing case is shown.
+
+The first isolated stock 2.4.4 run reproduced a failed native idle in
+46.55 s on unchanged `979fa81d`. The source, log and capture hashes
+match the run receipt. With the admission report held at the test
+listener, the original wake attached before its sole ACK, reached
+`delivered/1`, and made one provider call with the payload. The next
+lookup for the same delivery and native input got `ECONNRESET`. The
+first idle failed and no second provider call carried the payload.
+The ACK observer captured dispatch, not response consumption. Accept
+this as a controlled reproduction of the admission-held failure,
+not attribution of the installed incident. The architect will review
+the narrow fix plan. Observe the exact ACK response in the next
+necessary stock run; do not rerun just to amend this receipt.
+
+The narrow plan is to let a locally ACK-confirmed wake retry its exact
+context lookup within the existing deadline while its admission report
+is pending. A retry must restore the same binding and attempt from a
+durable delivered row. Pending admission must not authorize enrollment.
+The architect cleared the narrow plan. Only a non-aborted fetch
+rejection enters this pending-admission path; an unreadable response,
+cancellation or request that never started does not qualify. The
+implementation is in the isolated checkout. Stock 2.4.4 passed in
+19.54 s on the exact reviewed files. The plugin consumed the valid
+HTTP 200 ACK body with a non-aborted signal. After `ECONNRESET`, the
+same attempt restored while admission was still held. Both provider
+steps carried one payload copy, the assistant finished on the original
+input, first idle succeeded, and the delivery remained `delivered/1`.
+The child exited and the isolated database and host paths were verified.
+64 focused V2 and five shared HTTP/ACK checks passed. The architect
+cleared the result. [#460](https://github.com/rore/Pallium/pull/460) is
+open at `611120ed`. Its first
+[hosted run](https://github.com/rore/Pallium/actions/runs/47385730114)
+failed. Both Linux jobs found that the native fixture added a
+`nonlocal` to the HTTP handler that the existing CI oracle compiles
+standalone. A test-only correction moved the fault callback out of
+the extracted handler and set `post_ack=False` in the existing oracle.
+The exact failing CI test passed in 0.52 s in an isolated checkout.
+Both production plugin blobs match the reviewed candidate. The patch is
+integrated in local #460 commit `ff220a50`; both fixture blobs match
+the passing run. Local Redline and import boundaries found no blocking
+issues. The workflow check reports only the original commit-order
+advisory. The remote head stays at `611120ed` until the shared blockers
+are addressed. Windows smoke
+failed before the Codex assertions: FastAPI 0.165.1 called an incompatible
+`get_logger` signature with OpenTelemetry API 1.46.0. Both Linux jobs
+resolved 1.45.3 before PyPI published 1.46.0 at 17:20:17 UTC. Windows
+resolved after publication. The architect checked the upstream API
+signature. A separately reviewed CI change pins 1.45.3 for the six
+unlocked application installs. The exact pair passed `pip check` and
+a telemetry-enabled HTTP request on isolated Windows. The hosted
+retained-wake node passed in the first automatic run of
+[#461](https://github.com/rore/Pallium/pull/461) at `df5b2297`.
+[Windows smoke](https://github.com/rore/Pallium/actions/runs/47397465334/job/145266794591)
+resolved FastAPI 0.165.1 and OpenTelemetry API 1.45.3.
+`session_start-released` completed setup, call and teardown; all nine
+serial tests passed. The remaining Windows tests reported 896 passed
+and seven skipped. Both Linux jobs failed. The
+[full run](https://github.com/rore/Pallium/actions/runs/47397465334)
+finished red and the PR remains open. Linux 3.12 saw only one of the two expected
+setup writes in the Claude scope-race test, before the tested race.
+Linux 3.13 could not initialize the Codex wake registry before the
+idempotent send: `setup_pragma` took 1,812 ms, with 1,811 ms of
+acquisition-and-cleanup thread CPU and no native SQLite error. Both
+failures use unchanged code. The first logs and Linux test reports are
+retained. No retry was dispatched.
+
+Separate Codex failures confirm two more pre-transaction delays in
+unchanged code. On Linux 3.12, the post-restart ordinary turn failed
+after 1,676 ms in `session_connection` and left the recovery assertion
+unmet. On Linux 3.13, send returned HTTP 200 but the wake reservation
+did not exist: reserve expired after 1,629 ms in `setup_pragma`, with
+1,536 ms acquisition-and-cleanup thread CPU and no native SQLite error.
+Treat both as evidence for the shared acquisition investigation. Do not
+attribute them to the OpenCode fix or rerun the same hosted tree.
+
+The ownership-offer wake itself failed after one assistant tool step
+on the installed hotfix. Relay still recorded `delivered/1`; the first
+native idle failed at 17:39:22.124 UTC, 8.69 s after durable ACK, with
+the same context-lookup error. There was no API exit in that interval.
+The service logged concurrent OpenCode writer refusals, but no exact
+request correlation. This shows the error also occurs while the API
+process stays up. In the isolated stock test, record the exact context
+response and the admission and confirmation state. Include a typed
+busy refusal with the API still running alongside the outage case.
+
+An independent installed witness also recorded `delivered/1` at
+17:47:22.196 UTC, then one assistant entry and a failed first idle at
+17:47:39.020 with the same lookup error for the exact delivery. The
+native history and Relay readback agree. No HTTP result ties it to the
+fixture's held admission or establishes the production cause.
+
+On Dec 4, a further installed report named the same context lookup
+error after a delivery that was claimed at 17:15:12.212 UTC and
+ACKed at 17:15:13.467 UTC. Relay readback confirms `delivered/1` and
+provided no activation events. Later publication success does not show
+that the original wake finished. The exact HTTP outcome is unknown.
+
+The same stock 2.4.4 server started at 17:12:17 UTC and watched the
+stable installed plugin. It executed the error at line 1112: that
+site is line 1102 on `979fa81d`, line 1112 on `9ddc42dd`, and line
+1118 on the independent #460 head. The installed file matches the
+reviewed #459 blob. Process start after installation, the source path,
+and the executed line support #459 runtime attribution for this host.
+Two further exact failures at 17:41:36 and 17:44:53 UTC followed
+durable `delivered/1` by 17.174 s and 38.496 s, respectively. The
+17:40–17:46 service log shows 56 busy OpenCode wake calls and no API
+restart marker. No exact HTTP response or activation event ties either
+failure to a busy call or to #460's transport-loss mechanism.
+Two additional reports matched earlier stack errors at 17:29:17 and
+17:41:56 UTC. Each delivery was already `delivered/1`, about 28 s and
+38 s before the error. The traces contain no activation events or
+exact failing HTTP result.
+
+A separate field report found that later status reads by message ID
+returned all three bodies. Some initial Code Mode calls only returned
+a match flag. Keep a missing delivery distinct from a context result
+without usable payload. Capture a payload-free failure category before
+changing recovery behavior; a later status read cannot identify the
+earlier response.
+
+## Installed Relay outage during API recovery
+
+Treat this active installed outage as the top priority. Recovery means
+all three installed health/readiness checks pass and a real Relay read
+succeeds. That establishes availability; closing the bug also requires
+explaining or reproducing the stall and verifying a fix under the same
+conditions.
+
+On installed `979fa81d`, the API failed consecutive supervisor probes
+and did not exit on the first two kill attempts. The sampled Relay log
+shows OpenCode wake operations taking up to 84.5 s. Twenty-three sampled
+operations returned `local_gate`; some recorded an OpenCode poll or
+enrollment in settlement as the holder. This identifies observed
+contention, not the initial cause of the service-wide stall.
+The 83.4 s request recorded only 61 ms in PRAGMA setup and 95 ms in
+`BEGIN IMMEDIATE`. The 84.5 s request expired before an acquisition
+attempt. The route timer starts before it submits work to the runner,
+so neither total establishes that SQLite held a lock for that long.
+Keep worker admission, worker execution, and SQLite writer ownership
+distinct when reproducing this failure.
+
+The old API exited at 14:34 UTC. Two replacement attempts exceeded the
+120 s startup verification budget. Direct local probes returned 503
+and then connection refusals on all three health paths as the supervisor
+began attempt three. This confirms a service outage independently of the
+reported sender refusal; no exact sender response or delivery ID was
+supplied. Kept the first log excerpt; no manual restart or replay.
+
+During attempt two, the process observed listening completed embedding
+initialization and entered vector index loading. The supervisor expired
+the attempt without verified readiness. This does not identify what
+delayed the first attempt or what caused the original running API to stall.
+
+Attempt three also exhausted the startup window after reaching vector
+index loading. The fourth attempt reached supervisor-verified readiness
+at 14:41:53 UTC, 85.840 s after launch. It spent 17.212 s initializing
+embeddings and 18.873 s loading the index. All three health endpoints
+then returned HTTP 200 with full readiness and embeddings healthy, and
+an exact current-session Relay address read succeeded. Keep the
+running-service stall and startup critical path as separate investigations.
+
+After recovery, sampled 10 s summaries still reported 279–396 slow
+OpenCode wake operations, with a peak of 5.8 s and additional local-gate
+refusals. A read-only snapshot found 140 live OpenCode owner leases,
+four nonterminal delivery anchors, and 331 wake rows in total. The
+2.5 s poll cadence implies about 56 requests per second at that live
+owner count. Each poll takes the shared writer and refreshes the owner
+expiry and session timestamp even with no candidate. This confirms
+avoidable writer load. Earlier logs show roughly 45–53 slow completions
+per second before throughput collapsed at about 14:17 UTC. The first
+supervisor restart began at 14:20 UTC; two starts timed out, attempt
+three recovered at 14:26:03 UTC, and the replacement stalled again.
+Preserve this first cycle separately. The load predates the collapse
+and continued after recovery; the instantaneous trigger is unproved.
+
+The four-worker local full suite started at 14:17:12 UTC on the same
+machine. Slow completions fell from 407 per 10 s to 253 at 14:17:32,
+then 26 at 14:17:44 as latency rose. The suite remained active across
+both recovery cycles and timed out around 14:42. This is a plausible
+host-load trigger, not proof: the fourth API start became ready before
+the suite ended, and writer contention persisted after it ended.
+Keep heavy qualification off the installed host during the incident.
+Use bounded disposable checks there and the required hosted lanes for
+full qualification.
+
+The first cycle includes a poll holding the writer for at least 8.184 s
+in the transaction and another spending at least 5.271 s in binding.
+Codex reconciliation also held the writer for at least 4.450 s in the
+first cycle and 5.953 s in the second. On the installed database,
+read-only `EXPLAIN` showed full scans of both binding join tables;
+their planner statistics still described one row. An immutable backup
+comparison (1,400 lookups per variant) put stale-plan p95 at 0.038 ms
+and indexed p95 at 0.008 ms. Stale statistics add work to every poll,
+but those timings cannot account for multi-second stalls on their own.
+No live statistics or database were changed.
+
+The task owner designated the architect's wake redesign as the top
+priority. The redesign must reduce work that scales with idle sessions
+and preserve exact ownership, ordinary pull, and unattended stock
+OpenCode wake through first successful idle. The separate vector
+startup isolation has its own owner.
+
+The architect accepted design ownership in the existing wake-first
+roadmap item for OpenCode V2, Hermes, Claude recovery, and Codex. The
+handoff must distinguish saved/pull from activation, identify exact
+native authority and restart/disconnect behavior, and propose the
+smallest stock-host release slice. The review does not authorize
+runtime changes. No competing poll implementation is assigned.
+
+The OpenCode developer compared aligned and staggered polling on `979fa81d`
+through the real ASGI route and disposable SQLite. At 140 endpoints,
+four cycles produced 560 calls and 560 writer entries in each case.
+Staggering reduced route p95 from 1,641.92 ms to 28.01 ms. The exact
+delivery and ownership assertions passed in both cases. This isolates
+the burst effect. It does not reduce writer volume, reproduce the
+installed outage, or qualify a native host change. The developer sent
+the evidence to the architect and held overlapping implementation.
+The separate stock 2.4.3 probe failed its plugin-activation assertion
+before measuring session ownership. It supplies no native ownership
+result. The developer accepted the stagger-only assignment while the
+stock authority blocker holds the prototype. It remains containment;
+the design must still remove recurring per-session writer work.
+
+The installed service still refuses real work. In the Dec 3 17:02–17:12
+UTC log window it recorded 162 busy OpenCode wake requests. Of these,
+83 named a poll holding the writer in its transaction or settlement.
+A separate Relay turn returned busy after 460 ms while a poll was
+settling. These counts come from service logs, not delivery counts.
+Keep poll containment urgent. This is distinct from #459's hosted
+Codex refusal before SQLite began its transaction.
+
+After the hotfix was copied to the installed checkout, a 17:45 UTC
+service summary still recorded a 20,997 ms maximum OpenCode wake
+request. A separate `/status` request exceeded its six-second caller
+deadline and then returned 200 on retry; `/health` and queue health
+returned 200. Running OpenCode plugin bytes are unverified, so this
+is evidence of ongoing production pressure, not a comparison of
+aligned and staggered scheduling.
+
+The Dec 4 pressure sample recorded 178 busy OpenCode wake operations,
+124 at `local_gate`, and a maximum request of 27.151 s. Holder records
+named 69 polls and 42 enrollments; these are observations, not distinct
+owners. One poll's candidate site measured 2,320 ms wall and 31 ms holder
+CPU. A state-update site measured 5,066 ms wall and no sampled holder
+CPU. Keep worker admission, writer ownership and off-CPU time separate.
+
+Startup discovery enrolls recent Relay rows whose native session is
+still present in the directory. It stops after a nonempty result until
+discovery is invalidated. Each tracked endpoint then polls under
+`BEGIN IMMEDIATE`, refreshing its 15 s owner lease and Relay recency.
+This can keep historical directory sessions in the poll set across
+restarts. Restricting enrollment to sessions that see a new event or
+prompt would break wake for an existing idle session after restart.
+The architect was asked to assess whether empty polls can bypass the
+writer when an exact binding and adequate renewal margin are proven.
+The architect found a contract change: a poll skipped at 2.5 s cannot
+keep the owner live for a next poll delayed until 16 s. A successful
+poll today renews the full 15 s lease and updates observed recency.
+The scratch implementation at `c961a383` confirms those two values do
+not change on a successful empty poll. Its binding and candidate
+queries also lack a shared explicit read snapshot. Hold the branch
+without a PR or load run; a throughput result cannot resolve the
+lease and custody concerns.
+Keep stock idle-session activation and same-owner custody in the
+demand-driven design.
+
+The amended scratch record at `2efcbced` adds a disposable 143-session
+comparison. The unchanged path made 1,184 writer entries at 7.3 ms
+hold p95; the read-path candidate made 349 at 9.8 ms. Neither reported
+busy. A separate candidate run with a deliberately CPU-bound Python
+thread reached 464 ms hold p95, 67 busy refusals and 159 lease losses.
+This shows that CPU competition can stretch holds without a slow
+SQLite write. Sequential HTTP polls consumed 8.2–8.4 ms CPU each; that
+does not identify which work caused the installed stalls. The scratch
+lease change remains held.
+
+The owner corrected the HTTP CPU estimate: Starlette's test client
+creates a loop and socket pair per request. Direct service and storage
+measurements were 2.2 ms and 2.7 ms CPU at separate boundaries. The
+injected CPU competitor still demonstrates one way holder wall time
+can grow. It does not identify live CPU work or rule out I/O.
+
+On Dec 6, installed `9ddc42dd` returned HTTP 200 on `/health` while
+`/status` and queue health each timed out after four seconds. The
+08:45–08:50 UTC log sample contained 132 busy OpenCode wake requests.
+A later check returned HTTP 200 on all three paths, with `/status`
+taking 2.056 s. This is intermittent availability, not recovery of
+the unattended Relay journey. The task owner directed
+the Claude developer to proceed with the emergency fix; the candidate
+revision and one rollout operator still need confirmation. A fresh
+main/Relay backup pair passed `quick_check`; all 12 configuration
+hashes matched before any change.
+
+The emergency branch starts at `1f01b1e3`, directly on installed
+`9ddc42dd`. That commit carries the original scratch implementation
+unchanged. The owner is revising it to read binding and candidates
+in one SQLite snapshot. The current draft grants 22.5 s on a writer
+renewal, then skips empty writes only while at least 15 s remain.
+That avoids the shortened lease on a successful read, but delays
+replacement ownership after a crash by up to 7.5 s and leaves Relay
+recency unchanged on a successful empty poll. The previous test
+and load receipts do not cover these bytes. Require exact revised
+lease and custody evidence, and a decision on that changed behavior,
+before switching the installed checkout. A new health sample returned
+200 on all three paths in 81–443 ms while busy wake calls continued.
+
+Independent in-process HTTP checks froze the revised storage blob
+`eab4e84b`. Four existing cases passed: read threshold, exact ACK
+restore, detach, and move. The existing owner expiry test failed at
++16 s: activation still reported `busy_queue` instead of `passive`.
+A separate check found rival enrollment refused at +16 and +22.499 s
+and accepted at +22.5 s. It rejected the old owner's poll and context,
+preserved the exact anchor, and finished the original payload at
+`delivered/1`. This confirms changed takeover timing and custody in
+that isolated HTTP path. It does not prove first native idle or qualify
+the candidate for production. The owner subsequently committed
+`fed545f2` with the same runtime blob. Its Work Record reports 221
+passes with the takeover test moved from +16 s to +23 s and one
+related expiry fixture shifted. Those results cover the proposed
+longer lease; retain the independent failure under the current
+expectation. The observed custody test does not resolve whether
+a delayed read or writer admission can consume lease margin before
+reply. Keep `fed545f2` uninstalled. The owner was asked to preserve
+the existing 15 s takeover and public recency. A successful poll that
+extends either stored value still requires a write under the current
+contract. If idle write elision cannot preserve it, measure and reduce
+the existing per-poll work instead. Keep the +16 s regression intact
+and verify the replacement owner can finish the original delivery.
+Production remains on `9ddc42dd`; a later sampled busy request took
+2.277 s at `local_gate`.
+
+Later on Dec 6, `/status` again timed out and the logs showed wake
+and ACK refusals. The manager used the installed restart wrapper on
+the unchanged `9ddc42dd` checkout. The supervisor reached readiness
+on its first attempt in 52.885 s. Independent `/health`, `/status`
+and queue health checks returned 200 with embeddings healthy. A real
+Relay read succeeded, all 12 sampled delivery records were unchanged,
+and all 12 configuration hashes still matched. This restores measured
+availability; the unattended first-idle witness remains open.
+
+The first post-restart sample still contained busy wake requests even
+though all three readiness endpoints returned HTTP 200. One new
+ordinary Relay message advanced from `pending/0` to `delivered/1`.
+The recipient replied that it was picked up on an ordinary user turn.
+This proves normal pickup, durable ACK and return routing. It does not
+qualify unattended wake.
+
+The architect correlated an actual ACK refusal at 14:48:13 UTC
+with an OpenCode poll settling the shared writer. The ACK attempt
+took 579 ms; the same claim was acknowledged about five seconds
+later. From 14:51:25 through 14:57:45 UTC the log recorded 25 refused
+OpenCode wake operations, 20 at `local_gate`; 19 of those named
+another poll as holder. This confirms a cross-request failure
+mechanism after restart as well as before it. It does not identify
+why the longest individual transactions stalled.
+
+Use the original Relay message on an ordinary turn for an urgent
+blocked handoff. Require the recipient's reply before treating it
+as accepted. Do not resend an uncertain delivery. The owner
+retracted `fed545f2` as an incident fix. The permanent first slice
+removes quiet OpenCode V2 mail checks from the writer while preserving
+exact authority, claim and ACK. It still needs a supported stock
+continuing-owner boundary; see
+[the demand-driven design](add-wake-first-relay-delivery.md#permanent-fix-demand-driven-wakes).
+
+The user authorized temporary passive OpenCode delivery. Local
+`75bdcf9a` refuses `poll` before worker admission, including proof
+polls. It preserves ordinary Relay and does not reload OpenCode.
+The isolated HTTP test proved writer exclusion and exact ordinary
+`delivered/1`. The installed wrapper reached readiness on attempt
+one, with healthy embeddings and all three HTTP checks at 200.
+Both fresh database copies passed `quick_check`; all 12 sampled
+deliveries and configuration hashes matched after restart. A real
+Relay read succeeded. The first 29 seconds showed no OpenCode wake
+or ACK busy events. Confirm sustained availability and a normal
+handoff on the installed pause. Revert to `9ddc42dd` through the
+same wrapper only when safe; the permanent stock wake fix is open.
+
+A Dec 7 Relay report confirms the passive behavior in both
+directions: messages stayed unclaimed until an ordinary turn in the
+intended recipient. A finished result waited for the manager's next
+human turn. Pickup used the original delivery; no payload loss was
+established. Show `next_natural_turn` as a manual fallback until
+unattended delivery is restored, including for replies.
+
+A Dec 17 Windows report confirms this fallback for two replies to the same
+existing OpenCode chat. They waited about four and two minutes, then the
+recipient's next ordinary turn picked up both originals and ACKed each once
+within about 2.5 seconds. Both routes reported `hook_only` / `passive` with
+`next_natural_turn`; neither trace recorded an activation attempt. This is
+evidence of passive delivery, not of a failed active wake. The current
+projection qualifies OpenCode only with a live owner or unexpired owner lease
+for the current scope generation on an active endpoint. The report does not
+establish which prerequisite was missing at reply time. Correlate the next
+occurrence with the exact recipient's enrollment and route at send or reply
+time. When the route is passive, tell the sender to open the intended chat
+and start a normal turn for urgent pickup of the original delivery.
+
+The owner prioritized this as a production reliability investigation. The
+architect was assigned to check both enrollment and actual reply notification.
+Send and atomic reply share a post-commit hint for pending OpenCode endpoints;
+the passive projection is separate and does not itself block that hint.
+The reporting session correlated the times in its own scope: the sends were at 07:30:12
+and 07:32:23 UTC, the ordinary turn claimed both at 07:34:16, and both
+ACKed at 07:34:18. Target IDs were withheld. The service log from
+07:25–07:45 UTC shows no supervisor, startup, or writer-busy event.
+It records slow OpenCode operations but does not identify the affected
+endpoint or enrollment result. The active enrollment at send time is
+still unknown in that log.
+
+The architect subsequently matched both replies to the same endpoint and
+confirmed the cause. An earlier native wake finished successfully, but its
+Relay custody was never marked terminal. By the time the owner was replaced
+after restart, the old input was already outside the newest 200 native
+messages. The expired owner had no replacement binding in the wake hub.
+Plain successor enrollment refuses the still-issued wake, and the stock
+2.5.1 successor proof only finds anchors inside that page. A post-commit
+reply hint and the due-mail sweep cannot wake an endpoint with no owner
+binding. This explains the passive route and ordinary pickup of both
+originals. It does not establish why the original terminal update was
+missed, or whether the plugin attempted enrollment during the send window.
+The mixed-enrollment retry repair is independent.
+
+Qualify this case on disposable stock 2.5.1: prove that exact GET returns
+only delivered native history, then reproduce an issued, admitted hold
+outside the page across owner replacement. Use a healthy sibling waiter
+and an actual atomic reply. Compare the existing in-page recovery and
+successful re-enrollment after a transient refusal. Review the smallest
+safe extension of #477's bounded outside-page proof to #482's successor
+path. A later corroborated idle can establish drain only; it cannot prove
+the old input's own first idle succeeded. Verify the fresh original reply
+with one native input, ACK once, and its own first successful idle. Hold
+on changed binding or proof, live rival owner, queued or reverted input,
+or incomplete native history. Keep live custody and payloads intact.
+
+The architect owns investigation and technical review. Dev2 accepted
+implementation and tests on `fix/opencode-251-outside-page`, tracked in
+`.agent-workflow/tasks/opencode-251-outside-page.md`. The developer is
+reusing the architect's disposable reproduction. The manager owns the
+single task-owner approval request after independent technical review of
+the exact custody authority plan. Keep the existing mixed-enrollment work
+separate.
+
+While that approval is pending, Dev2 was asked to resume the isolated
+mixed-enrollment candidate and fix the missing one-shot repair when
+the inner ownership lookup transiently fails. The existing Work Record
+is `.agent-workflow/tasks/opencode-missed-enrollment.md` on
+`fix/opencode-missed-enrollment`.
+
+The disposable stock 2.5.1 baseline confirmed the failure. Exact native GET
+returned 404 for missing, queued, and reverted-away input. It returned the
+same delivered input after compaction hid it from context. Repeated full
+newest-page reads matched, and a later typed idle was also in native
+context. In the incident fixture, the old wake ACKed and reached its own
+successful idle, but its terminal update was refused. After owner
+replacement, enrollment returned the exact custody refusal. An atomic
+reply to the held chat stayed pending with zero claims. A sibling enrolled
+under the same replacement and received its own atomic reply, with one
+native input, one ACK, and first successful idle. This isolates custody
+from a broken reply path or a dead listener. The baseline is complete;
+reuse it for the reviewed plan. No production state changed.
+
+The owner's real-HTTP reproduction did not reproduce the production
+stall. At 143 simulated pollers, writer hold p95 was 9 ms on empty
+data, 10.5 ms on an isolated production-size copy with managed expiry,
+and 10.9 ms with added ONNX work. Live holds had reached 177–464 ms.
+These results do not support deploying the longer-lease idle-poll
+candidate as the emergency fix. Keep it isolated. Investigate what
+differs in the running service. A post-restart log sample included
+207 slow activation projections (maximum 716 ms) and 17 busy OpenCode
+wake completions. These are operation counts, not delivery counts or
+proof that projection caused the refusals. The architect was asked
+to distinguish runner wait from projection work using existing evidence
+before proposing a bounded follow-up. Keep unmanaged-expiry cost separate
+from this managed installation.
+
+ONNX startup contacted the model hub before Relay was ready, including
+on repeated starts. The provider asks the hub downloader for both assets
+without a cache-only probe. Embedding initialization took 34.700 s and
+69.804 s during the second and third failed attempts in the later cycle.
+These are whole-provider timings, not measurements of network time.
+
+The unchanged production factory reproduced the startup blockage in
+isolation with real SQLite, MCP, and a persisted vector index. Holding
+the load seam returned 503 for Relay, MCP initialization, and lexical
+query. Releasing it let one exact Relay delivery reach `delivered/1`.
+The locked and latest released uSearch bindings hold Python's
+interpreter lock during native path/buffer load and view, so moving
+the same call to a thread cannot guarantee Relay responsiveness.
+The startup owner is checking a supported isolation path before
+editing runtime code. Keep this separate from the poll redesign.
+
+The manager cancelled the incomplete precautionary backup after
+automatic recovery and a Relay read were verified. The restart wrapper
+was not invoked. The last verified pair remains the recovery evidence.
+
+A disposable WAL database reproduced backup starvation: a second
+connection committed between each eight-page backup step, and the
+original unpinned backup hit its 101-callback cap. Pinning a read
+transaction before the same backup finished in 45 callbacks. The
+copy passed `quick_check` and contained the exact 356 pinned rows
+while the writer advanced to 400. This proves a bounded backup method
+for concurrent writes on one database, not the cause of the earlier
+live backup delay or a completed installed pair. For the next guarded
+rollout, bound each backup's elapsed time and retain both validated
+copies as one receipt before restart. No live database was touched.
+
+The same control exercised `app.snapshot.create_snapshot` on a
+disposable pair. The unchanged path hit the cap and left neither
+staged files nor a manifest. Pinning the Relay read transaction
+completed in 45 steps; both copies passed `quick_check`, and one
+manifest identified the pair. Keep this fix separate from wake
+selection. The pinned read must be bounded because a long reader can
+delay WAL checkpointing.
 
 ## Done When
 

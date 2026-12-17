@@ -203,11 +203,11 @@ and keep dashboard metrics useful without turning Relay into a message archive.
 
 ### R1.5 — Wake-first delivery — shipped foundation, queued qualification
 
-The Windows/Linux Claude Code and Codex wake/fallback foundation and no-ping
-reply/remediation witness are shipped. Remaining interruption/restart combinations,
-demand-driven macOS qualification, and OpenCode activation are queued in
-`add-wake-first-relay-delivery`. They do not block validation on already qualified
-runtimes or the next activation-contract and trace features.
+The [wake/fallback foundation](../features/add-wake-first-relay-delivery.md)
+and no-ping reply/remediation witness are shipped. Remaining interruption and
+restart combinations and demand-driven macOS qualification are tracked in
+[Harden Relay wake reliability](../features/harden-relay-wake-reliability.md).
+They do not block validation on already qualified runtimes.
 
 Make wake the default delivery policy, without requiring sender syntax or an LLM
 poll. Pallium must persist the message before attempting activation. An eligible
@@ -229,8 +229,9 @@ and Codex `queue --thread` exact-session admission are proven candidates; Claude
 Channels were unavailable and Codex App Server was rejected for this use. Pallium
 must deduplicate before ingress, admit Claude only when verified idle, correlate
 model-visible admission, and retain durable fallback for busy, stale, restart, or
-ambiguous outcomes. Claude↔Codex handoff is qualified; OpenCode activation remains
-unqualified. Track the remaining qualification in `add-wake-first-relay-delivery`.
+ambiguous outcomes. Claude↔Codex handoff and supported stock OpenCode wake
+paths have installed witnesses. Track the remaining OpenCode gaps in
+[Fix OpenCode plugin reliability](../features/fix-opencode-plugin-reliability.md).
 
 R1.5 does not restart exited processes, spawn agents, infer recipients, or supervise
 work. Resuming an agent that is no longer running is a separate orchestration
@@ -268,9 +269,9 @@ above remain honest residuals.
 
 #### Residual acceptance coordination — bounded complete (2026-09-15)
 
-The follow-up record is `.agent-workflow/tasks/relay-residual-acceptance.md`; queue
-ownership remains the `add-wake-first-relay-delivery` First item in
-`roadmap/board.md`. A fresh message reached a rediscovered real, ready Claude Code
+The follow-up record is `.agent-workflow/tasks/relay-residual-acceptance.md`.
+The [successor item](../features/harden-relay-wake-reliability.md) owns remaining
+shared wake work. A fresh message reached a rediscovered real, ready Claude Code
 endpoint on its first attempt, and Claude created the linked reply. The return
 delivery was then hook-injected into the intended Codex session and exact trace
 records delivered on attempt one, closing the fresh Claude round-trip lane.

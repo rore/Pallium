@@ -78,12 +78,13 @@ Use the existing records, not a new queue. Unsupported upstream capabilities,
 unapproved installed operations and cancelled cleanup stay explicit blockers,
 not reasons to stop independent source fixes or expand into new features.
 
-Current focus — Relay reliability (prior sequence reconciled 2026-09-14):
+Current focus — Relay reliability:
 
-`add-wake-first-relay-delivery` is the first execution item for Relay
-reliability and new wake-first activation qualification. Its current owned
-slices are:
-Codex hook definition/review readiness in
+The [wake-first foundation](features/add-wake-first-relay-delivery.md)
+has shipped. [OpenCode plugin reliability](features/fix-opencode-plugin-reliability.md)
+owns the immediate stock 2.5.1 recovery. The architect's
+[structural wake plan](features/harden-relay-wake-reliability.md) follows
+verified recovery. Existing Codex work carries forward: hook readiness in
 `.agent-workflow/tasks/codex-integration-readiness.md`; separate Codex-owned MCP
 tool-exposure diagnosis; and guarded disposition of stranded split-identity
 deliveries. The shipped dashboard diagnosis is not repair. No bulk retarget or
