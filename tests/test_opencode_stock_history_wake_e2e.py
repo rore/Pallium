@@ -40,6 +40,9 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "r251-intervening", "r251-no-idle", "r251-idle-changed", "r251-revert",
     "r251-context-failed", "r251-context-invalid", "r251-visible", "r251-live-owner",
     "r251-generic", "r251-dispose", "r251-peer", "r251-late-response", "r251-context-timeout",
+    "r251-o-success", "r251-o-no-hint", "r251-o-bad-hint", "r251-o-missing", "r251-o-queued",
+    "r251-o-short", "r251-o-changed", "r251-o-no-idle", "r251-o-uncorroborated", "r251-o-revert",
+    "r251-o-final-move", "r251-o-late", "r251-o-peer",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeypatch, case):
     workspace = tmp_path / "workspace"
@@ -152,6 +155,8 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
             payload = response.content
             self.send_response(response.status_code)
             self.send_header("Content-Length", str(len(payload)))
+            if hint := response.headers.get("Pallium-OpenCode-Wake-Input"):
+                self.send_header("Pallium-OpenCode-Wake-Input", hint)
             self.end_headers()
             self.wfile.write(payload)
 
@@ -177,6 +182,7 @@ for(const name of ['exec','execFile','spawnSync','execSync','execFileSync']){
 syncBuiltinESMExports();
 const mode=process.env.HISTORY_CASE,cwd=process.env.HISTORY_DIRECTORY,id='ses_history_wake';
 const reload251=mode.startsWith('r251-');
+const outside251=mode.startsWith('r251-o-');
 if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefined});
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
 let tick,cleanup,compacted=false,historyReads=0,waits=0,exactReads=0;
@@ -209,7 +215,7 @@ globalThis.fetch=async(input,options)=>{
  }
   if(url.pathname.endsWith('/message')){
    assert.equal(url.search,'?limit=200&order=desc');
-   if(replaced&&(mode==='r251-dispose'||mode==='r251-peer')&&!pageHeld){
+    if(replaced&&['r251-dispose','r251-peer','r251-o-peer'].includes(mode)&&!pageHeld){
     pageHeld=true;
     await heldPage;
    }
@@ -218,24 +224,33 @@ globalThis.fetch=async(input,options)=>{
  if(url.pathname.includes('/message/')){
   assert.equal(decodeURIComponent(url.pathname.split('/message/')[1]),native[0].id);
   exactReads++;
-  const exact=mode==='o-exact-404'?null:structuredClone(native[0]);
-  if(mode==='o-exact-wrong')exact.metadata.generation++;
+   const exact=['o-exact-404','r251-o-missing'].includes(mode)?null:structuredClone(native[0]);
+   if(mode==='o-exact-wrong')exact.metadata.generation++;
+   if(mode==='r251-o-queued')exact.type='inbox';
   await originalFetch(origin+'/fixture/exact',{method:'POST',body:JSON.stringify(exact)});
  }
-  const response=await originalFetch(input,options);
-  const body=options?.body?JSON.parse(options.body):null;
-  if(mode==='r251-late-response'&&replaced&&body?.terminal_message_id&&body.operation==='enroll'&&response.ok){
+   let response=await originalFetch(input,options);
+   const body=options?.body?JSON.parse(options.body):null;
+   const header='Pallium-OpenCode-Wake-Input', heldInput=response.headers.get(header);
+   if(heldInput&&['r251-o-no-hint','r251-o-bad-hint'].includes(mode)){
+    const headers=new Headers(response.headers);
+    if(mode==='r251-o-no-hint')headers.delete(header);
+    else headers.set(header,'msg_wrong_endpoint');
+    response=new Response(response.body,{status:response.status,headers});
+   }
+   if(['r251-late-response','r251-o-late'].includes(mode)&&replaced&&body?.terminal_message_id&&body.operation==='enroll'&&response.ok){
    responseHeld=true;
    await heldPage;
   }
-  calls.push({body,status:response.status,detail:reload251&&body?.operation==='enroll'&&response.status===409?
+   calls.push({body,status:response.status,heldInput,detail:reload251&&body?.operation==='enroll'&&response.status===409?
    (await response.clone().json()).detail:null});
  return response;
 };
 const terminals=()=>calls.filter(c=>c.body?.operation==='terminal'&&c.status===200);
 const nativeGet=async({sessionID})=>({id:mode==='native-delete'&&historyReads?'ses_other':sessionID,
- location:{directory:(moved||mode==='native-move'&&historyReads||mode==='native-final-move'&&historyReads>=2)?cwd+'/moved':cwd},
- revert:(mode==='native-revert'||mode==='o-revert')&&historyReads||mode==='r251-revert'&&replaced?{}:null});
+  location:{directory:(moved||mode==='native-move'&&historyReads||mode==='native-final-move'&&historyReads>=2||
+   mode==='r251-o-final-move'&&exactReads===2)?cwd+'/moved':cwd},
+  revert:(mode==='native-revert'||mode==='o-revert')&&historyReads||['r251-revert','r251-o-revert'].includes(mode)&&replaced?{}:null});
 const history=async args=>{
  historyReads++;
  if(mode==='error')throw Error('isolated range error');
@@ -265,8 +280,12 @@ const history=async args=>{
   if(mode==='r251-duplicate')data.unshift(structuredClone(anchor));
   if(mode==='r251-intervening')data.unshift({type:'user',id:'msg_competitor',text:'another input'});
   if(mode==='r251-no-idle')data=data.filter(m=>m.type!=='idle');
-  if(mode==='r251-outside')return {data:Array.from({length:200},(_,n)=>({type:'synthetic',id:'msg_older_range_'+n})),
-   cursor:{previous:'p',next:'n'}};
+   if(outside251||mode==='r251-outside'){
+    if(['r251-outside','r251-o-no-idle'].includes(mode))data[data.length-1]={type:'synthetic',id:'msg_no_idle'};
+    if(mode==='r251-o-short')data.shift();
+    if(mode==='r251-o-changed'&&exactReads===2)data[0].text='changed';
+    return {data:data.reverse(),cursor:{previous:'p',next:'n'}};
+   }
   if(mode==='r251-changed'&&historyReads%2===0)data[0].text='changed';
  if(mode==='o-partial')return{data:[anchor,...data].reverse().slice(0,199),cursor:{previous:'p',next:'n'}};
  if(mode==='empty-page')return{data:[],cursor:{previous:null,next:null}};
@@ -307,7 +326,7 @@ const session={
   if(mode==='r251-context-invalid')return {data:[null]};
   if(mode==='r251-visible')return native.filter(m=>m.type!=='idle');
   const result=native.slice(1).map(row=>({...row}));
-  if(mode==='native-idle-missing')return result.filter(row=>row.type!=='idle');
+   if(['native-idle-missing','r251-o-uncorroborated'].includes(mode))return result.filter(row=>row.type!=='idle');
   if(mode==='native-idle-outcome'&&++corroborations>1)result.at(-1).outcome='failed';
   if(mode==='r251-idle-changed'&&++corroborations>=3)result.at(-1).outcome='failed';
   return result;
@@ -324,7 +343,8 @@ const session={
  wait:async()=>{
   waits++;
   if(compacted)return;
-  const length=['199','200','201'].includes(mode)?Number(mode)-1:mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
+   const length=['199','200','201'].includes(mode)?Number(mode)-1:
+    outside251||mode==='r251-outside'||mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
   for(let n=0;n<length-1;n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
   native.push({type:'idle',id:'msg_terminal_history',outcome:['failed','interrupted'].includes(mode)?mode:'succeeded'});
   compacted=true;
@@ -358,7 +378,8 @@ try{
    await until(rival);
    const expected=mode==='r251-live-owner'?'OpenCode endpoint already has a live native owner':
     mode==='r251-generic'?'different conflict':'OpenCode wake custody is unresolved';
-   assert.equal(rival().detail,expected);
+    assert.equal(rival().detail,expected);
+    assert.equal(rival().heldInput,expected==='OpenCode wake custody is unresolved'?native[0].id:null);
    if(mode==='r251-context-timeout'){
     await until(()=>contextHeld&&expireProof);
     expireProof();
@@ -370,14 +391,14 @@ try{
     assert.equal(enrollRequests.length,1,'late context proof must not write after its deadline');
     emit({type:'session.idle',data:{sessionID:id}});
    }
-   if(mode==='r251-late-response'){
+    if(['r251-late-response','r251-o-late'].includes(mode)){
     await until(()=>responseHeld);
     moved=true;
     releasePage();
    }
-   if(mode==='r251-dispose'||mode==='r251-peer'){
+    if(['r251-dispose','r251-peer','r251-o-peer'].includes(mode)){
     await until(()=>pageHeld);
-    if(mode==='r251-peer'){
+     if(mode!=='r251-dispose'){
      await originalFetch(origin+'/fixture/peer',{method:'POST',body:'{}'});
      emit({type:'session.idle',data:{sessionID:id}});
      await turn();
@@ -391,23 +412,27 @@ try{
     }
     releasePage();
    }
-   if(['r251-context','r251-peer','r251-context-timeout'].includes(mode))await until(()=>proofs().length===1);
+    const positives=['r251-context','r251-peer','r251-context-timeout','r251-o-success','r251-o-peer'];
+    if(positives.includes(mode))await until(()=>proofs().length===1);
    else if(mode==='r251-stale')await until(()=>proofs().length===1&&proofs()[0].status===409);
    else if(!['r251-context-failed','r251-context-invalid','r251-visible','r251-live-owner','r251-generic'].includes(mode))
     await until(()=>logs.some(line=>line.includes('stock successor proof unavailable')));
    else if(mode==='r251-context-failed')await until(()=>logs.some(line=>line.includes('successor proof deferred')));
    await turn();
-   assert.equal(exactReads,0);
+    const twoReads=['r251-o-success','r251-o-changed','r251-o-final-move','r251-o-late','r251-o-peer'];
+    const oneRead=['r251-outside','r251-o-missing','r251-o-queued','r251-o-no-idle','r251-o-uncorroborated'];
+    assert.equal(exactReads,twoReads.includes(mode)?2:oneRead.includes(mode)?1:0);
    assert.equal(prompts.length,1);
-   if(['r251-context','r251-peer','r251-context-timeout'].includes(mode)){
+    if(positives.includes(mode)){
     const [proof]=proofs();
     assert.equal(proof.status,200);
     assert.equal(proof.body.terminal_message_id,'msg_terminal_history');
-   } else if(mode==='r251-late-response'){
+    } else if(['r251-late-response','r251-o-late'].includes(mode)){
     assert.equal(proofs().length,1);
     assert.equal(proofs()[0].status,200);
     assert.equal(calls.some(c=>c.body?.owner_id===rival().body.owner_id&&c.body.wait_token),false);
-   } else if(mode!=='r251-stale')assert.equal(proofs().length,0);
+    } else if(mode!=='r251-stale')assert.equal(proofs().length,0);
+    assert.ok(proofs().every(proof=>proof.heldInput===null));
    if(['r251-context','r251-context-failed','r251-context-invalid','r251-visible','r251-revert','r251-live-owner','r251-generic','r251-context-timeout'].includes(mode))
     assert.equal(historyReads,0);
    writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,prompts,proofs:proofs(),logs}));
@@ -461,13 +486,13 @@ try{
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
         assert len(terminals) == int(positive)
         report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
-        if reload_251 and case not in ("r251-context", "r251-peer", "r251-context-timeout"):
+        if reload_251 and case not in ("r251-context", "r251-peer", "r251-context-timeout", "r251-o-success", "r251-o-peer"):
             next_sent, = successor
             next_delivery, = client.get("/relay/messages/" + next_sent["message_id"], params=SCOPE).json()["deliveries"]
             assert (next_delivery["state"], next_delivery["attempts"]) == ("pending", 0)
             with sqlite3.connect((tmp_path / "test-relay.db").as_uri() + "?mode=ro", uri=True) as db:
                 held = db.execute("SELECT owner_id, issued, admitted, terminal FROM relay_opencode_wakes").fetchone()
-            if case == "r251-late-response":
+            if case in ("r251-late-response", "r251-o-late"):
                 proof, = report["proofs"]
                 assert any((row["body"] or {}).get("operation") == "detach"
                            and row["body"]["owner_id"] == proof["body"]["owner_id"]
@@ -492,7 +517,7 @@ try{
             assert report["exactReads"] == 2, report  # Exact read before the page, in both proofs.
         elif case == "o-no-idle":
             assert report["exactReads"] >= 1, report  # Reached the outside-page guard, which holds.
-        elif not case.startswith("o-"):
+        elif not case.startswith(("o-", "r251-")):
             assert report["exactReads"] == 0, report  # In-page and 2.4.3 behavior never read outside the page.
         if case in ("backend-close", "terminal-close"):
             closes = [row for row in calls if row["path"] == "/fixture/close"]

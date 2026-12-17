@@ -563,7 +563,7 @@ export async function relayRequest(method, reqPath, payload, timeoutMs, signal, 
       try {
         if (onHttpError) {
           const error = JSON.parse(await resp.text());
-          if (!controller.signal.aborted) onHttpError(resp.status, error);
+          if (!controller.signal.aborted) onHttpError(resp.status, error, resp.headers);
         }
       } catch { /* An unreadable error remains an unknown failure. */ }
       try { await resp.body?.cancel(); } catch { /* ignore */ }
