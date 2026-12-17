@@ -73,6 +73,14 @@ Result-review candidate at `07b87a18` (Git blob IDs):
 
 ## Result review
 
+### Hosted prerequisite test correction
+
+At `cc250a34`, [run 50058516527](https://github.com/rore/Pallium/actions/runs/50058516527) failed both Linux jobs before their subject assertions. The Claude prerequisite turn expired in `setup_pragma`; the Codex seed turn expired in `session_connection`. The two affected tests passed unchanged in the isolated Windows comparison.
+
+Apply the tested fixture-only patch to the two prerequisite turn setups. The existing admission clock audits one Claude registration and three Codex admissions (two registrations and one structural work-reference refresh). The Codex setup also checks that the refresh completed. All subject operations and checks keep their native deadlines. The scope excludes production code, behavior-contract files, and CI configuration. The whole PR remains High risk; request independent review of only this delta. Reuse the focused comparison and keep hosted qualification on the published head.
+
+Applied the saved patch at `cc250a34` and verified that both Git blobs match the passing comparison: `8efb025b44fdd120544bd491bf0869d9c703b4d5` (`test_agent_relay_hooks.py`) and `e76a95e990085e597bbf97811e02032819c11a64` (`test_claude_wake_durability.py`). The two exact cases passed with the audited setup. The earlier undercount failure is retained. Diff check passed. Independent delta review is pending; the manager owns publication and the next hosted run.
+
 PR #484 follow-up at `e79c6225`: a native invalidation can cancel a successor proof while another enrollment's successful response is pending. Once the proof slot clears the older response could publish a wait token and wake. Capture a per-chat invalidation marker in the existing enrollment guard and advance it when an observed event cancels the proof. Do not use the ordinary wake revision: an equivalent poll can advance that revision without invalidating a current wait token. The writer and proof slot are unchanged.
 
 - The expanded controlled revert case failed on `e79c6225`: the stale plain enrollment started a poll after Relay committed the proof and the local proof slot cleared. The corrected run rejects both the stale wake and token, preserves durable settlement, and accepts a new enrollment after the event. All four focused HTTP cases and ten JavaScript enrollment checks passed, including guarded overlap and equivalent poll/enrollment responses. Diff check passed.

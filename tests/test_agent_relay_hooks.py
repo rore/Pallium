@@ -1484,7 +1484,7 @@ def test_codex_exact_wake_late_ack_response_keeps_durable_delivery_without_confi
 
 @pytest.mark.parametrize("exact_wake", [True, False])
 def test_codex_work_ref_enrichment_is_optional_only_for_exact_wake(
-    client, monkeypatch, tmp_path, capsys, exact_wake,
+    client, monkeypatch, tmp_path, capsys, exact_wake, relay_admission_clock,
 ):
     from app import codex_wake
     from integrations.codex.hooks import user_prompt_submit as hook
@@ -1492,12 +1492,17 @@ def test_codex_work_ref_enrichment_is_optional_only_for_exact_wake(
     container = "git:example/repo"
     scope = {"container_ref": container}
     original_ref = {"scope_ref": container, "local_ref": "git-branch:fix/existing"}
-    for runtime, session in (("codex", "target-session"), ("claude-code", "sender-session")):
-        response = client.post("/relay/turn", json={
-            "runtime": runtime, "session_ref": session, **scope,
-            **({"structural_work_refs": [original_ref]} if runtime == "codex" else {}),
-        })
-        assert response.status_code == 200, response.text
+    storage = client.app.state.pallium_service._storage
+    # Two registrations and the target's structural work-reference refresh.
+    with relay_admission_clock(storage, expected_admissions=3):
+        for runtime, session in (("codex", "target-session"), ("claude-code", "sender-session")):
+            response = client.post("/relay/turn", json={
+                "runtime": runtime, "session_ref": session, **scope,
+                **({"structural_work_refs": [original_ref]} if runtime == "codex" else {}),
+            })
+            assert response.status_code == 200, response.text
+            if runtime == "codex":
+                assert response.json()["structural_work_refs_status"] == "complete"
     sent = client.post("/relay/messages", json={
         "sender_runtime": "claude-code", "sender_session_ref": "sender-session",
         "recipient": "codex:target-session", "payload": "association delivery", **scope,

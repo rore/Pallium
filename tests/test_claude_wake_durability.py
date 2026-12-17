@@ -2411,7 +2411,7 @@ def test_recovery_defers_only_failed_registration_activation(client, tmp_path, m
     "local_gate", "pre_attempt_deadline", "setup_deadline", "late_begin", "retry_exhausted", "backoff_no_fit",
 )])
 def test_activation_warning_keeps_safe_fields_and_intent_recovery(
-    client, tmp_path, monkeypatch, caplog, fault,
+    client, tmp_path, monkeypatch, caplog, fault, relay_admission_clock,
 ):
     import sqlite3
     from app import claude_wake
@@ -2420,9 +2420,12 @@ def test_activation_warning_keeps_safe_fields_and_intent_recovery(
 
     secret = "private diagnostic 東京"
     registry = ClaudeWakeRegistry(state_dir=tmp_path / "warning")
-    relay = RelayService(client.app.state.pallium_service._storage)
+    storage = client.app.state.pallium_service._storage
+    relay = RelayService(storage)
     identity = {key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")}
-    assert client.post("/relay/turn", json=identity).status_code == 200
+    with relay_admission_clock(storage, expected_admissions=1):
+        response = client.post("/relay/turn", json=identity)
+        assert response.status_code == 200, response.text
     _write_intent(registry._state_dir, PAYLOAD, "warning-pending")
     intent = _intent_path(registry._state_dir, PAYLOAD["session_ref"])
     error = ImmediateTransactionBusyError(secret, acquisition_stage="local_gate",
