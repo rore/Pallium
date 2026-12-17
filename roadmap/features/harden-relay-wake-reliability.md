@@ -75,11 +75,19 @@ not claims of fresh qualification or authorization to rerun old work.
 
 | Lane | Carry forward |
 |---|---|
-| OpenCode | Outside-page recovery, older held wakes, and post-ACK continuation stay in [the incident item](fix-opencode-plugin-reliability.md). The [parked mixed-enrollment fix](add-wake-first-relay-delivery.md#permanent-fix-demand-driven-wakes) stays separate; prove the ownership-lookup retry and the two-chat unattended case before acceptance. |
+| OpenCode | Outside-page recovery, older held wakes, and post-ACK continuation stay in [the incident item](fix-opencode-plugin-reliability.md). The separate mixed-enrollment fix resumed while custody approval is pending. The ownership-lookup retry passed focused checks on its isolated baseline; combining it with current `main` and qualifying the two-chat unattended case on that candidate remain open. |
 | Claude Code | Exact reservation/ACK recovery, claim-response loss, legacy Stop pickup, empty wake notices, and hook/MCP identity after continuation. Retain the [production evidence and remaining gates](add-wake-first-relay-delivery.md#production-reliability-follow-up) and [resume evidence](add-wake-first-relay-delivery.md#exact-self-address-after-resume). macOS UDS qualification stays demand-driven. |
 | Codex | Keep hook readiness, MCP tool exposure, and split-identity deliveries separate. Reconcile exact originals or record the supported next action. Preserve [uncertain-wake fences](add-wake-first-relay-delivery.md#wake-dogfood-defect-ledger); unloaded tasks remain passive pending upstream exact owner-routed admission. |
 | Shared service and qualification | Writer acquisition, slow receive/expired claims, receiptless reply conflicts, release-test fragility, and the [installed cross-runtime matrix](add-wake-first-relay-delivery.md#reliability-follow-up-investigation-scope-2026-10-21) retain their evidence limits and owners. Startup isolation and vector-load work stay separate. |
 | Backlog lifecycle | [Relay session and message lifecycle](add-relay-retention-and-lifecycle-hardening.md) still owns visibility, retention, and reviewed per-delivery disposition. |
+
+The [historical incident ledger](add-wake-first-relay-delivery.md#open-reliability-bugs-updated-2026-10-12)
+also leaves two Codex gates open here. For REL-12, keep archived-target
+deliveries pending until an authoritative messageability signal or typed
+owner refusal supports the existing unreachable fence. Generic refusal,
+age, and `notLoaded` are insufficient. For REL-13, require an unattended
+witness that the agent continues unfinished work after an empty wake;
+guidance and hook tests alone do not prove that outcome.
 
 ## Out of Scope
 
