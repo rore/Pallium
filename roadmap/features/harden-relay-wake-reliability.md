@@ -25,7 +25,7 @@ fallen out of native history.
 
 Production fixes come first. Dev2 owns the
 [stock OpenCode 2.5.1 incident fix](fix-opencode-plugin-reliability.md);
-its reviewed custody plan still requires task-owner approval. After
+the task owner approved the reviewed custody plan. After
 verified recovery, the manager hands the accepted revision, test evidence,
 and remaining constraints to the architect, who owns the structural plan
 and phased rollout proposal. Developers own implementation and tests once
@@ -75,7 +75,7 @@ not claims of fresh qualification or authorization to rerun old work.
 
 | Lane | Carry forward |
 |---|---|
-| OpenCode | Outside-page recovery, older held wakes, and post-ACK continuation stay in [the incident item](fix-opencode-plugin-reliability.md). The separate mixed-enrollment fix resumed while custody approval is pending. The ownership-lookup retry passed focused checks on its isolated baseline; combining it with current `main` and qualifying the two-chat unattended case on that candidate remain open. |
+| OpenCode | Outside-page recovery, older held wakes, and post-ACK continuation stay in [the incident item](fix-opencode-plugin-reliability.md). The separate mixed-enrollment fix passed focused ownership-lookup checks on its isolated baseline. Combining it with current `main` and qualifying the two-chat unattended case remain open. |
 | Claude Code | Exact reservation/ACK recovery, claim-response loss, legacy Stop pickup, empty wake notices, and hook/MCP identity after continuation. Retain the [production evidence and remaining gates](add-wake-first-relay-delivery.md#production-reliability-follow-up) and [resume evidence](add-wake-first-relay-delivery.md#exact-self-address-after-resume). macOS UDS qualification stays demand-driven. |
 | Codex | Keep hook readiness, MCP tool exposure, and split-identity deliveries separate. Reconcile exact originals or record the supported next action. Preserve [uncertain-wake fences](add-wake-first-relay-delivery.md#wake-dogfood-defect-ledger); unloaded tasks remain passive pending upstream exact owner-routed admission. |
 | Shared service and qualification | Writer acquisition, slow receive/expired claims, receiptless reply conflicts, release-test fragility, and the [installed cross-runtime matrix](add-wake-first-relay-delivery.md#reliability-follow-up-investigation-scope-2026-10-21) retain their evidence limits and owners. Startup isolation and vector-load work stay separate. |

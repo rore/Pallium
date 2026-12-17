@@ -1915,15 +1915,14 @@ or incomplete native history. Keep live custody and payloads intact.
 The architect owns investigation and technical review. Dev2 accepted
 implementation and tests on `fix/opencode-251-outside-page`, tracked in
 `.agent-workflow/tasks/opencode-251-outside-page.md`. The developer is
-reusing the architect's disposable reproduction. The manager owns the
-single task-owner approval request after independent technical review of
-the exact custody authority plan. Keep the existing mixed-enrollment work
-separate.
+reusing the architect's disposable reproduction. The task owner approved
+the independently reviewed custody plan. The outside-page fix takes
+priority through verification; keep mixed enrollment separate.
 
-While that approval is pending, Dev2 was asked to resume the isolated
-mixed-enrollment candidate and fix the missing one-shot repair when
-the inner ownership lookup transiently fails. The existing Work Record
-is `.agent-workflow/tasks/opencode-missed-enrollment.md` on
+While approval was pending, Dev2 resumed the separate mixed-enrollment
+candidate and addressed the missing one-shot repair when the inner
+ownership lookup transiently fails. The existing Work Record is
+`.agent-workflow/tasks/opencode-missed-enrollment.md` on
 `fix/opencode-missed-enrollment`.
 
 The disposable stock 2.5.1 baseline confirmed the failure. Exact native GET
