@@ -193,7 +193,9 @@ let releasePage;
 const heldPage=new Promise(resolve=>{releasePage=resolve});
 let pageHeld=false,responseHeld=false,contextHeld=false,expireProof;
 let proofCommitted=false, finalContextRead=false, registrationHeld=false, registrationReleased=false;
-const moveEvent=mode==='r251-o-move-event', revertEvent=mode==='r251-o-revert-event';
+ const moveEvent=mode==='r251-o-move-event', revertEvent=mode==='r251-o-revert-event';
+ let plainEnrollments=0, latePlainReady=false, releasePlain;
+ const heldPlain=new Promise(resolve=>{releasePlain=resolve});
 const originalRead=fsPromises.readFile;
 if(moveEvent||revertEvent){
  fsPromises.readFile=async(name,...args)=>{
@@ -252,7 +254,17 @@ globalThis.fetch=async(input,options)=>{
    if(mode==='r251-o-queued')exact.type='inbox';
   await originalFetch(origin+'/fixture/exact',{method:'POST',body:JSON.stringify(exact)});
  }
-   let response=await originalFetch(input,options);
+    const plain = revertEvent&&replaced&&body?.operation==='enroll'&&!body.terminal_message_id
+     ? ++plainEnrollments : 0;
+    if(plain===2)await until(()=>proofCommitted);
+    let response=await originalFetch(input,options);
+    if(plain===1)await until(()=>plainEnrollments===2);
+    if(plain===2){
+     assert.equal(response.status,200,'overlapping plain enrollment commits after proof');
+     response=new Response(await response.text(),{status:response.status,headers:response.headers});
+     latePlainReady=true;
+     await heldPlain;
+    }
     if(replaced&&body?.operation==='enroll'&&body.terminal_message_id&&response.ok)proofCommitted=true;
    const header='Pallium-OpenCode-Wake-Input', heldInput=response.headers.get(header);
    if(heldInput&&['r251-o-no-hint','r251-o-bad-hint'].includes(mode)){
@@ -406,8 +418,12 @@ try{
    await originalFetch(origin+'/fixture/reload',{method:'POST',body:JSON.stringify({owner:enrolled})});
    replaced=true;
    cleanup=await production.setup(ctx);
-   const rival=()=>calls.find(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.status===409);
-   const proofs=()=>calls.filter(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.body.terminal_message_id);
+    const rival=()=>calls.find(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.status===409);
+    const proofs=()=>calls.filter(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.body.terminal_message_id);
+    if(revertEvent){
+     await until(()=>plainEnrollments===1);
+     emit({type:'session.created',data:{sessionID:id}});
+    }
    await until(rival);
    const expected=mode==='r251-live-owner'?'OpenCode endpoint already has a live native owner':
     mode==='r251-generic'?'different conflict':'OpenCode wake custody is unresolved';
@@ -447,6 +463,7 @@ try{
     }
     if(moveEvent||revertEvent){
      await until(()=>registrationHeld);
+     if(revertEvent)await until(()=>latePlainReady);
      const before=dispatched.filter(c=>c.operation==='enroll').length;
      emit(moveEvent
       ? {type:'session.moved',data:{sessionID:id},location:{directory:cwd+'/moved'}}
@@ -483,11 +500,21 @@ try{
     } else if(['r251-late-response','r251-o-late','r251-o-revert-event'].includes(mode)){
      assert.equal(proofs().length,1);
      assert.equal(proofs()[0].status,200);
+     if(revertEvent){
+      releasePlain();
+      await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.body.owner_id===rival().body.owner_id&&
+       !c.body.terminal_message_id&&c.status===200));
+     }
       moved=false; // Restore ownership without a hint or lifecycle retry.
       assert.equal(tickStartsTargetPoll(),false,'the rejected wake does not start a poll');
      await turn();
      assert.ok(!dispatched.some(body=>body.owner_id===rival().body.owner_id&&
       (body.wait_token||body.operation==='poll')), 'no stale token or poll dispatched');
+     if(revertEvent){
+      emit({type:'session.created',data:{sessionID:id}});
+      await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
+      assert.equal(plainEnrollments,3,'fresh enrollment is accepted after the event');
+     }
     } else if(mode!=='r251-stale')assert.equal(proofs().length,0);
     assert.ok(proofs().every(proof=>proof.heldInput===null));
    if(['r251-context','r251-context-failed','r251-context-invalid','r251-visible','r251-revert','r251-live-owner','r251-generic','r251-context-timeout'].includes(mode))
@@ -517,7 +544,7 @@ try{
  assert.equal(prompts.length,1);
  assert.equal(calls.filter(c=>c.body?.delivery_id&&c.body?.claim_token).length,1,'one public ACK');
  writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,waits,prompts,terminals:terminals(),logs}));
- }finally{releasePage();if(!retired)await cleanup?.()}
+  }finally{releasePage();releasePlain();if(!retired)await cleanup?.()}
 })();
 """, encoding="utf-8")
     root = Path(__file__).resolve().parents[1]

@@ -73,11 +73,17 @@ Result-review candidate at `07b87a18` (Git blob IDs):
 
 ## Result review
 
+PR #484 follow-up at `e79c6225`: a native invalidation can cancel a successor proof while another enrollment's successful response is pending. Once the proof slot clears the older response could publish a wait token and wake. Capture a per-chat invalidation marker in the existing enrollment guard and advance it when an observed event cancels the proof. Do not use the ordinary wake revision: an equivalent poll can advance that revision without invalidating a current wait token. The writer and proof slot are unchanged.
+
+- The expanded controlled revert case failed on `e79c6225`: the stale plain enrollment started a poll after Relay committed the proof and the local proof slot cleared. The corrected run rejects both the stale wake and token, preserves durable settlement, and accepts a new enrollment after the event. All four focused HTTP cases and ten JavaScript enrollment checks passed, including guarded overlap and equivalent poll/enrollment responses. Diff check passed.
+- Independent High technical delta review: GO on December 17. The same reviewer verified base `e79c62259c6fcf72c642e7bad5c794fdb6e95dbd`, plugin blob `e29894f7be2827cf9628229a242214ea01d478e4`, and test blob `125fabd8b73399f9ca969c911ffe580d23eb8a3e`. The regression and focused checks establish the correction; reuse them. The full hosted checks still need to pass on the updated head.
+- [Hosted run 50026819805](https://github.com/rore/Pallium/actions/runs/50026819805) failed in two unchanged tests. Linux 3.12: the Claude prompt's `/relay/turn` timed out after 2131 ms; the proxy then reported a broken pipe and the test had no emission to unpack. The backend delay and claim outcome are not established. Linux 3.13: initial OpenCode enrollment returned typed `503 relay_busy` before the stale terminal request under test. The recorder attributed 2674 ms to `session_connection` at `setup_deadline`, with 2624 ms of thread CPU across acquisition and cleanup and no native SQLite error. These are different observed failure boundaries. Preserve the failed run and run the normal required checks on the next reviewed head; do not rerun the old head or change deadlines or assertions.
+
 Agent technical review: Independent High result review GO on December 17. The reviewer closed all three findings: observed native invalidation cancels proof without releasing its flight slot, stale adoption is checked at synchronous poll entry and request dispatch, and the stock sibling finishes while target proof is held.
 
 Reviewed revision: `080ef66f18136514dfbd1351992112aca9c6cd8f`, comprising `8ac4b8ac14fb5c01b796d4f76a57be1f21a84abd` plus only the controlled test blob `d4a25adc3bd150a672db307b855ec7ff02109da5`.
 
-Verification adequacy: Four final affected cases passed with zero skips. The no-hint positive control detects adoption; stale cases reject it. Runtime bytes match the stock 2.5.1 witness that proved sibling progress, one exact unattended reply, one ACK, and the first successful idle. Fresh terminal-report persistence was not tested. Full hosted checks and human result review remain pending.
+Verification adequacy: Four final affected cases passed with zero skips. The no-hint positive control detects adoption; stale cases reject it. At the reviewed revision, runtime bytes matched the stock 2.5.1 witness that proved sibling progress, one exact unattended reply, one ACK, and the first successful idle. Fresh terminal-report persistence was not tested. The subsequent CodeRabbit correction has separate focused evidence and delta review above. Full hosted checks and human result review remain pending.
 
 ## Task-owner decision
 

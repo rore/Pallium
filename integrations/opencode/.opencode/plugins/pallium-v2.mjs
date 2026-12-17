@@ -267,7 +267,8 @@ export default {
       const signal = item?.abort.signal;
       const current = scopeCurrent(id, item, signal);
       const guard = recovery?.guard;
-      const available = () => recovery || !item?.successorProof;
+      const invalidation = item?.enrollmentInvalidation;
+      const available = () => item?.enrollmentInvalidation === invalidation && (recovery || !item?.successorProof);
       if (!available() || !current() || !scope(id) || !item.endpointId ||
           !await owned(id, item, signal, undefined, guard) || !current() || !available()) return;
       if (recovery && !recovery.current()) return;
@@ -1465,8 +1466,12 @@ export default {
             const item = sessions.get(id);
             if (item) {
               item.witness = null;
-              // Revoke authority, but keep the slot until the outstanding proof settles.
-              item.successorProof?.cancel();
+              if (item.successorProof) {
+                // Revoke overlapping enrollments even after the cancelled proof releases its slot.
+                // Ordinary wake revisions can advance without invalidating a current wait token.
+                item.enrollmentInvalidation = {};
+                item.successorProof.cancel();
+              }
             }
           }
           if (event.location?.directory && !sameLocation(event.location.directory, cwd)) continue;
