@@ -7,6 +7,10 @@ on:
         description: Rerun just the candidate's synchronized repair fixture
         type: boolean
         default: false
+      real_writer:
+        description: Run candidate repairs over real Relay HTTP and SQLite
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -63,6 +67,7 @@ jobs:
         shell: bash
         env:
           REPAIR_ONLY: ${{ inputs.repair_only }}
+          REAL_WRITER: ${{ inputs.real_writer }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/resource-results"
@@ -70,7 +75,7 @@ jobs:
           python -m pip freeze --exclude-editable > "$out/dependencies.txt"
           failed=0
           for arm in base candidate; do
-            if [[ "$REPAIR_ONLY" == true && "$arm" == base ]]; then continue; fi
+            if [[ ( "$REPAIR_ONLY" == true || "$REAL_WRITER" == true ) && "$arm" == base ]]; then continue; fi
             git -C "$arm" show -s --format='%H %T' > "$out/$arm-identity.txt"
             state="$(mktemp -d "$RUNNER_TEMP/res.XXXXXX")"
             mkdir -p "$state"/{src,home,config,data,cache,state,tmp}
@@ -86,6 +91,18 @@ jobs:
                 XDG_DATA_HOME="$state/data" XDG_STATE_HOME="$state/state" PYTHONPATH="$PWD"
                 PYTHONNOUSERSITE=1 PYTHONUTF8=1 PALLIUM_HOME="$state/home")
               "${clean[@]}" python -c 'import pathlib, storage.sqlite_queue; assert pathlib.Path(storage.sqlite_queue.__file__).resolve().is_relative_to(pathlib.Path.cwd())' || exit 2
+              if [[ "$REAL_WRITER" == true ]]; then
+                probe="$GITHUB_WORKSPACE/diagnostic/scripts/test_pr495_repair_writer.py"
+                sha256sum "$probe" "$fixture" > "$out/probe-sha256.txt" || exit 2
+                cp "$probe" tests/ || exit 2
+                "${clean[@]}" timeout -k 5s 2m python -m pytest -p no:cacheprovider -n 0 -q -s \
+                  --basetemp="$state/tmp/pytest" --junitxml="$out/repair-writer.xml" tests/test_pr495_repair_writer.py \
+                  2>&1 | tee "$out/repair-writer.log"
+                status=("${PIPESTATUS[@]}")
+                printf 'writer=%s log=%s\n' "${status[0]}" "${status[1]}" | tee "$out/$arm-status.txt"
+                [[ "${status[0]}" == 0 && "${status[1]}" == 0 ]]
+                exit $?
+              fi
               pattern='PR495 resource:'
               if [[ "$arm" == base ]]; then pattern='PR495 resource: quiet'; fi
               if [[ "$REPAIR_ONLY" == true ]]; then pattern='PR495 resource: synchronized due repairs'; fi

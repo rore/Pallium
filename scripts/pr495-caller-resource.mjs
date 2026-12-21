@@ -68,6 +68,104 @@ test("PR495 resource: synchronized due repairs", async (t) => {
   }
 });
 
+test("PR495 resource: real writer repair", async (t) => {
+  const tcp = globalThis.fetch;
+  const origin = new URL(process.env.PR495_RELAY_ORIGIN);
+  assert.equal(origin.hostname, "127.0.0.1");
+  assert.ok(origin.port && origin.port !== "19836");
+  const post = (path, body, signal, repair = false) => tcp(new URL(path, origin), {
+    method: "POST", signal, headers: { "Content-Type": "application/json", ...(repair ? { "X-PR495-Repair": "1" } : {}) },
+    body: JSON.stringify(body),
+  });
+  const sessions = [];
+  for (const row of resourceBindings(101, "real")) {
+    const response = await post("/relay/turn", {
+      runtime: "opencode", session_ref: row.session_ref, container_ref: container,
+    });
+    assert.equal(response.status, 200, "seed the real binding");
+    sessions.push((await response.json()).session);
+  }
+  const [healthy, stalled] = sessions;
+  const targets = new Set(sessions.slice(1).map((row) => row.session_ref));
+  const held = barrier(), clock = enrollmentClock(t), seeded = new Set(), repaired = new Set();
+  const results = [];
+  let startupTimer, waitTimer, released = false, active = 0, peak = 0, attempts = 0, pollStatus;
+  const f = await callerFixture({
+    list: [sessions],
+    waitStatus: () => { waitTimer = [...clock.timers.keys()].at(-1); },
+    get: async ({ sessionID: id }) => {
+      if (released && id === stalled.session_ref) await held.wait();
+      return { id, location: { directory: location } };
+    },
+    fetch: async (route, body, init) => {
+      if (route === "/relay/sessions") [startupTimer] = clock.timers.keys();
+      if (body.operation === "poll") {
+        const reply = await post("/relay/opencode/wake?include_activation=false", body, init.signal);
+        pollStatus = reply.status;
+        return reply;
+      }
+      if (body.operation !== "enroll") return;
+      const repair = targets.has(body.session_ref);
+      if (repair && !released) {
+        seeded.add(body.session_ref);
+        return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+      }
+      if (!repair) return post(route, body, init.signal);
+      attempts++;
+      peak = Math.max(peak, ++active);
+      try {
+        const reply = await post(route, body, init.signal, true);
+        results.push(reply.status);
+        if (reply.ok) repaired.add(body.session_ref);
+        return reply;
+      } catch (error) {
+        results.push(error.name);
+        throw error;
+      } finally {
+        active--;
+      }
+    },
+  });
+  const repairTimers = () => [...clock.timers]
+    .filter(([timer]) => timer !== startupTimer && timer !== waitTimer)
+    .sort(([, a], [, b]) => a.due - b.due);
+  let started, retries = 0;
+  try {
+    await until(() => seeded.size === 100 && f.waits.length === 1, "seeded refusals and healthy wait");
+    await outageFlush();
+    const initial = repairTimers();
+    assert.deepEqual(initial.map(([, { due }]) => due), [30000]);
+    started = Date.now();
+    released = true;
+    await clock.fire(initial[0][0]);
+    await held.entered;
+    f.hint([healthy.endpoint_id]);
+    await until(() => attempts === 99 && active === 0 && pollStatus !== undefined, "first real burst and healthy poll settled");
+    held.release();
+    await until(() => attempts === 100 && active === 0, "stalled binding reached the real server");
+    while (repaired.size < 100 && retries < 3) {
+      await outageFlush();
+      const [next] = repairTimers();
+      if (!next) break;
+      const before = attempts;
+      retries++;
+      await clock.fire(next[0]);
+      await until(() => attempts > before && active === 0, "repair retry wave settled");
+    }
+    assert.equal(repaired.size, 100, "all exact repairs accepted");
+    assert.equal(pollStatus, 200);
+    assert.equal(f.native.prompt.length, 0);
+  } finally {
+    held.release();
+    console.log("tcp_repair_metrics", JSON.stringify({
+      intended: 100, seeded: seeded.size, repaired: repaired.size, attempts, peakClient: peak,
+      acceleratedRetryWaves: retries, wallMs: started ? Date.now() - started : null, pollStatus,
+      nativePrompts: f.native.prompt.length, responses: results,
+    }));
+    await f.close();
+  }
+});
+
 for (const [index, size] of [1, 1, 0, 100, 1000].entries()) {
   test(`PR495 resource: quiet ${size} run ${index + 1}`, async () => {
     const sessions = resourceBindings(size, `quiet${index}`);
