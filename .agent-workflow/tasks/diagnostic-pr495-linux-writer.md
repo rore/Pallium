@@ -16,9 +16,19 @@
 **Verification plan:** Check manual-only ref guard, exact trees, shared dependencies, separate disposable profiles, both arms and test pass/fail status aggregation. Examine JUnit and existing writer diagnostics for each original node. A sampled run cannot establish the full-suite cause.
 **Plan review:** Agent technical review: see Plan review below.
 **Approvals:** Not required at this risk level.
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Plan review
 
 Independent pre-edit review cleared the bounded design against base `6b756d7b` and candidate `64481e27`. Same-runner controls, exact tree checks, disposable profiles and the scope limit are appropriate. Review the actual workflow before publishing. The existing base full CI is separate evidence: Linux 3.12 passed and Linux 3.13 stopped on an unchanged Hermes case.
+
+## Implementation
+
+The diagnostic workflow uses the existing CI workflow path for dispatch on the temporary ref. Each job checks out and verifies both published inputs, then runs the paired cohort with shared dependencies and separate profiles. Each arm has its own test timeout, log, and JUnit output.
+
+Local YAML checks verified the dispatch-only guard and the unconditional artifact step. Bash syntax passed. A mocked run observed both arms execute and the comparison exit nonzero when the base arm failed.
+
+## Result review
+
+Independent pre-dispatch review cleared the workflow after strict setup errors and both pipeline statuses were handled explicitly. The hosted samples are needed to complete the comparison.
