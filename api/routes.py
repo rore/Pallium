@@ -92,7 +92,10 @@ from core.codex_wake import CodexWakeReservation, _relay_snapshot_timings
 from core.container_ref import canonicalize_container_ref, validate_explicit_container_ref
 from core.history_presentation import compact_history
 from core.errors import HistoryDiagnosticConflictError, HistoryDiagnosticCorruptError, ImmediateTransactionBusyError, LookupRequestLinkError, SourceTurnSnapshotConflictError, SupersessionConflictError, _relay_writer_context, _relay_writer_observation, _relay_request_writer_observation
-from core.relay import RELAY_MESSAGE_MAX_CHARS, RelayConflictError, RelayNotFoundError, RelayService, RelayUnavailableError
+from core.relay import (
+    RELAY_MESSAGE_MAX_CHARS, OpenCodeWakeCustodyError, RelayConflictError, RelayNotFoundError, RelayService,
+    RelayUnavailableError,
+)
 from core.models import FusionStageTrace, FusionTraceHit, InjectableBlock, QueryResultItem, QueryRuntimeContext, QueryTrace, RetrievalStageTrace, RetrievalTraceHit, new_id, utc_now
 from core.service import PalliumService, _sanitize_work_ref_metadata
 from core.visibility import QueryVisibilityTrace, Visibility, VisibilityExclusion
@@ -772,6 +775,9 @@ def create_router(
     def _relay_http_error(exc):
         if isinstance(exc, RelayNotFoundError):
             return HTTPException(status_code=404, detail="relay entity not found in the requested scope")
+        if isinstance(exc, OpenCodeWakeCustodyError):
+            return HTTPException(status_code=409, detail=str(exc),
+                                 headers={"Pallium-OpenCode-Wake-Input": exc.native_input_id})
         if isinstance(exc, RelayConflictError):
             detail = str(exc)
             if detail.startswith("association_limit:"):
