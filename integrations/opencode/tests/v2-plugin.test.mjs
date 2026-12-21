@@ -844,6 +844,7 @@ async function callerFixture(options = {}) {
     calls, trace, native, hooks, history, retired, dispose, listed: () => listed, eventRetired: () => eventRetired,
     emit: async (event) => { events.push(event); eventReady?.(); await pause(); },
     waits,
+    hint: (endpointIds) => { const resolve = hint; hint = null; resolve?.(endpointIds); },
     releaseWait: () => { const resolve = hint; hint = null; resolve?.([]); },
     timer: async () => { interval(); await pause(); }, // time passes, no hint
     tick: async () => {
@@ -879,6 +880,273 @@ test("idle chats cost Relay nothing until a hint; a lost wait token re-enrolls o
     for (let n = 0; n < 3; n++) await f.timer();
     assert.equal(count("enroll"), 2);
   } finally { await f.close(); }
+});
+
+test("addressed hints dispatch without the tick, cap polls and coalesce in-flight duplicates", async () => {
+  const bindings = [relaySession, ...["b", "c", "d"].map((suffix, index) => ({
+    ...relaySession, session_ref: `ses_hint_${suffix}`, endpoint_id: "relay-session-" + String(index + 2).repeat(32),
+  }))];
+  const held = bindings.slice(0, 3).map(() => barrier());
+  const attempts = [];
+  const f = await callerFixture({
+    list: [bindings],
+    fetch: async (_route, body) => {
+      const index = bindings.findIndex((row) => row.session_ref === body.session_ref);
+      if (index < 0) return;
+      if (body.operation === "enroll")
+        return jsonResponse({ session: bindings[index], wake: null, wait_token: "hint-dispatch" });
+      if (body.operation !== "poll") return;
+      const first = !attempts.includes(index);
+      attempts.push(index);
+      if (first && held[index]) await held[index].wait();
+      return jsonResponse({ session: bindings[index], wake: null });
+    },
+  });
+  try {
+    const [first, ...rest] = bindings.map((row) => row.endpoint_id);
+    f.hint([first, ...rest]);
+    await Promise.all(held.map((gate) => gate.entered));
+    assert.deepEqual([...attempts].sort(), [0, 1, 2], "three polls hold all dispatcher slots");
+    await until(() => f.waits.length === 2, "owner wait remains independent");
+    f.hint([first, first, first]);
+    await until(() => f.waits.length === 3, "duplicates were consumed while the poll remained held");
+    held[0].release();
+    await until(() => attempts.length === 5, "queued binding and one coalesced follow-up");
+    assert.deepEqual(attempts.slice(3), [3, 0]);
+  } finally { held.forEach((gate) => gate.release()); await f.close(); }
+});
+
+test("a hinted registration repair polls again after a null enrollment without another hint", async () => {
+  let polls = 0;
+  const f = await callerFixture({
+    fetch: (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "poll") return;
+      if (++polls === 1) return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+      return jsonResponse({ session: relaySession, wake: null });
+    },
+  });
+  try {
+    f.hint([relaySession.endpoint_id]);
+    await until(() => polls === 2, "retry addressed mail selection after the enrollment-only response");
+    assert.deepEqual(f.calls.filter(({ body }) => ["enroll", "poll"].includes(body.operation))
+      .map(({ body }) => body.operation), ["enroll", "poll", "enroll", "poll"]);
+  } finally { await f.close(); }
+});
+
+test("three native waits do not occupy any dispatcher poll slot", async () => {
+  const bindings = [relaySession, ...["b", "c", "d"].map((suffix, index) => ({
+    ...relaySession, session_ref: `ses_native_wait_${suffix}`, endpoint_id: "relay-session-" + String(index + 2).repeat(32),
+  }))];
+  const held = deferredReceipt();
+  const polls = [];
+  const f = await callerFixture({
+    list: [bindings],
+    wait: () => held.promise,
+    response: (_route, body) => {
+      const index = bindings.findIndex((row) => row.session_ref === body.session_ref);
+      if (index < 0) return;
+      if (body.operation === "poll") polls.push(index);
+      const wake = index < 3 && body.operation !== "enroll"
+        ? snapshot({ native_input_id: `msg_held_native_${index}` }) : null;
+      return { session: bindings[index], wake, deliveries: [] };
+    },
+  });
+  try {
+    f.hint(bindings.slice(0, 3).map((row) => row.endpoint_id));
+    await until(() => f.native.wait === 3, "all three native waits are held");
+    await until(() => f.waits.length === 2, "independent owner wait");
+    f.hint([bindings[3].endpoint_id]);
+    await until(() => polls.includes(3), "the fourth chat polls while all three native waits stay held");
+    assert.equal(f.native.wait, 3);
+  } finally { held.resolve(); await f.close(); }
+});
+
+test("stalled native ownership reads cannot keep all dispatcher slots", async () => {
+  const bindings = [relaySession, ...["b", "c", "d"].map((suffix, index) => ({
+    ...relaySession, session_ref: `ses_stalled_${suffix}`, endpoint_id: "relay-session-" + String(index + 2).repeat(32),
+  }))];
+  const blocked = bindings.slice(0, 3).map(() => barrier());
+  const timers = new Map(), attempts = [];
+  const previousSet = globalThis.setTimeout, previousClear = globalThis.clearTimeout;
+  let armed = false;
+  const f = await callerFixture({
+    list: [bindings],
+    get: async ({ sessionID: id }) => {
+      const index = bindings.findIndex((row) => row.session_ref === id);
+      if (armed && blocked[index]) await blocked[index].wait();
+      return { id, location: { directory: location } };
+    },
+    response: (_route, body) => {
+      const session = bindings.find((row) => row.session_ref === body.session_ref);
+      if (body.operation === "poll") attempts.push(body.session_ref);
+      return session ? { session, wake: null } : undefined;
+    },
+  });
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 6000) return previousSet(fn, ms, ...args);
+      const key = { unref() {} };
+      timers.set(key, fn);
+      return key;
+    };
+    globalThis.clearTimeout = (key) => { if (!timers.delete(key)) previousClear(key); };
+    armed = true;
+    f.hint(bindings.map((row) => row.endpoint_id));
+    await Promise.all(blocked.map((gate) => gate.entered));
+    assert.deepEqual(attempts, []);
+    const deadlines = [...timers.values()];
+    assert.equal(deadlines.length, 3);
+    deadlines.forEach((fn) => fn());
+    await until(() => attempts.length === 1, "fourth chat progresses without the blocked lookups");
+    assert.deepEqual(attempts, [bindings[3].session_ref]);
+    blocked.forEach((gate) => gate.release());
+    await outageFlush();
+    assert.deepEqual(attempts, [bindings[3].session_ref], "late lookup results cannot dispatch");
+  } finally {
+    blocked.forEach((gate) => gate.release());
+    await f.close();
+    globalThis.setTimeout = previousSet;
+    globalThis.clearTimeout = previousClear;
+  }
+});
+
+for (const loss of ["deadline", "response body"]) test(`one hinted poll survives ${loss} without another hint`, async () => {
+  const timers = new Map();
+  const previousSet = globalThis.setTimeout, previousClear = globalThis.clearTimeout;
+  const previousPerformance = globalThis.performance;
+  let attempts = 0, clock = 0;
+  const f = await callerFixture({
+    fetch: (_route, body, init) => {
+      if (body.operation !== "poll") return;
+      if (++attempts > 1) return jsonResponse({ session: relaySession, wake: null });
+      const lost = () => new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("poll response lost")), { once: true });
+      });
+      if (loss === "deadline") return lost();
+      return { ok: true, status: 200, text: lost };
+    },
+  });
+  try {
+    globalThis.performance = { now: () => clock };
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 6000) return previousSet(fn, ms, ...args);
+      const key = { unref() {} };
+      timers.set(key, fn);
+      return key;
+    };
+    globalThis.clearTimeout = (key) => { if (!timers.delete(key)) previousClear(key); };
+    f.hint([relaySession.endpoint_id]);
+    await until(() => attempts === 1, "first poll starts");
+    await outageFlush();
+    const [timeout] = timers.values();
+    assert.equal(timers.size, 1, "only the unfinished HTTP deadline is active");
+    timeout();
+    await outageFlush();
+    clock = 2500;
+    await f.timer();
+    await until(() => attempts === 2, "original hint survives an incomplete response");
+  } finally {
+    await f.close();
+    globalThis.performance = previousPerformance;
+    globalThis.setTimeout = previousSet;
+    globalThis.clearTimeout = previousClear;
+  }
+});
+
+test("a busy addressed poll waits through backoff despite repeat hints", async () => {
+  let clock = 0;
+  const previousPerformance = globalThis.performance;
+  let attempts = 0;
+  const f = await callerFixture({
+    fetch: (_route, body) => {
+      if (body.operation !== "poll") return;
+      if (++attempts === 1) return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+      return jsonResponse({ session: relaySession, wake: null });
+    },
+  });
+  try {
+    globalThis.performance = { now: () => clock };
+    f.hint([relaySession.endpoint_id]);
+    await until(() => attempts === 1 && f.waits.length === 2, "first hinted poll refused");
+    await outageFlush();
+    f.hint([relaySession.endpoint_id, relaySession.endpoint_id]);
+    await until(() => f.waits.length === 3, "duplicate hints received");
+    clock = 2499;
+    await f.timer();
+    assert.equal(attempts, 1);
+    clock = 2500;
+    await f.timer();
+    await until(() => attempts === 2, "original hint retried after backoff");
+    clock = 5000;
+    await f.timer();
+    assert.equal(attempts, 2, "authoritative empty response clears the retry");
+  } finally { globalThis.performance = previousPerformance; await f.close(); }
+});
+
+test("old addressed poll completion cannot consume successor work on the same endpoint", async () => {
+  const stale = barrier(), current = barrier();
+  const successor = { ...relaySession, scope_generation: 1 };
+  let moved = false;
+  const polls = [];
+  const f = await callerFixture({
+    list: [[relaySession], [successor]],
+    fetch: async (_route, body) => {
+      if (body.operation === "enroll") {
+        return jsonResponse({ session: moved ? successor : relaySession, wake: null, wait_token: "addressed" });
+      }
+      if (body.operation !== "poll") return;
+      polls.push(body.scope_generation);
+      if (polls.length === 1) await stale.wait();
+      if (polls.length === 2) await current.wait();
+      return jsonResponse({ session: body.scope_generation === 0 ? relaySession : successor, wake: null });
+    },
+  });
+  try {
+    f.hint([relaySession.endpoint_id]);
+    await stale.entered;
+    moved = true;
+    await f.emit({ type: "session.created", data: { sessionID }, location: { directory: location } });
+    await until(() => f.calls.some(({ body }) => body.operation === "enroll" && body.scope_generation === 1),
+      "replacement enrolled with the same endpoint");
+    f.hint([relaySession.endpoint_id]);
+    await current.entered;
+    f.hint([relaySession.endpoint_id, relaySession.endpoint_id]);
+    stale.release();
+    await outageFlush();
+    assert.deepEqual(polls, [0, 1], "stale completion cannot release the successor's flight");
+    current.release();
+    await until(() => polls.length === 3, "successor keeps its coalesced follow-up");
+    assert.deepEqual(polls, [0, 1, 1]);
+  } finally { stale.release(); current.release(); await f.close(); }
+});
+
+test("a recovery tick does not iterate a large quiet session set", async () => {
+  const bindings = [relaySession, ...Array.from({ length: 100 }, (_, index) => ({
+    ...relaySession, session_ref: `ses_quiet_scan_${index}`,
+    endpoint_id: "relay-session-" + String(index + 10).padStart(32, "0"),
+  }))];
+  const f = await callerFixture({
+    list: [bindings],
+    response: (_route, body) => body.operation === "enroll" ?
+      { session: bindings.find((row) => row.session_ref === body.session_ref), wake: null } : undefined,
+  });
+  const iterate = Map.prototype[Symbol.iterator];
+  try {
+    await until(() => f.calls.filter(({ body }) => body.operation === "enroll").length === bindings.length,
+      "all quiet chats enrolled");
+    await outageFlush();
+    let visited = 0;
+    Map.prototype[Symbol.iterator] = function* () {
+      for (const pair of iterate.call(this)) {
+        if (typeof pair[0] === "string" && pair[0].startsWith("ses_quiet_scan_") && pair[1]?.abort)
+          visited++;
+        yield pair;
+      }
+    };
+    await f.timer();
+    assert.equal(visited, 0, "settled sessions are not traversed by maintenance");
+    assert.equal(f.calls.filter(({ body }) => body.operation === "poll").length, 0);
+  } finally { Map.prototype[Symbol.iterator] = iterate; await f.close(); }
 });
 
 function enrollmentClock(t) {

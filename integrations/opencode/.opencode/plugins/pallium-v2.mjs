@@ -6,6 +6,8 @@ import * as pallium from "./pallium-common.mjs";
 
 const WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before acting.]";
 const POLL_MS = 2500;
+const MAX_DISPATCH_POLLS = 3;
+const MAX_POLL_RETRY_MS = 30000;
 const ENROLL_RETRY_MS = 30000;
 const ENROLL_RETRY_CAP_MS = 300000;
 const BUDGET = 2300;
@@ -86,6 +88,12 @@ export default {
     // commit. Item recreation under this owner must never authorize an unmarked prompt for them.
     const openMarks = new Map();
     const sessions = new Map();
+    const wakeBindings = new Map();
+    const activeWakes = new Set();
+    const pendingReceipts = new Set();
+    const readyPolls = new Set();
+    const delayedPolls = new Set();
+    let polling = 0;
     const enrollmentRepairs = new Map();
     let enrollmentTimer = null;
     let enrollmentOrder = 0;
@@ -104,15 +112,28 @@ export default {
     const state = (id) => {
       if (disposed) return null;
       let item = sessions.get(id);
-      if (!item) { item = { busy: false, wakeBusy: false, seen: new Set(), captures: new Set(), completedCaptures: new Set(), lastAssistant: null,
+      if (!item) { item = { wakeBusy: false, seen: new Set(), captures: new Set(), completedCaptures: new Set(), lastAssistant: null,
         roleTurns: new Map(), naturalClaims: new Map(), wakeRevision: {}, abort: new AbortController(),
         enrollmentFlights: { plain: false, guarded: 0 } }; sessions.set(id, item); }
       return item;
     };
     const live = (id, item, signal = item?.abort.signal) => !disposed && item &&
       sessions.get(id) === item && item.abort.signal === signal && !signal.aborted;
+    const currentWakeBinding = (binding) => binding && live(binding.id, binding.item, binding.signal) &&
+      wakeBindings.get(binding.endpointId) === binding;
+    const forgetWakeBinding = (item) => {
+      const binding = item?.wakeBinding;
+      if (!binding) return;
+      if (wakeBindings.get(binding.endpointId) === binding) wakeBindings.delete(binding.endpointId);
+      activeWakes.delete(binding);
+      pendingReceipts.delete(binding);
+      readyPolls.delete(binding);
+      delayedPolls.delete(binding);
+      item.wakeBinding = null;
+    };
     const retire = (id, item) => {
       if (item) item.witness = null;
+      forgetWakeBinding(item);
       item?.abort.abort();
       if (sessions.get(id) === item) {
         enrollmentRepairs.delete(item);
@@ -144,6 +165,7 @@ export default {
           !(session.state === "recent" || discovery && session.state === "dormant") || session.destination_health !== "active" ||
           typeof session.endpoint_id !== "string" || !Number.isInteger(session.scope_generation)) return false;
       if (item.endpointId && (item.endpointId !== session.endpoint_id || item.scopeGeneration !== session.scope_generation)) {
+        forgetWakeBinding(item);
         enrollmentRepairs.delete(item);
         item.custodyDeferred = item.enrollRefused = false;
         item.witness = null;
@@ -154,7 +176,6 @@ export default {
         item.captures = new Set();
         item.completedCaptures = new Set();
         item.lastAssistant = null;
-        item.busy = false;
         item.wakeBusy = false;
         item.issueProof = null; // Lost-grant proof never crosses a scope change.
         item.issueFence = null;
@@ -171,6 +192,11 @@ export default {
       }
       item.endpointId = session.endpoint_id;
       item.scopeGeneration = session.scope_generation;
+      if (!item.wakeBinding) {
+        item.wakeBinding = { id, item, signal: item.abort.signal, endpointId: item.endpointId,
+          inFlight: false, hinted: false, retryAt: 0, delay: POLL_MS };
+        wakeBindings.set(item.endpointId, item.wakeBinding);
+      }
       return true;
     };
     const owned = async (id, item = sessions.get(id), signal = item?.abort.signal, token, guard, exactNativeId = false) => {
@@ -181,7 +207,10 @@ export default {
         if (!current()) return false;
         const witness = item?.witness;
         let session;
-        try { session = await ctx.session.get({ sessionID: id }); }
+      try {
+        const lookup = () => ctx.session.get({ sessionID: id });
+        session = await (guard?.waitNative ? guard.waitNative(lookup) : lookup());
+      }
         catch { return null; } // A rejected lookup is not a confirmed move.
         if (guard && !current()) return false;
         if (witness && item.witness === witness && (session?.id !== id || session.revert != null)) item.witness = null;
@@ -264,6 +293,8 @@ export default {
           : null;
       }
       item.wake = wake;
+      if (wake) activeWakes.add(item.wakeBinding);
+      else activeWakes.delete(item.wakeBinding);
       item.wakeRevision = {}; // Null releases also advance freshness; null itself can recur.
       item.wakeRegistration = item.wakeRevision;
       for (const guard of item.contextGuards || []) guard.check();
@@ -319,11 +350,11 @@ export default {
       enrollmentRepairs.set(item, { id, current, transient, due: performance.now() + delay, delay });
       scheduleEnrollmentRepairs();
     };
-    const enroll = async (id, item, recovery = null, { initial = false, previous = null, exactNativeId = false } = {}) => {
+    const enroll = async (id, item, recovery = null, { initial = false, previous = null, exactNativeId = false, pollGuard } = {}) => {
       if (!item || !live(id, item) || !scope(id) || !item.endpointId) return;
       const signal = item.abort.signal;
       const bound = enrollCurrent(id, item);
-      const guard = recovery?.guard;
+      const guard = recovery?.guard ?? pollGuard;
       const invalidation = item.enrollmentInvalidation;
       const epoch = item.successorEpoch;
       const current = () => bound() && item.enrollmentInvalidation === invalidation;
@@ -979,42 +1010,107 @@ export default {
       } catch (error) { discardWitness(); log(`V2 wake deferred: ${String(error)}`); }
       finally { if (live(id, item, signal) && item.wakeBusy === flight) item.wakeBusy = false; }
     };
-    const poll = async (id) => {
-      const item = sessions.get(id);
-      const signal = item?.abort.signal;
-      const witness = item?.witness;
-      if (!live(id, item, signal) || item.busy || !item.endpointId) return;
-      item.busy = true;
-      item.hinted = false;
+    const poll = async (work) => {
+      const { id, item, signal } = work;
+      const witness = item.witness;
+      const guard = {
+        signal,
+        get valid() { return live(id, item, signal); },
+        async waitNative(read) {
+          // The native API doesn't cancel get(). Keep at most one outstanding
+          // lookup per binding even when the dispatcher has released its slot.
+          if (work.lookup) throw new Error("OpenCode poll ownership lookup is still pending");
+          const lookup = work.lookup = Promise.resolve(read());
+          const clearLookup = () => { work.lookup = null; };
+          void lookup.then(clearLookup, clearLookup);
+          let timer, stop;
+          try {
+            const stopped = new Promise((_, reject) => {
+              stop = () => reject(new Error("OpenCode poll ownership lookup stopped"));
+              timer = setTimeout(stop, pallium.HTTP_TIMEOUT_MS);
+              signal.addEventListener("abort", stop, { once: true });
+              if (signal.aborted) stop();
+            });
+            return await Promise.race([lookup, stopped]);
+          } finally {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", stop);
+          }
+        },
+      };
       try {
         const initial = scopeCurrent(id, item, signal);
-        const ownership = await owned(id, item, signal);
+        const ownership = await owned(id, item, signal, undefined, guard);
         if (!initial()) return;
         if (ownership === null) {
           if (item.witness === witness) item.witness = null;
-          return;
+          return true;
         }
         if (!ownership) { await detach(id, item); return; }
-        const binding = await resolveScope(id, item, signal);
-        if (!binding?.current()) return;
+        const binding = await resolveScope(id, item, signal, false, guard);
+        if (!binding?.current()) {
+          if (initial()) return true;
+          return;
+        }
         const request = wakeResponseContext(id, item);
         let registrationMissing = false;
+        let status;
+        let retryableBusy = false;
         let response = await wakeRequest(id, item, "poll", {}, (status, error) => {
           registrationMissing = status === 409 && error?.detail === "OpenCode registration is missing or stale";
-        });
+          retryableBusy = status === 503 && error?.detail?.code === "relay_busy" && error.detail.retryable === true;
+        }, { onHeaders: (value) => { status = value; } });
         if (!binding.current()) return;
         // Only an explicit registration conflict warrants another enrollment write.
         let applied = false;
-        if (!response && registrationMissing) { response = await enroll(id, item); applied = !!response; }
-        if (!await owned(id, item, signal) || !binding.current() || !response) {
+        if (!response && registrationMissing) { response = await enroll(id, item, null, { pollGuard: guard }); applied = !!response; }
+        const stillOwned = await owned(id, item, signal, undefined, guard);
+        if (!stillOwned || !binding.current() || !response) {
           if (item.witness === witness) item.witness = null;
-          return;
+          return retryableBusy || stillOwned === null || status == null || status >= 200 && status < 300;
         }
         if (applied ? item.wake !== response.wake : !applyWakeResponse(id, item, request, response, true)) return;
         if (response.wake && !response.wake.terminal && sameLocation(response.wake.native_location, cwd))
           void runWake(id, item, response.wake);
+        // Enrollment repairs authority; it does not look for the mail named by the hint.
+        if (applied && response.wake === null) return "reenrolled";
       } catch (error) { if (live(id, item, signal)) log(`V2 poll deferred: ${String(error)}`); }
-      finally { if (live(id, item, signal)) item.busy = false; }
+    };
+    const drainPolls = () => {
+      while (!disposed && polling < MAX_DISPATCH_POLLS && readyPolls.size) {
+        const [binding] = readyPolls;
+        readyPolls.delete(binding);
+        if (!currentWakeBinding(binding)) continue;
+        binding.inFlight = true;
+        const wasHinted = binding.hinted;
+        binding.hinted = false;
+        polling++;
+        void poll(binding).then((outcome) => {
+          polling--;
+          binding.inFlight = false;
+          if (currentWakeBinding(binding)) {
+            const recheck = outcome === "reenrolled";
+            const needsRetry = outcome === true && (wasHinted || binding.hinted || activeWakes.has(binding));
+            if (needsRetry || recheck && binding.rechecked) {
+              binding.hinted ||= wasHinted || recheck;
+              binding.retryAt = performance.now() + binding.delay;
+              binding.delay = Math.min(binding.delay * 2, MAX_POLL_RETRY_MS);
+              delayedPolls.add(binding);
+            } else {
+              binding.delay = POLL_MS;
+              binding.retryAt = 0;
+              binding.rechecked = recheck;
+              binding.hinted ||= recheck;
+              if (binding.hinted) readyPolls.add(binding);
+            }
+          }
+          drainPolls();
+        });
+      }
+    };
+    const queuePoll = (binding) => {
+      if (currentWakeBinding(binding) && !binding.inFlight && !delayedPolls.has(binding))
+        readyPolls.add(binding);
     };
     const requestNaturalTurn = (id, item, inputId, relayBudget, discovery, claim, roleTurn = null, deadline) => {
       if (claim.response) return Promise.resolve(claim.response);
@@ -1064,7 +1160,7 @@ export default {
       }
       return performance.now() >= entry.notBefore;
     };
-    const sendReceipt = async (entry, flight) => {
+    const sendReceipt = async (entry, flight, binding) => {
       const current = () => entry.current() && entry.flight === flight && entry.state === "flight";
       if (!current()) return { delivery_id: entry.delivery.delivery_id, success: false };
       const [result] = await pallium.acknowledgeRelay([entry.delivery], entry.container, entry.signal, (_delivery, observation) => {
@@ -1081,6 +1177,7 @@ export default {
               ![408, 429].includes(observation.status) && observation.error?.detail?.code !== "relay_busy";
             entry.state = terminal || entry.disabled ? "stopped" : "pending";
             receiptReady(entry); // Expiry/missing authority is a retained tombstone.
+            if (entry.state === "pending" && currentWakeBinding(binding)) pendingReceipts.add(binding);
           }
         }
       });
@@ -1088,6 +1185,7 @@ export default {
       return result;
     };
     const acknowledgeOrdinary = async (id, item, inputId, claim, deliveries, identity) => {
+      const binding = item.wakeBinding;
       claim.receipts ||= new Map();
       // Reserve the entire rendered subset before yielding, including later
       // entries in this legacy sequential initial ACK batch.
@@ -1108,13 +1206,14 @@ export default {
       });
       const results = [];
       for (const { entry, flight } of entries) {
-        results.push(flight ? await sendReceipt(entry, flight) :
+        results.push(flight ? await sendReceipt(entry, flight, binding) :
           { delivery_id: entry.delivery.delivery_id, success: entry.current() && entry.state === "confirmed" });
       }
       return results;
     };
-    const maintainReceipts = async (id, item) => {
-      if (!live(id, item) || item.ackMaintenanceFlight) return;
+    const maintainReceipts = async (binding) => {
+      const { id, item } = binding;
+      if (!currentWakeBinding(binding) || item.ackMaintenanceFlight) return;
       const flight = {}, signal = item.abort.signal;
       item.ackMaintenanceFlight = flight; // BEFORE selection or native ownership.
       const current = () => live(id, item, signal) && item.ackMaintenanceFlight === flight;
@@ -1130,9 +1229,10 @@ export default {
           // No await between the full-slot/authority recheck and dispatch.
           entry.flight = receiptFlight;
           entry.state = "flight";
-          await sendReceipt(entry, receiptFlight);
+          await sendReceipt(entry, receiptFlight, binding);
           return;
         }
+        if (!entries.some((entry) => entry.state === "pending")) pendingReceipts.delete(binding);
       } catch (error) { if (current()) log(`V2 receipt maintenance deferred: ${String(error)}`); }
       finally { if (current()) item.ackMaintenanceFlight = null; }
     };
@@ -1728,11 +1828,17 @@ export default {
       finally { discovering = false; }
     };
     void discover();
-    // Idle chats cost Relay nothing: the timer polls only chats with a wake in progress
-    // (Relay returned an assigned delivery). New mail arrives as a hint on the wait below.
+    // Only active recovery and one instance-level discovery use the maintenance tick.
     const timer = setInterval(() => {
       void discover();
-      for (const [id, item] of sessions) { void maintainReceipts(id, item); if (item.wake || item.hinted) void poll(id); }
+      for (const binding of pendingReceipts) void maintainReceipts(binding);
+      for (const binding of delayedPolls) {
+        if (binding.retryAt > performance.now()) continue;
+        delayedPolls.delete(binding);
+        queuePoll(binding);
+      }
+      for (const binding of activeWakes) queuePoll(binding);
+      drainPolls();
     }, POLL_MS);
     const waitForMail = async () => {
       let backoff = POLL_MS;
@@ -1766,9 +1872,13 @@ export default {
         if (unauthorized) { if (waitToken === token) { waitToken = null; reenroll = true; } continue; }
         if (!Array.isArray(result?.endpoint_ids)) { await rest(backoff); backoff = Math.min(backoff * 2, 30000); continue; }
         backoff = POLL_MS;
-        for (const endpointId of result.endpoint_ids)
-          // ponytail: the next timer tick polls hinted chats (<= POLL_MS latency, as before); poll on hint if that matters.
-          for (const item of sessions.values()) if (item.endpointId === endpointId) item.hinted = true;
+        for (const endpointId of result.endpoint_ids) {
+          const binding = wakeBindings.get(endpointId);
+          if (!binding) continue;
+          binding.hinted = true;
+          queuePoll(binding);
+        }
+        drainPolls();
       }
     };
     void waitForMail();
