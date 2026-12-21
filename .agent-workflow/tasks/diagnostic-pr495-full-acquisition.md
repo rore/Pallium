@@ -16,5 +16,9 @@
 **Verification plan:** Check Bash syntax, branch-only trigger, pinned inputs, unchanged observer and target assertions, and bounded two-arm execution. After hosted completion compare totals, all failures and exact target samples for both revisions and Python versions. Do not treat an instrumented result as required CI.
 **Plan review:** Agent technical review: reuse the previous approved observer and pinned source checks. Independent delta review identified the inherited 5-minute arm, 15-minute job, file-only selection and forced endpoint values as the exact settings to replace before dispatch. Review the implemented changes before publication.
 **Approvals:** Not required at this risk level.
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Implementation and checks
+
+The workflow-only delta keeps the previous observer and JUnit validator byte-identical. YAML and Bash checks confirm the dispatch guard, four-worker full non-slow suite, no fail-fast, both arms and bounds. A shell control confirmed inherited Pallium endpoint and SQLite overrides and `PYTEST_ADDOPTS` are cleared. Independent diff review cleared source identity, isolation, result retention and the workflow scope.

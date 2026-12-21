@@ -1,4 +1,4 @@
-name: PR 495 matched Relay acquisition timing
+name: PR 495 full Linux acquisition comparison
 
 on:
   workflow_dispatch:
@@ -7,13 +7,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr495-relay-acquisition-diagnostic
+  group: pr495-full-acquisition-diagnostic
 
 jobs:
   compare:
-    if: github.ref == 'refs/heads/diagnostic/pr495-relay-acquisition'
+    if: github.ref == 'refs/heads/diagnostic/pr495-full-acquisition'
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 36
     strategy:
       fail-fast: false
       matrix:
@@ -66,7 +66,7 @@ jobs:
           python -c "import platform, sqlite3, sqlalchemy; print('Runtime versions:', platform.python_version(), 'SQLite', sqlite3.sqlite_version, 'SQLAlchemy', sqlalchemy.__version__)"
           python -m pip freeze --exclude-editable
 
-      - name: Run matched cases and preserve both results
+      - name: Run matched full suites and preserve both results
         shell: bash
         env:
           RESULTS: ${{ runner.temp }}/pr495-results
@@ -82,18 +82,18 @@ jobs:
               cp "$GITHUB_WORKSPACE"/diagnostic/tests/{conftest,codex_wake_setup}.py tests/
               python -m pip install --no-deps -e .
               state=$(mktemp -d "$RUNNER_TEMP/pr495-$arm.XXXXXX")
-              mkdir -p "$state"/{home,pallium,config,cache,data,state,tmp,claude,codex}
-              touch "$state/empty.env"
+              mkdir -p "$state"/{home,config,cache,data,state,tmp}
+              for variable in "${!PALLIUM_@}"; do
+                unset "$variable"
+              done
               export HOME="$state/home" USERPROFILE="$state/home" TMPDIR="$state/tmp"
               export XDG_CONFIG_HOME="$state/config" XDG_CACHE_HOME="$state/cache" XDG_DATA_HOME="$state/data"
               export XDG_STATE_HOME="$state/state"
-              export PALLIUM_HOME="$state/pallium" PALLIUM_ENV_FILE="$state/empty.env"
-              export PALLIUM_PORT=1 PALLIUM_BASE_URL=http://127.0.0.1:1
-              export PALLIUM_CLAUDE_WAKE_DIR="$state/claude" PALLIUM_CODEX_WAKE_DIR="$state/codex"
               export PYTHONPATH="$PWD" PYTHONNOUSERSITE=1
+              unset PYTEST_ADDOPTS
               export PALLIUM_PAIRED_ACQUISITION=1
               python -c "from pathlib import Path; import mcp, app.mcp.server, storage.sqlite_queue; assert Path(storage.sqlite_queue.__file__).resolve().is_relative_to(Path.cwd())"
-              timeout --kill-after=10s 5m python -m pytest tests/{test_app_trace_lifecycle,test_claude_wake_scope_move,test_hermes_mcp}.py \
+              timeout --kill-after=10s 16m python -m pytest tests/ \
                 --basetemp="$state/tmp/pytest" -n 4 -q --durations=20 --junitxml="$RESULTS/$arm.xml"
             ) 2>&1 | tee "$RESULTS/$arm.log"
             status=("${PIPESTATUS[@]}")
@@ -108,7 +108,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr495-acquisition-${{ matrix.python }}-${{ github.run_attempt }}
+          name: pr495-full-acquisition-${{ matrix.python }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pr495-results
           if-no-files-found: error
           retention-days: 7
