@@ -17,12 +17,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.12.16', '3.13.18']
+        include:
+          - python: '3.12.16'
+            target: 'tests/test_opencode_wake_on_send.py::test_a_quiet_chat_can_pass_to_another_window_and_the_old_owner_is_then_refused'
+          - python: '3.13.18'
+            target: 'tests/test_relay_capacity_isolation.py::test_shared_wake_admission_preserves_ack_under_poll_and_projection[True-projection-semantic]'
     env:
       BASE_SHA: 6b756d7b2b8070a9e2aced302aadf8ce9991a9b7
-      HEAD_SHA: 1de47de03f553f4a2bfcb487afddf78f051c990d
+      HEAD_SHA: 9907b04500c12cd113d0f14d61c7c5e72ce04323
       BASE_TREE: eda850767126155582dec102cb197c0aac4a3c18
-      HEAD_TREE: c070e11a7c03812976c65c709b7a67aa8003a7ff
+      HEAD_TREE: a0aa2d175ee43f4816215db0afe0f8106d24054f
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,11 +54,10 @@ jobs:
           test "$(git -C base show -s --format='%H %T')" = "$BASE_SHA $BASE_TREE"
           test "$(git -C candidate show -s --format='%H %T')" = "$HEAD_SHA $HEAD_TREE"
           cmp base/pyproject.toml candidate/pyproject.toml
-          for path in tests/{test_app_trace_lifecycle,test_claude_wake_scope_move,test_hermes_mcp,conftest,codex_wake_setup}.py; do
+          for path in tests/{test_opencode_wake_on_send,test_relay_capacity_isolation,conftest,codex_wake_setup}.py; do
             cmp "base/$path" "candidate/$path"
           done
           git -C diagnostic log -1 --format=%H
-          sha256sum diagnostic/tests/{conftest,codex_wake_setup}.py
 
       - uses: actions/setup-python@v5
         with:
@@ -79,7 +83,6 @@ jobs:
             (
               set -euo pipefail
               cd "$GITHUB_WORKSPACE/$arm"
-              cp "$GITHUB_WORKSPACE"/diagnostic/tests/{conftest,codex_wake_setup}.py tests/
               python -m pip install --no-deps -e .
               state=$(mktemp -d "$RUNNER_TEMP/pr495-$arm.XXXXXX")
               mkdir -p "$state"/{home,pallium,config,cache,data,state,tmp,claude,codex}
@@ -91,16 +94,15 @@ jobs:
               export PALLIUM_PORT=1 PALLIUM_BASE_URL=http://127.0.0.1:1
               export PALLIUM_CLAUDE_WAKE_DIR="$state/claude" PALLIUM_CODEX_WAKE_DIR="$state/codex"
               export PYTHONPATH="$PWD" PYTHONNOUSERSITE=1
-              export PALLIUM_PAIRED_ACQUISITION=1
               python -c "from pathlib import Path; import mcp, app.mcp.server, storage.sqlite_queue; assert Path(storage.sqlite_queue.__file__).resolve().is_relative_to(Path.cwd())"
-              timeout --kill-after=10s 5m python -m pytest tests/{test_app_trace_lifecycle,test_claude_wake_scope_move,test_hermes_mcp}.py \
-                --basetemp="$state/tmp/pytest" -n 4 -q --durations=20 --junitxml="$RESULTS/$arm.xml"
+              timeout --kill-after=10s 5m env -u BASE_SHA -u HEAD_SHA -u BASE_TREE -u HEAD_TREE \
+                python -m pytest "$TARGET" --basetemp="$state/tmp/pytest" -n 4 -q -o junit_logging=all \
+                --junitxml="$RESULTS/$arm.xml"
             ) 2>&1 | tee "$RESULTS/$arm.log"
             status=("${PIPESTATUS[@]}")
             set -e
             printf '%s exit=%s log_exit=%s\n' "$arm" "${status[0]}" "${status[1]}"
             if [[ ${status[0]} != 0 || ${status[1]} != 0 ]]; then failed=1; fi
-            if ! python "$GITHUB_WORKSPACE/diagnostic/scripts/pr495-acquisition-samples.py" "$RESULTS/$arm.xml"; then failed=1; fi
           done
           exit "$failed"
 

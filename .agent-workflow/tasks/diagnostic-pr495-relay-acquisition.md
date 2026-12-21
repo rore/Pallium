@@ -37,3 +37,7 @@ Python AST, YAML guard, Bash syntax and diff checks passed. A synthetic control 
 All 12 exact target samples had complete split timing and zero recorded refusals. Their slowest successful acquisitions ranged from 0.561 to 1.298 ms wall. Three had one same-thread GC completion and none had another-thread completion. The slowest sample was a main Claude case with 0.492 ms of thread CPU and 0.895 ms wall in pool checkout. Neither that sample nor the observed GC completions explain the original full-suite stalls.
 
 Independent final review confirmed both immutable tree identities, the four complete JUnit reports, all 12 exact target samples, and no refusals. The diagnostic is complete. Required application CI and stock-host qualification remain with #495.
+
+## Attempt-2 follow-up
+
+One additional matched dispatch compares `6b756d7b` with `9907b045`. Each original Linux lane runs only its exact failed node, on both immutable trees with the same image, dependencies, worker setting and separate disposable state. Use the unmodified fixtures and existing server logging, without the old observer overlay. Preserve logs and JUnit even when a node fails. A pass in this small cohort cannot qualify the required full suite or rule out an interaction with that load. This readout informs a reliability investigation; #495 remains held, with no third full retry and no test, deadline, or product changes.
