@@ -1,0 +1,43 @@
+<!-- agent-workflow:start -->
+**Outcome:** Stop creating stale Relay wake prompts behind ordinary OpenCode work that is already running.
+**Target:** OpenCode V2 wake submission on the supported plugin surface.
+**Scope:** Defer authorization of an exact never-issued wake while the native execution is busy. Keep the existing path for possibly issued, admitted, or terminal inputs.
+**Constraints:** Preserve ordinary pickup and exact custody, no replay, no host mutation or new protocol, and no change to the exact pre-model guard. The idle observation and insert cannot be atomic with the current host API.
+**Completion criteria:** In a held stock ordinary turn, no prompt is granted or queued. If the turn ACKs the delivery, no stale wake appears after it drains. If it does not, the original delivery wakes once after drain. A later addressed message wakes and reaches its first successful idle without intervention. Cover retirement and lost-grant boundaries.
+**Requirement baseline:**
+{"source":"work-record-initial","outcome":"Stop creating stale Relay wake prompts behind ordinary OpenCode work that is already running.","scope":"Defer authorization of an exact never-issued wake while the native execution is busy. Keep the existing path for possibly issued, admitted, or terminal inputs.","constraints":"Preserve ordinary pickup and exact custody, no replay, no host mutation or new protocol, and no change to the exact pre-model guard. The idle observation and insert cannot be atomic with the current host API.","completion_criteria":"In a held stock ordinary turn, no prompt is granted or queued. If the turn ACKs the delivery, no stale wake appears after it drains. If it does not, the original delivery wakes once after drain. A later addressed message wakes and reaches its first successful idle without intervention. Cover retirement and lost-grant boundaries."}
+**Relationships:**
+{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:fix-opencode-plugin-reliability"}],"pull_requests":[]}
+**Risk:** Elevated
+**Complexity:** Moderate
+**Reason:** Unclassified plugin surface changes wake scheduling and must preserve the existing grant and ownership fences.
+**Discovery:** The Relay writer already skips an ordinarily ACKed, never-issued anchor. The current native queue can promote after ACK when grant precedes ACK. On both 2.6.6 stock distributions, public cancellation returns the same 204 before and after promotion; a cancelled ID can be enqueued again. The supported plugin does not expose a conditional idle-only prompt.
+**Material assumptions:** Native wait returns immediately for an idle session and only after the current execution drains otherwise. Verify on stock; reject the approach if it delays quiet chats, steers active work, or breaks the original delivery. A new prompt can still start between wait and queue admission; keep this residual race separate from the held-turn prevention.
+**Plan:** Reuse the existing per-binding wake flight. After exact native context and ownership checks, wait for the native execution to drain only before a never-issued prompt. Recheck exact ownership and binding, then use existing issue/skip logic unchanged. Do not introduce a cancellation or new proof claim.
+**Verification plan:**
+- No grant/input during held native work → caller regression and managed 2.6.6 public inbox read.
+- Original pending delivery completes once, competing ACK skips exactly, and the next fresh wake succeeds → native E2E readback of issue, provider request, receipt and first idle.
+- Rejected wait, retirement, scope replacement and lost grant preserve custody → focused JavaScript and existing stock fault controls.
+- Whole-change qualification → selector, import-boundary and workflow checks; full non-slow suite on hosted CI.
+**Plan review:** Agent technical review: conditional GO on `6b756d7b`. Gate only an authoritative first issue with no local issue or submit evidence. Hold the existing exact issue fence across the wait; recheck ownership, scope, wake, and flight afterward. Rejected or retired waits grant nothing. Verify original pending and competing-ACK outcomes and a fresh subsequent wake. Preserve lost-grant, legacy, and post-submit paths.
+**Approvals:** Not required at this risk level.
+**State:** Ready for review
+<!-- agent-workflow:end -->
+
+This held-turn mitigation does not settle already-submitted inputs.
+
+The exact managed 2.6.6 report confirms that the current plugin grants and queues while an ordinary turn is held. The forced overlap alone did not cause an error: in that run the wake won the claim. Three focused caller regressions fail on the unchanged runtime: each saw one issue request while the synthetic execution wait was still held.
+
+## Evidence
+
+The managed 2.6.6 pair passed for the pending and competing ordinary ACK cases, including both fresh unattended deliveries. The competing ACK is injected through the normal test HTTP surfaces, not presented as model processing in the held turn. Its generation, input and delivery are matched at request ingress. Forty-four focused caller tests passed on the final runtime, including rejected polls and waits, exact scope replacement, native terminal and lost-grant controls.
+
+Independent result review found that three older stock fault controls relied on the old behavior of authorizing while busy. The first fixture correction failed to preserve their setup. The revised fixture supplies a pre-observed idle only on the first wait to force the remaining race; the original custody and reload assertions are retained. All three passed on the managed 2.6.6 host in 222.18 s. The final runtime additionally marks a dispatched recovery issue as started; the focused lost-grant cases cover that delta. Local workflow check is clean. The whole-change selector requires the full non-slow suite off-machine.
+
+## Result review
+
+Agent technical review: Independent review cleared the runtime and fixture changes after exact ingress tracking, corrected stock custody timing, and the distinct successor scope/generation/input assertions.
+
+Reviewed revision: Base `6b756d7b`; plugin `87e938803cbb837e15ff3f2186f00a40ae22b563`, caller tests `fe1185832cee41dfe43c4b6dd0c0dc8c56fb1a81`, stock fixture `46416a3a5173661a58dc0f49d0d139fc8d40df2c`.
+
+Verification adequacy: The focused and native controlled tests establish deferral for already-active work and preserve existing custody. The host does not provide a conditional idle-only insert, so the remaining race stays open. Hosted non-slow qualification is pending; no installed change or live witness.
