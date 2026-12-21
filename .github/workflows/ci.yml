@@ -40,7 +40,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 307651c76b3616f1e7061b8d1686a0fcf6ea38a0
+          ref: 3ad9f5bf0adee1425d918de001c1f9f490743e20
           path: candidate
           persist-credentials: false
       - name: Verify source and fixture identity
@@ -51,7 +51,7 @@ jobs:
             test -z "$(git -C "$dir" status --porcelain)"
           done
           test "$(git -C base show -s --format='%H %T')" = "6b756d7b2b8070a9e2aced302aadf8ce9991a9b7 eda850767126155582dec102cb197c0aac4a3c18"
-          test "$(git -C candidate show -s --format='%H %T')" = "307651c76b3616f1e7061b8d1686a0fcf6ea38a0 f886a7f333cf13d2e9316ad796dc6ba47f700b1b"
+          test "$(git -C candidate show -s --format='%H %T')" = "3ad9f5bf0adee1425d918de001c1f9f490743e20 448f92fec7891dcfdccd1dc92d8d01f97386a694"
           for file in pyproject.toml tests/conftest.py tests/test_opencode_wake_on_send.py; do
             cmp "base/$file" "candidate/$file"
           done
