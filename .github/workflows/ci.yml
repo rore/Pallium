@@ -1,4 +1,4 @@
-name: PR 495 two-worker Linux diagnostic
+name: PR 495 matched Relay transitions
 
 on:
   workflow_dispatch:
@@ -10,63 +10,116 @@ concurrency:
   group: pr495-relay-acquisition-diagnostic
 
 jobs:
-  diagnostic:
+  compare:
     if: github.ref == 'refs/heads/diagnostic/pr495-relay-acquisition'
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.12.16', '3.13.18']
-    defaults:
-      run:
-        working-directory: candidate
+        include:
+          - python: '3.12.16'
+            target: 'tests/test_codex_retained_wake.py::test_accepted_mcp_worker_recovers_pending_http_wake_after_idle_retirement'
+          - python: '3.13.18'
+            target: 'tests/test_claude_wake_scope_move.py::test_slow_move_answer_still_arms_bound_idle'
+    env:
+      BASE_SHA: 6b756d7b2b8070a9e2aced302aadf8ce9991a9b7
+      HEAD_SHA: 9907b04500c12cd113d0f14d61c7c5e72ce04323
+      BASE_TREE: eda850767126155582dec102cb197c0aac4a3c18
+      HEAD_TREE: a0aa2d175ee43f4816215db0afe0f8106d24054f
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 9907b04500c12cd113d0f14d61c7c5e72ce04323
+          ref: ${{ github.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
           path: candidate
           persist-credentials: false
       - name: Verify source inputs
         run: |
           set -eu
-          actual="$(git show -s --format='%H %T')"
-          printf 'Candidate: %s\n' "$actual"
-          test "$actual" = '9907b04500c12cd113d0f14d61c7c5e72ce04323 a0aa2d175ee43f4816215db0afe0f8106d24054f'
-          test -z "$(git status --porcelain)"
-          printf 'Runner: %s %s, CPUs: %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$(nproc)"
+          for dir in base candidate; do
+            git -C "$dir" show -s --format='%H %T'
+            test -z "$(git -C "$dir" status --porcelain)"
+          done
+          test "$(git -C base show -s --format='%H %T')" = "$BASE_SHA $BASE_TREE"
+          test "$(git -C candidate show -s --format='%H %T')" = "$HEAD_SHA $HEAD_TREE"
+          cmp base/pyproject.toml candidate/pyproject.toml
+          for path in tests/{test_codex_retained_wake,test_claude_wake_scope_move,conftest,codex_wake_setup}.py; do
+            cmp "base/$path" "candidate/$path"
+          done
+          git -C diagnostic log -1 --format=%H
 
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-          cache-dependency-path: candidate/pyproject.toml
-      - name: Install dependencies
-        run: pip install -e ".[dev,vector,mcp]"
-
-      - name: Verify MCP test dependency
+          cache-dependency-path: base/pyproject.toml
+      - name: Install shared CI dependencies
         run: |
-          python -c "import mcp; import app.mcp.server"
+          python -m pip install -e "./base[dev,vector,mcp]" "sqlalchemy==2.1.10" "fastapi==0.168.4" "pytest-xdist==3.9.0"
           python -c "import platform, sqlite3, sqlalchemy; print('Runtime versions:', platform.python_version(), 'SQLite', sqlite3.sqlite_version, 'SQLAlchemy', sqlalchemy.__version__)"
+          python -m pip freeze --exclude-editable
 
-      - name: Run full PR test selection with two workers
+      - name: Run matched cases and preserve both results
         shell: bash
         env:
           RESULTS: ${{ runner.temp }}/pr495-results
         run: |
           set -euo pipefail
           mkdir -p "$RESULTS"
-          git show -s --format='%H %T' > "$RESULTS/source-identity.txt"
-          python -m pip freeze --exclude-editable > "$RESULTS/dependencies.txt"
-          # Each hosted job has its own disposable runner and checkout, as in required CI.
-          python -m pytest tests/ -x -q --durations=20 --junitxml="$RESULTS/full.xml" -n 2 \
-            2>&1 | tee "$RESULTS/full.log"
+          failed=0
+          for arm in base candidate; do
+            set +e
+            (
+              set -euo pipefail
+              cd "$GITHUB_WORKSPACE/$arm"
+              python -m pip install --no-deps -e .
+              case "$TARGET" in
+                tests/test_codex_retained_wake.py::*) kind=codex ;;
+                tests/test_claude_wake_scope_move.py::*) kind=claude ;;
+                *) exit 2 ;;
+              esac
+              python "$GITHUB_WORKSPACE/diagnostic/diagnostics/pr495-transitions/instrument.py" "$PWD" "$kind"
+              export RELAY_TRANSITION_RESULTS="$RESULTS/$arm"
+              git show -s --format='%H %T' > "$RESULTS/$arm-source.txt"
+              python -m pip freeze --exclude-editable > "$RESULTS/$arm-dependencies.txt"
+              state=$(mktemp -d "$RUNNER_TEMP/pr495-$arm.XXXXXX")
+              mkdir -p "$state"/{home,pallium,config,cache,data,state,tmp,claude,codex}
+              touch "$state/empty.env"
+              export HOME="$state/home" USERPROFILE="$state/home" TMPDIR="$state/tmp"
+              export XDG_CONFIG_HOME="$state/config" XDG_CACHE_HOME="$state/cache" XDG_DATA_HOME="$state/data"
+              export XDG_STATE_HOME="$state/state"
+              export PALLIUM_HOME="$state/pallium" PALLIUM_ENV_FILE="$state/empty.env"
+              export PALLIUM_PORT=1 PALLIUM_BASE_URL=http://127.0.0.1:1
+              export PALLIUM_CLAUDE_WAKE_DIR="$state/claude" PALLIUM_CODEX_WAKE_DIR="$state/codex"
+              export PYTHONPATH="$PWD" PYTHONNOUSERSITE=1
+              python -c "from pathlib import Path; import mcp, app.mcp.server, storage.sqlite_queue; assert Path(storage.sqlite_queue.__file__).resolve().is_relative_to(Path.cwd())"
+              timeout --kill-after=10s 5m env -u BASE_SHA -u HEAD_SHA -u BASE_TREE -u HEAD_TREE \
+                python -m pytest -p relay_transition_observer "$TARGET" --basetemp="$state/tmp/pytest" -n 2 -q -o junit_logging=all \
+                --junitxml="$RESULTS/$arm.xml"
+            ) 2>&1 | tee "$RESULTS/$arm.log"
+            status=("${PIPESTATUS[@]}")
+            set -e
+            printf '%s exit=%s log_exit=%s\n' "$arm" "${status[0]}" "${status[1]}"
+            if [[ ${status[0]} != 0 || ${status[1]} != 0 ]]; then failed=1; fi
+          done
+          exit "$failed"
 
-      - name: Upload diagnostic results
+      - name: Upload both arms
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr495-two-workers-${{ matrix.python }}-${{ github.run_attempt }}
+          name: pr495-transitions-${{ matrix.python }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pr495-results
           if-no-files-found: error
           retention-days: 7
