@@ -24,6 +24,7 @@ BINDING = (
 @pytest.fixture(autouse=True)
 def observe_original_writer_failure(request):
     if request.node.nodeid not in (SETUP, BINDING):
+        yield
         return
 
     client = request.getfixturevalue("client")
