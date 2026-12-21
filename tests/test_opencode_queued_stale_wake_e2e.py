@@ -54,6 +54,11 @@ def test_same_id_native_prompt_resubmission_report(client, tmp_path):
     _scenario(client, tmp_path, legacy=False, probe=True)
 
 
+@pytest.mark.parametrize("busy_pickup", [False, True], ids=["pending", "ordinary-ack"])
+def test_stock_266_defers_relay_behind_active_turn(client, tmp_path, busy_pickup):
+    _scenario(client, tmp_path, legacy=False, busy_pickup=busy_pickup)
+
+
 def test_legacy_admitted_anchor_outside_page_settles(client, tmp_path):
     """An admitted wake left unsettled, aged past the latest full page and absent from the context view,
     settles by the outside-page proof; the next delivery then wakes the chat exactly once."""
@@ -282,8 +287,10 @@ def _outside_page_reply(api, client, scope, session, sibling, directory, native_
 
 
 def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False, anchor=False,
-              in_page=False, baseline=False, reload_case=None, outside_shape=None):
+              in_page=False, baseline=False, reload_case=None, outside_shape=None, busy_pickup=None):
     outside_page = reload_case == "outside-page"
+    defer_probe = busy_pickup is not None
+    late_busy = legacy or control or reload
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -306,10 +313,11 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         with old_writer_lock:
             drained_owner = owner
     issues = []  # every issue op as the app saw it: marker present, app answer
+    issue_requests = []
     acks = []  # successful ordinary ACK responses
     history_pages = tmp_path / "in-page-evidence.jsonl"
     hide_observed = tmp_path / "in-page-context-hidden"
-    if in_page:
+    if in_page or defer_probe:
         store = client.app.state.pallium_service._storage
         assert Path(store._engine.url.database).resolve() == (tmp_path / "test.db").resolve()
         assert Path(store._relay_engine.url.database).resolve() == (tmp_path / "test-relay.db").resolve()
@@ -324,6 +332,8 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         def _relay(self, method):
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0))) if method == "POST" else None
             body = json.loads(raw) if raw and self.path.startswith("/relay/opencode/wake") else {}
+            if defer_probe and body.get("operation") == "issue":
+                issue_requests.append((body["generation"], body["native_input_id"], body["delivery_id"]))
             if reload_case == "admission-lost" and body.get("operation") == "admitted" and not fault.get("terminal_open"):
                 ops.append({"op": "admitted", "status": 503, "owner": body["owner_id"], "body": body})
                 data = b'{"detail":{"code":"relay_busy","retryable":true}}'
@@ -429,7 +439,7 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
 
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if in_page or probe:
+            if in_page or probe or defer_probe:
                 provider_payloads.append(json.dumps(req, ensure_ascii=False))
             msgs = req.get("messages", [])
             last = msgs[-1] if msgs else {}
@@ -463,7 +473,7 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
 - (none)
 """
                 chunks = [chunk({"role": "assistant", "content": summary}), chunk({}, "stop", usage)]
-            elif kind == "ordinary" and tools and not outside_page:
+            elif kind == "ordinary" and tools and not outside_page and (not defer_probe or not prov["held"].is_set()):
                 prov["held"].set()
                 prov["hold"].wait(60)
                 name = "read" if "read" in tools else tools[0]
@@ -482,7 +492,7 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
 
     relay = ThreadingHTTPServer(("localhost", 0), RelayHTTP)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-    if in_page:
+    if in_page or defer_probe:
         assert {relay.server_port, provider.server_port}.isdisjoint({0, 19836})
     for server in (relay, provider):
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -544,6 +554,32 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             "settings": {"baseURL": f"http://127.0.0.1:{provider.server_port}/v1", "apiKey": "local-only"},
             "models": {"mock-model": {"limit": {"context": 32000, "output": 2000}}}}},
     }), encoding="utf-8")
+    native_wait = tmp_path / "native-wait-entered"
+    if defer_probe or late_busy:
+        (tmp_path / "plugin" / "index.js").write_text(
+            "import base from './pallium-v2.mjs';\n"
+            "import { existsSync, writeFileSync } from 'node:fs';\n"
+            "export default { ...base, setup(ctx) {\n"
+            "  const session = new Proxy(ctx.session, { get(target, key) {\n"
+            "    const method = target[key];\n"
+            "    if (key === 'wait') return (...args) => {\n"
+            + (f"      writeFileSync({json.dumps(str(native_wait))}, '');\n"
+               "      return method.apply(target, args);\n" if defer_probe else
+               f"      const entered = {json.dumps(str(native_wait))};\n"
+               "      if (!existsSync(entered)) {\n"
+               "        writeFileSync(entered, '');\n"
+               "        return Promise.resolve();\n"
+               "      }\n"
+               "      return method.apply(target, args);\n") +
+            "    };\n"
+            "    return typeof method === 'function' ? method.bind(target) : method;\n"
+            "  }});\n"
+            "  return base.setup(new Proxy(ctx, { get(target, key) {\n"
+            "    if (key === 'session') return session;\n"
+            "    const value = target[key];\n"
+            "    return typeof value === 'function' ? value.bind(target) : value;\n"
+            "  }}));\n"
+            "}};\n", encoding="utf-8")
     dbpath = tmp_path / "data" / "native.db"
     env = {k: v for k, v in os.environ.items() if not (k.startswith(("PALLIUM_", "OPENCODE_")) or k.endswith("API_KEY"))}
     env.update({"PALLIUM_PORT": str(relay.server_port), "PALLIUM_HOOK_ACTOR_REF": "native-actor",
@@ -554,7 +590,7 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         "TEMP": str(tmp_path / "temp"), "TMP": str(tmp_path / "temp"),
         **{"XDG_" + k + "_HOME": str(tmp_path / v) for k, v in (
             ("CONFIG", "config"), ("DATA", "data"), ("CACHE", "cache"), ("STATE", "state"))}})
-    if outside_page:
+    if outside_page or defer_probe:
         for key in ("PALLIUM_HOME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA"):
             env[key] = str(tmp_path / "home" / key)
             Path(env[key]).mkdir()
@@ -584,7 +620,7 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 return None
 
         service = eventually(managed, 60)
-        if in_page:
+        if in_page or defer_probe:
             address = urlsplit(service["url"])
             assert address.scheme == "http" and address.netloc == f"127.0.0.1:{address.port}"
             assert address.port not in (None, 0, 19836, relay.server_port, provider.server_port)
@@ -598,10 +634,10 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 raw = response.read()
                 return json.loads(raw) if raw else None
 
-        if in_page:
+        if in_page or defer_probe:
             info = api("GET", "/api/info")
             assert (info["pid"], info["version"]) == (host.pid, service["version"])
-            expected_version = "2.6.6" if outside_shape else "2.5.1"
+            expected_version = "2.6.6" if outside_shape or defer_probe else "2.5.1"
             if info["version"] != expected_version:
                 pytest.skip(f"requires stock OpenCode {expected_version}, got {info['version']}")
         directory = str(workspace).replace("\\", "/")
@@ -822,10 +858,96 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             print("next delivery: one wake input, ACKed once, first idle succeeded")
             return
 
-        # Ordinary turn, held busy by the mock provider.
-        threading.Thread(target=lambda: api("POST", f"/api/session/{session}/prompt",
-                         {"text": "Please read fixture.txt", "delivery": "queue"}), daemon=True).start()
-        assert prov["held"].wait(30), "the ordinary turn never reached the model; logs=" + str(logs[-10:])
+        def start_held_turn():
+            threading.Thread(target=lambda: api("POST", f"/api/session/{session}/prompt",
+                             {"text": "Please read fixture.txt", "delivery": "queue"}), daemon=True).start()
+            assert prov["held"].wait(30), "the ordinary turn never reached the model; logs=" + str(logs[-10:])
+
+        if late_busy:
+            # The first fixture wait returns this earlier idle observation
+            # after ordinary work has started, forcing the potential race.
+            api("POST", f"/api/experimental/session/{session}/wait")
+        start_held_turn()
+
+        if defer_probe:
+            route = f"/api/session/{session}"
+
+            def send(payload):
+                response = client.post("/relay/messages", json={
+                    "sender_runtime": "codex", "sender_session_ref": "sender",
+                    "recipient": f"opencode:{session}", "payload": payload, **scope,
+                })
+                assert response.is_success, response.text
+                return response.json()["message_id"]
+
+            def status(message_id):
+                delivery, = client.get(f"/relay/messages/{message_id}", params=scope).json()["deliveries"]
+                return delivery
+
+            def rows():
+                return api("GET", route + "/message?order=asc&limit=50")["data"]
+
+            def markers(delivery_id):
+                return [row for row in rows() if row.get("metadata", {}).get("delivery_id") == delivery_id]
+
+            def delivered_wake(message_id, payload):
+                delivery = status(message_id)
+                matched = markers(delivery["delivery_id"])
+                if not matched or delivery["state"] != "delivered":
+                    return
+                marker, = matched
+                history = rows()
+                boundary = next((row for row in history[history.index(marker) + 1:]
+                                 if row["type"] in ("user", "idle")), None)
+                if boundary is None:
+                    return
+                assert marker["metadata"]["pallium_relay_wake"] is True
+                assert (boundary["type"], boundary["outcome"]) == ("idle", "succeeded")
+                assert delivery["attempts"] == 1
+                assert sum(ack["delivery_id"] == delivery["delivery_id"] for ack in acks) == 1
+                assert sum(payload in request for request in provider_payloads) == 1
+                return True
+
+            first_payload = "ORIGINAL_DEFERRED_界"
+            first = send(first_payload)
+            delivery_id = status(first)["delivery_id"]
+            eventually(lambda: native_wait.is_file() or issue_requests)
+            assert not issue_requests, "an issue reached the writer while the ordinary turn was held"
+            assert api("GET", route + "/inbox")["data"] == []
+            assert (status(first)["state"], status(first)["attempts"]) == ("pending", 0)
+            if busy_pickup:
+                # Exact competing ordinary Relay pickup; no native turn or resubmission.
+                ordinary = client.post("/relay/turn", json={
+                    "runtime": "opencode", "session_ref": session, **scope,
+                })
+                assert ordinary.is_success, ordinary.text
+                claim, = ordinary.json()["deliveries"]
+                assert claim["delivery_id"] == delivery_id
+                receipt = client.post("/relay/deliveries/ack", json={
+                    "delivery_id": delivery_id, "claim_token": claim["claim_token"], **scope,
+                })
+                assert receipt.is_success and receipt.json()["state"] == "delivered"
+
+            prov["hold"].set()
+            if busy_pickup:
+                eventually(lambda: any(issue["issue"] == "skipped" for issue in issues))
+                [(generation, native_input, seen_delivery)] = issue_requests
+                [skipped] = issues
+                assert (skipped["gen"], skipped["nid"], skipped["issue"]) == (generation, native_input, "skipped")
+                assert seen_delivery == delivery_id
+                assert not markers(delivery_id)
+                assert (status(first)["state"], status(first)["attempts"]) == ("delivered", 1)
+                assert not any(first_payload in request for request in provider_payloads)
+            else:
+                eventually(lambda: delivered_wake(first, first_payload))
+
+            next_payload = "NEXT_UNATTENDED_界"
+            second = send(next_payload)
+            eventually(lambda: delivered_wake(second, next_payload))
+            if busy_pickup:
+                assert not markers(delivery_id)
+            assert all(row["outcome"] == "succeeded" for row in rows() if row["type"] == "idle")
+            return
 
         sent_box = {}
 
@@ -914,7 +1036,6 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             "recipient": "opencode:" + session, "payload": "QUEUED_WAKE_PAYLOAD", **scope})
         assert response.status_code == 200, response.text
         sent_box.update(response.json())
-
         if legacy:
             # Keep the busy turn held until the plugin's retried (2nd) issue is parked in the proxy, so the
             # whole hold window stays inside the plugin's 6 s request timeout.

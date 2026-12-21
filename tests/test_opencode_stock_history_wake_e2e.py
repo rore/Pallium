@@ -429,7 +429,7 @@ const session={
  },
  wait:async()=>{
   waits++;
-  if(compacted)return;
+  if(!prompts.length||compacted)return;
    const length=['199','200','201'].includes(mode)?Number(mode)-1:
      outsideStock||mode==='r251-outside'||mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
    for(let n=0;n<length-(outside266?3:1);n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});

@@ -957,7 +957,7 @@ export default {
           if (item.issueFence) return;
           let proof = item.issueProof;
           if (!proof || fields.generation > proof.generation)
-            proof = item.issueProof = { ...fields, unissued: false, attempted: false, lost: false };
+            proof = item.issueProof = { ...fields, unissued: false, issueStarted: false, attempted: false, lost: false };
           const exact = proof.generation === fields.generation && proof.delivery_id === fields.delivery_id &&
             proof.native_input_id === fields.native_input_id;
           if (exact && wake.unissued === true) proof.unissued = true;
@@ -973,6 +973,7 @@ export default {
                 { endpointId, scopeGeneration, generation: fields.generation, open: 0 };
               openMarks.set(markKey, mark);
               mark.open++;
+              proof.issueStarted = true;
               const retired = await wakeRequest(id, item, "issue", { ...fields, unsubmitted: true });
               if (retired?.issue === "skipped") { openMarks.delete(markKey); return; } // Exact release.
               const authorizing = retired?.issue === "granted" || retired?.issue === "legacy";
@@ -985,7 +986,26 @@ export default {
             }
             if (!authorized) {
               if (!exact || openMarks.has(markKey)) return;
-              const grant = await wakeRequest(id, item, "issue", fields);
+              const firstIssue = wake.unissued === true && !proof.issueStarted && !proof.attempted;
+              if (firstIssue) {
+                // Let already-running work finish before authorizing a fresh
+                // prompt. The Relay writer still decides whether an ACK won.
+                await ctx.session.wait({ sessionID: id });
+                if (!current() || item.issueFence !== fence || !await owned(id, item, signal) ||
+                    !current() || item.issueFence !== fence || item.wake.unissued !== true) return;
+              }
+              proof.issueStarted = true;
+              let registrationRefused = false;
+              const grant = await wakeRequest(id, item, "issue", fields, firstIssue ? (status, error) => {
+                registrationRefused = status === 409 && error?.detail === "OpenCode registration is missing or stale";
+              } : undefined);
+              // This exact refusal is returned before the writer can grant.
+              // Unknown outcomes still use the lost-grant proof below.
+              if (registrationRefused) {
+                if (live(id, item, signal) && item.issueProof === proof && item.issueFence === fence)
+                  proof.issueStarted = false;
+                return;
+              }
               if (!grant) proof.lost = true;
               if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
             }
