@@ -1,4 +1,4 @@
-name: PR 495 original four-worker writer diagnostic
+name: PR 495 original four-worker first failure diagnostic
 
 on:
   workflow_dispatch:
@@ -67,14 +67,14 @@ jobs:
           # Each hosted job has its own disposable runner and checkout, as in required CI.
           export PYTHONPATH="$GITHUB_WORKSPACE/diagnostic/diagnostics/pr495-transitions${PYTHONPATH:+:$PYTHONPATH}"
           export RELAY_WRITER_RESULTS="$RESULTS/writer-spans"
-          python -m pytest -p relay_writer_observer tests/ -x -q --durations=20 --junitxml="$RESULTS/full.xml" -n 4 \
+          python -m pytest -p relay_first_failure_observer tests/ -x -q --durations=20 --junitxml="$RESULTS/full.xml" -n 4 \
             2>&1 | tee "$RESULTS/full.log"
 
       - name: Upload diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr495-writer-spans-${{ matrix.python }}-${{ github.run_attempt }}
+          name: pr495-first-failure-${{ matrix.python }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/pr495-results
           if-no-files-found: error
           retention-days: 7
