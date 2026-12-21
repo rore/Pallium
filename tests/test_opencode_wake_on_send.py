@@ -89,6 +89,45 @@ def _wait(client, owner_id, token, timeout=5):
     return thread, out
 
 
+def test_authenticated_wait_services_a_cold_hint_before_refilled_hot_hints(client, monkeypatch):
+    from core import opencode_wake_hub
+
+    monkeypatch.setattr(opencode_wake_hub, "MAX_HINTS", 2)
+    # The HTTP sweep uses the same hub as direct notifications. Isolate it
+    # here so only the deliberately queued hints affect the observed order.
+    from core.relay import RelayService
+    monkeypatch.setattr(RelayService, "opencode_sweep_due", lambda self: 0)
+
+    hub = None
+    original = OpenCodeWakeHub.enrolled
+
+    def observe(self, *args, **kwargs):
+        nonlocal hub
+        hub = self
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(OpenCodeWakeHub, "enrolled", observe)
+    sessions = [_setup(client, session=f"quiet-{index}") for index in range(3)]
+    owner = sessions[0]["owner_id"]
+    hot_one, hot_two, cold = sorted(row["endpoint_id"] for row in sessions)
+    response = _wake(client, sessions[0], "enroll")
+    assert response.status_code == 200
+    token = response.json()["wait_token"]
+
+    def wait():
+        response = client.post("/relay/opencode/wake/wait", json={
+            "owner_id": owner, "wait_token": token, "timeout_seconds": 1,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()["endpoint_ids"]
+
+    hub.notify([hot_one, hot_two, cold])
+    assert wait() == [hot_one, hot_two]
+    hub.notify([hot_one, hot_two, cold, cold])
+    assert wait() == [cold, hot_one]
+    assert wait() == [hot_two]
+
+
 def test_send_wakes_the_owners_wait_and_a_quiet_owner_reacquires_on_addressed_work(client, monkeypatch, relay_admission_clock):
     base = _setup(client, relay_admission_clock=relay_admission_clock, enroll=False)
     enrolled = _wake(client, base, "enroll")
@@ -389,7 +428,7 @@ def test_hub_purge_runs_on_the_notify_path_and_frees_abandoned_hint_slots(monkey
     hub._next_purge = 0.0
     hub._seen["live"] = float("inf")  # keep the live owner out of this purge
     hub.notify(["relay-session-live"])  # no enrollment needed: notify purges, then accepts the hint
-    assert hub._hints == 1 and hub._pending["live"] == {"relay-session-live"}
+    assert hub._hints == 1 and hub._pending["live"].keys() == {"relay-session-live"}
 
 
 def test_enroll_and_detach_publish_to_the_hub_in_commit_order(client, monkeypatch, relay_admission_clock):

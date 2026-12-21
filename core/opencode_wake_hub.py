@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+from itertools import islice
 import secrets
 import threading
 import time
@@ -33,7 +34,7 @@ class OpenCodeWakeHub:
         self._secret = secrets.token_bytes(32)  # wait tokens are derived, never stored
         self._owner_of: dict[str, str] = {}      # endpoint_id -> enrolled owner_id
         self._endpoints: dict[str, set[str]] = {}  # owner_id -> its enrolled endpoint IDs
-        self._pending: dict[str, set[str]] = {}  # owner_id -> hinted endpoint IDs not yet taken
+        self._pending: dict[str, dict[str, None]] = {}  # owner_id -> distinct hints in arrival order
         self._hints = 0
         self._waiting: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._seen: dict[str, float] = {}        # owner_id -> last enroll or wait end (for purge)
@@ -50,7 +51,7 @@ class OpenCodeWakeHub:
         self._endpoints.get(owner, set()).discard(endpoint_id)
         pending = self._pending.get(owner)
         if pending is not None and endpoint_id in pending:
-            pending.discard(endpoint_id)
+            del pending[endpoint_id]
             self._hints -= 1
 
     def _purge(self, now: float) -> None:
@@ -101,11 +102,11 @@ class OpenCodeWakeHub:
                 owner = self._owner_of.get(endpoint_id)
                 if owner is None:
                     continue
-                pending = self._pending.setdefault(owner, set())
+                pending = self._pending.setdefault(owner, {})
                 if endpoint_id not in pending:
                     if self._hints >= MAX_PENDING:
                         continue  # dropped: the due-mail sweep re-hints it
-                    pending.add(endpoint_id)
+                    pending[endpoint_id] = None
                     self._hints += 1
                 if owner in self._waiting:
                     wake.append(self._waiting[owner])
@@ -151,9 +152,10 @@ class OpenCodeWakeHub:
                 except asyncio.TimeoutError:
                     pass
             with self._lock:
-                pending = self._pending.get(owner_id, set())
-                taken = sorted(pending)[:MAX_HINTS]
-                pending.difference_update(taken)
+                pending = self._pending.get(owner_id, {})
+                taken = list(islice(pending, MAX_HINTS))
+                for endpoint_id in taken:
+                    del pending[endpoint_id]
                 self._hints -= len(taken)
                 return taken
         finally:
