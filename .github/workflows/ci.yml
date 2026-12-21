@@ -120,7 +120,7 @@ jobs:
           python -c "import platform, sqlite3, sqlalchemy; print('Runtime versions:', platform.python_version(), 'SQLite', sqlite3.sqlite_version, 'SQLAlchemy', sqlalchemy.__version__)"
 
       - name: Run tests
-        run: python -m pytest tests/ ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q --durations=20 --junitxml=test-results/linux-${{ matrix.python-version }}-test-all.xml
+        run: python -m pytest tests/ ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q --durations=20 --junitxml=test-results/linux-${{ matrix.python-version }}-test-all.xml ${{ matrix.python-version == '3.13' && '-n 2' || '' }}
 
 
       - name: Upload test results

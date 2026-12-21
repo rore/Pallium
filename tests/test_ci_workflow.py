@@ -83,10 +83,15 @@ def test_linux_full_suite_preserves_selection_and_reporting(version, event) -> N
     command, = [step["run"] for step in job["steps"] if step.get("name") == "Run tests"]
     flag = "${{ github.event_name != 'workflow_dispatch' && '-x' || '' }}"
     command = command.replace(flag, "" if event == "workflow_dispatch" else "-x")
+    worker_override = "${{ matrix.python-version == '3.13' && '-n 2' || '' }}"
+    command = command.replace(worker_override, "-n 2" if version == "3.13" else "")
     command = command.replace("${{ matrix.python-version }}", version)
     tokens = shlex.split(command)
     assert tokens[:4] == ["python", "-m", "pytest", "tests/"]
     args = tokens[4:]
+    if version == "3.13":
+        assert args[-2:] == ["-n", "2"]
+        args = args[:-2]
     expected = {"-q", "--durations=20",
                 f"--junitxml=test-results/linux-{version}-test-all.xml"}
     if event != "workflow_dispatch":
