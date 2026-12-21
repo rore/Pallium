@@ -16,5 +16,11 @@
 **Verification plan:** Verify branch guard, shared sources and dependencies, capped output, teardown, status aggregation, and unchanged deadlines/assertions. Review exact JUnit outcomes and timing from both arms. Compare observed subphases and CPU/GC; treat non-reproduction as limited to the sampled cohort.
 **Plan review:** Agent technical review: independent pre-edit GO for the bounded overlay; verify exact JUnit targets, slowest-success samples and same/other-thread GC counts without modifying refusals or deadlines.
 **Approvals:** Not required at this risk level.
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Implementation and checks
+
+The diagnostic checks the clean, exact source trees before applying the same two test-support files. It runs both arms even after a test failure and validates the three exact JUnit samples separately from pytest's status. The observer leaves the original refusal intact, records at most four refusals and one slowest successful acquisition per target, and removes its GC callback at fixture teardown. Counts identify collections completing during an observed window, not the cause of a delay.
+
+Python AST, YAML guard, Bash syntax and diff checks passed. A synthetic control observed a successful acquisition and an unchanged refusal, counted same-thread and other-thread collections, removed the callback, and validated all three sample properties through the JUnit reader. Independent pre-dispatch diff review cleared the overlay and immutable source checks.

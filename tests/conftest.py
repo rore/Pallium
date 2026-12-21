@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from itertools import count
 import os
+import json
 from pathlib import Path
 import threading
 import time
@@ -15,6 +16,13 @@ from fastapi.testclient import TestClient
 from app.config import AppConfig, SemanticPackageConfig
 from app.main import create_app
 from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
+
+
+_PAIRED_ACQUISITION_NODES = {
+    "tests/test_app_trace_lifecycle.py::test_http_trace_rejection_reason_preserves_receipts_and_privacy[True-closed]",
+    "tests/test_claude_wake_scope_move.py::test_move_time_stop_arms_bound_idle_and_wake_delivers_once[sent_after_stop-after]",
+    "tests/test_hermes_mcp.py::test_bridge_unusable_transport_recovers_for_next_call_e2e[eof]",
+}
 
 
 @pytest.fixture()
@@ -53,8 +61,16 @@ def client(test_db_url: str, monkeypatch: pytest.MonkeyPatch, request: pytest.Fi
     if os.environ.get("GITHUB_ACTIONS") == "true" and isinstance(service._storage, SQLiteStorageProvider):
         from tests.codex_wake_setup import observe_relay_acquisition_failures, relay_acquisition_split_enabled
 
-        split = relay_acquisition_split_enabled(request.node.nodeid)
-        observe_relay_acquisition_failures(service._storage, monkeypatch, split=split)
+        paired = os.environ.get("PALLIUM_PAIRED_ACQUISITION") == "1" and request.node.nodeid in _PAIRED_ACQUISITION_NODES
+        split = paired or relay_acquisition_split_enabled(request.node.nodeid)
+        samples = {} if paired else None
+        stop_recording = observe_relay_acquisition_failures(service._storage, monkeypatch, split=split, samples=samples)
+        if paired:
+            def finish_acquisition_samples():
+                stop_recording()
+                request.node.user_properties.append(("relay_acquisition_samples", json.dumps(samples, sort_keys=True)))
+
+            request.addfinalizer(finish_acquisition_samples)
         if split:
             request.node.user_properties.append(("relay_acquisition_split", "armed"))
     if all(storage is not service._storage for storage in storages):

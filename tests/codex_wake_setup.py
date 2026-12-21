@@ -1,6 +1,7 @@
 """Opt-in empty offline setup for functional journeys, with native refusal guards."""
 
 from contextlib import contextmanager
+import gc
 from pathlib import Path
 import os
 import re
@@ -137,7 +138,7 @@ def _acquisition_split_report(trace):
             "overflow": trace["overflow"], "spans": spans}
 
 
-def observe_relay_acquisition_failures(storage, monkeypatch, *, split=False):
+def observe_relay_acquisition_failures(storage, monkeypatch, *, split=False, samples=None):
     """Bounded CI evidence; timings include observation and failed-entry cleanup."""
     from itertools import count
     import json
@@ -150,8 +151,42 @@ def observe_relay_acquisition_failures(storage, monkeypatch, *, split=False):
         native_monotonic = time.monotonic
         _bind_acquisition_spans(storage, monkeypatch, active)
 
+    windows = {}
+
+    def gc_completed(phase, _info):
+        if phase == "stop":
+            current = threading.get_ident()
+            for owner, counts in tuple(windows.items()):
+                counts[0 if owner == current else 1] += 1
+
+    if samples is not None:
+        gc.callbacks.append(gc_completed)
+
+    def sample(started, cpu, counts, trace):
+        wall = _duration(started, _stamp(time.perf_counter_ns))
+        return {
+            "wall_ns": wall,
+            "thread_cpu_ns": _duration(cpu, _stamp(time.thread_time_ns)),
+            "gc_completed_same_thread": counts[0],
+            "gc_completed_other_thread": counts[1],
+            "split_timing": _acquisition_split_report(trace) if trace is not None else None,
+        }
+
+    def save_success(started, cpu, counts, trace):
+        try:
+            entry = sample(started, cpu, counts, trace)
+            current = samples.get("slowest_success")
+            if entry["wall_ns"] is not None and (current is None or entry["wall_ns"] > current["wall_ns"]):
+                samples["slowest_success"] = entry
+        except Exception:
+            pass  # Timing must not change the outcome of a write.
+
     @contextmanager
     def observed():
+        owner = threading.get_ident() if samples is not None else None
+        counts = [0, 0] if samples is not None else None
+        if counts is not None:
+            windows[owner] = counts
         started, cpu = _stamp(time.perf_counter_ns), _stamp(time.thread_time_ns)
         trace = previous = None
         if split:
@@ -163,6 +198,10 @@ def observe_relay_acquisition_failures(storage, monkeypatch, *, split=False):
         try:
             with original() as session:
                 admitted = True
+                if counts is not None:
+                    windows.pop(owner, None)
+                    if trace is not None:
+                        save_success(started, cpu, counts, trace)
                 if split:
                     active.trace = None
                 yield session
@@ -193,15 +232,25 @@ def observe_relay_acquisition_failures(storage, monkeypatch, *, split=False):
                     }
                     if trace is not None:
                         metadata["split_timing"] = _acquisition_split_report(trace)
+                    if counts is not None:
+                        windows.pop(owner, None)
+                        metadata["gc_completed_same_thread"] = counts[0]
+                        metadata["gc_completed_other_thread"] = counts[1]
+                        if trace is not None:
+                            samples.setdefault("refusals", []).append(metadata)
                     print("relay acquisition failure: " + json.dumps(metadata, sort_keys=True), file=sys.stderr)
                 except Exception:
                     pass  # Diagnostics must preserve the original refusal, including a failed sink.
             raise
         finally:
+            if counts is not None:
+                windows.pop(owner, None)
             if split:
                 active.trace = previous
 
     monkeypatch.setattr(storage, "_begin_relay_immediate", observed)
+    if samples is not None:
+        return lambda: gc.callbacks.remove(gc_completed)
 
 
 def initialize_empty_wake_registry(
