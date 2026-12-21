@@ -268,7 +268,9 @@ export default {
       const current = scopeCurrent(id, item, signal);
       const guard = recovery?.guard;
       const invalidation = item?.enrollmentInvalidation;
-      const available = () => item?.enrollmentInvalidation === invalidation && (recovery || !item?.successorProof);
+      const epoch = item?.successorEpoch;
+      const available = () => item?.enrollmentInvalidation === invalidation &&
+        (recovery || (!item?.successorProof && item?.successorEpoch === epoch));
       if (!available() || !current() || !scope(id) || !item.endpointId ||
           !await owned(id, item, signal, undefined, guard) || !current() || !available()) return;
       if (recovery && !recovery.current()) return;
@@ -350,6 +352,7 @@ export default {
       const controller = new AbortController();
       const cancel = () => controller.abort();
       const flight = { cancel };
+      item.successorEpoch = {};
       item.successorProof = flight;
       const valid = () => !controller.signal.aborted && current() && item.successorProof === flight &&
         item.wakeRevision === request.revision &&

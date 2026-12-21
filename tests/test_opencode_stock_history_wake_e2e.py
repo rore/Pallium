@@ -46,7 +46,7 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "r251-o-final-move", "r251-o-late", "r251-o-peer", "r251-o-move-event", "r251-o-revert-event",
     "r266-first", "r266-later", "r266-absent", "r266-type", "r266-outcome", "r266-duplicate",
     "r266-malformed", "r266-order", "r266-prefix", "r266-swap", "r266-disappear", "r266-reappear",
-    "r266-no-hint", "r266-bad-hint", "r266-in-page", "r266-unknown",
+    "r266-no-hint", "r266-bad-hint", "r266-in-page", "r266-unknown", "r266-plain-cross",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeypatch, case):
     workspace = tmp_path / "workspace"
@@ -207,7 +207,8 @@ const mode=process.env.HISTORY_CASE,cwd=process.env.HISTORY_DIRECTORY,id='ses_hi
  const outside266=mode.startsWith('r266-');
  const successorReload=mode.startsWith('r251-')||outside266;
  const outsideStock=mode.startsWith('r251-o-')||outside266;
- const lateContext=mode==='r266-disappear'||mode==='r266-reappear';
+  const plainCross=mode==='r266-plain-cross';
+  const lateContext=plainCross||mode==='r266-disappear'||mode==='r266-reappear';
  const earlierIdle='msg_earlier_idle', laterIdle='msg_terminal_history';
 if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefined});
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
@@ -281,7 +282,7 @@ globalThis.fetch=async(input,options)=>{
    if(mode==='r251-o-queued')exact.type='inbox';
   await originalFetch(origin+'/fixture/exact',{method:'POST',body:JSON.stringify(exact)});
  }
-    const plain = revertEvent&&replaced&&body?.operation==='enroll'&&!body.terminal_message_id
+     const plain = (revertEvent||plainCross)&&replaced&&body?.operation==='enroll'&&!body.terminal_message_id
      ? ++plainEnrollments : 0;
     if(plain===2)await until(()=>proofCommitted);
      const request=originalFetch(input,options);
@@ -418,7 +419,7 @@ const session={
      if(mode==='r266-first'||['r266-type','r266-outcome','r266-duplicate'].includes(mode)||
         mode==='r266-swap'&&exactReads===2||mode==='r266-reappear'&&proofCommitted)return result;
      return result.filter(row=>row.id!==earlierIdle&&
-      (!(mode==='r266-absent'||mode==='r266-disappear'&&proofCommitted)||row.id!==laterIdle));
+       (!(mode==='r266-absent'||(mode==='r266-disappear'||plainCross)&&proofCommitted)||row.id!==laterIdle));
     }
    if(['native-idle-missing','r251-o-uncorroborated'].includes(mode))return result.filter(row=>row.type!=='idle');
   if(mode==='native-idle-outcome'&&++corroborations>1)result.at(-1).outcome='failed';
@@ -473,8 +474,8 @@ try{
    cleanup=await production.setup(ctx);
     const rival=()=>calls.find(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.status===409);
     const proofs=()=>calls.filter(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.body.terminal_message_id);
-    if(revertEvent){
-     await until(()=>plainEnrollments===1);
+     if(revertEvent||plainCross){
+      await until(()=>plainEnrollments===1);
      emit({type:'session.created',data:{sessionID:id}});
     }
    await until(rival);
@@ -530,7 +531,9 @@ try{
     }
      const positives=['r251-context','r251-peer','r251-context-timeout','r251-o-success','r251-o-peer','r266-first','r266-later'];
      if(positives.includes(mode))await until(()=>proofs().length===1);
-    else if(lateContext)await until(()=>lateContextObserved);
+     else if(plainCross){
+      await until(()=>latePlainReady&&logs.some(line=>line.includes('stock successor proof unavailable')));
+     } else if(lateContext)await until(()=>lateContextObserved);
     else if(mode==='r251-stale')await until(()=>proofs().length===1&&proofs()[0].status===409);
    else if(!['r251-context-failed','r251-context-invalid','r251-visible','r251-live-owner','r251-generic'].includes(mode))
     await until(()=>logs.some(line=>line.includes('stock successor proof unavailable')));
@@ -538,7 +541,7 @@ try{
    await turn();
     const twoReads=['r251-o-success','r251-o-changed','r251-o-final-move','r251-o-late','r251-o-peer',
       'r251-o-move-event','r251-o-revert-event','r266-first','r266-later','r266-prefix','r266-swap',
-      'r266-disappear','r266-reappear'];
+       'r266-disappear','r266-reappear','r266-plain-cross'];
      const oneRead=['r251-outside','r251-o-missing','r251-o-queued','r251-o-no-idle','r251-o-uncorroborated',
       'r266-absent','r266-type','r266-outcome','r266-duplicate','r266-malformed','r266-order'];
     assert.equal(exactReads,twoReads.includes(mode)?2:oneRead.includes(mode)?1:0);
@@ -557,8 +560,8 @@ try{
      } else if(lateContext||['r251-late-response','r251-o-late','r251-o-revert-event'].includes(mode)){
      assert.equal(proofs().length,1);
      assert.equal(proofs()[0].status,200);
-     if(revertEvent){
-      releasePlain();
+      if(revertEvent||plainCross){
+       releasePlain();
       await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.body.owner_id===rival().body.owner_id&&
        !c.body.terminal_message_id&&c.status===200));
      }
@@ -567,8 +570,8 @@ try{
      await turn();
      assert.ok(!dispatched.some(body=>body.owner_id===rival().body.owner_id&&
       (body.wait_token||body.operation==='poll')), 'no stale token or poll dispatched');
-     if(revertEvent){
-      emit({type:'session.created',data:{sessionID:id}});
+      if(revertEvent||plainCross){
+       emit({type:'session.created',data:{sessionID:id}});
       await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
       assert.equal(plainEnrollments,3,'fresh enrollment is accepted after the event');
      }
@@ -638,7 +641,7 @@ try{
             assert (next_delivery["state"], next_delivery["attempts"]) == ("pending", 0)
             with sqlite3.connect((tmp_path / "test-relay.db").as_uri() + "?mode=ro", uri=True) as db:
                 held = db.execute("SELECT owner_id, issued, admitted, terminal FROM relay_opencode_wakes").fetchone()
-            if case in ("r251-late-response", "r251-o-late", "r251-o-revert-event", "r266-disappear", "r266-reappear"):
+            if case in ("r251-late-response", "r251-o-late", "r251-o-revert-event", "r266-disappear", "r266-reappear", "r266-plain-cross"):
                 proof, = report["proofs"]
                 assert any((row["body"] or {}).get("operation") == "detach"
                            and row["body"]["owner_id"] == proof["body"]["owner_id"]
