@@ -12,6 +12,220 @@ from tests.test_opencode_relay_wake_e2e import SCOPE, _send, _setup, _snapshot, 
 OTHER = "opencode-owner-" + "e" * 32
 
 
+@pytest.mark.parametrize("gap", ["publish", "restart", "partial", "purge", "wrong-owner", "wrong-location"])
+def test_opencode_activation_requires_exact_route(client, monkeypatch, gap):
+    from core import opencode_wake_hub
+
+    hubs = []
+    original_enroll = OpenCodeWakeHub.enrolled
+
+    def record_hub(hub, *args, **kwargs):
+        hubs.append(hub)
+        return original_enroll(hub, *args, **kwargs)
+
+    monkeypatch.setattr(OpenCodeWakeHub, "enrolled", record_hub)
+    sibling = _setup(client, session="healthy")
+    target = _setup(client, session="quiet-雪", enroll=False)
+    hub = hubs[0]
+    sent = _send(client, target).json()
+
+    def statuses(base):
+        params = {**SCOPE, "runtime": "opencode", "session_ref": base["session_ref"]}
+        api = client.get("/relay/sessions", params=params)
+        dashboard = client.get("/dashboard/api/relay/sessions", params=params)
+        assert api.status_code == dashboard.status_code == 200
+        row, = api.json()
+        dashboard_row, = dashboard.json()["sessions"]
+        return [row["activation"]["behavior"], dashboard_row["activation"]["behavior"]]
+
+    def enroll(base):
+        response = _wake(client, base, "enroll")
+        assert response.status_code == 200, response.text
+        return response.json()["wait_token"]
+
+    assert statuses(sibling) == ["busy_queue"] * 2
+    assert statuses(target) == ["passive"] * 2
+    if gap == "publish":
+        def before_publish(hub, *args, **kwargs):
+            assert statuses(target) == ["passive"] * 2
+            return original_enroll(hub, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(OpenCodeWakeHub, "enrolled", before_publish)
+            enroll(target)
+    else:
+        enroll(target)
+        assert statuses(target) == ["busy_queue"] * 2
+        if gap in {"restart", "partial"}:
+            hub.released(sibling["owner_id"], sibling["endpoint_id"])
+            hub.released(target["owner_id"], target["endpoint_id"])
+            assert statuses(sibling) == statuses(target) == ["passive"] * 2
+            if gap == "partial":
+                token = enroll(sibling)
+                thread, out = _wait(client, sibling["owner_id"], token, timeout=1)
+                thread.join(10)
+                assert out["response"].status_code == 200
+                assert hub.live(sibling["owner_id"])
+                with monkeypatch.context() as patch:
+                    _lapse(patch)
+                    assert statuses(sibling) == ["busy_queue"] * 2
+                    assert statuses(target) == ["passive"] * 2
+        elif gap == "purge":
+            with monkeypatch.context() as patch:
+                patch.setattr(opencode_wake_hub, "PURGE_AFTER_SECONDS", -1)
+                patch.setattr(hub, "_next_purge", 0)
+                assert statuses(target) == ["busy_queue"] * 2
+                hub.notify(())
+        elif gap == "wrong-owner":
+            hub.enrolled(OTHER, target["endpoint_id"])
+        elif gap == "wrong-location":
+            hub.released(target["owner_id"], target["endpoint_id"])
+            hub.enrolled(target["owner_id"], target["endpoint_id"], binding=(0, "elsewhere"))
+        assert statuses(target) == ["passive"] * 2
+        enroll(target)
+    assert statuses(target) == ["busy_queue"] * 2
+    wrong = {**target, "owner_id": OTHER}
+    assert _wake(client, wrong, "detach").status_code == 409
+    assert statuses(target) == ["busy_queue"] * 2
+    assert _wake(client, target, "detach").status_code == 200
+    assert statuses(target) == ["passive"] * 2
+    delivery, = client.get(f"/relay/messages/{sent['message_id']}", params=SCOPE).json()["deliveries"]
+    assert (delivery["state"], delivery["attempts"]) == ("pending", 0)
+
+
+@pytest.mark.parametrize("path", ["/relay/sessions", "/dashboard/api/relay/sessions"])
+@pytest.mark.parametrize("change", ["close", "move"])
+def test_opencode_activation_rechecks_durable_binding_after_hub_read(client, monkeypatch, path, change):
+    original = OpenCodeWakeHub.route_live
+    target = _setup(client, session="race-雪")
+    invalidated = False
+
+    def invalidate_after_hub_read(hub, endpoint, *args):
+        nonlocal invalidated
+        live = original(hub, endpoint, *args)
+        if live and endpoint == target["endpoint_id"] and not invalidated:
+            invalidated = True
+            if change == "close":
+                response = client.post("/relay/sessions/close", json={
+                    **SCOPE, "runtime": "opencode", "session_ref": target["session_ref"],
+                })
+            else:
+                response = client.post("/relay/turn", json={
+                    "runtime": "opencode", "session_ref": target["session_ref"],
+                    "container_ref": "git:example.test/new-scope", "previous_container_ref": SCOPE["container_ref"],
+                    "previous_endpoint_id": endpoint, "previous_scope_generation": target["scope_generation"],
+                })
+            assert response.status_code == 200, response.text
+        return live
+
+    monkeypatch.setattr(OpenCodeWakeHub, "route_live", invalidate_after_hub_read)
+    params = {**SCOPE, "runtime": "opencode", "session_ref": target["session_ref"]}
+    response = client.get(path, params=params)
+    assert response.status_code == 200, response.text
+    assert invalidated, "the original hub result was positive before the concurrent change"
+    body = response.json()
+    row, = body if isinstance(body, list) else body["sessions"]
+    assert row["activation"]["behavior"] == "passive"
+
+
+@pytest.mark.parametrize("path", ["/relay/sessions", "/dashboard/api/relay/sessions", "split-api-read"])
+def test_opencode_activation_cannot_project_new_scope_for_old_listing(client, monkeypatch, path):
+    from core.relay import RelayService
+
+    target = _setup(client, session="move-雪")
+    original = RelayService.opencode_wake_active
+    moved = None
+    api_path = "/relay/sessions" if path == "split-api-read" else path
+
+    def move():
+        nonlocal moved
+        new_scope = "git:example.test/new-scope"
+        moved = {**target, "container_ref": new_scope}
+        response = client.post("/relay/turn", json={
+            "runtime": "opencode", "session_ref": target["session_ref"], "container_ref": new_scope,
+            "previous_container_ref": SCOPE["container_ref"], "previous_endpoint_id": target["endpoint_id"],
+            "previous_scope_generation": target["scope_generation"],
+        })
+        assert response.status_code == 200, response.text
+        session = response.json()["session"]
+        moved["scope_generation"] = session["scope_generation"]
+        assert session["endpoint_id"] == target["endpoint_id"]
+        assert moved["scope_generation"] > target["scope_generation"]
+        assert _wake(client, moved, "enroll").status_code == 200
+
+    def move_before_projection(service, endpoint, container_ref, generation):
+        if endpoint == target["endpoint_id"] and moved is None:
+            move()
+        return original(service, endpoint, container_ref, generation)
+
+    def status(scope):
+        response = client.get(api_path, params={"container_ref": scope, "runtime": "opencode",
+                                            "session_ref": target["session_ref"]})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        row, = body if isinstance(body, list) else body["sessions"]
+        return row["activation"]["behavior"]
+
+    if path == "split-api-read":
+        store_type = type(client.app.state.pallium_service._storage)
+        original_view = store_type._relay_session_view
+
+        def move_before_generation_read(db, row, *args):
+            if row.id == target["endpoint_id"] and moved is None:
+                move()
+                view = original_view(db, row, *args)
+                assert view["container_ref"] == SCOPE["container_ref"]
+                assert view["scope_generation"] == moved["scope_generation"]
+                return view
+            return original_view(db, row, *args)
+
+        monkeypatch.setattr(store_type, "_relay_session_view", staticmethod(move_before_generation_read))
+    else:
+        monkeypatch.setattr(RelayService, "opencode_wake_active", move_before_projection)
+    assert status(SCOPE["container_ref"]) == "passive"
+    assert moved is not None
+    assert status(moved["container_ref"]) == "busy_queue"
+    assert _wake(client, target, "detach").status_code in {404, 409}
+    assert status(moved["container_ref"]) == "busy_queue"
+
+
+@pytest.mark.parametrize("change", ["close", "move"])
+def test_opencode_activation_does_not_publish_a_route_invalidated_before_enroll_returns(client, monkeypatch, change):
+    original = OpenCodeWakeHub.enrolled
+    target = _setup(client, enroll=False)
+    invalidated = False
+
+    def invalidate_before_publish(hub, *args, **kwargs):
+        nonlocal invalidated
+        invalidated = True
+        if change == "close":
+            response = client.post("/relay/sessions/close", json={
+                **SCOPE, "runtime": "opencode", "session_ref": target["session_ref"],
+            })
+        else:
+            response = client.post("/relay/turn", json={
+                "runtime": "opencode", "session_ref": target["session_ref"],
+                "container_ref": "git:example.test/new-scope", "previous_container_ref": SCOPE["container_ref"],
+                "previous_endpoint_id": target["endpoint_id"], "previous_scope_generation": target["scope_generation"],
+            })
+        assert response.status_code == 200, response.text
+        return original(hub, *args, **kwargs)
+
+    monkeypatch.setattr(OpenCodeWakeHub, "enrolled", invalidate_before_publish)
+    response = _wake(client, target, "enroll")
+    assert response.status_code == 200, response.text
+    assert invalidated
+    assert response.json()["session"]["activation"]["behavior"] == "passive"
+    container = "git:example.test/new-scope" if change == "move" else SCOPE["container_ref"]
+    params = {"container_ref": container, "runtime": "opencode", "session_ref": target["session_ref"]}
+    for path in ("/relay/sessions", "/dashboard/api/relay/sessions"):
+        listing = client.get(path, params=params)
+        assert listing.status_code == 200, listing.text
+        body = listing.json()
+        row, = body if isinstance(body, list) else body["sessions"]
+        assert row["activation"]["behavior"] == "passive"
+
+
 def test_hub_refuses_malformed_tokens_without_raising():
     hub = OpenCodeWakeHub()
     token = hub.enrolled("owner-a", "relay-session-a")

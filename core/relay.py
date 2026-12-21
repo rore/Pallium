@@ -776,7 +776,10 @@ class RelayService:
             with self._opencode_binding_lock:
                 result = self._store.relay_opencode_wake(**request)
                 if request["operation"] == "enroll":
-                    result["wait_token"] = self.opencode_wake_hub.enrolled(request["owner_id"], request["endpoint_id"])
+                    result["wait_token"] = self.opencode_wake_hub.enrolled(
+                        request["owner_id"], request["endpoint_id"],
+                        binding=(request["scope_generation"], request["native_location"]),
+                    )
                 else:
                     self.opencode_wake_hub.released(request["owner_id"], request["endpoint_id"])
         else:
@@ -807,8 +810,10 @@ class RelayService:
             count += len(due)
         return count
 
-    def opencode_wake_active(self, endpoint_id: str) -> bool:
-        return self._store.relay_opencode_wake_active(endpoint_id, owner_live=self.opencode_wake_hub.live)
+    def opencode_wake_active(self, endpoint_id: str, container_ref: object, scope_generation: object) -> bool:
+        return self._store.relay_opencode_wake_active(
+            endpoint_id, container_ref, scope_generation, route_live=self.opencode_wake_hub.route_live,
+        )
 
     def session_scope_by_endpoint(self, endpoint_id: str) -> dict[str, str]:
         """Resolve an exact Relay endpoint's current scope."""

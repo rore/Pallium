@@ -873,7 +873,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         app.include_router(build_router(
             service,
             audit_log_enabled=resolved_config.observability.query_audit_log,
-            relay_storage=build_result.storage,
+            relay_service=dashboard_relay_service,
             claude_wake_registry=claude_wake_registry,
             codex_wake_registry=codex_wake_registry,
             relay_runner=run_relay_operation,

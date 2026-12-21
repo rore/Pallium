@@ -2768,10 +2768,10 @@ def test_shared_wake_admission_preserves_ack_under_poll_and_projection(
             hold()
         return original_poll(self, **kwargs)
 
-    def projection(self, endpoint_id):
+    def projection(self, endpoint_id, container_ref, scope_generation):
         if armed and held_phase == "projection":
             hold()
-        return original_projection(self, endpoint_id)
+        return original_projection(self, endpoint_id, container_ref, scope_generation)
 
     def ack(self, **kwargs):
         ack_calls.append(True)

@@ -32,6 +32,7 @@ class OpenCodeWakeHub:
         self._lock = threading.Lock()
         self._secret = secrets.token_bytes(32)  # wait tokens are derived, never stored
         self._owner_of: dict[str, str] = {}      # endpoint_id -> enrolled owner_id
+        self._route_binding: dict[str, tuple[int, str]] = {}  # endpoint_id -> scope generation and location
         self._endpoints: dict[str, set[str]] = {}  # owner_id -> its enrolled endpoint IDs
         self._pending: dict[str, set[str]] = {}  # owner_id -> hinted endpoint IDs not yet taken
         self._hints = 0
@@ -45,6 +46,7 @@ class OpenCodeWakeHub:
 
     def _drop_binding(self, endpoint_id: str) -> None:
         owner = self._owner_of.pop(endpoint_id, None)
+        self._route_binding.pop(endpoint_id, None)
         if owner is None:
             return
         self._endpoints.get(owner, set()).discard(endpoint_id)
@@ -65,7 +67,7 @@ class OpenCodeWakeHub:
             del self._seen[owner]
             self._wait_ended.pop(owner, None)
 
-    def enrolled(self, owner_id: str, endpoint_id: str) -> str:
+    def enrolled(self, owner_id: str, endpoint_id: str, *, binding: tuple[int, str] | None = None) -> str:
         """Record a writer-verified enrollment and return the owner's wait token.
 
         The owner ID is a per-instance random value that Relay never returns, and it already
@@ -78,6 +80,8 @@ class OpenCodeWakeHub:
                 self._drop_binding(endpoint_id)
                 self._owner_of[endpoint_id] = owner_id
                 self._endpoints.setdefault(owner_id, set()).add(endpoint_id)
+            if binding is not None:
+                self._route_binding[endpoint_id] = binding
             self._seen[owner_id] = now
         return self._token(owner_id)
 
@@ -89,8 +93,18 @@ class OpenCodeWakeHub:
     def live(self, owner_id: str | None) -> bool:
         """A connected (or just finished) wait shows the owner instance is still running."""
         with self._lock:
-            ended = self._wait_ended.get(owner_id, float("-inf"))
-            return owner_id in self._waiting or time.monotonic() - ended < LIVE_GRACE_SECONDS
+            return self._owner_live(owner_id)
+
+    def _owner_live(self, owner_id: str | None) -> bool:
+        ended = self._wait_ended.get(owner_id, float("-inf"))
+        return owner_id in self._waiting or time.monotonic() - ended < LIVE_GRACE_SECONDS
+
+    def route_live(self, endpoint_id: str, owner_id: str, binding: tuple[int, str], lease_current: bool) -> bool:
+        """Check exact in-memory route and liveness without changing the hub."""
+        with self._lock:
+            return (self._owner_of.get(endpoint_id) == owner_id
+                    and self._route_binding.get(endpoint_id) == binding
+                    and (lease_current or self._owner_live(owner_id)))
 
     def notify(self, endpoint_ids) -> None:
         """Thread-safe, no I/O. Hints go only to each endpoint's enrolled owner."""

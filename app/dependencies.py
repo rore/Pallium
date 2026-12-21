@@ -800,6 +800,7 @@ def build_router(
     *,
     audit_log_enabled: bool = False,
     relay_storage=None,
+    relay_service: RelayService | None = None,
     claude_wake_registry: ClaudeWakeRegistry | None = None,
     codex_wake_registry: CodexWakeRegistry | None = None,
     relay_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
@@ -807,8 +808,7 @@ def build_router(
     diagnostic_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
     relay_trace_enqueue: Callable[[Callable[[dict[str, object]], object], dict[str, object]], bool] | None = None,
 ):
-    relay_service = None
-    if relay_storage is not None:
+    if relay_service is None and relay_storage is not None:
         try:
             relay_service = RelayService(relay_storage)
         except RelayUnavailableError:
@@ -899,7 +899,10 @@ def build_router(
             endpoint_id in reserved_endpoints if reserved_endpoints is not None
             else codex_registry.snapshot_if_usable(endpoint_id) is not None
         )
-        opencode_registered = runtime == "opencode" and isinstance(endpoint_id, str) and relay_service is not None and relay_service.opencode_wake_active(endpoint_id)
+        opencode_registered = (
+            runtime == "opencode" and isinstance(endpoint_id, str) and relay_service is not None
+            and relay_service.opencode_wake_active(endpoint_id, container_ref, projection.get("scope_generation"))
+        )
         return retained_activation_snapshot(relay_activation_snapshot(projection, platform=current_platform(), claude_state=claude_state, codex_reserved=codex_reserved, opencode_registered=opencode_registered))
 
     def _relay_activation_factory(actual_callback):

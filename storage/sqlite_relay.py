@@ -646,16 +646,36 @@ class SQLiteRelayMixin:
         cursor = (rows[-1].recipient_endpoint_id, rows[-1].id) if len(rows) == limit else None
         return due, cursor
 
-    def relay_opencode_wake_active(self, endpoint_id: str, *, now=None, owner_live=None) -> bool:
-        current = _now(now)
-        with self._relay_session_factory() as db:
-            wake = db.get(RelayOpenCodeWakeRecord, endpoint_id)
-            session = db.get(RelaySessionRecord, endpoint_id)
-            scope = db.get(RelayEndpointGenerationRecord, endpoint_id)
-            return bool(wake and session and session.state == "active" and session.runtime == "opencode"
-                        and wake.owner_id and (_now(wake.owner_expires_at) > current
-                                               or (owner_live is not None and owner_live(wake.owner_id)))
-                        and wake.scope_generation == (scope.generation if scope else 0))
+    def relay_opencode_wake_active(self, endpoint_id: str, container_ref: object, scope_generation: object, *, route_live) -> bool:
+        if not isinstance(container_ref, str) or type(scope_generation) is not int:
+            return False
+        wake = RelayOpenCodeWakeRecord
+        session = RelaySessionRecord
+        scope = RelayEndpointGenerationRecord
+        statement = (
+            select(wake.owner_id, wake.native_location, wake.owner_expires_at)
+            .join(session, session.id == wake.endpoint_id)
+            .outerjoin(scope, scope.endpoint_id == session.id)
+            .where(
+                session.id == endpoint_id, session.container_ref == container_ref,
+                session.runtime == "opencode", session.state == "active",
+                wake.scope_generation == scope_generation, func.coalesce(scope.generation, 0) == scope_generation,
+                wake.owner_id.is_not(None),
+            )
+        )
+
+        def snapshot():
+            with self._relay_session_factory() as db:
+                return db.execute(statement).one_or_none()
+
+        binding = snapshot()
+        if binding is None:
+            return False
+        owner, location, expires_at = binding
+        if not route_live(endpoint_id, owner, (scope_generation, location), _now(expires_at) > _now()):
+            return False
+        # Close or scope change can commit between the durable read and hub publication.
+        return snapshot() == binding
 
     @staticmethod
     def _wake_item(row):
