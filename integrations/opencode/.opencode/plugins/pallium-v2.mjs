@@ -855,7 +855,8 @@ export default {
             }
             if (!authorized) {
               if (!exact || openMarks.has(markKey)) return;
-              if (wake.unissued === true && !proof.issueStarted && !proof.attempted) {
+              const firstIssue = wake.unissued === true && !proof.issueStarted && !proof.attempted;
+              if (firstIssue) {
                 // Let already-running work finish before authorizing a fresh
                 // prompt. The Relay writer still decides whether an ACK won.
                 await ctx.session.wait({ sessionID: id });
@@ -863,7 +864,17 @@ export default {
                     !current() || item.issueFence !== fence || item.wake.unissued !== true) return;
               }
               proof.issueStarted = true;
-              const grant = await wakeRequest(id, item, "issue", fields);
+              let registrationRefused = false;
+              const grant = await wakeRequest(id, item, "issue", fields, firstIssue ? (status, error) => {
+                registrationRefused = status === 409 && error?.detail === "OpenCode registration is missing or stale";
+              } : undefined);
+              // This exact refusal is returned before the writer can grant.
+              // Unknown outcomes still use the lost-grant proof below.
+              if (registrationRefused) {
+                if (live(id, item, signal) && item.issueProof === proof && item.issueFence === fence)
+                  proof.issueStarted = false;
+                return;
+              }
               if (!grant) proof.lost = true;
               if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
             }

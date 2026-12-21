@@ -5165,6 +5165,54 @@ test("an old pre-issue wait cannot clear the new scope's issue fence", async () 
   } finally { original.release(); successor.release(); await f.close(); }
 });
 
+test("a definitively stale first issue waits again before a new grant", async () => {
+  const busy = barrier();
+  let issueCalls = 0, waits = 0;
+  const f = await lostGrantFixture({
+    wake: snapshot({ unissued: true }),
+    wait: async () => { if (++waits === 2) await busy.wait(); },
+    issue: () => {
+      if (++issueCalls === 1)
+        return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+      return jsonResponse({ session: relaySession, deliveries: [], issue: "granted" });
+    },
+  });
+  try {
+    await f.tick();
+    assert.equal(f.issues().length, 1);
+    assert.equal(f.native.prompt.length, 0);
+    await f.tick();
+    assert.equal(f.issues().length, 1, "authoritative unissued result must re-enter idle wait");
+    await busy.entered;
+    assert.equal(f.native.prompt.length, 0);
+    busy.release();
+    await until(() => f.native.prompt.length === 1, "original delivery submits after the second idle");
+    assert.deepEqual(f.issues().map((body) => [body.native_input_id, body.unsubmitted]), [
+      [nativeID, undefined], [nativeID, undefined],
+    ]);
+  } finally { busy.release(); await f.close(); }
+});
+
+test("a different first issue conflict still uses marked recovery", async () => {
+  let issueCalls = 0;
+  const f = await lostGrantFixture({
+    wake: snapshot({ unissued: true }),
+    issue: () => ++issueCalls === 1
+      ? outageResponse({ detail: "OpenCode native wake snapshot is stale" }, 409)
+      : jsonResponse({ session: relaySession, deliveries: [], issue: "skipped" }),
+  });
+  try {
+    await f.tick();
+    f.state.wake = snapshot({ unissued: false });
+    await f.tick();
+    assert.deepEqual(f.issues().map((body) => [body.native_input_id, body.unsubmitted]), [
+      [nativeID, undefined], [nativeID, true],
+    ]);
+    assert.equal(f.native.wait, 1);
+    assert.equal(f.native.prompt.length, 0);
+  } finally { await f.close(); }
+});
+
 test("lost first issue: the marked retry is answered skipped and never prompts", async () => {
   let n = 0;
   const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => ++n === 1 ? lostResponse() : undefined });

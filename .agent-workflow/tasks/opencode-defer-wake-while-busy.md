@@ -13,13 +13,13 @@
 **Reason:** Unclassified plugin surface changes wake scheduling and must preserve the existing grant and ownership fences.
 **Discovery:** The Relay writer already skips an ordinarily ACKed, never-issued anchor. The current native queue can promote after ACK when grant precedes ACK. On both 2.6.6 stock distributions, public cancellation returns the same 204 before and after promotion; a cancelled ID can be enqueued again. The supported plugin does not expose a conditional idle-only prompt.
 **Material assumptions:** Native wait returns immediately for an idle session and only after the current execution drains otherwise. Verify on stock; reject the approach if it delays quiet chats, steers active work, or breaks the original delivery. A new prompt can still start between wait and queue admission; keep this residual race separate from the held-turn prevention.
-**Plan:** Reuse the existing per-binding wake flight. After exact native context and ownership checks, wait for the native execution to drain only before a never-issued prompt. Recheck exact ownership and binding, then use existing issue/skip logic unchanged. Do not introduce a cancellation or new proof claim.
+**Plan:** Reuse the existing per-binding wake flight. After exact native context and ownership checks, wait for the native execution to drain only before a never-issued prompt. Recheck exact ownership and binding, then use the existing issue/skip logic. If the first issue is definitively refused for a missing or stale registration before any grant, a fresh authoritative unissued poll must pass the wait again. Preserve the existing lost-grant proof for ambiguous responses. Do not introduce a cancellation or new proof claim.
 **Verification plan:**
 - No grant/input during held native work → caller regression and managed 2.6.6 public inbox read.
 - Original pending delivery completes once, competing ACK skips exactly, and the next fresh wake succeeds → native E2E readback of issue, provider request, receipt and first idle.
 - Rejected wait, retirement, scope replacement and lost grant preserve custody → focused JavaScript and existing stock fault controls.
 - Whole-change qualification → selector, import-boundary and workflow checks; full non-slow suite on hosted CI.
-**Plan review:** Agent technical review: conditional GO on `6b756d7b`. Gate only an authoritative first issue with no local issue or submit evidence. Hold the existing exact issue fence across the wait; recheck ownership, scope, wake, and flight afterward. Rejected or retired waits grant nothing. Verify original pending and competing-ACK outcomes and a fresh subsequent wake. Preserve lost-grant, legacy, and post-submit paths.
+**Plan review:** Agent technical review: conditional GO on `6b756d7b`. Gate only an authoritative first issue with no local issue or submit evidence. Hold the existing exact issue fence across the wait; recheck ownership, scope, wake, and flight afterward. Rejected or retired waits grant nothing. Verify original pending and competing-ACK outcomes and a fresh subsequent wake. Preserve lost-grant, legacy, and post-submit paths. Independent delta review on `07e79509` approved resetting only this first issue after the exact decoded registration refusal.
 **Approvals:** Not required at this risk level.
 **State:** Ready for review
 <!-- agent-workflow:end -->
@@ -41,3 +41,11 @@ Agent technical review: Independent review cleared the runtime and fixture chang
 Reviewed revision: Base `6b756d7b`; plugin `87e938803cbb837e15ff3f2186f00a40ae22b563`, caller tests `fe1185832cee41dfe43c4b6dd0c0dc8c56fb1a81`, stock fixture `46416a3a5173661a58dc0f49d0d139fc8d40df2c`.
 
 Verification adequacy: The focused and native controlled tests establish deferral for already-active work and preserve existing custody. The host does not provide a conditional idle-only insert, so the remaining race stays open. Hosted non-slow qualification is pending; no installed change or live witness.
+
+## Follow-up to the published revision
+
+The architect identified a lease boundary: after a long wait an exact missing-or-stale registration refusal proves the first grant did not occur. Keeping the attempted flag would bypass the idle guard on the next unissued poll, including when a new ordinary turn is already active. The writer checks registration before the issue mutation (`storage/sqlite_relay.py`). A decoded exact 409 can be distinguished from an unknown grant outcome without expanding protocol scope.
+
+The regression saw two issues before the second idle on `07e79509`; the corrected caller waits and attempts one unmarked issue only after release. A different 409 still uses the marked path. All 46 focused caller tests passed. Eight HTTP cases passed, including exact lease-expiry refusal, unchanged unissued readback, and successful grant after same-owner reacquisition.
+
+Agent technical review: Independent delta review cleared the exact registration-refusal reset and ambiguous-response controls. Reviewed plugin `7787a148088767f931880a88ecc99beec97305d6` and caller tests `1b4e9bffd6d0df978b7bc5b1d46b00e902447f1e` against `07e79509`. The HTTP test independently verifies the writer premise. Full hosted qualification remains open.
