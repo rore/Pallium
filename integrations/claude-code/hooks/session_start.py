@@ -193,6 +193,10 @@ def main() -> None:
                 timeout=0.75, request=relay_request,
             ) or {}
         ) if relay_scope and source != "compact" else {}
+        if relay_scope and source in ("startup", "resume", "clear"):
+            # A started or resumed session waits for input with no Stop to come, so
+            # arm idle here. The guard skips it once a prompt began in this process.
+            register_claude_wake(session_id, container_ref, idle=True, origin="session_start")
         relay_output, rendered = format_relay(
             relay_response.get("deliveries") or [],
             budget_chars=RELAY_OUTPUT_BUDGET,

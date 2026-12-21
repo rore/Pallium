@@ -334,7 +334,7 @@ def test_session_start_and_stop_refresh_before_early_return(monkeypatch: pytest.
     with pytest.raises(SystemExit) as exit_info:
         start.main()
     assert exit_info.value.code == 0
-    assert start_calls == [(('session-1', 'git:example/repo'), {'idle': False})]
+    assert start_calls == [(('session-1', 'git:example/repo'), {'idle': False})]  # no source: busy only
 
     stop = _load_claude_hook("stop", monkeypatch)
     stop_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
@@ -420,8 +420,9 @@ def test_session_start_subprocess_registers_through_loopback_without_secret_outp
     assert result.returncode == 0
     assert secret not in result.stdout
     assert secret not in result.stderr
-    assert len(received) == 1
-    assert not registry.probe(
+    # Startup refreshes busy, then arms idle: the waiting session is wakeable.
+    assert [payload["idle"] for payload in received] == [False, True]
+    assert registry.probe(
         runtime="claude-code",
         session_ref="subprocess-session",
         container_ref=received[0]["container_ref"],
@@ -1292,9 +1293,9 @@ def test_claude_hook_lifecycle_surfaces_registration_turn_and_stop(
     })
     monkeypatch.setattr(stop, "read_turn", lambda *_: None)
     stop.main()
-    assert [entry[0] for entry in calls] == ["start", "prompt", "stop", "stop"]
-    assert calls[1][2] == "/relay/turn"
-    assert calls[2:] == [("stop", False), ("stop", True)]
+    assert [entry[0] for entry in calls] == ["start", "start", "prompt", "stop", "stop"]
+    assert calls[2][2] == "/relay/turn"
+    assert calls[3:] == [("stop", False), ("stop", True)]
 def test_explicit_idle_state_is_one_shot_and_scope_bound() -> None:
     registry = ClaudeWakeRegistry()
     registry.register(**{**PAYLOAD, "idle": False})

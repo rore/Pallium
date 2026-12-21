@@ -5217,7 +5217,7 @@ def test_claude_session_start_startup_clear_defer_custody_to_first_eligible_prom
 
     assert start.returncode == 0, start.stderr
     assert [(status, body["idle"]) for status, body in registrations] == (
-        [(204, False)] if wake_credentials else []
+        [(204, False), (204, True)] if wake_credentials else []
     )
     if not deferred:
         # resume keeps today's SessionStart claim, emit, then exact ACK.
@@ -5398,6 +5398,98 @@ def test_claude_session_start_compact_keeps_idle_wake_eligibility(client, monkey
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+@pytest.mark.parametrize("source", ["startup", "resume", "clear"])
+@pytest.mark.parametrize("prompt_first", [False, True], ids=["idle", "prompt_first"])
+def test_claude_session_start_arms_idle_unless_prompt_began(client, monkeypatch, tmp_path, source, prompt_first):
+    """A restarted Claude process that only waits for input must be wakeable."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    import app.claude_wake as claude_wake
+    from fastapi.testclient import TestClient
+
+    loopback = TestClient(client.app, client=("127.0.0.1", 50000))
+    wakes = []
+
+    class HTTP(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path == "/query":
+                status, body = 200, b'{"injectable_blocks": []}'
+            else:
+                response = loopback.post(self.path, content=raw, headers={"Content-Type": "application/json"})
+                status, body = response.status_code, response.content
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    monkeypatch.setattr(claude_wake, "claude_wake_transport", lambda *credential: wakes.append(credential) or "accepted")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HTTP)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    profile, project = tmp_path / "profile", tmp_path / "project"
+    project.mkdir()
+    registry = client.app.state.claude_wake_registry
+    wake_dir = registry._state_dir
+    relay_id = json.loads((wake_dir / "relay-owner.json").read_text(encoding="utf-8"))["relay_id"]
+    binding = profile / ".pallium" / "hooks" / "claude-wake-binding.json"
+    binding.parent.mkdir(parents=True)
+    binding.write_text(json.dumps({"port": server.server_port, "relay_id": relay_id, "wake_dir": str(wake_dir)}), encoding="utf-8")
+    hooks = ROOT / "integrations" / "claude-code" / "hooks"
+    base_env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("CLAUDE_CODE_") and key != "PALLIUM_HOOK_ACTOR_REF"
+    }
+    base_env.update({
+        "USERPROFILE": str(profile), "HOME": str(profile),
+        "PALLIUM_CLAUDE_WAKE_DIR": str(wake_dir), "PALLIUM_PORT": str(server.server_port),
+    })
+    # Synthetic credentials only: each Claude process gets its own pair.
+    old, new = (r"\\.\pipe\old-process", "old-token"), (r"\\.\pipe\new-process", "new-token")
+
+    def hook(name, process, payload):
+        env = {**base_env, "CLAUDE_CODE_MESSAGING_SOCKET": process[0], "CLAUDE_CODE_MESSAGING_TOKEN": process[1]}
+        return subprocess.run(
+            [sys.executable, str(hooks / f"{name}.py")], input=json.dumps({"cwd": str(project), "session_id": "target", **payload}),
+            env=env, text=True, capture_output=True, check=True, timeout=20,
+        )
+
+    try:
+        # The old process's last prompt never reached Stop (e.g. a reboot): busy.
+        hook("user_prompt_submit", old, {"prompt": "a prompt that never finished"})
+        container_ref, = {key[2] for key in registry._registrations if key[1] == "target"}
+        key = ("claude-code", "target", container_ref)
+        assert registry._registrations[key].state == "busy"
+        assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", "container_ref": container_ref}).status_code == 200
+        if prompt_first:
+            # The new process's first prompt outran its SessionStart hook.
+            hook("user_prompt_submit", new, {"prompt": "the first prompt of the new process"})
+        hook("session_start", new, {"source": source})
+        registration = registry._registrations[key]
+        assert (registration.socket_path, registration.token) == new
+        sent = client.post("/relay/messages", json={
+            "sender_runtime": "codex", "sender_session_ref": "sender",
+            "recipient": "claude-code:target", "payload": "wake after restart", "container_ref": container_ref,
+        })
+        assert sent.status_code == 200, sent.text
+        deadline = time.monotonic() + (5 if not prompt_first else 1)
+        while not wakes and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if prompt_first:
+            assert (registration.state, wakes) == ("busy", [])
+        else:
+            assert registration.state == "idle"
+            assert wakes == [new]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
 
 @pytest.fixture
 def claude_registration_readback(monkeypatch):
@@ -5950,7 +6042,8 @@ def test_claude_session_start_non_compact_keeps_relay_turn(monkeypatch, source, 
     monkeypatch.setattr(hook, "acknowledge_relay", lambda deliveries, **_scope: acknowledged.append(deliveries))
     with claude_setup_session_lock(hook, "target-session"), pytest.raises(SystemExit):
         hook.main()
-    assert registrations == [{"idle": False}]
+    armed = [{"idle": True, "origin": "session_start"}] if source == "resume" else []
+    assert registrations == [{"idle": False}, *armed]
     assert len(turns) == 1
     assert acknowledged == [[DELIVERY]]
 
@@ -5975,7 +6068,7 @@ def test_claude_session_start_startup_and_clear_leave_relay_to_first_prompt(monk
     monkeypatch.setattr(hook, "_fetch_orientation", lambda *args: oriented.append(args) or [])
     with pytest.raises(SystemExit):
         hook.main()
-    assert registrations == [{"idle": False}]
+    assert registrations == [{"idle": False}, {"idle": True, "origin": "session_start"}]
     assert [(method, path, body["session_ref"], body["container_ref"], body["max_chars"])
             for method, path, body in turns] == [
         ("POST", "/relay/turn", "target-session", "git:example/repo", 1),

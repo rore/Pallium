@@ -1601,8 +1601,19 @@ def _wake_intent_path(
     )
 
 
-def _write_wake_intent(payload: dict[str, object]) -> bool:
-    """Durably publish the exact registration before its loopback request."""
+def _claude_process_mark() -> str:
+    """This Claude process's credential digest; a restarted process has new credentials."""
+    credential = f"{os.environ.get('CLAUDE_CODE_MESSAGING_SOCKET')}\0{os.environ.get('CLAUDE_CODE_MESSAGING_TOKEN')}"
+    return hashlib.sha256(credential.encode("utf-8")).hexdigest()
+
+
+def _write_wake_intent(payload: dict[str, object], origin: str | None = None) -> bool:
+    """Durably publish the exact registration before its loopback request.
+
+    ``origin="prompt"`` records that a prompt began in this Claude process before its
+    busy intent. ``origin="session_start"`` refuses an idle once one has: that prompt is
+    now running and its own busy intent is the newer truth.
+    """
     identity = tuple(
         payload.get(key)
         for key in ("runtime", "session_ref", "container_ref")
@@ -1621,6 +1632,12 @@ def _write_wake_intent(payload: dict[str, object]) -> bool:
             except OSError:
                 pass
         target = _wake_intent_path(*identity)
+        prompt_mark = target.with_suffix(".prompt")
+        if origin == "prompt":
+            try:
+                prompt_mark.write_text(_claude_process_mark(), encoding="utf-8")
+            except OSError:
+                pass  # Same exposure as a lost busy registration; never blocks the prompt.
         lock_file = _acquire_file_lock(
             target.with_suffix(".lock"), min(0.1, remaining_safe_time())
         )
@@ -1628,6 +1645,12 @@ def _write_wake_intent(payload: dict[str, object]) -> bool:
             return False
         temporary = target.with_name(target.name + ".tmp")
         try:
+            if origin == "session_start":
+                try:
+                    if prompt_mark.read_text(encoding="utf-8") == _claude_process_mark():
+                        return False
+                except FileNotFoundError:
+                    pass
             if payload.get("closed") is True and "expected_admission_id" in payload and target.exists():
                 # Preserve every pending intent; reconciliation arbitrates the captured admission.
                 return False
@@ -1678,6 +1701,7 @@ def register_claude_wake(
     idle: bool = False,
     frame_id: str | None = None,
     prompt_id: object = None,
+    origin: str | None = None,
 ) -> bool:
     """Write ahead the credential handoff; ambiguous HTTP leaves that intent intact.
 
@@ -1690,6 +1714,7 @@ def register_claude_wake(
     intent_id = _wake_frame_intent_id(frame_id, prompt_key) if frame_id and prompt_key else None
     return _register_claude_wake(
         session_ref, container_ref, idle=idle, bound=bound, frame_id=frame_id, intent_id=intent_id,
+        origin=origin,
     )
 
 
@@ -1754,6 +1779,7 @@ def _register_claude_wake(
     bound: tuple[str, int] | None = None,
     frame_id: str | None = None,
     intent_id: str | None = None,
+    origin: str | None = None,
 ) -> bool:
     socket_path = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
     token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
@@ -1779,7 +1805,7 @@ def _register_claude_wake(
     if len(json.dumps(body_data).encode("utf-8")) > _CREDENTIAL_BODY_MAX_BYTES:
         close_claude_wake(session_ref, container_ref, credential_loss=True)
         return False
-    if not _write_wake_intent(body_data):
+    if not (_write_wake_intent(body_data, origin) if origin else _write_wake_intent(body_data)):
         return False
     return _post_claude_wake_registration(body_data, bound=bound is not None)
 

@@ -66,10 +66,10 @@ def main() -> None:
             if wake_frame:
                 register_claude_wake(
                     session_id, container_ref, idle=False, frame_id=wake_frame.group(1),
-                    prompt_id=payload.get("prompt_id"),
+                    prompt_id=payload.get("prompt_id"), origin="prompt",
                 )
             else:
-                register_claude_wake(session_id, container_ref, idle=False)
+                register_claude_wake(session_id, container_ref, idle=False, origin="prompt")
         pending_closes, close_generation = get_pending_relay_close_batch(
             session_id if has_session else None
         )
