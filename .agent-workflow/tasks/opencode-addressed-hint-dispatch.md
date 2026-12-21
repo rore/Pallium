@@ -20,7 +20,7 @@
 - No quiet-chat recurrence and preserved active-work recovery → controlled large quiet set and existing receipt, native wake and custody cases; use off-machine scale and ordinary hosted validation before publication.
 **Plan review:** Agent technical review: independent review at `63c4dfd1` approved the two-slice approach with exact-lifetime queue entries, shared hinted/maintenance dispatcher slots (not a global proof-request cap), follow-up after a stale-registration recovery returning null, and retry work separate from native wait. Keep retained terminal wakes active until authoritative release and keep retryable receipts separate from passive chats.
 **Approvals:** Not required at this risk level.
-**State:** Ready for review
+**State:** Blocked
 <!-- agent-workflow:end -->
 
 Implementation order: prove direct dispatch, three held dispatcher polls, coalescing, exact binding replacement and registration recovery. Keep the bounded instance tick for discovery and active/retry work. Use [the redesign roadmap](../../roadmap/features/harden-relay-wake-reliability.md) as the source; the detailed implementation-order anchor is in the manager's current roadmap checkout.
@@ -40,3 +40,18 @@ Agent technical review: independent delta review cleared both stalled-lookup and
 Reviewed revision: #493 `63c4dfd1`; plugin blob `824ab5cbb4c75a175bc1d55acea4a3afeea71de5`, caller tests `b8ff4a00aac8133da0843b8e68502e636de6b51b`.
 
 Verification adequacy: The focused caller cases prove addressed dispatch, progress around a stalled read and maintenance without walking quiet bindings. This is not combined acceptance. Reconnect qualification still needs a synchronized repair burst and a stuck first discovery/401 lookup with healthy siblings. The three-slot cap applies only to poll dispatch. The existing active-work interval, terminal persistence, and idle/foreground budgets remain open.
+
+## Combined Linux single-hint recovery
+
+The clean composition of #495 `170cc396` and #496 `d6c8d0ea` produced tree `3f39ad10350b72ca9753dee97f6ca86d74d3c672`. In the same isolated Linux `unknown-type` history case that stalled on both main and #496, the test bridge let exactly one endpoint hint through and expired the first poll's acquisition before session setup. The real writer returned retryable `503 relay_busy` at `pre_attempt_deadline`. The next poll selected the original delivery. There was one issue, one native prompt under the existing fixture assertion, one successful public ACK for the original ID and one durable `delivered/1` row. The unmodified history case passed in 4.34 s, including its malformed-history rejection. No second hint, resend or ordinary pickup was used.
+
+This uses the real Relay HTTP and SQLite paths with controlled native events. It verifies addressed retry against the reproduced refusal, not the cause of the hosted deadline or stock native idle.
+
+## Restack and release qualification
+
+Merged #496 into the local #495 branch as `ad92379a`, preserving the #493 base and both published histories. The runtime tree matches the earlier combined single-hint pass. Carried forward the one-line lost-grant fixture correction so each test step signals one hint without also firing maintenance.
+
+- **Terminal persistence passed:** Isolated Linux real HTTP and SQLite with controlled native events. After one ACK, the fixture advanced the Relay clock 20 seconds and expired the first terminal write before acquisition. The original delivery stayed `delivered/1`; the terminal path returned `503` then `200` on the same generation and native input. A separate read confirmed the exact terminal row before poll cleared the anchor. One issue, one native prompt and one ACK; the unchanged `success` case passed in 1.95 s. This does not qualify stock native idle.
+- **Reconnect failed:** With eight bindings and the first native lookup held, both startup discovery and the first post-401 pass withheld healthy sibling registrations. Baseline source explains both: `discover` awaits the first lookup and `enrollEach` awaits the first enrollment before visiting siblings. The later due-repair path and already-bound dispatcher progress passed and do not cover these first passes. Focused run: 14 passed, two reconnect diagnostics failed. Both failing diagnostics and logs are retained privately.
+
+Publication is blocked on bounded progress around a stalled first discovery or 401 repair, without changing ownership, retry or settlement. Fix those two first-pass paths and qualify their shared behavior before restacking for release again. Hosted qualification remains open.

@@ -5771,6 +5771,7 @@ const lostGrantFixture = async ({ wake, issue, detach, ...rest }) => {
     } });
   f.state = state;
   f.issues = () => f.calls.filter((c) => c.body.operation === "issue").map((c) => c.body);
+  f.tick = async () => { f.hint([relaySession.endpoint_id]); await pause(); };
   return f;
 };
 const lostResponse = () => ({ ok: false, status: 503, text: async () => "{}", body: { cancel: async () => {} } });
