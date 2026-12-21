@@ -173,9 +173,10 @@ def test_relay_acquisition_split_gated_to_one_linux_ci_node(monkeypatch, ci, pla
     assert observed is enabled
 
 
-@pytest.mark.parametrize("mode", ["setup", "restore-only", "partial-retry", "semantic", "missing-cpu", "overflow"])
+@pytest.mark.parametrize("mode", ["setup", "restore-only", "partial-retry", "semantic", "missing-cpu", "overflow", "diagnostic"])
 def test_relay_acquisition_split_brackets_real_sqlite(monkeypatch, capsys, tmp_path, mode):
     from contextlib import contextmanager
+    import gc
     import json
     from sqlalchemy import create_engine, event
     from sqlalchemy.engine import Connection
@@ -188,6 +189,8 @@ def test_relay_acquisition_split_brackets_real_sqlite(monkeypatch, capsys, tmp_p
     session_type = provider._relay_session_factory.class_
     other = create_engine("sqlite://")
     original_methods = (session_type.connection, pool.connect, Connection.execute, dialect.do_execute)
+    original_close = session_type.close
+    original_callbacks = list(gc.callbacks)
     error = ImmediateTransactionBusyError("private refusal", acquisition_stage="setup_deadline")
     statements = []
     calls = []
@@ -219,7 +222,8 @@ def test_relay_acquisition_split_brackets_real_sqlite(monkeypatch, capsys, tmp_p
         assert capsys.readouterr().err == ""
         with monkeypatch.context() as fixture:
             fixture.setattr(provider, "_begin_relay_immediate", controlled_entry)
-            observe_relay_acquisition_failures(provider, fixture, split=True)
+            remove_callback = observe_relay_acquisition_failures(
+                provider, fixture, split=True, diagnostic=mode == "diagnostic")
             if mode == "semantic":
                 fixture.setattr(sqlite_queue, "time", SimpleNamespace(**vars(time)))
             if mode == "missing-cpu":
@@ -234,11 +238,15 @@ def test_relay_acquisition_split_brackets_real_sqlite(monkeypatch, capsys, tmp_p
                     assert refusal.value is error
             finally:
                 event.remove(engine, "before_cursor_execute", log_statement)
+                if remove_callback is not None:
+                    remove_callback()
     finally:
         other.dispose()
         provider.close()
 
     assert original_methods == (session_type.connection, pool.connect, Connection.execute, dialect.do_execute)
+    assert session_type.close is original_close
+    assert gc.callbacks == original_callbacks
     expected_setup = [] if mode == "restore-only" else ["PRAGMA busy_timeout=150"] * (12 if mode == "overflow" else 1)
     assert calls == ["enter"] * count
     restores = ["PRAGMA busy_timeout=15000"] * (2 if mode == "partial-retry" else 1)
@@ -253,10 +261,10 @@ def test_relay_acquisition_split_brackets_real_sqlite(monkeypatch, capsys, tmp_p
             continue
         timing = row["split_timing"]
         spans = timing["spans"]
-        assert timing["status"] == ("complete" if mode == "setup" else "incomplete")
+        assert timing["status"] == ("complete" if mode in {"setup", "diagnostic"} else "incomplete")
         assert timing["overflow"] is (mode == "overflow")
-        assert timing["attempts_paired"] is (mode in {"setup", "missing-cpu"})
-        assert len(spans) == {"restore-only": 2, "partial-retry": 6, "overflow": 12}.get(mode, 4)
+        assert timing["attempts_paired"] is (mode in {"setup", "missing-cpu", "diagnostic"})
+        assert len(spans) == {"restore-only": 2, "partial-retry": 6, "overflow": 12, "diagnostic": 6}.get(mode, 4)
         assert [(span["phase"], span["parent"]) for span in spans[:2]] == [
             ("session_connection", None), ("pool_checkout", 0),
         ]
@@ -278,6 +286,73 @@ def test_relay_acquisition_split_brackets_real_sqlite(monkeypatch, capsys, tmp_p
                 assert span["wall_ns"] <= parent["wall_ns"]
                 if mode != "missing-cpu":
                     assert span["thread_cpu_ns"] <= parent["thread_cpu_ns"]
+        if mode == "diagnostic":
+            assert [span["phase"] for span in spans[4:]] == ["cleanup_execute", "cleanup_close"]
+            results = row["diagnostic_timing"]
+            for metric in ("wall_ns", "thread_cpu_ns"):
+                breakdown = results[metric]
+                assert breakdown["cleanup"] == sum(span[metric] for span in spans[4:])
+                assert breakdown["setup_execute"] == spans[2][metric]
+                assert breakdown["setup_driver"] == spans[3][metric]
+                assert breakdown["setup_execute_excluding_driver"] == spans[2][metric] - spans[3][metric]
+                assert breakdown["outer_residual"] == row[f"acquisition_and_cleanup_{metric}"] - sum(
+                    span[metric] for span in spans if span["parent"] is None)
+
+
+@pytest.mark.parametrize("mode", ["complete", "unmatched", "bad-clock", "overflow"])
+def test_acquisition_gc_probe_bounds_and_thread_scope(monkeypatch, mode):
+    import gc
+    import threading
+    from tests.codex_wake_setup import _observe_natural_gc
+
+    active = threading.local()
+    previous = list(gc.callbacks)
+    remove_callback = _observe_natural_gc(active)
+    try:
+        assert gc.callbacks[:-1] == previous
+        observe = gc.callbacks[-1]
+    finally:
+        remove_callback()
+    assert gc.callbacks == previous
+
+    # Drive callbacks directly so the test never forces a collection or depends on thresholds.
+    active.trace = {"parent": (0, "setup_execute", None),
+                    "gc": {"events": [], "pending": None, "incomplete": False}}
+    info = {"generation": 2}
+    with monkeypatch.context() as clocks:
+        clock = iter(range(0, 1000, 10))
+        clocks.setattr(time, "perf_counter_ns", lambda: next(clock))
+        clocks.setattr(time, "thread_time_ns", lambda: None if mode == "bad-clock" else next(clock))
+        worker = threading.Thread(target=lambda: observe("stop", info))
+        worker.start()
+        worker.join()
+        assert active.trace["gc"]["incomplete"] is False
+        if mode != "unmatched":
+            for _ in range(13 if mode == "overflow" else 1):
+                observe("start", info)
+                observe("stop", info)
+        else:
+            observe("stop", info)
+    measurement = active.trace["gc"]
+    assert measurement["incomplete"] is (mode != "complete")
+    assert measurement["pending"] is None
+    assert measurement["events"] == [{"generation": 2, "phase": "setup_execute", "wall_ns": 20,
+                                     "thread_cpu_ns": 20}] * {"complete": 1, "overflow": 12}.get(mode, 0)
+
+
+@pytest.mark.parametrize(("enabled_env", "version", "expected"), [
+    ("1", (3, 12), True), ("1", (3, 13), True), ("1", (3, 14), False), ("0", (3, 13), False),
+])
+def test_acquisition_diagnostic_opt_in(monkeypatch, enabled_env, version, expected):
+    import sys
+    from tests.codex_wake_setup import relay_acquisition_diagnostic_enabled
+
+    with monkeypatch.context() as gate:
+        gate.setenv("GITHUB_ACTIONS", "true")
+        gate.setenv("PALLIUM_RELAY_ACQUISITION_DIAGNOSTIC", enabled_env)
+        gate.setattr(sys, "platform", "linux")
+        gate.setattr(sys, "version_info", version)
+        assert relay_acquisition_diagnostic_enabled() is expected
 
 
 class TestWithRetryUnit:

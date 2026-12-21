@@ -50,17 +50,24 @@ def client(test_db_url: str, monkeypatch: pytest.MonkeyPatch, request: pytest.Fi
             )
         )
     service = app.state.pallium_service
-    if os.environ.get("GITHUB_ACTIONS") == "true" and isinstance(service._storage, SQLiteStorageProvider):
-        from tests.codex_wake_setup import observe_relay_acquisition_failures, relay_acquisition_split_enabled
-
-        split = relay_acquisition_split_enabled(request.node.nodeid)
-        observe_relay_acquisition_failures(service._storage, monkeypatch, split=split)
-        if split:
-            request.node.user_properties.append(("relay_acquisition_split", "armed"))
     if all(storage is not service._storage for storage in storages):
         storages.append(service._storage)
     http = TestClient(app)
     with ExitStack() as cleanup:
+        if os.environ.get("GITHUB_ACTIONS") == "true" and isinstance(service._storage, SQLiteStorageProvider):
+            from tests.codex_wake_setup import (
+                observe_relay_acquisition_failures, relay_acquisition_diagnostic_enabled,
+                relay_acquisition_split_enabled,
+            )
+
+            diagnostic = relay_acquisition_diagnostic_enabled()
+            split = relay_acquisition_split_enabled(request.node.nodeid)
+            remove_callback = observe_relay_acquisition_failures(
+                service._storage, monkeypatch, split=split, diagnostic=diagnostic)
+            if remove_callback is not None:
+                cleanup.callback(remove_callback)
+            if split or diagnostic:
+                request.node.user_properties.append(("relay_acquisition_split", "armed"))
         for storage in reversed(storages):
             cleanup.callback(storage.close)
         cleanup.callback(service.close)
