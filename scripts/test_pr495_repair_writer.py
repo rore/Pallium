@@ -6,16 +6,28 @@ from pathlib import Path
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 
 import httpx
+import pytest
 import uvicorn
 
 from tests.test_opencode_relay_wake_e2e import SCOPE
 
+BURSTS = 40
+CONTROL_CYCLES = 5
 
-def test_synchronized_repairs_against_real_writer(client, tmp_path):
+
+def summarize(samples):
+    times = sorted((row["end"] - row["start"]) * 1000 for row in samples)
+    return {"cycles": len(times), "failed": sum("error" in row["statuses"] for row in samples),
+            "p95_ms": times[(len(times) * 95 + 99) // 100 - 1] if times else None}
+
+
+@pytest.mark.parametrize("burst", range(1, BURSTS + 1))
+def test_synchronized_repairs_against_real_writer(client, tmp_path, burst):
     store = client.app.state.pallium_service._storage
     relay_db = tmp_path / "test-relay.db"
     assert Path(store._engine.url.database).resolve() == (tmp_path / "test.db").resolve()
@@ -84,13 +96,13 @@ def test_synchronized_repairs_against_real_writer(client, tmp_path):
                         statuses["error"] = type(error).__name__
                     cycles.append({"phase": phase, "start": began, "end": time.monotonic(), "statuses": statuses})
 
-                for _ in range(40):
+                for _ in range(CONTROL_CYCLES):
                     cycle("before")
                 ready.set()
                 assert repair_started.wait(35), "no due enrollment reached HTTP"
                 while not stop.is_set():
                     cycle("during")
-                for _ in range(40):
+                for _ in range(CONTROL_CYCLES):
                     cycle("after")
         except Exception as error:
             worker_errors.append(repr(error))
@@ -142,13 +154,9 @@ def test_synchronized_repairs_against_real_writer(client, tmp_path):
         row["overlap"] = any(e["start"] < row["end"] and e.get("end", row["end"]) > row["start"]
                              for e in enrollments)
 
-    def summarize(samples):
-        times = sorted((row["end"] - row["start"]) * 1000 for row in samples)
-        return {"cycles": len(times), "failed": sum("error" in row["statuses"] for row in samples),
-                "p95_ms": times[(len(times) * 95 + 99) // 100 - 1] if times else None}
-
     dispositions = Counter(str(e["status"]) for e in enrollments)
     print("writer_metrics", json.dumps({
+        "burst": burst,
         "peakASGI": peak, "responses": dispositions, "durableRepairs": len(settled & (expected - {"ses_resource_real_0"})),
         "controlBefore": summarize([row for row in cycles if row["phase"] == "before"]),
         "writerOverlap": summarize([row for row in cycles if row["overlap"]]),
@@ -162,3 +170,43 @@ def test_synchronized_repairs_against_real_writer(client, tmp_path):
     assert settled == expected and len({owner for _, owner in rows}) == 1
     assert dispositions["200"] == 100
     assert any(row["overlap"] for row in cycles), "no foreground sample overlapped the writer"
+
+
+def compare_foreground(log_path):
+    records = [json.loads(line.removeprefix("writer_metrics ")) for line in log_path.read_text().splitlines()
+               if line.startswith("writer_metrics {")]
+    bursts = [row["burst"] for row in records]
+    overlaps = [[sample for sample in row["rawForeground"] if sample["overlap"]] for row in records]
+    primary = summarize([samples[0] for samples in overlaps if samples])
+    foreground = [sample for row in records for sample in row["rawForeground"]]
+    before = [row for row in foreground if row["phase"] == "before"]
+    after = [row for row in foreground if row["phase"] == "after"]
+    before_stats, after_stats = summarize(before), summarize(after)
+    controls = summarize(before + after)
+    counts_valid = all(
+        sum(sample["phase"] == phase and not sample["overlap"] for sample in row["rawForeground"]) == CONTROL_CYCLES
+        for row in records for phase in ("before", "after")
+    )
+    complete = (sorted(bursts) == list(range(1, BURSTS + 1)) and counts_valid
+                and primary["cycles"] == BURSTS)
+    control_p95 = controls["p95_ms"]
+    tolerance = max(control_p95 * .10, 10) if control_p95 is not None else None
+    limit = control_p95 + tolerance if tolerance is not None else None
+    drift = abs(before_stats["p95_ms"] - after_stats["p95_ms"]) if before and after else None
+    errors = sum("error" in row["statuses"] for row in foreground)
+    verdict = "incomplete"
+    if errors:
+        verdict = "fail"
+    elif complete and drift <= tolerance:
+        verdict = "pass" if primary["p95_ms"] <= limit else "fail"
+    print("paired_p95", json.dumps({
+        "bursts": len(bursts), "withoutOverlap": sum(not samples for samples in overlaps),
+        "controls": controls, "before": before_stats, "after": after_stats, "controlDriftMs": drift,
+        "firstOverlapPerBurst": primary, "allOverlaps": summarize([row for wave in overlaps for row in wave]),
+        "foregroundFailures": errors, "limitMs": limit, "relativeTarget": verdict,
+    }))
+    return verdict == "pass"
+
+
+if __name__ == "__main__":
+    sys.exit(0 if compare_foreground(Path(sys.argv[1])) else 1)

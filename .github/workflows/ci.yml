@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
       real_writer:
-        description: Run candidate repairs over real Relay HTTP and SQLite
+        description: Measure 40 synchronized candidate repair bursts over real Relay HTTP and SQLite
         type: boolean
         default: false
 
@@ -95,13 +95,17 @@ jobs:
                 probe="$GITHUB_WORKSPACE/diagnostic/scripts/test_pr495_repair_writer.py"
                 sha256sum "$probe" "$fixture" > "$out/probe-sha256.txt" || exit 2
                 cp "$probe" tests/ || exit 2
-                "${clean[@]}" timeout -k 5s 2m python -m pytest -p no:cacheprovider -n 0 -q -s \
+                set +e
+                "${clean[@]}" timeout -k 5s 8m python -m pytest -p no:cacheprovider -n 0 -q -s \
                   --basetemp="$state/tmp/pytest" --junitxml="$out/repair-writer.xml" tests/test_pr495_repair_writer.py \
                   2>&1 | tee "$out/repair-writer.log"
                 status=("${PIPESTATUS[@]}")
-                printf 'writer=%s log=%s\n' "${status[0]}" "${status[1]}" | tee "$out/$arm-status.txt"
-                [[ "${status[0]}" == 0 && "${status[1]}" == 0 ]]
-                exit $?
+                "${clean[@]}" python tests/test_pr495_repair_writer.py "$out/repair-writer.log" | tee "$out/paired-p95.log"
+                summary=("${PIPESTATUS[@]}")
+                printf 'writer=%s log=%s relative=%s summary_log=%s\n' "${status[0]}" "${status[1]}" \
+                  "${summary[0]}" "${summary[1]}" | tee "$out/$arm-status.txt"
+                [[ "${status[0]}" == 0 && "${status[1]}" == 0 && "${summary[0]}" == 0 && "${summary[1]}" == 0 ]] || exit 1
+                exit 0
               fi
               pattern='PR495 resource:'
               if [[ "$arm" == base ]]; then pattern='PR495 resource: quiet'; fi
