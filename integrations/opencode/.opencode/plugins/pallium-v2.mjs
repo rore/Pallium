@@ -551,7 +551,9 @@ export default {
     // Stock hosts whose history contract was measured: the in-page proof needs a newest-first
     // contiguous page; the outside-page proof also needs an exact read that returns only
     // delivered history (404 for queued, missing or reverted-away messages).
-    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6", "2.5.1"]), OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6"]);
+    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6", "2.5.1", "2.6.1"]);
+    const SUCCESSOR_IN_PAGE_HOSTS = new Set(["2.5.1", "2.6.1"]);
+    const OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6"]);
     const settleStockHistory = async (id, item, wake, current, fields, successor = null) => {
       if ((!successor && (!wake.admitted || wake.terminal)) || !/^ses_[A-Za-z0-9_-]{1,508}$/.test(id)) return;
       const binding = { ...base(id, item) }, pin = pallium.getPinnedContainer(id);
@@ -566,7 +568,8 @@ export default {
           const service = JSON.parse(text);
           if (typeof service?.url !== "string") throw new Error();
           const url = new URL(service.url);
-          if (service.pid !== process.pid || (successor ? service.version !== "2.5.1" : !IN_PAGE_HOSTS.has(service.version)) ||
+          const eligibleHosts = successor ? SUCCESSOR_IN_PAGE_HOSTS : IN_PAGE_HOSTS;
+          if (service.pid !== process.pid || !eligibleHosts.has(service.version) ||
               typeof service.id !== "string" || !service.id || service.id.length > 512 ||
               typeof service.password !== "string" || !service.password || service.password.length > 4096 ||
               url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname) ||

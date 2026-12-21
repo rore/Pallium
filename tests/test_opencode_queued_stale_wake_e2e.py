@@ -65,7 +65,7 @@ def test_legacy_admitted_anchor_outside_page_settles(client, tmp_path):
     False,
 ])
 def test_stock_251_same_owner_in_page(client, tmp_path, baseline):
-    _stock_251_in_page(client, tmp_path, baseline=baseline)
+    _stock_in_page(client, tmp_path, baseline=baseline)
 
 
 @pytest.mark.parametrize("reload_case", [
@@ -75,23 +75,39 @@ def test_stock_251_same_owner_in_page(client, tmp_path, baseline):
     "admission-lost",
 ])
 def test_stock_251_reload_in_page(client, tmp_path, reload_case):
-    _stock_251_in_page(client, tmp_path, reload_case=reload_case)
+    _stock_in_page(client, tmp_path, reload_case=reload_case)
 
 
-def _stock_251_in_page(client, tmp_path, *, baseline=False, reload_case=None):
+@pytest.mark.skipif(
+    os.environ.get("PALLIUM_OPENCODE_IN_PAGE_BASELINE") != "1", reason="requires the pre-2.6.1 plugin"
+)
+def test_stock_261_reload_in_page_baseline(client, tmp_path):
+    _stock_in_page(client, tmp_path, reload_case="baseline", stock_version="2.6.1")
+
+
+@pytest.mark.parametrize("reload_case", [
+    pytest.param(None, id="same-owner"),
+    "admitted",
+    "admission-lost",
+])
+def test_stock_261_in_page(client, tmp_path, reload_case):
+    _stock_in_page(client, tmp_path, reload_case=reload_case, stock_version="2.6.1")
+
+
+def _stock_in_page(client, tmp_path, *, baseline=False, reload_case=None, stock_version="2.5.1"):
     from anyio.from_thread import start_blocking_portal
 
     with start_blocking_portal(**client.async_backend) as portal:
         client.portal = portal
         try:
             _scenario(client, tmp_path, legacy=False, anchor=True, in_page=True, baseline=baseline,
-                      reload_case=reload_case)
+                      reload_case=reload_case, stock_version=stock_version)
         finally:
             client.portal = None
 
 
 def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False, anchor=False,
-              in_page=False, baseline=False, reload_case=None):
+              in_page=False, baseline=False, reload_case=None, stock_version="2.5.1"):
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -344,8 +360,8 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         if in_page:
             info = api("GET", "/api/info")
             assert (info["pid"], info["version"]) == (host.pid, service["version"])
-            if info["version"] != "2.5.1":
-                pytest.skip(f"requires stock OpenCode 2.5.1, got {info['version']}")
+            if info["version"] != stock_version:
+                pytest.skip(f"requires stock OpenCode {stock_version}, got {info['version']}")
         directory = str(workspace).replace("\\", "/")
         eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
                                for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
@@ -437,6 +453,30 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                         and json.loads(o["text"]) == {"detail": "OpenCode wake custody is unresolved"}), None), 65)
                     assert refusal["owner"] != original["owner_id"]
                     if reload_case == "baseline":
+                        if stock_version == "2.6.1":
+                            prefixes = []
+                            for _ in range(2):
+                                page = api("GET", page_path)
+                                assert all(isinstance(page["cursor"][key], str) and page["cursor"][key]
+                                           for key in ("previous", "next"))
+                                rows = page["data"][::-1]
+                                ids = [row["id"] for row in rows]
+                                assert 0 < len(ids) == len(set(ids)) <= 200
+                                start, end = ids.index(nid), ids.index(first_idle["id"])
+                                assert start < end
+                                prefix = rows[start:end + 1]
+                                assert prefix[0] == anchor_input and prefix[-1] == first_idle
+                                assert not any(row["type"] in ("idle", "user") for row in prefix[1:-1])
+                                prefixes.append(prefix)
+                            assert prefixes[0] == prefixes[1]
+                            context = api("GET", f"/api/session/{session}/context")["data"]
+                            idle, = [row for row in context if row["id"] == first_idle["id"]]
+                            assert (idle["type"], idle["outcome"]) == ("idle", "succeeded")
+                            assert hide_observed.read_text(encoding="utf-8") == nid
+                            old_delivery, = client.get(
+                                "/relay/messages/" + first.json()["message_id"], params=scope
+                            ).json()["deliveries"]
+                            assert (old_delivery["state"], old_delivery["attempts"]) == ("delivered", 1)
                         assert (next_status()["state"], next_status()["attempts"]) == ("pending", 0)
                         assert not any(o.get("body") and o["body"].get("terminal_message_id")
                                        for o in ops[boundary:] if o["op"] == "enroll")

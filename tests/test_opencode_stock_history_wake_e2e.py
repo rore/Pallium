@@ -40,8 +40,11 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "r251-intervening", "r251-no-idle", "r251-idle-changed", "r251-revert",
     "r251-context-failed", "r251-context-invalid", "r251-visible", "r251-live-owner",
     "r251-generic", "r251-dispose", "r251-peer", "r251-late-response", "r251-context-timeout",
+    "251-changed-prefix-261", "o-251-outside-261", "r251-changed-261", "r251-outside-261",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeypatch, case):
+    stock_261 = case.endswith("-261")
+    case = case.removesuffix("-261")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     subprocess.run(["git", "init", "-q", str(workspace)], check=True)
@@ -55,6 +58,8 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
     version = "2.5.1" if reload_251 else {"o-244": "2.4.4", "o-unknown": "2.4.5",
                "251-in-page": "2.5.1", "251-changed-prefix": "2.5.1", "o-251-outside": "2.5.1"}.get(
                    case, "2.4.6" if case.startswith("o-") else "2.4.3")
+    if stock_261:
+        version = "2.6.1"
     positive = case in ("success", "legacy-abort", "199", "200", "failed", "interrupted", "backend-close",
                         "terminal-close", "o-success", "o-244", "o-in-page", "251-in-page")
     negative_251 = case in ("251-changed-prefix", "o-251-outside")
@@ -461,6 +466,9 @@ try{
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
         assert len(terminals) == int(positive)
         report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+        if stock_261:
+            # A refusal at the version gate would also leave custody held. Require actual proof reads.
+            assert report["historyReads"] >= (2 if "changed" in case else 1), report
         if reload_251 and case not in ("r251-context", "r251-peer", "r251-context-timeout"):
             next_sent, = successor
             next_delivery, = client.get("/relay/messages/" + next_sent["message_id"], params=SCOPE).json()["deliveries"]
