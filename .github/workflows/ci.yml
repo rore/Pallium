@@ -1,4 +1,4 @@
-name: PR 495 full Linux acquisition comparison
+name: PR 495 OpenCode resource comparison
 
 on:
   workflow_dispatch:
@@ -13,16 +13,7 @@ jobs:
   compare:
     if: github.ref == 'refs/heads/diagnostic/pr495-full-acquisition'
     runs-on: ubuntu-26.04
-    timeout-minutes: 36
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.12.16', '3.13.18']
-    env:
-      BASE_SHA: 6b756d7b2b8070a9e2aced302aadf8ce9991a9b7
-      HEAD_SHA: 1de47de03f553f4a2bfcb487afddf78f051c990d
-      BASE_TREE: eda850767126155582dec102cb197c0aac4a3c18
-      HEAD_TREE: c070e11a7c03812976c65c709b7a67aa8003a7ff
+    timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,84 +22,86 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.BASE_SHA }}
+          ref: 6b756d7b2b8070a9e2aced302aadf8ce9991a9b7
           path: base
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.HEAD_SHA }}
+          ref: 307651c76b3616f1e7061b8d1686a0fcf6ea38a0
           path: candidate
           persist-credentials: false
-      - name: Verify source inputs
+      - name: Verify source and fixture identity
         run: |
-          set -eu
+          set -euo pipefail
           for dir in base candidate; do
             git -C "$dir" show -s --format='%H %T'
             test -z "$(git -C "$dir" status --porcelain)"
           done
-          test "$(git -C base show -s --format='%H %T')" = "$BASE_SHA $BASE_TREE"
-          test "$(git -C candidate show -s --format='%H %T')" = "$HEAD_SHA $HEAD_TREE"
-          cmp base/pyproject.toml candidate/pyproject.toml
-          for path in tests/{test_app_trace_lifecycle,test_claude_wake_scope_move,test_hermes_mcp,conftest,codex_wake_setup}.py; do
-            cmp "base/$path" "candidate/$path"
+          test "$(git -C base show -s --format='%H %T')" = "6b756d7b2b8070a9e2aced302aadf8ce9991a9b7 eda850767126155582dec102cb197c0aac4a3c18"
+          test "$(git -C candidate show -s --format='%H %T')" = "307651c76b3616f1e7061b8d1686a0fcf6ea38a0 f886a7f333cf13d2e9316ad796dc6ba47f700b1b"
+          for file in pyproject.toml tests/conftest.py tests/test_opencode_wake_on_send.py; do
+            cmp "base/$file" "candidate/$file"
           done
-          git -C diagnostic log -1 --format=%H
-          sha256sum diagnostic/tests/{conftest,codex_wake_setup}.py
-
+          sha256sum candidate/integrations/opencode/tests/v2-plugin.test.mjs diagnostic/scripts/pr495-{caller-resource.mjs,foreground-overlay.py}
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: base/pyproject.toml
+          python-version: '3.13.18'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
       - name: Install shared CI dependencies
         run: |
-          python -m pip install -e "./base[dev,vector,mcp]" "sqlalchemy==2.1.10" "fastapi==0.168.4" "pytest-xdist==3.9.0"
-          python -c "import platform, sqlite3, sqlalchemy; print('Runtime versions:', platform.python_version(), 'SQLite', sqlite3.sqlite_version, 'SQLAlchemy', sqlalchemy.__version__)"
-          python -m pip freeze --exclude-editable
-
-      - name: Run matched full suites and preserve both results
+          python -m pip install -e './base[dev,vector,mcp]' 'sqlalchemy==2.1.10' 'fastapi==0.168.4'
+          python -c "import platform, sqlite3, sqlalchemy; print(platform.python_version(), sqlite3.sqlite_version, sqlalchemy.__version__)"
+          node --version
+      - name: Run paired caller and foreground checks
         shell: bash
-        env:
-          RESULTS: ${{ runner.temp }}/pr495-results
         run: |
           set -euo pipefail
-          mkdir -p "$RESULTS"
+          out="$RUNNER_TEMP/resource-results"
+          mkdir "$out"
+          python -m pip freeze --exclude-editable > "$out/dependencies.txt"
           failed=0
           for arm in base candidate; do
-            set +e
+            git -C "$arm" show -s --format='%H %T' > "$out/$arm-identity.txt"
+            state="$(mktemp -d "$RUNNER_TEMP/res.XXXXXX")"
+            mkdir -p "$state"/{src,home,config,data,cache,state,tmp}
+            git -C "$arm" archive HEAD | tar -xf - -C "$state/src"
             (
-              set -euo pipefail
-              cd "$GITHUB_WORKSPACE/$arm"
-              cp "$GITHUB_WORKSPACE"/diagnostic/tests/{conftest,codex_wake_setup}.py tests/
-              python -m pip install --no-deps -e .
-              state=$(mktemp -d "$RUNNER_TEMP/pr495-$arm.XXXXXX")
-              mkdir -p "$state"/{home,config,cache,data,state,tmp}
-              for variable in "${!PALLIUM_@}"; do
-                unset "$variable"
-              done
-              export HOME="$state/home" USERPROFILE="$state/home" TMPDIR="$state/tmp"
-              export XDG_CONFIG_HOME="$state/config" XDG_CACHE_HOME="$state/cache" XDG_DATA_HOME="$state/data"
-              export XDG_STATE_HOME="$state/state"
-              export PYTHONPATH="$PWD" PYTHONNOUSERSITE=1
-              unset PYTEST_ADDOPTS
-              export PALLIUM_PAIRED_ACQUISITION=1
-              python -c "from pathlib import Path; import mcp, app.mcp.server, storage.sqlite_queue; assert Path(storage.sqlite_queue.__file__).resolve().is_relative_to(Path.cwd())"
-              timeout --kill-after=10s 16m python -m pytest tests/ \
-                --basetemp="$state/tmp/pytest" -n 4 -q --durations=20 --junitxml="$RESULTS/$arm.xml"
-            ) 2>&1 | tee "$RESULTS/$arm.log"
-            status=("${PIPESTATUS[@]}")
-            set -e
-            printf '%s exit=%s log_exit=%s\n' "$arm" "${status[0]}" "${status[1]}"
-            if [[ ${status[0]} != 0 || ${status[1]} != 0 ]]; then failed=1; fi
-            if ! python "$GITHUB_WORKSPACE/diagnostic/scripts/pr495-acquisition-samples.py" "$RESULTS/$arm.xml"; then failed=1; fi
+              cd "$state/src" || exit 2
+              fixture=integrations/opencode/tests/v2-plugin.test.mjs
+              cat "$GITHUB_WORKSPACE/candidate/$fixture" \
+                "$GITHUB_WORKSPACE/diagnostic/scripts/pr495-caller-resource.mjs" > "$fixture" || exit 2
+              python "$GITHUB_WORKSPACE/diagnostic/scripts/pr495-foreground-overlay.py" tests/test_opencode_wake_on_send.py || exit 2
+              clean=(env -i PATH="$PATH" HOME="$state/home" USERPROFILE="$state/home"
+                TMPDIR="$state/tmp" XDG_CONFIG_HOME="$state/config" XDG_CACHE_HOME="$state/cache"
+                XDG_DATA_HOME="$state/data" XDG_STATE_HOME="$state/state" PYTHONPATH="$PWD"
+                PYTHONNOUSERSITE=1 PYTHONUTF8=1 PALLIUM_HOME="$state/home")
+              "${clean[@]}" python -c 'import pathlib, storage.sqlite_queue; assert pathlib.Path(storage.sqlite_queue.__file__).resolve().is_relative_to(pathlib.Path.cwd())' || exit 2
+              pattern='PR495 resource:'
+              if [[ "$arm" == base ]]; then pattern='PR495 resource: quiet'; fi
+              set +e
+              "${clean[@]}" RESOURCE_ARM="$arm" timeout -k 5s 90s node --test \
+                --test-name-pattern="$pattern" --test-reporter=tap "$fixture" 2>&1 | tee "$out/$arm-caller.tap"
+              node_exit="${PIPESTATUS[0]}"
+              "${clean[@]}" timeout -k 5s 5m python -m pytest -p no:cacheprovider -m slow -n 0 -q -s \
+                --basetemp="$state/tmp/pytest" --junitxml="$out/$arm-relay.xml" \
+                tests/test_opencode_wake_on_send.py::test_scale_1000_quiet_chats_run_no_per_chat_sql_and_a_100_chat_burst_stays_bounded \
+                2>&1 | tee "$out/$arm-relay.log"
+              relay_exit="${PIPESTATUS[0]}"
+              printf 'caller=%s relay=%s\n' "$node_exit" "$relay_exit" | tee "$out/$arm-status.txt"
+              [[ "$node_exit" == 0 && "$relay_exit" == 0 ]]
+            ) || {
+              printf '%s diagnostics did not pass; consult the arm logs and status\n' "$arm"
+              if [[ "$arm" == candidate || ! -f "$out/$arm-status.txt" ]]; then failed=1; fi
+            }
           done
           exit "$failed"
-
-      - name: Upload both arms
+      - name: Preserve paired evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr495-full-acquisition-${{ matrix.python }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/pr495-results
+          name: pr495-resource-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/resource-results
           if-no-files-found: error
           retention-days: 7

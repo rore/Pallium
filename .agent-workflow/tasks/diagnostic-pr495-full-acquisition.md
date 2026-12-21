@@ -2,7 +2,7 @@
 
 <!-- agent-workflow:start -->
 **Outcome:** Compare full Linux test outcomes and bounded Relay acquisition timing on the exact #495 base and head.
-**Target:** Dispatch-only diagnostic branch for `6b756d7b` and `1de47de0`.
+**Target:** Dispatch-only diagnostic branch. Completed acquisition comparison: `6b756d7b` and `1de47de0`. Current isolated resource comparison: `6b756d7b` and `307651c7` (see follow-up below).
 **Scope:** One matched full non-slow base/head pair on each of the original hosted Python versions. Reuse the three exact acquisition timing targets from run 50827504955.
 **Constraints:** Keep required CI, PR #495, application source, tests, deadlines and retries unchanged. Use the same diagnostic overlay and dependencies within a pair, four workers, fresh hosted profiles per arm, and no application credentials.
 **Completion criteria:** Both full-suite arms run per lane without fail-fast. Keep exact tree evidence, test exit status, JUnit and bounded timing; report missing evidence or timeouts separately from observed test failures.
@@ -37,3 +37,17 @@ All 12 exact target executions passed with complete timing and no recorded refus
 Two diagnostic setup effects are separable. The workflow exported `BASE_SHA` and `HEAD_SHA` to the checker test's temporary repository, which has no such commits. This failed all four arms at `requirements.baseline_unchanged`. The candidate's longer temporary path made the Claude Unix socket exceed its path limit on both lanes. These are not product comparisons. Future diagnostics should keep pin variables out of the test environment and use equally short pytest roots.
 
 Main additionally had one Claude SessionStart HTTP timeout. The candidate had three OpenCode stock-history failures across the two lanes. `redirect` and `success` each logged a retryable wake refusal (2,670 ms before the attempt and 3,027 ms during setup); `interrupted` failed the one-ACK assertion with no captured acquisition refusal. Two unchanged shared Relay tests also saw 3.13 setup refusals at 1,936 and 2,808 ms. The four recorded refusals spent 1.93–2.89 seconds of acquiring-thread CPU, with no native SQLite errors. No split or GC samples exist for those different nodes. The diagnostic did not reproduce the original three failures or qualify the release.
+
+## Resource qualification plan for #495
+
+Reuse this diagnostic branch for one hosted Linux comparison. Pin main `6b756d7b` and the green #495 head `307651c7` by commit and tree. Keep both candidate source trees intact and apply diagnostic-only fixture additions in disposable copies. Run both arms on the same runner and preserve results independently. This is an isolated release check; it changes no production or protected contract.
+
+- Use the existing OpenCode caller fixture and enrollment clock for 100 concurrently due repairs. Measure peak enrollment concurrency; the three-slot poll cap is not an enrollment cap. One held native lookup must not block healthy sibling repair or an addressed poll. Check all originals re-enrolled exactly once after the refusal, and no native wake from repair alone.
+- Compare 0, 1, 100, and 1,000 quiet bindings across the same number of maintenance ticks, with two one-binding controls. Record walks, native reads, requests, timers, CPU, memory, and periodic cadence. The controlled caller measurement accelerates ticks; it does not prove ten minutes of real host idle, host CPU or disk use.
+- Use the existing real HTTP/SQLite 1,000-chat / 100-owner test. Preserve the quiet SQL, all 100 `delivered/1`, drain and foreground ceilings. Add two foreground-only samples using the identical turn/send/ACK/reply loop on the same database, and report p95 under the burst and refusal counts. Keep candidate gate failures distinct from baseline failures.
+
+Independent plan review required sealed source and fixture identities, isolated short paths, no checkout pin variables in the test environment, raw logs/JUnit and arm exit codes. The timed repair runs only on the candidate because main has no scheduled-repair path. This run provides bounded caller and real service evidence, not ten-minute stock host or single-owner load measurements. It cannot authorize release by itself.
+
+The comparison reports both bracketing foreground control distributions and the raw burst samples. It does not turn drift or an unequal mix of active and draining cycles into a relative pass/fail rule. The existing absolute foreground and drain requirements still run. The workflow retains the baseline result independently of the candidate result and fails if setup prevents either arm from reporting.
+
+Independent result review cleared this bounded diagnostic after those changes. Validation: the generated Python fixture compiles and preserves the original SQL, drain, foreground and delivery assertions; workflow YAML, Bash and Node syntax passed; one isolated one-chat caller smoke check performed 240 ticks with zero visits, native reads or requests. All resource workloads run on the hosted runner.
