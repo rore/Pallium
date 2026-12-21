@@ -1609,6 +1609,7 @@ async function contextOutageFixture(t, options = {}) {
 const firstClaim = () => outageResponse({
   session: relaySession, wake: snapshot(), deliveries: [{ ...delivery, state: "claimed" }], restored: false,
 });
+const firstContextRefusalLogs = (f) => f.logs.filter((line) => line.startsWith("V2 first wake context retry refused:"));
 
 test("first exact context retries typed writer refusal once", async (t) => {
   const busy = () => new Response('{"detail":{"code":"relay_busy","retryable":true}}',
@@ -1636,25 +1637,40 @@ test("first exact context retries typed writer refusal once", async (t) => {
     assert.equal(f.acks(), 1);
     assert.equal(f.enrollments(), 0);
     assert.equal(f.native.prompt.length, 1);
+    assert.deepEqual(firstContextRefusalLogs(f), []);
   } finally { await f.close(); await result; }
 });
 
 for (const fault of ["generic", "startup", "unreadable", "headerless", "lost-200",
-  "missing-delay", "invalid-delay", "no-budget", "second-busy", "old-server", "wrong-attempt",
+  "missing-delay", "invalid-delay", "no-budget", "owner-lookup", "second-busy", "claimed",
+  "retry-transport", "retry-unreadable", "old-server", "wrong-attempt",
   "wrong-endpoint", "retired", "replaced", "terminal", "prior-ambiguous", "adopted"]) {
   test(`first exact context fails closed: ${fault}`, async (t) => {
     const typedBusy = (retryAfter) => new Response('{"detail":{"code":"relay_busy","retryable":true}}',
       { status: 503, headers: retryAfter == null ? {} : { "Retry-After": retryAfter } });
-    const canSendRetry = ["second-busy", "old-server", "wrong-attempt", "wrong-endpoint"].includes(fault);
+    const diagnostic = {
+      "missing-delay": ["retry_after", "not_sent"], "invalid-delay": ["retry_after", "not_sent"],
+      "no-budget": ["deadline", "not_sent"], "owner-lookup": ["native_owner", "not_sent"],
+      "second-busy": ["unusable_response", "http_503"], "claimed": ["unusable_response", "http_409"],
+      "retry-transport": ["unusable_response", "transport"], "retry-unreadable": ["unusable_response", "http_200"],
+      "old-server": ["unusable_response", "http_422"],
+      "wrong-attempt": ["invalid_response", "http_200"], "wrong-endpoint": ["invalid_response", "http_200"],
+    }[fault];
+    const canSendRetry = diagnostic != null && diagnostic[1] !== "not_sent";
     const ordinaryLookup = barrier();
     let polled = snapshot();
+    let ownerRejected = false;
     const f = await contextOutageFixture(t, { first: fault !== "adopted", confirm: "admitted", admitted: false,
+      get: () => { if (ownerRejected) throw new Error("native owner lookup failed"); },
       poll: () => outageResponse({ session: relaySession, wake: polled }), reply: async (attempt) => {
       if (fault === "prior-ambiguous") {
         if (attempt === 1) throw new Error("response uncertain");
         if (attempt === 2) await ordinaryLookup.wait();
         return typedBusy("1");
       }
+      if (attempt === 2 && fault === "claimed") return outageResponse({ detail: "OpenCode wake anchor is not unclaimed" }, 409);
+      if (attempt === 2 && fault === "retry-transport") throw new Error("transport failed");
+      if (attempt === 2 && fault === "retry-unreadable") return new Response("{", { status: 200 });
       if (attempt === 2 && fault === "old-server") return outageResponse({ detail: "extra field" }, 422);
       if (attempt === 2 && fault === "wrong-attempt")
         return outageResponse({ session: relaySession, wake: snapshot(),
@@ -1685,8 +1701,19 @@ for (const fault of ["generic", "startup", "unreadable", "headerless", "lost-200
         await f.advance(20);
         await heartbeat;
       }
-      if (canSendRetry) await f.advance(1000);
-      assert.ok(await result);
+      if (fault === "owner-lookup") ownerRejected = true;
+      if (canSendRetry || ownerRejected) await f.advance(1000);
+      const error = await result;
+      assert.ok(error);
+      if (diagnostic) {
+        const [reason, status] = diagnostic;
+        assert.equal(error.message, "Pallium first wake context retry refused");
+        assert.deepEqual(firstContextRefusalLogs(f), [
+          `V2 first wake context retry refused: reason=${reason} dispatched=${canSendRetry} status=${status}`,
+        ]);
+      } else {
+        assert.deepEqual(firstContextRefusalLogs(f), []);
+      }
       if (fault === "prior-ambiguous") {
         // The poll cannot rearm retry or serialize later ordinary lookups.
         second = f.run(projectedWake()).then(() => null, (error) => error);
@@ -1705,6 +1732,44 @@ for (const fault of ["generic", "startup", "unreadable", "headerless", "lost-200
     } finally { ordinaryLookup.release(); await f.close(); await result; await second; }
   });
 }
+
+test("first exact context diagnoses admission advancement during a guarded response", async (t) => {
+  const held = barrier();
+  let polled = snapshot({ admitted: false });
+  const f = await contextOutageFixture(t, { first: true, admitted: false,
+    poll: () => outageResponse({ session: relaySession, wake: polled }),
+    reply: async (attempt) => {
+      if (attempt === 1) return new Response('{"detail":{"code":"relay_busy","retryable":true}}',
+        { status: 503, headers: { "Retry-After": "1" } });
+      const response = outageResponse({ session: relaySession, wake: polled, restored: false,
+        deliveries: [{ ...delivery, state: "claimed" }] });
+      await held.wait();
+      return response;
+    },
+  });
+  const user = projectedWake();
+  const result = f.run(user).then(() => null, (error) => error);
+  try {
+    await outageUntil(() => f.attempts() === 1);
+    await f.advance(1000);
+    await outageUntil(() => f.attempts() === 2);
+    polled = snapshot({ admitted: true });
+    const polls = () => f.calls.filter((call) => call.body.operation === "poll").length;
+    const before = polls();
+    const heartbeat = f.tick();
+    await outageUntil(() => polls() > before);
+    await f.advance(20);
+    await heartbeat;
+    held.release();
+    assert.equal((await result)?.message, "Pallium first wake context retry refused");
+    assert.deepEqual(firstContextRefusalLogs(f), [
+      "V2 first wake context retry refused: reason=admission_regressed dispatched=true status=http_200",
+    ]);
+    assert.equal(user.content.length, 1);
+    assert.equal(f.acks(), 0);
+    assert.equal(f.native.prompt.length, 1);
+  } finally { held.release(); await f.close(); await result; }
+});
 
 for (const fault of ["none", "no-ack", "lost-ack", "wrong-attempt", "wrong-generation",
   "wrong-endpoint", "wrong-location", "terminal", "missing-admission", "admission-regression", "503"]) {

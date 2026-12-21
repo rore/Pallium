@@ -1334,25 +1334,40 @@ export default {
               seen.error?.detail?.code === "relay_busy" && seen.error.detail.retryable === true) {
             const retryCurrent = () => guard.valid && bound() && item.firstWakeContext === first &&
               !item.wake.terminal && !item.confirmedWake;
+            const refusal = (reason, retry) => {
+              let status = "not_sent";
+              if (retry) {
+                status = "no_response";
+                if (Number.isInteger(retry.status) && retry.status >= 100 && retry.status <= 599)
+                  status = `http_${retry.status}`;
+                else if (retry.transportFailed) status = "transport";
+              }
+              log(`V2 first wake context retry refused: reason=${reason} dispatched=${Boolean(retry)} status=${status}`);
+              return new Error("Pallium first wake context retry refused");
+            };
             const due = relayAckNotBefore(seen.retryAfter, seen.receivedAt, null);
-            if (!Number.isFinite(due))
-              throw new Error("Pallium first wake context retry refused");
+            if (!Number.isFinite(due)) throw refusal("retry_after");
             do {
               const delay = due - performance.now();
-              if (delay >= guard.remaining() || !retryCurrent())
-                throw new Error("Pallium first wake context retry refused");
+              if (delay >= guard.remaining()) throw refusal("deadline");
+              if (!retryCurrent()) throw refusal("local_fence");
               if (delay > 0) await guard.pause(Math.ceil(delay));
-              if (!retryCurrent() || !await wait(owned(id, item, signal, undefined, guard)) || !retryCurrent())
-                throw new Error("Pallium first wake context retry refused");
+              if (!retryCurrent()) throw refusal("local_fence");
+              if (!await wait(owned(id, item, signal, undefined, guard))) throw refusal("native_owner");
+              if (!retryCurrent()) throw refusal("local_fence");
             } while (performance.now() < due);
+            const retry = observe();
             response = await wait(wakeRequest(id, item, "context", { ...binding, ...fields, require_unclaimed: true },
-              undefined, guard.request()));
+              undefined, retry.request));
             const anchor = response?.deliveries?.[0], admitted = response?.wake?.admitted;
-            if (!retryCurrent() || typeof admitted !== "boolean" || item.wake.admitted && !admitted ||
-                response?.wake?.terminal !== false || !wakeContextMatches(id, item, user, response, admitted) ||
+            if (!retryCurrent()) throw refusal("local_fence", retry);
+            if (!response) throw refusal("unusable_response", retry);
+            if (typeof admitted !== "boolean") throw refusal("invalid_response", retry);
+            if (item.wake.admitted && !admitted) throw refusal("admission_regressed", retry);
+            if (response.wake.terminal !== false || !wakeContextMatches(id, item, user, response, admitted) ||
                 response.restored !== false || anchor?.state !== "claimed" || anchor.attempts !== 1 ||
                 typeof anchor.claim_token !== "string" || !anchor.claim_token.trim() || anchor.claim_token.length > 128)
-              throw new Error("Pallium first wake context retry refused");
+              throw refusal("invalid_response", retry);
             break;
           }
           canRetryFirst = false;
