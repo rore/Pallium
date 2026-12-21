@@ -49,3 +49,9 @@ The architect identified a lease boundary: after a long wait an exact missing-or
 The regression saw two issues before the second idle on `07e79509`; the corrected caller waits and attempts one unmarked issue only after release. A different 409 still uses the marked path. All 46 focused caller tests passed. Eight HTTP cases passed, including exact lease-expiry refusal, unchanged unissued readback, and successful grant after same-owner reacquisition.
 
 Agent technical review: Independent delta review cleared the exact registration-refusal reset and ambiguous-response controls. Reviewed plugin `7787a148088767f931880a88ecc99beec97305d6` and caller tests `1b4e9bffd6d0df978b7bc5b1d46b00e902447f1e` against `07e79509`. The HTTP test independently verifies the writer premise. Full hosted qualification remains open.
+
+## Controlled stock-history fixture correction
+
+The same generated reporter passed on `6b756d7b` and timed out waiting for terminal settlement on `7f60c7d5` on Windows, reproducing the Linux 3.13 failure in [CI](https://github.com/rore/Pallium/actions/runs/50800678241/job/156774081559). The new pre-issue wait reached the test stub before any prompt existed. The stub appended the synthetic continuation and idle before the anchor, then skipped compaction on the post-prompt wait. The unchanged proof correctly held the admitted wake.
+
+The fixture now returns from an idle pre-prompt wait without changing history. On the unchanged candidate runtime, `[success]`, `[r251-o-success]`, and `[r266-first]` all passed in isolated Windows CPython 3.13 (9.83 s). The in-page case still required one terminal write and one public ACK. Both successor cases still required exact reads and one accepted proof; their expected terminal IDs and all existing assertions are unchanged. Other controlled native fixtures with post-prompt wait counters or barriers were flagged for the separate native work. Hosted qualification remains open.
