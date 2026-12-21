@@ -1339,16 +1339,16 @@ test("a recovery tick does not iterate a large quiet session set", async () => {
   } finally { Map.prototype[Symbol.iterator] = iterate; await f.close(); }
 });
 
-function enrollmentClock(t) {
+function enrollmentClock(t, { captureLookupDeadline = false } = {}) {
   let now = 0;
   const timers = new Map();
   const previous = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout,
     performance: globalThis.performance };
   globalThis.performance = { now: () => now };
   globalThis.setTimeout = (fn, ms, ...args) => {
-    if (ms < 29000) return previous.setTimeout(fn, ms, ...args);
+    if (ms < 29000 && !(captureLookupDeadline && ms === 6000)) return previous.setTimeout(fn, ms, ...args);
     const timer = { unref() {} };
-    timers.set(timer, { fn, due: now + ms });
+    timers.set(timer, { fn, due: now + ms, ms });
     return timer;
   };
   globalThis.clearTimeout = (timer) => { if (!timers.delete(timer)) previous.clearTimeout(timer); };
@@ -1622,6 +1622,83 @@ test("synchronized due repairs share three enrollment workers without blocking a
   } finally {
     heldWrites.release();
     heldLookup.release();
+    await f.close();
+  }
+});
+
+test("typed due repair survives an overlapping 401 pass and a later lookup timeout", async (t) => {
+  const sibling = { ...relaySession, session_ref: "ses_overlap_repair", endpoint_id: "relay-session-" + "c".repeat(32) };
+  const firstLookup = barrier();
+  const timedOutLookup = barrier();
+  const clock = enrollmentClock(t, { captureLookupDeadline: true });
+  let hold;
+  let waitTimer;
+  let otherTimers;
+  let healthyEnrollments = 0;
+  let siblingEnrollments = 0;
+  const busy = () => outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+  const f = await callerFixture({
+    list: [[relaySession, sibling]],
+    waitStatus: (index) => {
+      waitTimer = [...clock.timers.keys()].at(-1);
+      return index === 2 ? 401 : 0;
+    },
+    get: async ({ sessionID: id }) => {
+      if (id === sibling.session_ref && hold) await hold.wait();
+      return { id, location: { directory: location } };
+    },
+    fetch: (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "enroll") return;
+      if (body.session_ref === sessionID) {
+        healthyEnrollments++;
+        return jsonResponse({ session: relaySession, wake: null, wait_token: `healthy-${healthyEnrollments}` });
+      }
+      if (++siblingEnrollments === 1) otherTimers = new Set(clock.timers.keys());
+      if (siblingEnrollments <= 2) return busy();
+      return jsonResponse({ session: sibling, wake: null, wait_token: "repaired" });
+    },
+  });
+  const nextRepair = () => [...clock.timers].find(([timer, { due }]) =>
+    due >= 30000 && timer !== waitTimer && !otherTimers.has(timer));
+  try {
+    await until(() => siblingEnrollments === 1 && f.waits.length === 1, "initial typed refusal and healthy wait");
+    await until(nextRepair, "initial repair scheduled");
+    hold = firstLookup;
+    await clock.fire(nextRepair()[0]);
+    await firstLookup.entered;
+
+    f.releaseWait();
+    await until(() => healthyEnrollments === 2 && f.waits.some(({ wait_token }) => wait_token === "healthy-2"),
+      "the overlapping 401 pass restores the sibling wait");
+    await outageFlush();
+    hold = undefined;
+    firstLookup.release();
+    await until(() => siblingEnrollments === 2 && nextRepair(), "typed refusal schedules another repair");
+
+    hold = timedOutLookup;
+    await clock.fire(nextRepair()[0]);
+    await timedOutLookup.entered;
+    const deadline = [...clock.timers].find(([, { ms }]) => ms === 6000);
+    assert.ok(deadline, "the timed repair has a native lookup deadline");
+    await clock.fire(deadline[0]);
+    assert.equal(siblingEnrollments, 2, "the expired lookup sent no request");
+    hold = undefined;
+    timedOutLookup.release();
+    await outageFlush();
+
+    const retry = nextRepair();
+    assert.ok(retry, "a current typed refusal must survive the overlapping one-shot and its lookup timeout");
+    await clock.fire(retry[0]);
+    await until(() => siblingEnrollments === 3,
+      "the sibling enrolls without another 401, hint or native event");
+    f.releaseWait();
+    await until(() => f.waits.some(({ wait_token }) => wait_token === "repaired"), "the next wait uses the repaired token");
+    f.hint([sibling.endpoint_id]);
+    await until(() => f.calls.some(({ body }) =>
+      body.operation === "poll" && body.session_ref === sibling.session_ref), "the recovered binding polls addressed mail");
+  } finally {
+    firstLookup.release();
+    timedOutLookup.release();
     await f.close();
   }
 });

@@ -359,7 +359,12 @@ export default {
     };
     const queueEnrollmentRepair = (id, item, current, transient, previous) => {
       const queued = enrollmentRepairs.get(item);
-      if (queued?.current() && queued !== previous && (previous || queued.transient || !transient)) return;
+      if (queued?.current() && queued !== previous) {
+        // A reconnect can queue a one-shot while the timed attempt runs.
+        // Keep its schedule, but carry forward an authoritative retryable refusal.
+        if (previous && transient) queued.transient = true;
+        if (previous || queued.transient || !transient) return;
+      }
       const delay = previous?.transient ? Math.min(previous.delay * 2, ENROLL_RETRY_CAP_MS) : ENROLL_RETRY_MS;
       enrollmentRepairs.set(item, { id, current, transient, due: performance.now() + delay, delay });
       scheduleEnrollmentRepairs();
