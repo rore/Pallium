@@ -6,6 +6,8 @@ import * as pallium from "./pallium-common.mjs";
 
 const WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before acting.]";
 const POLL_MS = 2500;
+const ENROLL_RETRY_MS = 30000;
+const ENROLL_RETRY_CAP_MS = 300000;
 const BUDGET = 2300;
 const RELAY_NOTICE_RESERVE = 40;
 // Use the real renderer with the shortest possible required fields.
@@ -84,6 +86,9 @@ export default {
     // commit. Item recreation under this owner must never authorize an unmarked prompt for them.
     const openMarks = new Map();
     const sessions = new Map();
+    const enrollmentRepairs = new Map();
+    let enrollmentTimer = null;
+    let enrollmentOrder = 0;
     const assistantChecks = new Map();
     const registrations = [];
     const abort = new AbortController();
@@ -100,7 +105,8 @@ export default {
       if (disposed) return null;
       let item = sessions.get(id);
       if (!item) { item = { busy: false, wakeBusy: false, seen: new Set(), captures: new Set(), completedCaptures: new Set(), lastAssistant: null,
-        roleTurns: new Map(), naturalClaims: new Map(), wakeRevision: {}, abort: new AbortController() }; sessions.set(id, item); }
+        roleTurns: new Map(), naturalClaims: new Map(), wakeRevision: {}, abort: new AbortController(),
+        enrollmentFlights: { plain: false, guarded: 0 } }; sessions.set(id, item); }
       return item;
     };
     const live = (id, item, signal = item?.abort.signal) => !disposed && item &&
@@ -109,6 +115,7 @@ export default {
       if (item) item.witness = null;
       item?.abort.abort();
       if (sessions.get(id) === item) {
+        enrollmentRepairs.delete(item);
         sessions.delete(id);
         retirement++;
         const pending = assistantChecks.get(id);
@@ -137,9 +144,12 @@ export default {
           !(session.state === "recent" || discovery && session.state === "dormant") || session.destination_health !== "active" ||
           typeof session.endpoint_id !== "string" || !Number.isInteger(session.scope_generation)) return false;
       if (item.endpointId && (item.endpointId !== session.endpoint_id || item.scopeGeneration !== session.scope_generation)) {
+        enrollmentRepairs.delete(item);
+        item.custodyDeferred = item.enrollRefused = false;
         item.witness = null;
         item.abort.abort();
         item.abort = new AbortController();
+        item.enrollmentFlights = { plain: false, guarded: 0 };
         item.successorProof = null;
         item.captures = new Set();
         item.completedCaptures = new Set();
@@ -163,7 +173,7 @@ export default {
       item.scopeGeneration = session.scope_generation;
       return true;
     };
-    const owned = async (id, item = sessions.get(id), signal = item?.abort.signal, token, guard) => {
+    const owned = async (id, item = sessions.get(id), signal = item?.abort.signal, token, guard, exactNativeId = false) => {
       const started = retirement;
       const current = () => (!guard || guard.valid) && (!token || token.valid) && (item ? live(id, item, signal) : !disposed && (token != null || retirement === started) &&
         (!sessions.has(id) || live(id, sessions.get(id))));
@@ -175,7 +185,7 @@ export default {
         catch { return null; } // A rejected lookup is not a confirmed move.
         if (guard && !current()) return false;
         if (witness && item.witness === witness && (session?.id !== id || session.revert != null)) item.witness = null;
-        return current() && sameLocation(session?.location?.directory, cwd);
+        return current() && (!exactNativeId || session?.id === id) && sameLocation(session?.location?.directory, cwd);
       } catch { return false; }
     };
     const detach = async (id, item) => {
@@ -261,44 +271,139 @@ export default {
     };
     const publishEnrollment = (item, response) => {
       if (response) item.custodyDeferred = item.enrollRefused = false;
-      if (typeof response?.wait_token === "string") { waitToken = response.wait_token; tokenArrived(); }
-    };
-    const enroll = async (id, item, recovery = null) => {
-      const signal = item?.abort.signal;
-      const current = scopeCurrent(id, item, signal);
-      const guard = recovery?.guard;
-      const invalidation = item?.enrollmentInvalidation;
-      const epoch = item?.successorEpoch;
-      const available = () => item?.enrollmentInvalidation === invalidation &&
-        (recovery || (!item?.successorProof && item?.successorEpoch === epoch));
-      if (!available() || !current() || !scope(id) || !item.endpointId ||
-          !await owned(id, item, signal, undefined, guard) || !current() || !available()) return;
-      if (recovery && !recovery.current()) return;
-      const request = wakeResponseContext(id, item);
-      let deferred = false;
-      let heldInput;
-      const response = await wakeRequest(id, item, "enroll", {}, (status, error, headers) => {
-        if (!current() || !available()) return;
-        // The intentional custody defer: retried on this chat's next idle or lifecycle event.
-        if (status === 409 && error?.detail === "OpenCode wake custody is unresolved") {
-          item.custodyDeferred = deferred = true;
-          if (!recovery) heldInput = headers?.get("Pallium-OpenCode-Wake-Input");
-        }
-        // A reload's successor: retried on this chat's next idle (see the event loop).
-        if (deferred || status === 409 && error?.detail === "OpenCode endpoint already has a live native owner") item.enrollRefused = true;
-        recovery?.onHttpError?.(status, error);
-      }, recovery?.request);
-      if (!current() || !available()) return;
-      if (deferred && !recovery) {
-        // A successor (plugin reload) settles only with exact native proof: this endpoint's wake
-        // input followed by its own terminal record. Relay checks it against the unsettled snapshot.
-        if (item.wakeRevision === request.revision) void settleSuccessor(id, item, request, current, heldInput);
-        return;
+      if (typeof response?.wait_token === "string") {
+        item.enrollSuccess = {};
+        enrollmentRepairs.delete(item);
+        waitToken = response.wait_token;
+        tokenArrived();
       }
-      publishEnrollment(item, response);
-      if (guard && !guard.valid) return;
-      if (recovery && !recovery.accept(request, response)) return;
-      if (applyWakeResponse(id, item, request, response)) return response;
+    };
+    const enrollCurrent = (id, item) => {
+      const scoped = scopeCurrent(id, item);
+      const { endpointId, scopeGeneration } = item;
+      return () => scoped() && item.endpointId === endpointId && item.scopeGeneration === scopeGeneration;
+    };
+    const enrollmentInFlight = (item) => item.enrollmentFlights.plain || item.enrollmentFlights.guarded > 0 || item.successorProof;
+    const scheduleEnrollmentRepairs = () => {
+      if (disposed) return;
+      clearTimeout(enrollmentTimer);
+      enrollmentTimer = null;
+      let due = Infinity;
+      for (const [item, entry] of enrollmentRepairs) {
+        if (entry.current()) due = Math.min(due, entry.due);
+        else enrollmentRepairs.delete(item);
+      }
+      if (due === Infinity) return;
+      enrollmentTimer = setTimeout(() => {
+        enrollmentTimer = null;
+        const now = Math.max(due, performance.now());
+        for (const [item, entry] of enrollmentRepairs) {
+          if (entry.due > now) continue;
+          if (!entry.current() || item.custodyDeferred) {
+            enrollmentRepairs.delete(item);
+          } else if (enrollmentInFlight(item)) {
+            entry.due = now + POLL_MS; // Still pending; never join or spend a busy binding's retry.
+          } else {
+            enrollmentRepairs.delete(item);
+            void enroll(entry.id, item, null, { previous: entry });
+          }
+        }
+        scheduleEnrollmentRepairs();
+      }, Math.max(0, Math.ceil(due - performance.now())));
+      enrollmentTimer.unref?.();
+    };
+    const queueEnrollmentRepair = (id, item, current, transient, previous) => {
+      const queued = enrollmentRepairs.get(item);
+      if (queued?.current() && queued !== previous && (queued.transient || !transient)) return;
+      const delay = previous?.transient ? Math.min(previous.delay * 2, ENROLL_RETRY_CAP_MS) : ENROLL_RETRY_MS;
+      enrollmentRepairs.set(item, { id, current, transient, due: performance.now() + delay, delay });
+      scheduleEnrollmentRepairs();
+    };
+    const enroll = async (id, item, recovery = null, { initial = false, previous = null, exactNativeId = false } = {}) => {
+      if (!item || !live(id, item) || !scope(id) || !item.endpointId) return;
+      const signal = item.abort.signal;
+      const bound = enrollCurrent(id, item);
+      const guard = recovery?.guard;
+      const invalidation = item.enrollmentInvalidation;
+      const epoch = item.successorEpoch;
+      const current = () => bound() && item.enrollmentInvalidation === invalidation;
+      if (!recovery && enrollmentInFlight(item)) {
+        if (initial && !item.custodyDeferred) queueEnrollmentRepair(id, item, current, false);
+        return null;
+      }
+      const flights = item.enrollmentFlights;
+      if (recovery) flights.guarded++;
+      else flights.plain = true;
+      try {
+        const successBeforeLookup = item.enrollSuccess;
+        const ownership = await owned(id, item, signal, undefined, guard, exactNativeId);
+        const available = () => current() &&
+          (recovery || (!item.successorProof && item.successorEpoch === epoch));
+        if (!available() || recovery && !recovery.current()) return;
+        if (!ownership) {
+          if (ownership === null && !item.custodyDeferred && item.enrollSuccess === successBeforeLookup &&
+              (previous?.transient || initial))
+            queueEnrollmentRepair(id, item, current, previous?.transient === true, previous);
+          return;
+        }
+        const request = wakeResponseContext(id, item);
+        const order = ++enrollmentOrder;
+        const priorSuccess = item.enrollSuccess;
+        const record = () => available() && (!recovery || recovery.current()) &&
+          item.enrollSuccess === priorSuccess && order > (item.enrollResult || 0);
+        let deferred = false;
+        let heldInput;
+        let transient = false;
+        const response = await wakeRequest(id, item, "enroll", {}, (status, error, headers) => {
+          if (record()) {
+            transient = status === 503 && error?.detail?.code === "relay_busy" && error.detail.retryable === true;
+            // A refused successor can retry on its next idle; custody is never timer-repaired.
+            if (status === 409 && error?.detail === "OpenCode wake custody is unresolved") {
+              item.custodyDeferred = deferred = true;
+              if (!recovery) heldInput = headers?.get("Pallium-OpenCode-Wake-Input");
+            }
+            if (deferred || status === 409 && error?.detail === "OpenCode endpoint already has a live native owner") item.enrollRefused = true;
+          }
+          recovery?.onHttpError?.(status, error);
+        }, recovery?.request);
+        if (deferred && !recovery && record()) {
+          item.enrollResult = order;
+          enrollmentRepairs.delete(item);
+          // The successor proof owns its own bounded flight, so discovery can continue to other chats.
+          if (item.wakeRevision === request.revision) void settleSuccessor(id, item, request, current, heldInput);
+          return;
+        }
+        if (!available() || guard && !guard.valid) return;
+        if (!response && record()) {
+          item.enrollResult = order;
+          if (!item.custodyDeferred && (transient || initial)) {
+            queueEnrollmentRepair(id, item, current, transient, previous);
+          } else if (item.custodyDeferred) {
+            enrollmentRepairs.delete(item);
+          }
+        }
+        if (recovery && !recovery.accept(request, response)) return;
+        const session = response?.session;
+        // A valid enrollment and its token can remain current even if a poll already advanced wakeRevision.
+        if (typeof response?.wait_token === "string" && session?.runtime === "opencode" &&
+            session.session_ref === id && session.container_ref === request.binding.container_ref &&
+            session.endpoint_id === request.binding.endpoint_id && session.scope_generation === request.binding.scope_generation &&
+            session.state === "recent" && session.destination_health === "active" && item.enrollSuccess === priorSuccess) {
+          publishEnrollment(item, response);
+        }
+        if (applyWakeResponse(id, item, request, response)) {
+          item.custodyDeferred = item.enrollRefused = false;
+          return response;
+        }
+      } catch (error) { if (current()) log(`V2 enrollment deferred: ${String(error)}`); }
+      finally {
+        if (recovery) flights.guarded--;
+        else flights.plain = false;
+        if (enrollmentRepairs.size === 0 && enrollmentTimer !== null) {
+          clearTimeout(enrollmentTimer);
+          enrollmentTimer = null;
+        }
+      }
     };
     const terminalAfter = (messages, inputId) => {
       const index = messages.findIndex((m) => m?.type === "user" && m.id === inputId);
@@ -322,14 +427,9 @@ export default {
     // wake marker, unique in history, then its first idle (recognized outcome) with no user input
     // between. Stock dedupes a same-ID prompt (queued or delivered: no new input or model call),
     // so a delayed former submission adds at most an input-less idle after this one.
-    // A refused successor's retries share one per-chat in-flight guard. Returns null when one
-    // is already in flight, else whether this enroll succeeded.
     const retryEnroll = async (id, item) => {
-      if (item.enrollRetrying || item.successorProof) return null;
-      item.enrollRetrying = true;
-      try { return !!await enroll(id, item); }
-      catch (error) { log(`V2 enroll retry deferred: ${String(error)}`); return false; }
-      finally { item.enrollRetrying = false; }
+      if (enrollmentInFlight(item)) return null;
+      return !!await enroll(id, item);
     };
     const settledWakeProof = (messages, endpointId) => {
       const prefix = `msg_pallium_${String(endpointId).slice(14)}_`;
@@ -1512,11 +1612,11 @@ export default {
             const item = sessions.get(id);
             if (item) {
               item.witness = null;
-              if (item.successorProof) {
+              if (item.successorProof || event.type === "session.moved") {
                 // Revoke overlapping enrollments even after the cancelled proof releases its slot.
                 // Ordinary wake revisions can advance without invalidating a current wait token.
                 item.enrollmentInvalidation = {};
-                item.successorProof.cancel();
+                item.successorProof?.cancel();
               }
             }
           }
@@ -1544,12 +1644,15 @@ export default {
             // One retry in flight per chat across these events and the delayed retry; a
             // rejection defers only this chat.
             const item = sessions.get(id);
-            if (item?.enrollRefused && !item.enrollRetrying) void retryEnroll(id, item).then((ok) => {
-              if (ok !== false || !item.enrollRefused || item.enrollRetry || !live(id, item)) return;
-              const retry = item.enrollRetry = rest(16000)
-                .then(() => live(id, item) && item.enrollRefused && retryEnroll(id, item))
-                .finally(() => { if (item.enrollRetry === retry) item.enrollRetry = null; });
-            });
+            if (item?.enrollRefused && !enrollmentInFlight(item)) {
+              const current = enrollCurrent(id, item);
+              void retryEnroll(id, item).then((ok) => {
+                if (ok !== false || !current() || !item.enrollRefused || item.enrollRetry) return;
+                const retry = item.enrollRetry = rest(16000)
+                  .then(() => current() && item.enrollRefused && retryEnroll(id, item))
+                  .finally(() => { if (item.enrollRetry === retry) item.enrollRetry = null; });
+              });
+            }
           } else if (event.type === "session.created") {
             void restore(id);
           }
@@ -1562,21 +1665,13 @@ export default {
     })();
     let discovering = false;
     const rest = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
-    // Enroll chats; a refused enrollment (an old instance's live lease after a restart, or an
-    // unsettled native wake) gets one retry after the 15 s lease can lapse. Later lifecycle
-    // events (natural turns, scope changes) enroll it otherwise. No per-chat loop.
+    // After losing the token, keep each pending binding's cadence. An in-flight binding
+    // with no queued repair can still need one if its current attempt fails.
     const enrollEach = async (items) => {
-      const refused = [];
-      for (const [id, item] of items)
-        if (!disposed && sessions.get(id) === item && item.endpointId && !item.custodyDeferred &&
-            !await enroll(id, item) && !item.custodyDeferred) refused.push([id, item]);
-      return refused;
-    };
-    let retryPending = false;
-    const retryRefusedOnce = (refused) => {
-      if (!refused.length) return;
-      retryPending = true;
-      void rest(30000).then(() => disposed || enrollEach(refused)).finally(() => { retryPending = false; });
+      for (const [id, item] of items) {
+        if (!item.custodyDeferred && !enrollmentRepairs.get(item)?.current())
+          await enroll(id, item, null, { initial: true });
+      }
     };
     const discover = async () => {
       if (disposed || !discoveryNeeded || discovering) return;
@@ -1590,21 +1685,45 @@ export default {
         }, pallium.HTTP_TIMEOUT_MS, abort.signal);
         if (disposed || started !== retirement || !Array.isArray(listed)) return;
         discoveryNeeded = listed.length === 0;
-        const refused = [];
+        const missed = new Map();
         for (const session of listed) {
           if (disposed || started !== retirement) { discoveryNeeded = true; return; }
           if (!session?.session_ref) continue;
           const item = state(session.session_ref);
           const signal = item.abort.signal;
-          const current = scopeCurrent(session.session_ref, item, signal);
-          if (!await owned(session.session_ref, item, signal) || !current() || started !== retirement) continue;
+          const bound = enrollCurrent(session.session_ref, item);
+          const { enrollmentInvalidation, enrollSuccess } = item;
+          const current = () => bound() && item.enrollmentInvalidation === enrollmentInvalidation &&
+            item.enrollSuccess === enrollSuccess && started === retirement;
+          const ownership = await owned(session.session_ref, item, signal);
+          if (!current()) continue;
           const pinned = pallium.getPinnedContainer(session.session_ref);
           if (pinned && pinned !== container || item.containerRef && item.containerRef !== container) continue;
+          if (ownership === null && session.runtime === "opencode" && session.container_ref === container &&
+              typeof session.endpoint_id === "string" && Number.isInteger(session.scope_generation)) {
+            missed.set(item, { session, signal, current });
+          }
+          if (!ownership) continue;
           item.containerRef = container;
-          if (remember(session.session_ref, item, session, true) && !await enroll(session.session_ref, item))
-            refused.push([session.session_ref, item]);
+          if (remember(session.session_ref, item, session, true))
+            await enroll(session.session_ref, item, null, { initial: true });
         }
-        retryRefusedOnce(refused);
+        for (const [item, { session, signal, current }] of missed) {
+          if (!current()) continue;
+          const id = session.session_ref;
+          const exact = await pallium.relayRequest("GET", "/relay/sessions", {
+            runtime: "opencode", session_ref: id, container_ref: container, include_inactive: false, native_location: cwd,
+          }, pallium.HTTP_TIMEOUT_MS, signal);
+          if (!current() || !Array.isArray(exact) || exact.length !== 1) continue;
+          const [fresh] = exact;
+          if (fresh?.endpoint_id !== session.endpoint_id || fresh.scope_generation !== session.scope_generation) continue;
+          let native;
+          try { native = await ctx.session.get({ sessionID: id }); }
+          catch { continue; }
+          if (!current() || native?.id !== id || !sameLocation(native.location?.directory, cwd)) continue;
+          item.containerRef = container;
+          if (remember(id, item, fresh, true)) await enroll(id, item, null, { exactNativeId: true });
+        }
       } catch (error) { if (!disposed) log(`V2 discovery deferred: ${String(error)}`); }
       finally { discovering = false; }
     };
@@ -1625,13 +1744,16 @@ export default {
           // A service restart forgets owners: one enrollment pass restores them.
           if (reenroll) {
             reenroll = false;
-            retryRefusedOnce(await enrollEach([...sessions]));
+            await enrollEach([...sessions]);
           }
           if (!waitToken) {
             await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(tokenless)]);
             // Still no token (Relay unreachable, or every enrollment refused): one instance-level
             // pass, backed off to 5 min. It stops once any chat enrolls; no per-chat queue.
-            if (!waitToken && !disposed && !retryPending) { reenroll = sessions.size > 0; tokenless = Math.min(tokenless * 2, 300000); }
+            if (!waitToken && !disposed) {
+              reenroll = sessions.size > 0;
+              tokenless = Math.min(tokenless * 2, 300000);
+            }
           }
           continue;
         }
@@ -1657,6 +1779,7 @@ export default {
       // Publish the cleanup promise before abort listeners can re-enter disposal.
       cleanup = Promise.resolve().then(async () => {
         clearInterval(timer);
+        clearTimeout(enrollmentTimer);
         abort.abort();
         const pending = [...sessions].filter(([, item]) => item.endpointId && item.containerRef)
           .map(([id, item]) => ({ operation: "detach", ...base(id, item), container_ref: item.containerRef }));
