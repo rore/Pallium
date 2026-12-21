@@ -20,7 +20,7 @@
 - No quiet-chat recurrence and preserved active-work recovery → controlled large quiet set and existing receipt, native wake and custody cases; use off-machine scale and ordinary hosted validation before publication.
 **Plan review:** Agent technical review: independent review at `63c4dfd1` approved the two-slice approach with exact-lifetime queue entries, shared hinted/maintenance dispatcher slots (not a global proof-request cap), follow-up after a stale-registration recovery returning null, and retry work separate from native wait. Keep retained terminal wakes active until authoritative release and keep retryable receipts separate from passive chats.
 **Approvals:** Not required at this risk level.
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 Implementation order: prove direct dispatch, three held dispatcher polls, coalescing, exact binding replacement and registration recovery. Keep the bounded instance tick for discovery and active/retry work. Use [the redesign roadmap](../../roadmap/features/harden-relay-wake-reliability.md) as the source; the detailed implementation-order anchor is in the manager's current roadmap checkout.
@@ -55,3 +55,19 @@ Merged #496 into the local #495 branch as `ad92379a`, preserving the #493 base a
 - **Reconnect failed:** With eight bindings and the first native lookup held, both startup discovery and the first post-401 pass withheld healthy sibling registrations. Baseline source explains both: `discover` awaits the first lookup and `enrollEach` awaits the first enrollment before visiting siblings. The later due-repair path and already-bound dispatcher progress passed and do not cover these first passes. Focused run: 14 passed, two reconnect diagnostics failed. Both failing diagnostics and logs are retained privately.
 
 Publication is blocked on bounded progress around a stalled first discovery or 401 repair, without changing ownership, retry or settlement. Fix those two first-pass paths and qualify their shared behavior before restacking for release again. Hosted qualification remains open.
+
+## Reconnect correction plan
+
+Run up to three per-pass discovery/enrollment workers, taking the next sibling when one finishes. Bound background native ownership reads with the existing HTTP timeout and retirement cancellation. Keep one unresolved background lookup per item; after timeout ignore its result, and rearm discovery when that lookup settles if the exact candidate is still current. Keep the existing exact second discovery read for rejected candidates and the enrollment repair cadence; the due-repair timer skips a lookup still outstanding after timeout. Run only one token-recovery pass at a time, and resume the authenticated wait as soon as a healthy enrollment publishes a token, without waiting for the pass to finish. Preserve the exact item, pin, epoch, scope, wait-token, and custody checks. No changes to the wake dispatcher cap, foreground hooks or server.
+
+Use the two saved reconnect regressions with eight bindings, and assert the healthy siblings restore the wait before release of the first lookup. Also cover all initially occupied worker slots, timeout and disposal, late recovery, existing stale enrollment and startup discovery controls. Verify the original one-hint 503 and after-ACK terminal persistence on the resulting plugin.
+
+Agent technical review: clean-context GO on `8f04bcd5` with the explicit rules above: one active recovery pass, no wait blocked on the pass, one unresolved bounded lookup per binding, and late completion may rearm discovery only for the current candidate. Preserve all exact continuation fences and verify stale/retired results and healthy-token progress.
+
+## Reconnect correction evidence
+
+The 45 focused caller checks passed, including both eight-binding reconnect regressions, deadline release when all three slots are occupied, retired/disposed late results, existing repair cadence and custody controls. Both reconnect tests require the healthy sibling to process an addressed poll before releasing the held native lookup.
+
+The isolated Linux HTTP/SQLite probes on tree `f7c7c7d346b78aa05875f024d221f762ebb81a0a` passed single-hint recovery (4.43 s) and terminal persistence (1.81 s). Both saw `503` then `200`, exactly one hint and ACK, and `delivered/1` for the original delivery. The terminal probe also read back the exact persisted terminal before teardown. The whole-change selector requires full non-slow qualification off this production machine.
+
+Agent technical review: independent result review issued GO for the reconnect diff against `8f04bcd5`, tested tree `f7c7c7d346b78aa05875f024d221f762ebb81a0a`. It confirmed bounded workers, exact continuation fences, guarded late completion and wait resumption independent of a stalled sibling. Hosted qualification remains open.

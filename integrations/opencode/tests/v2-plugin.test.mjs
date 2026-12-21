@@ -882,6 +882,105 @@ test("idle chats cost Relay nothing until a hint; a lost wait token re-enrolls o
   } finally { await f.close(); }
 });
 
+for (const phase of ["discovery", "401 repair"]) {
+  test(`healthy siblings progress while the first native lookup stalls during ${phase}`, async () => {
+    const siblings = Array.from({ length: 7 }, (_, index) => ({
+      ...relaySession, session_ref: `ses_reconnect_${index}`,
+      endpoint_id: "relay-session-" + (index + 1).toString(16).repeat(32),
+    }));
+    const sessions = [relaySession, ...siblings];
+    const held = barrier();
+    const recovered = [];
+    let recovering = phase === "discovery";
+    const f = await callerFixture({
+      list: [sessions],
+      waitStatus: (n) => phase === "401 repair" && n === 2 ? 401 : 0,
+      get: async ({ sessionID: id }) => {
+        if (id === sessionID && recovering) await held.wait();
+        return { id, location: { directory: location } };
+      },
+      response: (_route, body) => {
+        const session = sessions.find((row) => row.session_ref === body.session_ref);
+        if (body.operation === "poll") return { session, wake: null };
+        if (body.operation !== "enroll") return;
+        if (recovering) recovered.push(body.session_ref);
+        return { session, wake: null, wait_token: recovering ? "reconnected-wait" : "original-wait" };
+      },
+    });
+    try {
+      if (!recovering) {
+        await until(() => f.waits.length === 1 &&
+          f.calls.filter(({ body }) => body.operation === "enroll").length === sessions.length,
+        "initial registrations and authenticated wait established");
+        recovering = true;
+        f.releaseWait();
+      }
+      await held.entered;
+      await until(() => new Set(recovered).size === siblings.length &&
+        f.waits.some(({ wait_token }) => wait_token === "reconnected-wait"),
+      `${phase}: healthy siblings register and wait while the first lookup is held`);
+      assert.deepEqual(recovered.toSorted(), siblings.map((row) => row.session_ref).toSorted());
+      f.hint([siblings[0].endpoint_id]);
+      await until(() => f.calls.some(({ body }) => body.operation === "poll" &&
+        body.session_ref === siblings[0].session_ref), "reconnected sibling handles addressed mail");
+      held.release();
+      await until(() => recovered.includes(sessionID), `${phase}: the original binding then rejoins`);
+    } finally { held.release(); await f.close(); }
+  });
+}
+
+test("startup releases busy discovery slots at the lookup deadline and ignores retired results", async () => {
+  const rows = Array.from({ length: 4 }, (_, index) => ({
+    ...relaySession, session_ref: `ses_deadline_${index}`,
+    endpoint_id: "relay-session-" + (index + 1).toString(16).repeat(32),
+  }));
+  const held = rows.slice(0, 3).map(() => barrier());
+  const deadlines = new Map();
+  const lookups = [];
+  const timers = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms !== 6000) return timers.setTimeout(fn, ms, ...args);
+    const timer = { unref() {} };
+    deadlines.set(timer, () => fn(...args));
+    return timer;
+  };
+  globalThis.clearTimeout = (timer) => { if (!deadlines.delete(timer)) timers.clearTimeout(timer); };
+  let f;
+  try {
+    f = await callerFixture({
+      list: [rows, []],
+      get: async ({ sessionID: id }) => {
+        lookups.push(id);
+        await held[rows.findIndex((row) => row.session_ref === id)]?.wait();
+        return { id, location: { directory: location } };
+      },
+      response: (_route, body) => body.operation === "enroll"
+        ? { session: rows.find((row) => row.session_ref === body.session_ref), wake: null }
+        : undefined,
+    });
+    await Promise.all(held.map((lookup) => lookup.entered));
+    assert.deepEqual(lookups, rows.slice(0, 3).map((row) => row.session_ref), "only three workers start");
+    for (const start of [...deadlines.values()]) start();
+    await until(() => f.waits.length === 1, "the fourth binding enrolls after the lookup deadlines");
+    const enrolled = () => f.calls.filter(({ body }) => body.operation === "enroll").map(({ body }) => body.session_ref);
+    assert.deepEqual(enrolled(), [rows[3].session_ref]);
+    await f.emit({ type: "session.deleted", data: { sessionID: rows[0].session_ref }, location: { directory: location } });
+    held[0].release();
+    await f.timer();
+    assert.deepEqual(enrolled(), [rows[3].session_ref], "expired, retired lookup cannot enroll");
+    await f.close();
+    held[1].release();
+    held[2].release();
+    await pause();
+    assert.deepEqual(enrolled(), [rows[3].session_ref], "late results cannot enroll after disposal");
+    assert.ok(held.every((_, index) => lookups.filter((id) => id === rows[index].session_ref).length === 1));
+  } finally {
+    for (const lookup of held) lookup.release();
+    await f?.close();
+    Object.assign(globalThis, timers);
+  }
+});
+
 test("addressed hints dispatch without the tick, cap polls and coalesce in-flight duplicates", async () => {
   const bindings = [relaySession, ...["b", "c", "d"].map((suffix, index) => ({
     ...relaySession, session_ref: `ses_hint_${suffix}`, endpoint_id: "relay-session-" + String(index + 2).repeat(32),
@@ -1328,10 +1427,12 @@ test("a due enrollment repair proceeds while a sibling's native lookup is stalle
   const held = barrier();
   const attempts = new Map();
   let otherTimers;
+  let waitTimer;
   let stall = false;
   const clock = enrollmentClock(t);
   const f = await callerFixture({
     list: [[relaySession, stalled, sibling]],
+    waitStatus: () => { waitTimer = [...clock.timers.keys()].at(-1); },
     get: async ({ sessionID: id }) => {
       if (id === stalled.session_ref && stall) await held.wait();
       return { id, location: { directory: location } };
@@ -1351,7 +1452,9 @@ test("a due enrollment repair proceeds while a sibling's native lookup is stalle
   });
   try {
     await until(() => attempts.size === 3 && f.waits.length === 1, "healthy wait and both failed enrollments");
-    const repair = [...clock.timers].find(([timer, { due }]) => due === 30000 && !otherTimers.has(timer));
+    await outageFlush(); // Both refusal bodies can still be in flight after their fetches were recorded.
+    const repair = [...clock.timers].find(([timer, { due }]) =>
+      due === 30000 && timer !== waitTimer && !otherTimers.has(timer));
     assert.ok(repair);
     stall = true;
     await clock.fire(repair[0]);

@@ -7,6 +7,7 @@ import * as pallium from "./pallium-common.mjs";
 const WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before acting.]";
 const POLL_MS = 2500;
 const MAX_DISPATCH_POLLS = 3;
+const MAX_ENROLLMENT_WORKERS = 3;
 const MAX_POLL_RETRY_MS = 30000;
 const ENROLL_RETRY_MS = 30000;
 const ENROLL_RETRY_CAP_MS = 300000;
@@ -95,6 +96,7 @@ export default {
     const delayedPolls = new Set();
     let polling = 0;
     const enrollmentRepairs = new Map();
+    const backgroundLookups = new WeakMap();
     let enrollmentTimer = null;
     let enrollmentOrder = 0;
     const assistantChecks = new Map();
@@ -334,6 +336,8 @@ export default {
             enrollmentRepairs.delete(item);
           } else if (enrollmentInFlight(item)) {
             entry.due = now + POLL_MS; // Still pending; never join or spend a busy binding's retry.
+          } else if (backgroundLookups.get(item.abort.signal)?.lookup) {
+            entry.due = now + entry.delay; // get() timed out but the host has not finished it.
           } else {
             enrollmentRepairs.delete(item);
             void enroll(entry.id, item, null, { previous: entry });
@@ -350,11 +354,11 @@ export default {
       enrollmentRepairs.set(item, { id, current, transient, due: performance.now() + delay, delay });
       scheduleEnrollmentRepairs();
     };
-    const enroll = async (id, item, recovery = null, { initial = false, previous = null, exactNativeId = false, pollGuard } = {}) => {
+    const enroll = async (id, item, recovery = null, { initial = false, previous = null, exactNativeId = false, nativeGuard } = {}) => {
       if (!item || !live(id, item) || !scope(id) || !item.endpointId) return;
       const signal = item.abort.signal;
       const bound = enrollCurrent(id, item);
-      const guard = recovery?.guard ?? pollGuard;
+      const guard = recovery?.guard ?? nativeGuard;
       const invalidation = item.enrollmentInvalidation;
       const epoch = item.successorEpoch;
       const current = () => bound() && item.enrollmentInvalidation === invalidation;
@@ -1030,34 +1034,39 @@ export default {
       } catch (error) { discardWitness(); log(`V2 wake deferred: ${String(error)}`); }
       finally { if (live(id, item, signal) && item.wakeBusy === flight) item.wakeBusy = false; }
     };
+    const ownershipGuard = (signal, current, work, onLate) => ({
+      signal,
+      get valid() { return current(); },
+      async waitNative(read) {
+        // The native API doesn't cancel get(). Keep at most one outstanding
+        // lookup per worker binding even after releasing its slot.
+        if (work.lookup) throw new Error("OpenCode ownership lookup is still pending");
+        const lookup = work.lookup = Promise.resolve(read());
+        let timedOut = false;
+        const clearLookup = () => {
+          work.lookup = null;
+          if (timedOut && current()) onLate?.();
+        };
+        void lookup.then(clearLookup, clearLookup);
+        let timer, stop;
+        try {
+          const stopped = new Promise((_, reject) => {
+            stop = () => reject(new Error("OpenCode ownership lookup stopped"));
+            timer = setTimeout(() => { timedOut = true; stop(); }, pallium.HTTP_TIMEOUT_MS);
+            signal.addEventListener("abort", stop, { once: true });
+            if (signal.aborted) stop();
+          });
+          return await Promise.race([lookup, stopped]);
+        } finally {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", stop);
+        }
+      },
+    });
     const poll = async (work) => {
       const { id, item, signal } = work;
       const witness = item.witness;
-      const guard = {
-        signal,
-        get valid() { return live(id, item, signal); },
-        async waitNative(read) {
-          // The native API doesn't cancel get(). Keep at most one outstanding
-          // lookup per binding even when the dispatcher has released its slot.
-          if (work.lookup) throw new Error("OpenCode poll ownership lookup is still pending");
-          const lookup = work.lookup = Promise.resolve(read());
-          const clearLookup = () => { work.lookup = null; };
-          void lookup.then(clearLookup, clearLookup);
-          let timer, stop;
-          try {
-            const stopped = new Promise((_, reject) => {
-              stop = () => reject(new Error("OpenCode poll ownership lookup stopped"));
-              timer = setTimeout(stop, pallium.HTTP_TIMEOUT_MS);
-              signal.addEventListener("abort", stop, { once: true });
-              if (signal.aborted) stop();
-            });
-            return await Promise.race([lookup, stopped]);
-          } finally {
-            clearTimeout(timer);
-            signal.removeEventListener("abort", stop);
-          }
-        },
-      };
+      const guard = ownershipGuard(signal, () => live(id, item, signal), work);
       try {
         const initial = scopeCurrent(id, item, signal);
         const ownership = await owned(id, item, signal, undefined, guard);
@@ -1083,7 +1092,7 @@ export default {
         if (!binding.current()) return;
         // Only an explicit registration conflict warrants another enrollment write.
         let applied = false;
-        if (!response && registrationMissing) { response = await enroll(id, item, null, { pollGuard: guard }); applied = !!response; }
+        if (!response && registrationMissing) { response = await enroll(id, item, null, { nativeGuard: guard }); applied = !!response; }
         const stillOwned = await owned(id, item, signal, undefined, guard);
         if (!stillOwned || !binding.current() || !response) {
           if (item.witness === witness) item.witness = null;
@@ -1785,14 +1794,26 @@ export default {
     })();
     let discovering = false;
     const rest = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
+    const enrollmentGuard = (item, current, onLate) => {
+      const signal = item.abort.signal;
+      if (!backgroundLookups.has(signal)) backgroundLookups.set(signal, {});
+      return ownershipGuard(signal, current, backgroundLookups.get(signal), onLate);
+    };
+    const enrollmentBatch = (items, visit) => {
+      const next = items.values();
+      return Promise.all(Array.from({ length: Math.min(MAX_ENROLLMENT_WORKERS, items.length) }, async () => {
+        for (const item of next) {
+          if (disposed) return;
+          await visit(item);
+        }
+      }));
+    };
     // After losing the token, keep each pending binding's cadence. An in-flight binding
     // with no queued repair can still need one if its current attempt fails.
-    const enrollEach = async (items) => {
-      for (const [id, item] of items) {
-        if (!item.custodyDeferred && !enrollmentRepairs.get(item)?.current())
-          await enroll(id, item, null, { initial: true });
-      }
-    };
+    const enrollEach = (items) => enrollmentBatch(items, ([id, item]) => {
+      if (!live(id, item) || item.custodyDeferred || enrollmentRepairs.get(item)?.current()) return;
+      return enroll(id, item, null, { initial: true, nativeGuard: enrollmentGuard(item, enrollCurrent(id, item)) });
+    });
     const discover = async () => {
       if (disposed || !discoveryNeeded || discovering) return;
       discovering = true;
@@ -1805,45 +1826,47 @@ export default {
         }, pallium.HTTP_TIMEOUT_MS, abort.signal);
         if (disposed || started !== retirement || !Array.isArray(listed)) return;
         discoveryNeeded = listed.length === 0;
-        const missed = new Map();
-        for (const session of listed) {
-          if (disposed || started !== retirement) { discoveryNeeded = true; return; }
-          if (!session?.session_ref) continue;
+        const missed = [];
+        await enrollmentBatch(listed, async (session) => {
+          if (started !== retirement || !session?.session_ref) return;
           const item = state(session.session_ref);
           const signal = item.abort.signal;
           const bound = enrollCurrent(session.session_ref, item);
           const { enrollmentInvalidation, enrollSuccess } = item;
           const current = () => bound() && item.enrollmentInvalidation === enrollmentInvalidation &&
             item.enrollSuccess === enrollSuccess && started === retirement;
-          const ownership = await owned(session.session_ref, item, signal);
-          if (!current()) continue;
+          const guard = enrollmentGuard(item, current, () => { discoveryNeeded = true; });
+          const ownership = await owned(session.session_ref, item, signal, undefined, guard);
+          if (!current()) return;
           const pinned = pallium.getPinnedContainer(session.session_ref);
-          if (pinned && pinned !== container || item.containerRef && item.containerRef !== container) continue;
+          if (pinned && pinned !== container || item.containerRef && item.containerRef !== container) return;
           if (ownership === null && session.runtime === "opencode" && session.container_ref === container &&
-              typeof session.endpoint_id === "string" && Number.isInteger(session.scope_generation)) {
-            missed.set(item, { session, signal, current });
+               typeof session.endpoint_id === "string" && Number.isInteger(session.scope_generation)) {
+            missed.push({ item, session, signal, current, guard });
           }
-          if (!ownership) continue;
+          if (!ownership) return;
           item.containerRef = container;
           if (remember(session.session_ref, item, session, true))
-            await enroll(session.session_ref, item, null, { initial: true });
-        }
-        for (const [item, { session, signal, current }] of missed) {
-          if (!current()) continue;
+            await enroll(session.session_ref, item, null, {
+              initial: true, nativeGuard: enrollmentGuard(item, enrollCurrent(session.session_ref, item)),
+            });
+        });
+        if (started !== retirement) discoveryNeeded = true;
+        await enrollmentBatch(missed, async ({ item, session, signal, current, guard }) => {
+          if (!current() || backgroundLookups.get(signal)?.lookup) return;
           const id = session.session_ref;
           const exact = await pallium.relayRequest("GET", "/relay/sessions", {
             runtime: "opencode", session_ref: id, container_ref: container, include_inactive: false, native_location: cwd,
           }, pallium.HTTP_TIMEOUT_MS, signal);
-          if (!current() || !Array.isArray(exact) || exact.length !== 1) continue;
+          if (!current() || !Array.isArray(exact) || exact.length !== 1) return;
           const [fresh] = exact;
-          if (fresh?.endpoint_id !== session.endpoint_id || fresh.scope_generation !== session.scope_generation) continue;
-          let native;
-          try { native = await ctx.session.get({ sessionID: id }); }
-          catch { continue; }
-          if (!current() || native?.id !== id || !sameLocation(native.location?.directory, cwd)) continue;
+          if (fresh?.endpoint_id !== session.endpoint_id || fresh.scope_generation !== session.scope_generation) return;
+          if (!await owned(id, item, signal, undefined, guard, true) || !current()) return;
           item.containerRef = container;
-          if (remember(id, item, fresh, true)) await enroll(id, item, null, { exactNativeId: true });
-        }
+          if (remember(id, item, fresh, true)) await enroll(id, item, null, {
+            exactNativeId: true, nativeGuard: enrollmentGuard(item, enrollCurrent(id, item)),
+          });
+        });
       } catch (error) { if (!disposed) log(`V2 discovery deferred: ${String(error)}`); }
       finally { discovering = false; }
     };
@@ -1863,14 +1886,24 @@ export default {
     const waitForMail = async () => {
       let backoff = POLL_MS;
       let reenroll = false;
+      let enrollmentPass = null;
       let tokenless = 30000;
       while (!disposed) {
         const token = waitToken;
         if (!token) {
           // A service restart forgets owners: one enrollment pass restores them.
-          if (reenroll) {
+          if (reenroll && !enrollmentPass) {
             reenroll = false;
-            await enrollEach([...sessions]);
+            enrollmentPass = enrollEach([...sessions]).catch((error) => {
+              if (!disposed) log(`V2 enrollment pass deferred: ${String(error)}`);
+            }).finally(() => {
+              enrollmentPass = null;
+            });
+          }
+          if (!waitToken && enrollmentPass) {
+            // Another binding may still be recovering when the first token arrives.
+            await Promise.race([enrollmentPass, new Promise((resolve) => { tokenArrived = resolve; })]);
+            if (disposed || waitToken || reenroll) continue;
           }
           if (!waitToken) {
             await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(tokenless)]);
