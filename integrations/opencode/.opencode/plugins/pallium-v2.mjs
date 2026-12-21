@@ -1808,7 +1808,7 @@ export default {
         }
       }));
     };
-    // After losing the token, keep each pending binding's cadence. An in-flight binding
+    // During reconnect, keep each pending binding's cadence. An in-flight binding
     // with no queued repair can still need one if its current attempt fails.
     const enrollEach = (items) => enrollmentBatch(items, ([id, item]) => {
       if (!live(id, item) || item.custodyDeferred || enrollmentRepairs.get(item)?.current()) return;
@@ -1888,29 +1888,35 @@ export default {
       let reenroll = false;
       let enrollmentPass = null;
       let tokenless = 30000;
+      const requestEnrollmentPass = () => {
+        reenroll = true;
+        if (enrollmentPass) return;
+        enrollmentPass = (async () => {
+          while (reenroll && !disposed) {
+            reenroll = false;
+            try {
+              await enrollEach([...sessions]);
+            } catch (error) {
+              if (!disposed) log(`V2 enrollment pass deferred: ${String(error)}`);
+            }
+          }
+          enrollmentPass = null;
+        })();
+      };
       while (!disposed) {
         const token = waitToken;
         if (!token) {
-          // A service restart forgets owners: one enrollment pass restores them.
-          if (reenroll && !enrollmentPass) {
-            reenroll = false;
-            enrollmentPass = enrollEach([...sessions]).catch((error) => {
-              if (!disposed) log(`V2 enrollment pass deferred: ${String(error)}`);
-            }).finally(() => {
-              enrollmentPass = null;
-            });
-          }
-          if (!waitToken && enrollmentPass) {
+          if (enrollmentPass) {
             // Another binding may still be recovering when the first token arrives.
             await Promise.race([enrollmentPass, new Promise((resolve) => { tokenArrived = resolve; })]);
-            if (disposed || waitToken || reenroll) continue;
+            if (disposed || waitToken) continue;
           }
           if (!waitToken) {
             await Promise.race([new Promise((resolve) => { tokenArrived = resolve; }), rest(tokenless)]);
             // Still no token (Relay unreachable, or every enrollment refused): one instance-level
             // pass, backed off to 5 min. It stops once any chat enrolls; no per-chat queue.
             if (!waitToken && !disposed) {
-              reenroll = sessions.size > 0;
+              if (sessions.size > 0) requestEnrollmentPass();
               tokenless = Math.min(tokenless * 2, 300000);
             }
           }
@@ -1922,7 +1928,12 @@ export default {
           { owner_id: ownerId, wait_token: token, timeout_seconds: 25 }, 30000, abort.signal,
           (status) => { unauthorized = status === 401; });
         if (disposed) return;
-        if (unauthorized) { if (waitToken === token) { waitToken = null; reenroll = true; } continue; }
+        if (unauthorized) {
+          if (waitToken === token) waitToken = null;
+          // A newer token can authorize a wait while siblings still need to rejoin.
+          requestEnrollmentPass();
+          continue;
+        }
         if (!Array.isArray(result?.endpoint_ids)) { await rest(backoff); backoff = Math.min(backoff * 2, 30000); continue; }
         backoff = POLL_MS;
         for (const endpointId of result.endpoint_ids) {
