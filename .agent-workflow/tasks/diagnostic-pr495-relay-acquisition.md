@@ -24,3 +24,16 @@
 The diagnostic checks the clean, exact source trees before applying the same two test-support files. It runs both arms even after a test failure and validates the three exact JUnit samples separately from pytest's status. The observer leaves the original refusal intact, records at most four refusals and one slowest successful acquisition per target, and removes its GC callback at fixture teardown. Counts identify collections completing during an observed window, not the cause of a delay.
 
 Python AST, YAML guard, Bash syntax and diff checks passed. A synthetic control observed a successful acquisition and an unchanged refusal, counted same-thread and other-thread collections, removed the callback, and validated all three sample properties through the JUnit reader. Independent pre-dispatch diff review cleared the overlay and immutable source checks.
+
+## Hosted results
+
+[The diagnostic](https://github.com/rore/Pallium/actions/runs/50827504955) verified both exact source trees, applied the same observer overlay and ran all four arms. Both jobs used SQLite 3.46.1 and SQLAlchemy 2.1.10. Each arm passed 208 tests without skips, including all three exact targets.
+
+| Python | Base | Candidate |
+| --- | --- | --- |
+| 3.12.16 | 208 passed, 102.66 s | 208 passed, 102.26 s |
+| 3.13.18 | 208 passed, 80.92 s | 208 passed, 84.05 s |
+
+All 12 exact target samples had complete split timing and zero recorded refusals. Their slowest successful acquisitions ranged from 0.561 to 1.298 ms wall. Three had one same-thread GC completion and none had another-thread completion. The slowest sample was a main Claude case with 0.492 ms of thread CPU and 0.895 ms wall in pool checkout. Neither that sample nor the observed GC completions explain the original full-suite stalls.
+
+Independent final review confirmed both immutable tree identities, the four complete JUnit reports, all 12 exact target samples, and no refusals. The diagnostic is complete. Required application CI and stock-host qualification remain with #495.
