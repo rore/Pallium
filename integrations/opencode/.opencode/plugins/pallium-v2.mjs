@@ -98,6 +98,7 @@ export default {
     const enrollmentRepairs = new Map();
     const backgroundLookups = new WeakMap();
     let enrollmentTimer = null;
+    let repairingEnrollments = false;
     let enrollmentOrder = 0;
     const assistantChecks = new Map();
     const registrations = [];
@@ -318,7 +319,7 @@ export default {
     };
     const enrollmentInFlight = (item) => item.enrollmentFlights.plain || item.enrollmentFlights.guarded > 0 || item.successorProof;
     const scheduleEnrollmentRepairs = () => {
-      if (disposed) return;
+      if (disposed || repairingEnrollments) return;
       clearTimeout(enrollmentTimer);
       enrollmentTimer = null;
       let due = Infinity;
@@ -329,9 +330,12 @@ export default {
       if (due === Infinity) return;
       enrollmentTimer = setTimeout(() => {
         enrollmentTimer = null;
+        if (disposed) return;
+        repairingEnrollments = true;
         const now = Math.max(due, performance.now());
-        for (const [item, entry] of enrollmentRepairs) {
-          if (entry.due > now) continue;
+        const ready = [...enrollmentRepairs].filter(([, entry]) => entry.due <= now);
+        void enrollmentBatch(ready, ([item, entry]) => {
+          if (enrollmentRepairs.get(item) !== entry) return;
           if (!entry.current() || item.custodyDeferred) {
             enrollmentRepairs.delete(item);
           } else if (enrollmentInFlight(item)) {
@@ -340,16 +344,22 @@ export default {
             entry.due = now + entry.delay; // get() timed out but the host has not finished it.
           } else {
             enrollmentRepairs.delete(item);
-            void enroll(entry.id, item, null, { previous: entry });
+            return enroll(entry.id, item, null, {
+              previous: entry, nativeGuard: enrollmentGuard(item, entry.current),
+            });
           }
-        }
-        scheduleEnrollmentRepairs();
+        }).catch((error) => {
+          if (!disposed) log(`V2 enrollment repairs deferred: ${String(error)}`);
+        }).finally(() => {
+          repairingEnrollments = false;
+          scheduleEnrollmentRepairs();
+        });
       }, Math.max(0, Math.ceil(due - performance.now())));
       enrollmentTimer.unref?.();
     };
     const queueEnrollmentRepair = (id, item, current, transient, previous) => {
       const queued = enrollmentRepairs.get(item);
-      if (queued?.current() && queued !== previous && (queued.transient || !transient)) return;
+      if (queued?.current() && queued !== previous && (previous || queued.transient || !transient)) return;
       const delay = previous?.transient ? Math.min(previous.delay * 2, ENROLL_RETRY_CAP_MS) : ENROLL_RETRY_MS;
       enrollmentRepairs.set(item, { id, current, transient, due: performance.now() + delay, delay });
       scheduleEnrollmentRepairs();

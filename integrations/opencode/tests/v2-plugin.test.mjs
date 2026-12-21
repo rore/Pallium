@@ -1557,6 +1557,75 @@ test("a due enrollment repair proceeds while a sibling's native lookup is stalle
   } finally { held.release(); await f.close(); }
 });
 
+test("synchronized due repairs share three enrollment workers without blocking addressed mail", async (t) => {
+  const repairs = Array.from({ length: 100 }, (_, index) => ({
+    ...relaySession, session_ref: `ses_due_repair_${index}`,
+    endpoint_id: "relay-session-" + (index + 1).toString(16).padStart(32, "0"),
+  }));
+  const sessions = new Map([relaySession, ...repairs].map((row) => [row.session_ref, row]));
+  const heldLookup = barrier();
+  const heldWrites = barrier();
+  const attempted = new Set();
+  const repaired = new Set();
+  const clock = enrollmentClock(t);
+  let repairing = false;
+  let active = 0;
+  let peak = 0;
+  let otherTimers;
+  let waitTimer;
+  const f = await callerFixture({
+    list: [[...sessions.values()]],
+    waitStatus: () => { waitTimer = [...clock.timers.keys()].at(-1); },
+    get: async ({ sessionID: id }) => {
+      if (repairing && id === repairs[0].session_ref) await heldLookup.wait();
+      return { id, location: { directory: location } };
+    },
+    fetch: async (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "enroll") return;
+      const session = sessions.get(body.session_ref);
+      if (session !== relaySession && !repairing) {
+        otherTimers ??= new Set(clock.timers.keys());
+        attempted.add(session.session_ref);
+        return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+      }
+      if (session !== relaySession) {
+        peak = Math.max(peak, ++active);
+        await heldWrites.wait();
+        active--;
+        repaired.add(session.session_ref);
+      }
+      return jsonResponse({ session, wake: null, wait_token: "fixture-wait-token" });
+    },
+  });
+  try {
+    await until(() => attempted.size === repairs.length && f.waits.length === 1, "healthy wait and the synchronized refusals");
+    await outageFlush();
+    const repair = [...clock.timers].find(([timer, { due }]) =>
+      due === 30000 && timer !== waitTimer && !otherTimers.has(timer));
+    assert.ok(repair);
+    repairing = true;
+    await clock.fire(repair[0]);
+    await heldLookup.entered;
+    await until(() => active >= 2, "two repair writes occupy the remaining workers");
+    assert.equal(active, 2, "one held lookup and two writes fill all three repair workers");
+
+    f.hint([relaySession.endpoint_id]);
+    await until(() => f.calls.some(({ body }) => body.operation === "poll" && body.session_ref === sessionID),
+      "the healthy binding polls without waiting for repair workers");
+    heldWrites.release();
+    await until(() => repaired.size === 99, "the available workers repair every other binding");
+    assert.equal(repaired.has(repairs[0].session_ref), false);
+    heldLookup.release();
+    await until(() => repaired.size === 100, "the held binding repairs too");
+    assert.ok(peak <= 3, `expected at most three repair writes, saw ${peak}`);
+    assert.equal(f.native.prompt.length, 0);
+  } finally {
+    heldWrites.release();
+    heldLookup.release();
+    await f.close();
+  }
+});
+
 test("a replacement binding enrolls before the previous binding's lookup returns", async () => {
   const old = { ...relaySession, session_ref: "ses_replaced_binding", endpoint_id: "relay-session-" + "c".repeat(32) };
   const replacement = { ...old, scope_generation: 1 };
