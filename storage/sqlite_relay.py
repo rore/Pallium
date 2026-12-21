@@ -675,7 +675,8 @@ class SQLiteRelayMixin:
         if not route_live(endpoint_id, owner, (scope_generation, location), _now(expires_at) > _now()):
             return False
         # Close or scope change can commit between the durable read and hub publication.
-        return snapshot() == binding
+        current = snapshot()
+        return current is not None and current[:2] == binding[:2]
 
     @staticmethod
     def _wake_item(row):

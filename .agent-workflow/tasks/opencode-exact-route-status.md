@@ -7,7 +7,7 @@
 **Constraints:** Preserve fresh enrollment grace, scope and state checks, and same-owner wait liveness for enrolled bindings. Do not change writer authority, custody, queue data, wait behavior, plugin, deployment, or protected tests. No live delivery or replay.
 **Completion criteria:** API and Dashboard show passive for missing or mismatched exact hub membership even with a live sibling or residual lease, and show busy_queue after valid exact enrollment. Restart/purge, partial re-enrollment, stale detach, and close/scope invalidation preserve those facts without changing delivery state.
 **Requirement baseline:** {"source":"roadmap/features/harden-relay-wake-reliability.md#1-close-the-missing-route-gap-first","outcome":"Relay API and Dashboard report an OpenCode chat as passively reachable when its exact notification route is absent, even if a sibling has an active wait or its writer lease has not expired.","scope":"The read-only OpenCode activation projection through `core/opencode_wake_hub.py`, `core/relay.py`, and `storage/sqlite_relay.py`, plus exact API and Dashboard caller coverage.","constraints":"Preserve fresh enrollment grace, scope and state checks, and same-owner wait liveness for enrolled bindings. Do not change writer authority, custody, queue data, wait behavior, plugin, deployment, or protected tests. No live delivery or replay.","completion_criteria":"API and Dashboard show passive for missing or mismatched exact hub membership even with a live sibling or residual lease, and show busy_queue after valid exact enrollment. Restart/purge, partial re-enrollment, stale detach, and close/scope invalidation preserve those facts without changing delivery state."}
-**Relationships:** {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}
+**Relationships:** {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":["https://github.com/rore/Pallium/pull/492"]}
 **Risk:** High
 **Complexity:** Simple
 **Reason:** Relay contract and persisted Relay state files are red-zone. The change is limited to one read-only projection.
@@ -42,3 +42,9 @@ Agent technical review: Passed independent final delta review. The listed contai
 Reviewed revision: base `b4d2ad24`; stable tracked patch ID `6b1b692995ed479217afd76bed34f31a31efe2d6`.
 
 Verification adequacy: The disposable caller tests verify the corrected projection through both normal endpoints and exercise publication, invalidation and stale reads. Hosted full CI and human result review remain open.
+
+CodeRabbit finding [5000509456](https://github.com/rore/Pallium/pull/492#discussion_r5000509456): a same-binding poll can renew the durable lease after the hub read and cause a false passive result. Reproduce a renewal during the positive read. Recheck identity and current eligible state without treating a renewed deadline as a different route.
+
+The first hosted Linux 3.12 run failed in unchanged Claude and Codex cases. The Claude post-crash idle case passed once each on exact `main` and #492 in isolated Windows fixtures. This does not establish the Linux cause or turn the hosted failure green. Linux 3.13, Windows smoke, and governance passed; retain the failed log and JUnit.
+
+Both real-poll renewal tests failed against `64a10147` and passed after the fix. All 17 route activation cases passed. Independent delta review approved patch `51eff5364488000a6ec680b2e84c3a3ad66c8e9b`: the fresh query still checks scope and active state, and compares owner/location without treating lease renewal as a route change.

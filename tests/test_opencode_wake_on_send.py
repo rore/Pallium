@@ -128,6 +128,38 @@ def test_opencode_activation_rechecks_durable_binding_after_hub_read(client, mon
     assert row["activation"]["behavior"] == "passive"
 
 
+@pytest.mark.parametrize("path", ["/relay/sessions", "/dashboard/api/relay/sessions"])
+def test_opencode_activation_stays_ready_when_same_route_renews(client, monkeypatch, path):
+    from storage import sqlite_relay
+
+    target = _setup(client)
+    original = OpenCodeWakeHub.route_live
+    real_now = sqlite_relay._now
+    offset = timedelta(0)
+    renewed = False
+
+    def renew_after_hub_read(hub, endpoint, *args):
+        nonlocal renewed, offset
+        live = original(hub, endpoint, *args)
+        if live and endpoint == target["endpoint_id"] and not renewed:
+            renewed = True
+            offset = timedelta(seconds=1)
+            response = client.post("/relay/opencode/wake?include_activation=false", json={
+                **target, "operation": "poll",
+            })
+            assert response.status_code == 200, response.text
+        return live
+
+    monkeypatch.setattr(sqlite_relay, "_now", lambda value=None: real_now(value) + (offset if value is None else timedelta(0)))
+    monkeypatch.setattr(OpenCodeWakeHub, "route_live", renew_after_hub_read)
+    response = client.get(path, params={**SCOPE, "runtime": "opencode", "session_ref": target["session_ref"]})
+    assert response.status_code == 200, response.text
+    assert renewed
+    body = response.json()
+    row, = body if isinstance(body, list) else body["sessions"]
+    assert row["activation"]["behavior"] == "busy_queue"
+
+
 @pytest.mark.parametrize("path", ["/relay/sessions", "/dashboard/api/relay/sessions", "split-api-read"])
 def test_opencode_activation_cannot_project_new_scope_for_old_listing(client, monkeypatch, path):
     from core.relay import RelayService
