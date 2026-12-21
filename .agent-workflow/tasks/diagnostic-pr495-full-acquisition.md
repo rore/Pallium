@@ -22,3 +22,18 @@
 ## Implementation and checks
 
 The workflow-only delta keeps the previous observer and JUnit validator byte-identical. YAML and Bash checks confirm the dispatch guard, four-worker full non-slow suite, no fail-fast, both arms and bounds. A shell control confirmed inherited Pallium endpoint and SQLite overrides and `PYTEST_ADDOPTS` are cleared. Independent diff review cleared source identity, isolation, result retention and the workflow scope.
+
+## Hosted results
+
+[Run 50829650550](https://github.com/rore/Pallium/actions/runs/50829650550) verified both exact commits and trees. Both Python jobs used SQLite 3.46.1 and SQLAlchemy 2.1.10. All four arms completed within their budgets and uploaded JUnit and logs; each recorded 116 skips and two expected failures.
+
+| Python | Base | Candidate |
+| --- | --- | --- |
+| 3.12.16 | 9,878 passed, one failed | 9,875 passed, four failed |
+| 3.13.18 | 9,877 passed, two failed | 9,874 passed, five failed |
+
+All 12 exact target executions passed with complete timing and no recorded refusal. Their slowest successful acquisitions ranged from 0.735 to 2.146 ms wall.
+
+Two diagnostic setup effects are separable. The workflow exported `BASE_SHA` and `HEAD_SHA` to the checker test's temporary repository, which has no such commits. This failed all four arms at `requirements.baseline_unchanged`. The candidate's longer temporary path made the Claude Unix socket exceed its path limit on both lanes. These are not product comparisons. Future diagnostics should keep pin variables out of the test environment and use equally short pytest roots.
+
+Main additionally had one Claude SessionStart HTTP timeout. The candidate had three OpenCode stock-history failures across the two lanes. `redirect` and `success` each logged a retryable wake refusal (2,670 ms before the attempt and 3,027 ms during setup); `interrupted` failed the one-ACK assertion with no captured acquisition refusal. Two unchanged shared Relay tests also saw 3.13 setup refusals at 1,936 and 2,808 ms. The four recorded refusals spent 1.93–2.89 seconds of acquiring-thread CPU, with no native SQLite errors. No split or GC samples exist for those different nodes. The diagnostic did not reproduce the original three failures or qualify the release.
