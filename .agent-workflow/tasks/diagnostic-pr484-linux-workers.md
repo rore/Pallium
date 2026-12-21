@@ -52,3 +52,11 @@ gh workflow run ci.yml --repo rore/Pallium --ref diagnostic/pr484-linux-workers
 ```
 
 Run once and retain the job log and JUnit artifact. Compare runner image revision and runtime versions to the failed job; the runner label and Python pin do not freeze the hosted image or dependency resolution. Diagnostic success does not satisfy PR #484's required check.
+
+## Hosted result
+
+[The two-worker job](https://github.com/rore/Pallium/actions/runs/50651164709/job/156292824080) verified the pinned commit and tree before setup. It passed the full non-slow selection: 9,862 passed, 116 skipped, and 2 xfailed in 20m16s. JUnit confirms `test_impossible_turn_budget_keeps_structural_refresh_outside_claim_transaction` passed in 0.441 s.
+
+The [original failed job](https://github.com/rore/Pallium/actions/runs/50097531114/job/154460216828) used the same Ubuntu 26.04 image revision (`20261214.36.1`), Python 3.13.18, SQLite 3.46.1, and SQLAlchemy 2.1.10. Its first prerequisite turn failed at the setup deadline before the assertion under test. The comparison supports investigating suite concurrency; one clean run does not establish the physical cause. Both logs and the diagnostic JUnit were preserved.
+
+The required PR check remains failed. Review a CI-only worker limit for the Linux 3.13 lane as the next qualification option. Keep the existing test selection, fail-fast, and native deadlines. Do not rerun a passing lane for this diagnostic or change a third fixture on this evidence.
