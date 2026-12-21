@@ -13,7 +13,7 @@ test("PR495 resource: synchronized due repairs", async (t) => {
   const byID = new Map(sessions.map((row) => [row.session_ref, row]));
   const held = barrier(), attempts = new Map();
   const clock = enrollmentClock(t);
-  let waitTimer, due = false, active = 0, peak = 0;
+  let startupTimer, waitTimer, due = false, active = 0, peak = 0;
   const f = await callerFixture({
     list: [sessions],
     waitStatus: () => { waitTimer = [...clock.timers.keys()].at(-1); },
@@ -21,7 +21,11 @@ test("PR495 resource: synchronized due repairs", async (t) => {
       if (due && id === stalled.session_ref) await held.wait();
       return { id, location: { directory: location } };
     },
-    fetch: async (_route, body) => {
+    fetch: async (route, body) => {
+      if (route === "/relay/sessions") {
+        [startupTimer] = clock.timers.keys();
+        assert.ok(startupTimer, "startup tokenless timer is active before discovery returns");
+      }
       const session = byID.get(body.session_ref);
       if (body.operation === "poll") return jsonResponse({ session, wake: null });
       if (body.operation !== "enroll") return;
@@ -39,7 +43,8 @@ test("PR495 resource: synchronized due repairs", async (t) => {
   try {
     await until(() => attempts.size === sessions.length && f.waits.length > 0, "all initial enrollments attempted");
     await outageFlush();
-    const timers = [...clock.timers].filter(([timer, { due }]) => timer !== waitTimer && due === 30000);
+    const timers = [...clock.timers].filter(([timer, { due }]) =>
+      timer !== startupTimer && timer !== waitTimer && due === 30000);
     assert.equal(timers.length, 1, "one due repair timer");
     const started = Date.now();
     due = true;

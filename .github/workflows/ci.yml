@@ -2,6 +2,11 @@ name: PR 495 OpenCode resource comparison
 
 on:
   workflow_dispatch:
+    inputs:
+      repair_only:
+        description: Rerun just the candidate's synchronized repair fixture
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,6 +61,8 @@ jobs:
           node --version
       - name: Run paired caller and foreground checks
         shell: bash
+        env:
+          REPAIR_ONLY: ${{ inputs.repair_only }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/resource-results"
@@ -63,6 +70,7 @@ jobs:
           python -m pip freeze --exclude-editable > "$out/dependencies.txt"
           failed=0
           for arm in base candidate; do
+            if [[ "$REPAIR_ONLY" == true && "$arm" == base ]]; then continue; fi
             git -C "$arm" show -s --format='%H %T' > "$out/$arm-identity.txt"
             state="$(mktemp -d "$RUNNER_TEMP/res.XXXXXX")"
             mkdir -p "$state"/{src,home,config,data,cache,state,tmp}
@@ -80,10 +88,15 @@ jobs:
               "${clean[@]}" python -c 'import pathlib, storage.sqlite_queue; assert pathlib.Path(storage.sqlite_queue.__file__).resolve().is_relative_to(pathlib.Path.cwd())' || exit 2
               pattern='PR495 resource:'
               if [[ "$arm" == base ]]; then pattern='PR495 resource: quiet'; fi
+              if [[ "$REPAIR_ONLY" == true ]]; then pattern='PR495 resource: synchronized due repairs'; fi
               set +e
               "${clean[@]}" RESOURCE_ARM="$arm" timeout -k 5s 90s node --test \
                 --test-name-pattern="$pattern" --test-reporter=tap "$fixture" 2>&1 | tee "$out/$arm-caller.tap"
               node_exit="${PIPESTATUS[0]}"
+              if [[ "$REPAIR_ONLY" == true ]]; then
+                printf 'caller=%s relay=not-run\n' "$node_exit" | tee "$out/$arm-status.txt"
+                exit "$node_exit"
+              fi
               "${clean[@]}" timeout -k 5s 5m python -m pytest -p no:cacheprovider -m slow -n 0 -q -s \
                 --basetemp="$state/tmp/pytest" --junitxml="$out/$arm-relay.xml" \
                 tests/test_opencode_wake_on_send.py::test_scale_1000_quiet_chats_run_no_per_chat_sql_and_a_100_chat_burst_stays_bounded \

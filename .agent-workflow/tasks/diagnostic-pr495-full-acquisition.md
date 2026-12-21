@@ -51,3 +51,11 @@ Independent plan review required sealed source and fixture identities, isolated 
 The comparison reports both bracketing foreground control distributions and the raw burst samples. It does not turn drift or an unequal mix of active and draining cycles into a relative pass/fail rule. The existing absolute foreground and drain requirements still run. The workflow retains the baseline result independently of the candidate result and fails if setup prevents either arm from reporting.
 
 Independent result review cleared this bounded diagnostic after those changes. Validation: the generated Python fixture compiles and preserves the original SQL, drain, foreground and delivery assertions; workflow YAML, Bash and Node syntax passed; one isolated one-chat caller smoke check performed 240 ticks with zero visits, native reads or requests. All resource workloads run on the hosted runner.
+
+### First resource run
+
+[50844980688](https://github.com/rore/Pallium/actions/runs/50844980688) verified both pinned commits and trees. Both HTTP/SQLite arms passed: four quiet SQL statements and 100 `delivered/1` outcomes each. Drain was 5.64 s on main and 5.40 s on #495; maximum foreground cycle was 0.649 s and 0.629 s. Foreground p95 under the burst was 638 ms and 574 ms respectively, versus 25–27 ms without the burst. Zero 503s were seen in the counted retry paths. These are diagnostic control samples, not a passing relative foreground gate.
+
+Across 240 accelerated ticks, 1,000 settled bindings had 240,000 visits on main and zero on #495, with zero Relay requests and native reads on both. At zero bindings both made 240 discovery requests; this is one instance fallback in the accelerated fixture. This is not a stock idle resource measurement.
+
+The candidate repair probe stopped before the workload because the startup tokenless delay and the repair timer shared a deadline. Distinguishing the startup timer at discovery, and the request timer at wait dispatch, leaves the intended repair timer. The corrected isolated fixture smoke passed with all 100 exact repairs and a healthy addressed poll while one native lookup was held; peak repaired enrollment requests was 99. Run only the corrected repair probe off-machine. That peak concerns enrollment requests, not the three-slot addressed poll dispatcher or real server throughput.
