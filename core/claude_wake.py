@@ -502,6 +502,11 @@ class ClaudeWakeRegistry:
                     return ActivationAttemptResult("deferred", "delivery_not_pending")
             except Exception:
                 return ActivationAttemptResult("deferred", "pending_check_failed")
+            if self._prompt_running_locked(registration):
+                # Retryable: the delivery stays pending and the same capability wakes it
+                # once that prompt's Stop clears its mark. A mark written after this
+                # check and before transport is the host race of typing right after idle.
+                return ActivationAttemptResult("deferred", "prompt_in_progress", native_retry_safe=True)
 
             self._generation += 1
             # Only bound attempts carry an authority the admitting hook can prove.
@@ -1007,6 +1012,21 @@ class ClaudeWakeRegistry:
                 return exc.winerror == winerror.ERROR_FILE_NOT_FOUND
         except Exception:
             return False
+    def _prompt_running_locked(self, registration) -> bool:
+        """The hook's per-session prompt mark names this registration's Claude process."""
+        if self._intents is None or registration.runtime != RUNTIME:
+            return False
+        identity = json.dumps([RUNTIME, registration.session_ref], ensure_ascii=False, separators=(",", ":"))
+        path = self._intents / (hashlib.sha256(identity.encode("utf-8")).hexdigest() + ".prompt")
+        try:
+            mark = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return False  # A malformed mark must never strand the session.
+        except OSError:
+            return True  # Transient (e.g. mid-replace): defer; the next sweep retries.
+        process = hashlib.sha256(f"{registration.socket_path}\0{registration.token}".encode("utf-8")).hexdigest()
+        return isinstance(mark, dict) and mark.get("process") == process
+
     def _intent_path(
         self, runtime: str, session_ref: str, container_ref: str
     ) -> Path | None:

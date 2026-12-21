@@ -420,9 +420,10 @@ def test_session_start_subprocess_registers_through_loopback_without_secret_outp
     assert result.returncode == 0
     assert secret not in result.stdout
     assert secret not in result.stderr
-    # Startup refreshes busy, then arms idle: the waiting session is wakeable.
-    assert [payload["idle"] for payload in received] == [False, True]
-    assert registry.probe(
+    # No Relay listener confirms the startup turn here, so only busy is refreshed;
+    # arming on a confirmed reply is covered against the real Relay elsewhere.
+    assert [payload["idle"] for payload in received] == [False]
+    assert not registry.probe(
         runtime="claude-code",
         session_ref="subprocess-session",
         container_ref=received[0]["container_ref"],
@@ -1293,9 +1294,10 @@ def test_claude_hook_lifecycle_surfaces_registration_turn_and_stop(
     })
     monkeypatch.setattr(stop, "read_turn", lambda *_: None)
     stop.main()
-    assert [entry[0] for entry in calls] == ["start", "start", "prompt", "stop", "stop"]
-    assert calls[2][2] == "/relay/turn"
-    assert calls[3:] == [("stop", False), ("stop", True)]
+    # No Relay listener answers SessionStart's turn here, so it arms no idle.
+    assert [entry[0] for entry in calls] == ["start", "prompt", "stop", "stop"]
+    assert calls[1][2] == "/relay/turn"
+    assert calls[2:] == [("stop", False), ("stop", True)]
 def test_explicit_idle_state_is_one_shot_and_scope_bound() -> None:
     registry = ClaudeWakeRegistry()
     registry.register(**{**PAYLOAD, "idle": False})

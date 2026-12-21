@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from common import read_hook_input, register_claude_wake, resolve_container_ref, start_hook_deadline
+from common import clear_prompt_mark, read_hook_input, register_claude_wake, resolve_container_ref, start_hook_deadline
 
 
 def main() -> None:
@@ -16,6 +16,7 @@ def main() -> None:
         payload = read_hook_input()
         session_id = payload.get("session_id")
         container_ref = resolve_container_ref(payload.get("cwd", "."), session_id, True, False)
+        clear_prompt_mark(session_id, payload.get("prompt_id"))
         # Without this the registration stays busy and every later wake is not_eligible.
         register_claude_wake(session_id, container_ref, idle=True)
     except Exception:

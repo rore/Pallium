@@ -26,6 +26,7 @@ from common import (
     pallium_request,
     read_hook_input,
     read_turn,
+    clear_prompt_mark,
     register_claude_wake,
     recover_claude_wake_admission,
     source_turn_key,
@@ -53,6 +54,9 @@ def main() -> None:
         container_ref = resolve_container_ref(cwd, session_id, True, False)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
         has_session = isinstance(session_id, str) and bool(session_id)
+        if has_session:
+            # This prompt is complete: lift its dispatch veto before any idle below.
+            clear_prompt_mark(session_id, payload.get("prompt_id"))
         admitted_busy = has_session and recover_claude_wake_admission(
             session_id, container_ref, payload.get("prompt_id"),
         )

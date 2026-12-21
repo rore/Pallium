@@ -6039,9 +6039,10 @@ def test_claude_session_start_non_compact_keeps_relay_turn(monkeypatch, source, 
     registrations, turns, acknowledged = [], [], []
     monkeypatch.setattr(hook, "register_claude_wake", lambda *args, **kwargs: registrations.append(kwargs))
     monkeypatch.setattr(hook, "relay_request", lambda *args, **_k: turns.append(args) or _turn_response([DELIVERY]))
-    monkeypatch.setattr(hook, "acknowledge_relay", lambda deliveries, **_scope: acknowledged.append(deliveries))
+    monkeypatch.setattr(hook, "acknowledge_relay", lambda deliveries, **_scope: acknowledged.append(deliveries) or deliveries)
     with claude_setup_session_lock(hook, "target-session"), pytest.raises(SystemExit):
         hook.main()
+    # Resume arms idle only after the emitted delivery's ACK is confirmed.
     armed = [{"idle": True, "origin": "session_start"}] if source == "resume" else []
     assert registrations == [{"idle": False}, *armed]
     assert len(turns) == 1

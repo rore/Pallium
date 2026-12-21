@@ -39,6 +39,7 @@ from common import (
     read_hook_input,
     redact_sensitive,
     register_claude_wake,
+    register_claude_wake_bound,
     remaining_safe_time,
     start_hook_deadline,
     relay_request,
@@ -161,6 +162,21 @@ def _fetch_orientation(query_text: str, container_ref: str, actor_ref: str) -> l
     return response.get("injectable_blocks", []) or []
 
 
+def _arm_idle(session_id: str, container_ref: str, reply: dict) -> None:
+    """Idle for the reply's accepted endpoint/generation; a legacy listener stays unbound.
+
+    The guard skips it once a prompt of this process began; the service vetoes a wake
+    while that prompt's mark stands.
+    """
+    if reply.get("claude_wake_binding") == 1:
+        register_claude_wake_bound(
+            session_id, container_ref, reply["session"].get("endpoint_id"),
+            reply["session"].get("scope_generation"), origin="session_start",
+        )
+    else:
+        register_claude_wake(session_id, container_ref, idle=True, origin="session_start")
+
+
 def main() -> None:
     try:
         start_hook_deadline(8, host_reserve=1)
@@ -186,17 +202,19 @@ def main() -> None:
         # the endpoint: one character fits no rendered delivery, leaving pending
         # work to the first eligible prompt. A tuple keeps non-string sources on
         # today's path.
-        relay_response = (
-            relay_turn(
-                "claude-code", session_id, container_ref,
-                max_chars=1 if source in ("startup", "clear") else RELAY_TURN_BUDGET,
-                timeout=0.75, request=relay_request,
-            ) or {}
-        ) if relay_scope and source != "compact" else {}
-        if relay_scope and source in ("startup", "resume", "clear"):
-            # A started or resumed session waits for input with no Stop to come, so
-            # arm idle here. The guard skips it once a prompt began in this process.
-            register_claude_wake(session_id, container_ref, idle=True, origin="session_start")
+        reply = relay_turn(
+            "claude-code", session_id, container_ref,
+            max_chars=1 if source in ("startup", "clear") else RELAY_TURN_BUDGET,
+            timeout=0.75, request=relay_request,
+        ) if relay_scope and source != "compact" else None
+        relay_response = reply if isinstance(reply, dict) else {}
+        # A started or resumed session waits for input with no Stop to come, so it
+        # arms idle itself, but only on this turn's confirmed reply: a lost reply may
+        # hide a committed scope move, and the next natural turn then decides.
+        confirmed = (
+            source in ("startup", "resume", "clear")
+            and isinstance(relay_response.get("session"), dict) and "error" not in relay_response
+        )
         relay_output, rendered = format_relay(
             relay_response.get("deliveries") or [],
             budget_chars=RELAY_OUTPUT_BUDGET,
@@ -208,8 +226,12 @@ def main() -> None:
         if rendered:
             if not emit_utf8("\n\n".join((relay_output, relay_scope))):
                 return
-            acknowledge_relay(rendered, container_ref=container_ref)
+            acked = acknowledge_relay(rendered, container_ref=container_ref)
+            if confirmed and len(acked) == len(rendered):
+                _arm_idle(session_id, container_ref, relay_response)
             sys.exit(0)
+        if confirmed:
+            _arm_idle(session_id, container_ref, relay_response)
 
         query_text = _derive_orientation_query(cwd)
         blocks = _fetch_orientation(query_text, container_ref, actor_ref)

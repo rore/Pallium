@@ -1607,12 +1607,71 @@ def _claude_process_mark() -> str:
     return hashlib.sha256(credential.encode("utf-8")).hexdigest()
 
 
+def _prompt_mark_path(session_ref: str) -> Path:
+    # Per session, not per container: a prompt's Stop may land after a scope move.
+    identity = json.dumps(["claude-code", session_ref], ensure_ascii=False, separators=(",", ":"))
+    return CLAUDE_WAKE_INTENTS_DIR / (hashlib.sha256(identity.encode("utf-8")).hexdigest() + ".prompt")
+
+
+def _prompt_mark(prompt_id: object) -> dict[str, object]:
+    return {"process": _claude_process_mark(), "prompt": source_turn_key(prompt_id)}
+
+
+def mark_prompt_began(session_ref: object, prompt_id: object) -> None:
+    """Publish, before the busy intent, that this process's prompt instance is running.
+
+    One atomic replace and no lock: a prompt never waits. The service vetoes wake dispatch
+    while the mark names the idle registration's credentials.
+    """
+    if not isinstance(session_ref, str) or not session_ref or CLAUDE_WAKE_INTENTS_DIR is None:
+        return
+    try:
+        CLAUDE_WAKE_INTENTS_DIR.mkdir(parents=True, exist_ok=True)
+        mark = _prompt_mark_path(session_ref)
+        temporary = mark.with_name(f"{mark.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(_prompt_mark(prompt_id)), encoding="utf-8")
+        os.replace(temporary, mark)
+    except OSError:
+        pass  # Same exposure as a lost busy registration; never blocks the prompt.
+
+
+def clear_prompt_mark(session_ref: object, prompt_id: object) -> None:
+    """A completed prompt clears only its own mark; a newer prompt's mark survives.
+
+    The lock serializes clears; a newer prompt of the same process cannot publish
+    between this read and unlink, because the host runs its hooks after this Stop.
+    """
+    if not isinstance(session_ref, str) or not session_ref or CLAUDE_WAKE_INTENTS_DIR is None:
+        return
+    try:
+        mark = _prompt_mark_path(session_ref)
+        if not mark.exists():
+            return  # Common case: no lock taken on an ordinary Stop.
+        lock_file = _acquire_file_lock(mark.with_suffix(".lock"), min(0.5, remaining_safe_time()))
+        if lock_file is None:
+            return
+        try:
+            if json.loads(mark.read_text(encoding="utf-8")) == _prompt_mark(prompt_id):
+                mark.unlink()
+        finally:
+            _release_file_lock(lock_file)
+    except (OSError, ValueError):
+        pass
+
+
+def _prompt_running_in_this_process(session_ref: str) -> bool:
+    try:
+        mark = json.loads(_prompt_mark_path(session_ref).read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return False
+    return isinstance(mark, dict) and mark.get("process") == _claude_process_mark()
+
+
 def _write_wake_intent(payload: dict[str, object], origin: str | None = None) -> bool:
     """Durably publish the exact registration before its loopback request.
 
-    ``origin="prompt"`` records that a prompt began in this Claude process before its
-    busy intent. ``origin="session_start"`` refuses an idle once one has: that prompt is
-    now running and its own busy intent is the newer truth.
+    ``origin="session_start"`` refuses an idle once a prompt of this Claude process
+    published its mark (``mark_prompt_began``): that prompt's busy intent is the newer truth.
     """
     identity = tuple(
         payload.get(key)
@@ -1632,12 +1691,6 @@ def _write_wake_intent(payload: dict[str, object], origin: str | None = None) ->
             except OSError:
                 pass
         target = _wake_intent_path(*identity)
-        prompt_mark = target.with_suffix(".prompt")
-        if origin == "prompt":
-            try:
-                prompt_mark.write_text(_claude_process_mark(), encoding="utf-8")
-            except OSError:
-                pass  # Same exposure as a lost busy registration; never blocks the prompt.
         lock_file = _acquire_file_lock(
             target.with_suffix(".lock"), min(0.1, remaining_safe_time())
         )
@@ -1645,12 +1698,8 @@ def _write_wake_intent(payload: dict[str, object], origin: str | None = None) ->
             return False
         temporary = target.with_name(target.name + ".tmp")
         try:
-            if origin == "session_start":
-                try:
-                    if prompt_mark.read_text(encoding="utf-8") == _claude_process_mark():
-                        return False
-                except FileNotFoundError:
-                    pass
+            if origin == "session_start" and _prompt_running_in_this_process(identity[1]):
+                return False
             if payload.get("closed") is True and "expected_admission_id" in payload and target.exists():
                 # Preserve every pending intent; reconciliation arbitrates the captured admission.
                 return False
@@ -1759,6 +1808,7 @@ def recover_claude_wake_admission(session_ref: str, container_ref: str, prompt_i
 
 def register_claude_wake_bound(
     session_ref: object, container_ref: object, endpoint_id: object, scope_generation: object,
+    *, origin: str | None = None,
 ) -> bool:
     """Idle that may wake only this exact endpoint at this exact scope generation."""
     if not (
@@ -1767,7 +1817,7 @@ def register_claude_wake_bound(
     ):
         return False
     return _register_claude_wake(
-        session_ref, container_ref, idle=True, bound=(endpoint_id, scope_generation),
+        session_ref, container_ref, idle=True, bound=(endpoint_id, scope_generation), origin=origin,
     )
 
 

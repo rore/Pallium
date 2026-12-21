@@ -33,6 +33,7 @@ from common import (
     discover_work_refs,
     injected_work_ref,
     work_ref_warning,
+    mark_prompt_began,
     register_claude_wake,
     relay_name_snapshot,
     start_hook_deadline,
@@ -62,14 +63,15 @@ def main() -> None:
         container_ref = resolve_container_ref(cwd, session_id if has_session else None, True, False)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
         if has_session:
+            mark_prompt_began(session_id, payload.get("prompt_id"))
             wake_frame = _WAKE_NOTICE_RE.fullmatch(prompt) if isinstance(prompt, str) else None
             if wake_frame:
                 register_claude_wake(
                     session_id, container_ref, idle=False, frame_id=wake_frame.group(1),
-                    prompt_id=payload.get("prompt_id"), origin="prompt",
+                    prompt_id=payload.get("prompt_id"),
                 )
             else:
-                register_claude_wake(session_id, container_ref, idle=False, origin="prompt")
+                register_claude_wake(session_id, container_ref, idle=False)
         pending_closes, close_generation = get_pending_relay_close_batch(
             session_id if has_session else None
         )
