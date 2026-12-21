@@ -88,8 +88,10 @@ test("PR495 resource: real writer repair", async (t) => {
   const [healthy, stalled] = sessions;
   const targets = new Set(sessions.slice(1).map((row) => row.session_ref));
   const held = barrier(), clock = enrollmentClock(t), seeded = new Set(), repaired = new Set();
-  const results = [];
+  const results = [], waiting = [];
+  const transportLimit = process.env.PR495_CAP_REPAIR_TCP === "1" ? 3 : Infinity;
   let startupTimer, waitTimer, released = false, active = 0, peak = 0, attempts = 0, pollStatus;
+  let queued = 0, dispatched = 0, abortedBeforeDispatch = 0;
   const f = await callerFixture({
     list: [sessions],
     waitStatus: () => { waitTimer = [...clock.timers.keys()].at(-1); },
@@ -112,17 +114,45 @@ test("PR495 resource: real writer repair", async (t) => {
       }
       if (!repair) return post(route, body, init.signal);
       attempts++;
-      peak = Math.max(peak, ++active);
+      const signal = init.signal;
+      let slot = false;
+      let sent = false;
       try {
-        const reply = await post(route, body, init.signal, true);
+        signal.throwIfAborted();
+        if (active < transportLimit) peak = Math.max(peak, ++active);
+        else {
+          queued++;
+          await new Promise((resolve, reject) => {
+            function abort() {
+              waiting.splice(waiting.indexOf(enter), 1);
+              reject(signal.reason);
+            }
+            function enter() {
+              signal.removeEventListener("abort", abort);
+              resolve();
+            }
+            signal.addEventListener("abort", abort, { once: true });
+            waiting.push(enter);
+          });
+        }
+        slot = true;
+        signal.throwIfAborted();
+        dispatched++;
+        sent = true;
+        const reply = await post(route, body, signal, true);
         results.push(reply.status);
         if (reply.ok) repaired.add(body.session_ref);
         return reply;
       } catch (error) {
+        if (signal.aborted && !sent) abortedBeforeDispatch++;
         results.push(error.name);
         throw error;
       } finally {
-        active--;
+        if (slot) {
+          const next = waiting.shift();
+          if (next) next(); // Transfer the existing slot; never let a new caller jump the queue.
+          else active--;
+        }
       }
     },
   });
@@ -155,10 +185,13 @@ test("PR495 resource: real writer repair", async (t) => {
     assert.equal(repaired.size, 100, "all exact repairs accepted");
     assert.equal(pollStatus, 200);
     assert.equal(f.native.prompt.length, 0);
+    assert.ok(peak <= transportLimit);
   } finally {
     held.release();
     console.log("tcp_repair_metrics", JSON.stringify({
       intended: 100, seeded: seeded.size, repaired: repaired.size, attempts, peakClient: peak,
+      queued, dispatched, abortedBeforeDispatch,
+      transportLimit: Number.isFinite(transportLimit) ? transportLimit : null,
       acceleratedRetryWaves: retries, wallMs: started ? Date.now() - started : null, pollStatus,
       nativePrompts: f.native.prompt.length, responses: results,
     }));

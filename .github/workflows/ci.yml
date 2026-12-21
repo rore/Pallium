@@ -11,6 +11,10 @@ on:
         description: Measure 40 synchronized candidate repair bursts over real Relay HTTP and SQLite
         type: boolean
         default: false
+      cap_repair_tcp:
+        description: For the real writer only, compare with three in-flight diagnostic repair requests
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,6 +72,7 @@ jobs:
         env:
           REPAIR_ONLY: ${{ inputs.repair_only }}
           REAL_WRITER: ${{ inputs.real_writer }}
+          CAP_REPAIR_TCP: ${{ inputs.cap_repair_tcp }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/resource-results"
@@ -96,7 +101,9 @@ jobs:
                 sha256sum "$probe" "$fixture" > "$out/probe-sha256.txt" || exit 2
                 cp "$probe" tests/ || exit 2
                 set +e
-                "${clean[@]}" timeout -k 5s 8m python -m pytest -p no:cacheprovider -n 0 -q -s \
+                cap=0
+                if [[ "$CAP_REPAIR_TCP" == true ]]; then cap=1; fi
+                "${clean[@]}" PR495_CAP_REPAIR_TCP="$cap" timeout -k 5s 8m python -m pytest -p no:cacheprovider -n 0 -q -s \
                   --basetemp="$state/tmp/pytest" --junitxml="$out/repair-writer.xml" tests/test_pr495_repair_writer.py \
                   2>&1 | tee "$out/repair-writer.log"
                 status=("${PIPESTATUS[@]}")
