@@ -41,3 +41,13 @@ Independent final review confirmed both immutable tree identities, the four comp
 ## Attempt-2 follow-up
 
 One additional matched dispatch compares `6b756d7b` with `9907b045`. Each original Linux lane runs only its exact failed node, on both immutable trees with the same image, dependencies, worker setting and separate disposable state. Use the unmodified fixtures and existing server logging, without the old observer overlay. Preserve logs and JUnit even when a node fails. A pass in this small cohort cannot qualify the required full suite or rule out an interaction with that load. This readout informs a reliability investigation; #495 remains held, with no third full retry and no test, deadline, or product changes.
+
+## Full selection with reduced inter-test concurrency
+
+The exact-node comparison passed all four executions. Two full required attempts on unchanged `9907b045` failed at different Relay setup or local-gate deadlines with four pytest workers. The same tests passing alone supports testing inter-test pressure; it does not establish runner contention as the cause.
+
+For the newly assigned diagnostic, run the complete non-slow PR selection on exact candidate `9907b045` once per original Linux version. Compare against the retained four-worker attempts. Change only pytest-xdist worker count to two, equally for both lanes. Preserve `tests/`, fail-fast, test-internal threads and concurrent fixtures, assertions, production deadlines, dependency installation and MCP preflight. Match the observed Ubuntu image family and Python patch versions; log runner and dependency versions so drift can be reported. No overlay, special retry, skipped nodes or required-workflow change. Retain both JUnit reports, durations and logs.
+
+Success means both full lanes complete without failures or errors, with comparable test counts and required concurrency tests present. This gives evidence for a separate, reviewed Linux worker-count change in the required workflow. It cannot turn #495 green itself. If either lane fails, stop and give the failure as the blocker; no second diagnostic or release PR.
+
+Independent plan review: GO for the bounded diagnostic. A pass cannot establish that four-worker pressure caused the previous failures. The archived required logs identify GitHub merge commit `84797e05`, whose tree is exactly the candidate tree `a0aa2d17`. The diagnostic checks out that candidate tree directly. Keep each result scoped to its runner and dependency versions.
