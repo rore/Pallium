@@ -5,6 +5,7 @@ The companion native-host fixture, not this controlled boundary, qualifies OpenC
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -40,6 +41,12 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "r251-intervening", "r251-no-idle", "r251-idle-changed", "r251-revert",
     "r251-context-failed", "r251-context-invalid", "r251-visible", "r251-live-owner",
     "r251-generic", "r251-dispose", "r251-peer", "r251-late-response", "r251-context-timeout",
+    "r251-o-success", "r251-o-no-hint", "r251-o-bad-hint", "r251-o-missing", "r251-o-queued",
+    "r251-o-short", "r251-o-changed", "r251-o-no-idle", "r251-o-uncorroborated", "r251-o-revert",
+    "r251-o-final-move", "r251-o-late", "r251-o-peer", "r251-o-move-event", "r251-o-revert-event",
+    "r266-first", "r266-later", "r266-absent", "r266-type", "r266-outcome", "r266-duplicate",
+    "r266-malformed", "r266-order", "r266-prefix", "r266-swap", "r266-disappear", "r266-reappear",
+    "r266-no-hint", "r266-bad-hint", "r266-in-page", "r266-unknown",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeypatch, case):
     workspace = tmp_path / "workspace"
@@ -51,8 +58,9 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
     sent = _send(client, base, "HISTORY_PAYLOAD_שלום_界").json()
     calls = []
     host = {"pid": None, "page": {"data": [], "cursor": {"previous": None, "next": None}}, "exact": None}
-    reload_251 = case.startswith("r251-")
-    version = "2.5.1" if reload_251 else {"o-244": "2.4.4", "o-unknown": "2.4.5",
+    successor_reload = case.startswith(("r251-", "r266-"))
+    version = "2.6.7" if case == "r266-unknown" else "2.6.6" if case.startswith("r266-") else \
+        "2.5.1" if successor_reload else {"o-244": "2.4.4", "o-unknown": "2.4.5",
                "251-in-page": "2.5.1", "251-changed-prefix": "2.5.1", "o-251-outside": "2.5.1"}.get(
                    case, "2.4.6" if case.startswith("o-") else "2.4.3")
     positive = case in ("success", "legacy-abort", "199", "200", "failed", "interrupted", "backend-close",
@@ -60,6 +68,7 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
     negative_251 = case in ("251-changed-prefix", "o-251-outside")
     successor = []
     old_owner = None
+    former_writes_after_lapse = []
 
     class HTTP(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -86,7 +95,7 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
                 response = client.post("/relay/turn", json={"runtime": "opencode", "session_ref": "ses_peer", **SCOPE})
                 assert response.is_success, response.text
                 value, status = {}, 200
-            elif reload_251 and body and body.get("operation") == "terminal":
+            elif successor_reload and body and body.get("operation") == "terminal":
                 value, status = {"detail": {"code": "relay_busy", "retryable": True}}, 503
             elif case == "r251-generic" and old_owner is not None and body and body.get("operation") == "enroll":
                 value, status = {"detail": "different conflict"}, 409
@@ -122,7 +131,7 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
             else:
                 value = status = None
             if status is not None:
-                if reload_251 and body and body.get("operation"):
+                if successor_reload and body and body.get("operation"):
                     calls.append({"path": self.path, "body": body, "status": status})
                 payload = b"{broken" if case == "malformed-page" and "/message?" in self.path else json.dumps(value).encode()
                 self.send_response(status)
@@ -137,6 +146,22 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
                 response = client.post("/relay/sessions/close", json={
                     "runtime": "opencode", "session_ref": base["session_ref"], **SCOPE})
             else:
+                if old_owner is not None and body and body.get("owner_id") == old_owner and \
+                        body.get("operation") in {"enroll", "poll"}:
+                    former_writes_after_lapse.append(body["operation"])
+                if old_owner is not None and body and body.get("operation") == "enroll" and \
+                        body.get("owner_id") != old_owner and not body.get("terminal_message_id") and \
+                        not any((row["body"] or {}).get("operation") == "enroll" and
+                                (row["body"] or {}).get("owner_id") == body["owner_id"] for row in calls):
+                    from storage.sqlite_relay import _now
+
+                    with sqlite3.connect((tmp_path / "test-relay.db").as_uri() + "?mode=ro", uri=True) as db:
+                        owner, expires = db.execute(
+                            "SELECT owner_id, owner_expires_at FROM relay_opencode_wakes WHERE endpoint_id=?",
+                            (base["endpoint_id"],),
+                        ).fetchone()
+                    assert owner == old_owner
+                    assert (_now(datetime.fromisoformat(expires)) > _now()) == (case == "r251-live-owner")
                 if case == "terminal-close" and body and body.get("operation") == "terminal":
                     closed = client.post("/relay/sessions/close", json={
                         "runtime": "opencode", "session_ref": base["session_ref"], **SCOPE})
@@ -144,14 +169,16 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
                 response = client.request(self.command, self.path, content=raw or None,
                                           headers={"Content-Type": "application/json"})
             observation = {"path": self.path, "body": body, "status": response.status_code}
-            if (negative_251 or reload_251) and body and body.get("operation") == "poll" and response.is_success:
+            if (negative_251 or successor_reload) and body and body.get("operation") == "poll" and response.is_success:
                 observation["wake"] = response.json()["wake"]
-            if reload_251 and body and body.get("operation") == "enroll":
+            if successor_reload and body and body.get("operation") == "enroll":
                 observation["detail"] = response.json().get("detail")
             calls.append(observation)
             payload = response.content
             self.send_response(response.status_code)
             self.send_header("Content-Length", str(len(payload)))
+            if hint := response.headers.get("Pallium-OpenCode-Wake-Input"):
+                self.send_header("Pallium-OpenCode-Wake-Input", hint)
             self.end_headers()
             self.wfile.write(payload)
 
@@ -163,6 +190,7 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
     program = tmp_path / "history.mjs"
     program.write_text(r"""import assert from 'node:assert/strict';
 import {writeFileSync,mkdirSync} from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
@@ -176,14 +204,37 @@ for(const name of ['exec','execFile','spawnSync','execSync','execFileSync']){
 }
 syncBuiltinESMExports();
 const mode=process.env.HISTORY_CASE,cwd=process.env.HISTORY_DIRECTORY,id='ses_history_wake';
-const reload251=mode.startsWith('r251-');
+ const outside266=mode.startsWith('r266-');
+ const successorReload=mode.startsWith('r251-')||outside266;
+ const outsideStock=mode.startsWith('r251-o-')||outside266;
+ const lateContext=mode==='r266-disappear'||mode==='r266-reappear';
+ const earlierIdle='msg_earlier_idle', laterIdle='msg_terminal_history';
 if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefined});
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
 let tick,cleanup,compacted=false,historyReads=0,waits=0,exactReads=0;
+let targetLookups=0;
 let corroborations=0,replaced=false,retired=false,moved=false,emit;
 let releasePage;
 const heldPage=new Promise(resolve=>{releasePage=resolve});
 let pageHeld=false,responseHeld=false,contextHeld=false,expireProof;
+ let proofCommitted=false, finalContextRead=false, registrationHeld=false, registrationReleased=false;
+ let lateContextObserved=false;
+ const moveEvent=mode==='r251-o-move-event', revertEvent=mode==='r251-o-revert-event';
+ let plainEnrollments=0, latePlainReady=false, releasePlain;
+ const heldPlain=new Promise(resolve=>{releasePlain=resolve});
+const originalRead=fsPromises.readFile;
+if(moveEvent||revertEvent){
+ fsPromises.readFile=async(name,...args)=>{
+  const value=await originalRead(name,...args);
+  if(name===serviceFile&&finalContextRead&&(!revertEvent||proofCommitted)&&!registrationHeld){
+   registrationHeld=true;
+   await heldPage;
+   registrationReleased=true;
+  }
+  return value;
+ };
+ syncBuiltinESMExports();
+}
 if(mode==='r251-context-timeout'){
  const schedule=globalThis.setTimeout;
  globalThis.setTimeout=(callback,ms,...args)=>{
@@ -199,17 +250,24 @@ globalThis.clearInterval=()=>{};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 const until=async check=>{const end=Date.now()+10000;while(!check()){
  assert.ok(Date.now()<end,JSON.stringify(logs));await new Promise(r=>setTimeout(r,5));}await turn();};
-const calls=[],enrollRequests=[],originalFetch=globalThis.fetch;
+ const calls=[],dispatched=[],enrollRequests=[],originalFetch=globalThis.fetch;
+ const formerWriters=new Set();
 globalThis.fetch=async(input,options)=>{
  const url=new URL(input?.url??input);
- assert.ok([origin,origin.replace('localhost','127.0.0.1')].includes(url.origin));
+  assert.ok([origin,origin.replace('localhost','127.0.0.1')].includes(url.origin));
+   const body=options?.body?JSON.parse(options.body):null;
+   if(url.pathname.startsWith('/relay/opencode/wake')&&body)dispatched.push(body);
+    if((mode==='r251-o-success'||outside266)&&replaced&&url.pathname==='/relay/opencode/wake/wait'){
+    // The positive control must exercise the cached wake without receiving a hint.
+    return new Promise((_,reject)=>options.signal.addEventListener('abort',
+     ()=>reject(options.signal.reason),{once:true}));
+   }
  if(replaced&&mode==='r251-context-timeout'&&options?.body){
-  const body=JSON.parse(options.body);
-  if(body.operation==='enroll')enrollRequests.push(body);
+   if(body?.operation==='enroll')enrollRequests.push(body);
  }
   if(url.pathname.endsWith('/message')){
    assert.equal(url.search,'?limit=200&order=desc');
-   if(replaced&&(mode==='r251-dispose'||mode==='r251-peer')&&!pageHeld){
+    if(replaced&&['r251-dispose','r251-peer','r251-o-peer'].includes(mode)&&!pageHeld){
     pageHeld=true;
     await heldPage;
    }
@@ -218,24 +276,57 @@ globalThis.fetch=async(input,options)=>{
  if(url.pathname.includes('/message/')){
   assert.equal(decodeURIComponent(url.pathname.split('/message/')[1]),native[0].id);
   exactReads++;
-  const exact=mode==='o-exact-404'?null:structuredClone(native[0]);
-  if(mode==='o-exact-wrong')exact.metadata.generation++;
+   const exact=['o-exact-404','r251-o-missing'].includes(mode)?null:structuredClone(native[0]);
+   if(mode==='o-exact-wrong')exact.metadata.generation++;
+   if(mode==='r251-o-queued')exact.type='inbox';
   await originalFetch(origin+'/fixture/exact',{method:'POST',body:JSON.stringify(exact)});
  }
-  const response=await originalFetch(input,options);
-  const body=options?.body?JSON.parse(options.body):null;
-  if(mode==='r251-late-response'&&replaced&&body?.terminal_message_id&&body.operation==='enroll'&&response.ok){
+    const plain = revertEvent&&replaced&&body?.operation==='enroll'&&!body.terminal_message_id
+     ? ++plainEnrollments : 0;
+    if(plain===2)await until(()=>proofCommitted);
+     const request=originalFetch(input,options);
+     const formerWriter=successorReload&&!replaced&&['enroll','poll'].includes(body?.operation);
+     if(formerWriter)formerWriters.add(request);
+     let response;
+     try{response=await request}
+     finally{if(formerWriter)formerWriters.delete(request)}
+    if(plain===1)await until(()=>plainEnrollments===2);
+    if(plain===2){
+     assert.equal(response.status,200,'overlapping plain enrollment commits after proof');
+     response=new Response(await response.text(),{status:response.status,headers:response.headers});
+     latePlainReady=true;
+     await heldPlain;
+    }
+    if(replaced&&body?.operation==='enroll'&&body.terminal_message_id&&response.ok)proofCommitted=true;
+   const header='Pallium-OpenCode-Wake-Input', heldInput=response.headers.get(header);
+    if(heldInput&&['r251-o-no-hint','r251-o-bad-hint','r266-no-hint','r266-bad-hint'].includes(mode)){
+    const headers=new Headers(response.headers);
+     if(mode.endsWith('-no-hint'))headers.delete(header);
+    else headers.set(header,'msg_wrong_endpoint');
+    response=new Response(response.body,{status:response.status,headers});
+   }
+   if(['r251-late-response','r251-o-late'].includes(mode)&&replaced&&body?.terminal_message_id&&body.operation==='enroll'&&response.ok){
    responseHeld=true;
    await heldPage;
   }
-  calls.push({body,status:response.status,detail:reload251&&body?.operation==='enroll'&&response.status===409?
+    calls.push({body,status:response.status,heldInput,detail:successorReload&&body?.operation==='enroll'&&response.status===409?
    (await response.clone().json()).detail:null});
  return response;
 };
 const terminals=()=>calls.filter(c=>c.body?.operation==='terminal'&&c.status===200);
-const nativeGet=async({sessionID})=>({id:mode==='native-delete'&&historyReads?'ses_other':sessionID,
- location:{directory:(moved||mode==='native-move'&&historyReads||mode==='native-final-move'&&historyReads>=2)?cwd+'/moved':cwd},
- revert:(mode==='native-revert'||mode==='o-revert')&&historyReads||mode==='r251-revert'&&replaced?{}:null});
+ const nativeGet=async({sessionID})=>{
+  if(sessionID===id)targetLookups++;
+  return {id:mode==='native-delete'&&historyReads?'ses_other':sessionID,
+  location:{directory:(moved||mode==='native-move'&&historyReads||mode==='native-final-move'&&historyReads>=2||
+   mode==='r251-o-final-move'&&exactReads===2)?cwd+'/moved':cwd},
+   revert:(mode==='native-revert'||mode==='o-revert')&&historyReads||['r251-revert','r251-o-revert'].includes(mode)&&replaced?{}:null};
+ };
+ const tickStartsTargetPoll=()=>{
+  const before=targetLookups;
+  tick();
+  // poll() enters native ownership synchronously, before its first await or Git lookup.
+  return targetLookups>before;
+ };
 const history=async args=>{
  historyReads++;
  if(mode==='error')throw Error('isolated range error');
@@ -265,8 +356,17 @@ const history=async args=>{
   if(mode==='r251-duplicate')data.unshift(structuredClone(anchor));
   if(mode==='r251-intervening')data.unshift({type:'user',id:'msg_competitor',text:'another input'});
   if(mode==='r251-no-idle')data=data.filter(m=>m.type!=='idle');
-  if(mode==='r251-outside')return {data:Array.from({length:200},(_,n)=>({type:'synthetic',id:'msg_older_range_'+n})),
-   cursor:{previous:'p',next:'n'}};
+    if(outsideStock||mode==='r251-outside'){
+     if(['r251-outside','r251-o-no-idle'].includes(mode))data[data.length-1]={type:'synthetic',id:'msg_no_idle'};
+     if(mode==='r251-o-short')data.shift();
+     if(['r251-o-changed','r266-prefix'].includes(mode)&&exactReads===2)data[0].text='changed';
+     if(mode==='r266-malformed')data.find(row=>row.id===earlierIdle).outcome='unknown';
+     if(mode==='r266-in-page'){
+      data.shift();
+      data.unshift(anchor);
+     }
+    return {data:data.reverse(),cursor:{previous:'p',next:'n'}};
+   }
   if(mode==='r251-changed'&&historyReads%2===0)data[0].text='changed';
  if(mode==='o-partial')return{data:[anchor,...data].reverse().slice(0,199),cursor:{previous:'p',next:'n'}};
  if(mode==='empty-page')return{data:[],cursor:{previous:null,next:null}};
@@ -298,7 +398,7 @@ const session={
  hook:async(name,fn)=>{hooks[name]=fn;return{dispose(){}}},
   get:nativeGet,context:async()=>{
   if(!compacted)return native;
-  if(reload251&&!replaced||mode==='r251-context')return native;
+   if(successorReload&&!replaced||mode==='r251-context')return native;
   if(mode==='r251-context-timeout'){
    if(!contextHeld){contextHeld=true;await heldPage}
    return native;
@@ -306,8 +406,21 @@ const session={
   if(mode==='r251-context-failed')throw new Error('isolated rejected context');
   if(mode==='r251-context-invalid')return {data:[null]};
   if(mode==='r251-visible')return native.filter(m=>m.type!=='idle');
-  const result=native.slice(1).map(row=>({...row}));
-  if(mode==='native-idle-missing')return result.filter(row=>row.type!=='idle');
+   const result=native.slice(1).map(row=>({...row}));
+    if(outsideStock&&exactReads===2&&historyReads===3)finalContextRead=true;
+    if(outside266){
+     if(lateContext&&proofCommitted)lateContextObserved=true;
+     const earlier=result.find(row=>row.id===earlierIdle);
+     if(mode==='r266-type')earlier.type='system';
+     if(mode==='r266-outcome')earlier.outcome='failed';
+     if(mode==='r266-duplicate')result.push({...earlier});
+     if(mode==='r266-order')return result.reverse();
+     if(mode==='r266-first'||['r266-type','r266-outcome','r266-duplicate'].includes(mode)||
+        mode==='r266-swap'&&exactReads===2||mode==='r266-reappear'&&proofCommitted)return result;
+     return result.filter(row=>row.id!==earlierIdle&&
+      (!(mode==='r266-absent'||mode==='r266-disappear'&&proofCommitted)||row.id!==laterIdle));
+    }
+   if(['native-idle-missing','r251-o-uncorroborated'].includes(mode))return result.filter(row=>row.type!=='idle');
   if(mode==='native-idle-outcome'&&++corroborations>1)result.at(-1).outcome='failed';
   if(mode==='r251-idle-changed'&&++corroborations>=3)result.at(-1).outcome='failed';
   return result;
@@ -324,9 +437,12 @@ const session={
  wait:async()=>{
   waits++;
   if(compacted)return;
-  const length=['199','200','201'].includes(mode)?Number(mode)-1:mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
-  for(let n=0;n<length-1;n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
-  native.push({type:'idle',id:'msg_terminal_history',outcome:['failed','interrupted'].includes(mode)?mode:'succeeded'});
+   const length=['199','200','201'].includes(mode)?Number(mode)-1:
+     outsideStock||mode==='r251-outside'||mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
+   for(let n=0;n<length-(outside266?3:1);n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
+   if(outside266)native.push({type:'idle',id:earlierIdle,outcome:'succeeded'},
+    {type:'user',id:'msg_ordinary',text:'later input'});
+   native.push({type:'idle',id:laterIdle,outcome:['failed','interrupted'].includes(mode)?mode:'succeeded'});
   compacted=true;
  },interrupt:async()=>assert.fail('no interrupt'),
 };
@@ -344,21 +460,28 @@ try{
  await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.status===200));
  // A fetch response can be visible before the plugin consumes its hint body.
  await until(()=>calls.some(c=>c.body?.wait_token&&c.status===200));
- await until(()=>{tick();return compacted});
+  await until(()=>{if(!successorReload||!compacted)tick();return compacted});
   await until(()=>calls.some(c=>c.body?.operation==='admitted'&&c.status===200));
-  if(reload251){
+   if(successorReload){
    const enrolled=calls.find(c=>c.body?.operation==='enroll'&&c.status===200).body.owner_id;
-   await until(()=>calls.some(c=>c.body?.operation==='terminal'&&c.status===503));
+    await until(()=>calls.some(c=>c.body?.operation==='terminal'&&c.status===503));
+    // Aborting fetch in cleanup does not stop a writer already dispatched to Relay.
+    await until(()=>formerWriters.size===0);
    await cleanup();
    await originalFetch(origin+'/fixture/reload',{method:'POST',body:JSON.stringify({owner:enrolled})});
    replaced=true;
    cleanup=await production.setup(ctx);
-   const rival=()=>calls.find(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.status===409);
-   const proofs=()=>calls.filter(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.body.terminal_message_id);
+    const rival=()=>calls.find(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.status===409);
+    const proofs=()=>calls.filter(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.body.terminal_message_id);
+    if(revertEvent){
+     await until(()=>plainEnrollments===1);
+     emit({type:'session.created',data:{sessionID:id}});
+    }
    await until(rival);
    const expected=mode==='r251-live-owner'?'OpenCode endpoint already has a live native owner':
     mode==='r251-generic'?'different conflict':'OpenCode wake custody is unresolved';
-   assert.equal(rival().detail,expected);
+    assert.equal(rival().detail,expected);
+    assert.equal(rival().heldInput,expected==='OpenCode wake custody is unresolved'?native[0].id:null);
    if(mode==='r251-context-timeout'){
     await until(()=>contextHeld&&expireProof);
     expireProof();
@@ -370,14 +493,14 @@ try{
     assert.equal(enrollRequests.length,1,'late context proof must not write after its deadline');
     emit({type:'session.idle',data:{sessionID:id}});
    }
-   if(mode==='r251-late-response'){
+    if(['r251-late-response','r251-o-late'].includes(mode)){
     await until(()=>responseHeld);
     moved=true;
     releasePage();
    }
-   if(mode==='r251-dispose'||mode==='r251-peer'){
+    if(['r251-dispose','r251-peer','r251-o-peer'].includes(mode)){
     await until(()=>pageHeld);
-    if(mode==='r251-peer'){
+     if(mode!=='r251-dispose'){
      await originalFetch(origin+'/fixture/peer',{method:'POST',body:'{}'});
      emit({type:'session.idle',data:{sessionID:id}});
      await turn();
@@ -389,25 +512,71 @@ try{
      await cleanup();
      retired=true;
     }
-    releasePage();
-   }
-   if(['r251-context','r251-peer','r251-context-timeout'].includes(mode))await until(()=>proofs().length===1);
-   else if(mode==='r251-stale')await until(()=>proofs().length===1&&proofs()[0].status===409);
+     releasePage();
+    }
+    if(moveEvent||revertEvent){
+     await until(()=>registrationHeld);
+     if(revertEvent)await until(()=>latePlainReady);
+     const before=dispatched.filter(c=>c.operation==='enroll').length;
+     emit(moveEvent
+      ? {type:'session.moved',data:{sessionID:id},location:{directory:cwd+'/moved'}}
+      : {type:'session.revert.staged',data:{sessionID:id}});
+     await turn();
+     emit({type:'session.idle',data:{sessionID:id}});
+     await turn();
+     assert.equal(dispatched.filter(c=>c.operation==='enroll').length,before);
+     releasePage();
+     await until(()=>registrationReleased);
+    }
+     const positives=['r251-context','r251-peer','r251-context-timeout','r251-o-success','r251-o-peer','r266-first','r266-later'];
+     if(positives.includes(mode))await until(()=>proofs().length===1);
+    else if(lateContext)await until(()=>lateContextObserved);
+    else if(mode==='r251-stale')await until(()=>proofs().length===1&&proofs()[0].status===409);
    else if(!['r251-context-failed','r251-context-invalid','r251-visible','r251-live-owner','r251-generic'].includes(mode))
     await until(()=>logs.some(line=>line.includes('stock successor proof unavailable')));
-   else if(mode==='r251-context-failed')await until(()=>logs.some(line=>line.includes('successor proof deferred')));
+    else if(mode==='r251-context-failed')await until(()=>logs.some(line=>line.includes('successor proof deferred')));
    await turn();
-   assert.equal(exactReads,0);
-   assert.equal(prompts.length,1);
-   if(['r251-context','r251-peer','r251-context-timeout'].includes(mode)){
+    const twoReads=['r251-o-success','r251-o-changed','r251-o-final-move','r251-o-late','r251-o-peer',
+      'r251-o-move-event','r251-o-revert-event','r266-first','r266-later','r266-prefix','r266-swap',
+      'r266-disappear','r266-reappear'];
+     const oneRead=['r251-outside','r251-o-missing','r251-o-queued','r251-o-no-idle','r251-o-uncorroborated',
+      'r266-absent','r266-type','r266-outcome','r266-duplicate','r266-malformed','r266-order'];
+    assert.equal(exactReads,twoReads.includes(mode)?2:oneRead.includes(mode)?1:0);
+    assert.equal(prompts.length,1);
+    if(moveEvent)assert.ok(!dispatched.some(body=>body.operation==='enroll'&&body.terminal_message_id),
+     'observed move prevents proof submission');
+    if(positives.includes(mode)){
     const [proof]=proofs();
-    assert.equal(proof.status,200);
-    assert.equal(proof.body.terminal_message_id,'msg_terminal_history');
-   } else if(mode==='r251-late-response'){
-    assert.equal(proofs().length,1);
-    assert.equal(proofs()[0].status,200);
-    assert.equal(calls.some(c=>c.body?.owner_id===rival().body.owner_id&&c.body.wait_token),false);
-   } else if(mode!=='r251-stale')assert.equal(proofs().length,0);
+     assert.equal(proof.status,200);
+      assert.equal(proof.body.terminal_message_id,mode==='r266-first'?earlierIdle:laterIdle);
+      if(outside266)await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
+     if(mode==='r251-o-success'){
+      await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
+      assert.equal(tickStartsTargetPoll(),true,'the adopted wake starts a poll without a hint');
+     }
+     } else if(lateContext||['r251-late-response','r251-o-late','r251-o-revert-event'].includes(mode)){
+     assert.equal(proofs().length,1);
+     assert.equal(proofs()[0].status,200);
+     if(revertEvent){
+      releasePlain();
+      await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.body.owner_id===rival().body.owner_id&&
+       !c.body.terminal_message_id&&c.status===200));
+     }
+      moved=false; // Restore ownership without a hint or lifecycle retry.
+      assert.equal(tickStartsTargetPoll(),false,'the rejected wake does not start a poll');
+     await turn();
+     assert.ok(!dispatched.some(body=>body.owner_id===rival().body.owner_id&&
+      (body.wait_token||body.operation==='poll')), 'no stale token or poll dispatched');
+     if(revertEvent){
+      emit({type:'session.created',data:{sessionID:id}});
+      await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
+      assert.equal(plainEnrollments,3,'fresh enrollment is accepted after the event');
+     }
+     } else if(mode!=='r251-stale'){
+      assert.equal(proofs().length,0);
+      if(outside266)assert.ok(!dispatched.some(body=>body.operation==='enroll'&&body.terminal_message_id));
+     }
+    assert.ok(proofs().every(proof=>proof.heldInput===null));
    if(['r251-context','r251-context-failed','r251-context-invalid','r251-visible','r251-revert','r251-live-owner','r251-generic','r251-context-timeout'].includes(mode))
     assert.equal(historyReads,0);
    writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,prompts,proofs:proofs(),logs}));
@@ -435,7 +604,7 @@ try{
  assert.equal(prompts.length,1);
  assert.equal(calls.filter(c=>c.body?.delivery_id&&c.body?.claim_token).length,1,'one public ACK');
  writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,waits,prompts,terminals:terminals(),logs}));
- }finally{releasePage();if(!retired)await cleanup?.()}
+  }finally{releasePage();releasePlain();if(!retired)await cleanup?.()}
 })();
 """, encoding="utf-8")
     root = Path(__file__).resolve().parents[1]
@@ -455,19 +624,21 @@ try{
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         (tmp_path / "caller.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         assert result.returncode == 0, result.stdout + result.stderr
+        assert not former_writes_after_lapse
         assert not any(row["path"] == "/fixture/redirect-must-not-arrive" for row in calls)
         delivered, = client.get("/relay/messages/" + sent["message_id"], params=SCOPE).json()["deliveries"]
         assert (delivered["state"], delivered["attempts"]) == ("delivered", 1)
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
         assert len(terminals) == int(positive)
         report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
-        if reload_251 and case not in ("r251-context", "r251-peer", "r251-context-timeout"):
+        if successor_reload and case not in ("r251-context", "r251-peer", "r251-context-timeout",
+                                             "r251-o-success", "r251-o-peer", "r266-first", "r266-later"):
             next_sent, = successor
             next_delivery, = client.get("/relay/messages/" + next_sent["message_id"], params=SCOPE).json()["deliveries"]
             assert (next_delivery["state"], next_delivery["attempts"]) == ("pending", 0)
             with sqlite3.connect((tmp_path / "test-relay.db").as_uri() + "?mode=ro", uri=True) as db:
                 held = db.execute("SELECT owner_id, issued, admitted, terminal FROM relay_opencode_wakes").fetchone()
-            if case == "r251-late-response":
+            if case in ("r251-late-response", "r251-o-late", "r251-o-revert-event", "r266-disappear", "r266-reappear"):
                 proof, = report["proofs"]
                 assert any((row["body"] or {}).get("operation") == "detach"
                            and row["body"]["owner_id"] == proof["body"]["owner_id"]
@@ -492,7 +663,7 @@ try{
             assert report["exactReads"] == 2, report  # Exact read before the page, in both proofs.
         elif case == "o-no-idle":
             assert report["exactReads"] >= 1, report  # Reached the outside-page guard, which holds.
-        elif not case.startswith("o-"):
+        elif not case.startswith(("o-", "r251-", "r266-")):
             assert report["exactReads"] == 0, report  # In-page and 2.4.3 behavior never read outside the page.
         if case in ("backend-close", "terminal-close"):
             closes = [row for row in calls if row["path"] == "/fixture/close"]

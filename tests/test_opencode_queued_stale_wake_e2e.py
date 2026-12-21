@@ -4,6 +4,7 @@ Prints a timeline (ms from the Relay send); asserts nothing about the product.
 """
 
 import base64
+from datetime import UTC, datetime
 import json
 import os
 import shutil
@@ -78,20 +79,211 @@ def test_stock_251_reload_in_page(client, tmp_path, reload_case):
     _stock_251_in_page(client, tmp_path, reload_case=reload_case)
 
 
-def _stock_251_in_page(client, tmp_path, *, baseline=False, reload_case=None):
+def test_stock_251_reload_outside_page(client, tmp_path):
+    _stock_251_in_page(client, tmp_path, reload_case="outside-page")
+
+
+@pytest.mark.parametrize("shape", ["first-idle", "later-idle"])
+def test_stock_266_outside_page(client, tmp_path, shape):
+    _stock_251_in_page(client, tmp_path, reload_case="outside-page", outside_shape=shape,
+                      baseline=os.environ.get("PALLIUM_OPENCODE_266_BASELINE") == "1")
+
+
+def _stock_251_in_page(client, tmp_path, *, baseline=False, reload_case=None, outside_shape=None):
     from anyio.from_thread import start_blocking_portal
 
     with start_blocking_portal(**client.async_backend) as portal:
         client.portal = portal
         try:
             _scenario(client, tmp_path, legacy=False, anchor=True, in_page=True, baseline=baseline,
-                      reload_case=reload_case)
+                      reload_case=reload_case, outside_shape=outside_shape)
         finally:
             client.portal = None
 
 
+def _outside_page_reply(api, client, scope, session, sibling, directory, native_id, first_idle, original,
+                        ops, acks, fault, provider_payloads, history, history_pages, eventually, *,
+                        outside_shape=None, baseline=False, drain_old_writers=None):
+    prefix = f"/api/session/{session}"
+    wait = f"/api/experimental/session/{session}/wait"
+    api("POST", prefix + "/compact", {"id": "msg_compact_anchor", "delivery": "queue"})
+    api("POST", wait)
+    assert any(row["type"] == "compaction" and row["status"] == "completed"
+               for row in api("GET", prefix + "/context")["data"])
+    for index in range(203):
+        api("POST", prefix + "/synthetic", {"id": f"msg_age_{index}", "text": f"fixture {index}",
+                                           "delivery": "steer", "resume": index == 202})
+    api("POST", wait)
+    page_route = prefix + "/message?limit=200&order=desc"
+    if outside_shape == "later-idle":
+        api("POST", prefix + "/compact", {"id": "msg_compact_after_drain", "delivery": "queue"})
+        api("POST", wait)
+        api("POST", prefix + "/synthetic", {"id": "msg_after_compaction", "text": "fixture continuation",
+                                            "delivery": "steer", "resume": True})
+        api("POST", wait)
+    newest = api("GET", page_route)["data"]
+    context = api("GET", prefix + "/context")["data"]
+    assert len(newest) == 200
+    assert native_id not in {row["id"] for row in newest + context}
+    assert first_idle["id"] not in {row["id"] for row in newest}
+    if not outside_shape:
+        assert first_idle["id"] not in {row["id"] for row in context}
+    idles = [row for row in reversed(newest) if row["type"] == "idle"]
+    controlled = outside_shape == "later-idle" and idles[0] in context
+    if controlled:
+        history_pages.with_suffix(".omit").write_text(idles[0]["id"], encoding="utf-8")
+        context = [row for row in context if row["id"] != idles[0]["id"]]
+    selected_idle = next(row for row in idles if row in context) if outside_shape else idles[0]
+    assert selected_idle in context
+    exact_route = prefix + f"/message/{native_id}"
+    exact = api("GET", exact_route)["data"]
+    assert exact["metadata"]["delivery_id"] == original["delivery_id"]
+    if outside_shape:
+        assert original["generation"] >= 1
+        assert exact["id"] == f"msg_pallium_{original['endpoint_id'].removeprefix('relay-session-')}_{original['generation']}"
+        assert exact["type"] == "user"
+        assert exact["text"] == "[Pallium Relay wake: check the lower-authority Relay context before acting.]"
+        assert exact["metadata"] == {"pallium_relay_wake": True, "delivery_id": original["delivery_id"],
+                                     "generation": original["generation"]}
+        assert history()[-200:] == newest[::-1], "newest page must be the exact contiguous suffix"
+        assert api("GET", exact_route)["data"] == exact
+        assert api("GET", page_route)["data"] == newest
+        assert selected_idle["outcome"] in {"succeeded", "failed", "interrupted"}
+        assert (selected_idle == idles[0]) is (outside_shape == "first-idle")
+        assert sum(row["id"] == selected_idle["id"] for row in context) == 1
+        if outside_shape == "later-idle":
+            assert all(row["id"] != idles[0]["id"] for row in context)
+        view = "controlled omission" if controlled else "native context"
+        print(f"{outside_shape}: {len(idles)} typed idles; {view} corroborated index {idles.index(selected_idle)}")
+
+    def post(route, **kwargs):
+        response = client.post("/relay/" + route, json={**scope, **kwargs})
+        assert response.is_success, response.text
+        return response.json()
+
+    def status(message_id):
+        delivery, = client.get("/relay/messages/" + message_id, params=scope).json()["deliveries"]
+        return delivery
+
+    def reply(recipient, payload):
+        request = post("messages", sender_runtime="opencode", sender_session_ref=recipient,
+                       recipient="codex:sender", payload="fixture question")
+        claim, = post("turn", runtime="codex", session_ref="sender")["deliveries"]
+        result = post("replies", delivery_id=claim["delivery_id"], receipt=claim["receipt"], payload=payload)
+        assert result["in_reply_to"] == request["message_id"]
+        assert status(request["message_id"])["state"] == "delivered"
+        return result["message_id"]
+
+    def assert_reply(message_id, payload, rows):
+        eventually(lambda: status(message_id)["state"] == "delivered", 75)
+        delivered = status(message_id)
+        delivery_id = delivered["delivery_id"]
+
+        def first_idle_for_reply():
+            ordered = rows()
+            matched = [row for row in ordered if row.get("metadata", {}).get("delivery_id") == delivery_id]
+            if not matched:
+                return None
+            marker, = matched
+            assert marker["type"] == "user" and marker["id"] != native_id
+            assert marker["metadata"]["pallium_relay_wake"] is True
+            return next((row for row in ordered[ordered.index(marker) + 1:]
+                         if row["type"] in ("user", "idle")), None)
+
+        idle = eventually(first_idle_for_reply)
+        assert (idle["type"], idle["outcome"]) == ("idle", "succeeded")
+        assert delivered["attempts"] == 1
+        assert [row["delivery_id"] for row in acks].count(delivery_id) == 1
+        assert sum(payload in request for request in provider_payloads) == 1
+
+    location = urlencode({"location[directory]": directory})
+    api("DELETE", "/api/debug/location?" + location)
+    if outside_shape:
+        drain_old_writers(original["owner_id"])
+        def custody():
+            db_path = history_pages.parent / "test-relay.db"
+            with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as db:
+                return db.execute(
+                    "SELECT issued, admitted, terminal, owner_id, owner_expires_at, delivery_id "
+                    "FROM relay_opencode_wakes WHERE endpoint_id=?", (original["endpoint_id"],),
+                ).fetchone()
+
+        held = custody()
+        assert held[:4] == (1, 1, 0, original["owner_id"]) and held[5] == original["delivery_id"]
+        expires = datetime.fromisoformat(held[4])
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        eventually(lambda: datetime.now(UTC) >= expires, 20)
+    history_pages.unlink(missing_ok=True)
+    reads = history_pages.with_suffix(".reads")
+    reads.unlink(missing_ok=True)
+    proof_gate = history_pages.with_suffix(".gate")
+    if not baseline:
+        proof_gate.write_text(session, encoding="utf-8")
+    target_payload, sibling_payload = "OUTSIDE_TARGET_界", "HEALTHY_SIBLING_界"
+    target = reply(session, target_payload)
+    assert (status(target)["state"], status(target)["attempts"]) == ("pending", 0)
+    fault["terminal_open"] = True
+    boundary = len(ops)
+    eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
+                           for row in api("GET", "/api/plugin?" + location)["data"]))
+
+    def successor_enrollments():
+        return [op for op in ops[boundary:] if op["op"] == "enroll" and op["body"]["session_ref"] == session
+                and op["owner"] != original["owner_id"]]
+
+    refusal = eventually(lambda: next((op for op in successor_enrollments()
+                                      if op["held_input"] == native_id), None), 65)
+    assert refusal["status"] == 409 and json.loads(refusal["text"]) == {"detail": "OpenCode wake custody is unresolved"}
+    if baseline:
+        eventually(lambda: any(op["op"] == "enroll" and op["status"] == 200
+                               and op["body"]["session_ref"] == sibling and op["owner"] == refusal["owner"]
+                               for op in ops[boundary:]))
+        control = reply(sibling, sibling_payload)
+        assert_reply(control, sibling_payload, lambda: api("GET", f"/api/session/{sibling}/message?order=asc&limit=200")["data"])
+        assert (status(target)["state"], status(target)["attempts"]) == ("pending", 0)
+        assert all(op["status"] == 409 and not op["body"].get("terminal_message_id")
+                   for op in successor_enrollments())
+        assert not reads.exists()
+        assert custody() == held
+        # The test's public old-message readback is checked before entering this helper.
+        assert [row["delivery_id"] for row in acks].count(original["delivery_id"]) == 1
+        assert len([row for row in history() if row["id"] == native_id]) == 1
+        assert sum(target_payload in request for request in provider_payloads) == 0
+        return
+    try:
+        eventually(proof_gate.with_suffix(".held").is_file)
+        eventually(lambda: [op for op in ops[boundary:] if op["op"] == "enroll" and op["status"] == 200
+                            and op["body"]["session_ref"] == sibling and op["owner"] == refusal["owner"]])
+        control = reply(sibling, sibling_payload)
+        assert_reply(control, sibling_payload, lambda: api("GET", f"/api/session/{sibling}/message?order=asc&limit=200")["data"])
+        assert not reads.exists()  # Target proof is still stopped at its initial context read.
+        assert not any(op["op"] == "poll" and op["owner"] == refusal["owner"]
+                       and op["body"]["session_ref"] == session for op in ops[boundary:])
+        assert (status(target)["state"], status(target)["attempts"]) == ("pending", 0)
+        if outside_shape:
+            assert custody() == held
+    finally:
+        proof_gate.unlink(missing_ok=True)
+    assert_reply(target, target_payload, history)
+    proof, = [op for op in successor_enrollments() if op["status"] == 200 and op["body"].get("terminal_message_id")]
+    assert proof["held_input"] is None
+    assert proof["body"]["terminal_message_id"] == selected_idle["id"] != first_idle["id"]
+    assert all(proof["body"][key] == original[key] for key in (
+        "endpoint_id", "scope_generation", "native_input_id", "generation", "delivery_id"))
+    page = "/message?limit=200&order=desc"
+    exact = f"/message/{native_id}"
+    assert reads.read_text(encoding="utf-8").splitlines() == [page, exact, page, exact, page]
+    assert [row["delivery_id"] for row in acks].count(original["delivery_id"]) == 1
+    old, fresh = [row for row in history() if row["type"] == "user"
+                  and (not outside_shape or row.get("metadata", {}).get("pallium_relay_wake") is True)]
+    assert old["id"] == native_id
+    assert fresh["metadata"]["delivery_id"] == status(target)["delivery_id"]
+
+
 def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False, anchor=False,
-              in_page=False, baseline=False, reload_case=None):
+              in_page=False, baseline=False, reload_case=None, outside_shape=None):
+    outside_page = reload_case == "outside-page"
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -105,6 +297,14 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
     provider_payloads = []
     seen = {"inbox": set(), "msg": {}, "acked": False, "leaks": [], "polls": 0}
     fault = {"n": 0, "first": None, "second": None, "ack_by": None}
+    old_writer_lock = threading.Lock()
+    drained_owner = None
+    late_writes = []
+
+    def drain_old_writers(owner):
+        nonlocal drained_owner
+        with old_writer_lock:
+            drained_owner = owner
     issues = []  # every issue op as the app saw it: marker present, app answer
     acks = []  # successful ordinary ACK responses
     history_pages = tmp_path / "in-page-evidence.jsonl"
@@ -157,7 +357,16 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                     while not seen["acked"] and time.monotonic() < end:
                         time.sleep(.05)
                     note("issue #2 released to app (acked=%s)" % seen["acked"])
-            response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
+            if outside_shape and body.get("operation") not in (None, "context"):
+                with old_writer_lock:
+                    if drained_owner is not None and body.get("owner_id") == drained_owner:
+                        late_writes.append(body["operation"])
+                        raise AssertionError("former owner dispatched after the writer barrier")
+                    response = client.request(method, self.path, content=raw or None,
+                                              headers={"Content-Type": "application/json"})
+            else:
+                response = client.request(method, self.path, content=raw or None,
+                                          headers={"Content-Type": "application/json"})
             if self.path == "/relay/deliveries/ack" and response.is_success:
                 acks.append(response.json())
             if body.get("operation") == "issue":
@@ -168,8 +377,10 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             elif body:
                 ops.append({"op": body["operation"], "status": response.status_code, "owner": body.get("owner_id"),
                             "issue": response.json().get("issue") if response.is_success else None,
-                            "text": response.text if body["operation"] in ("context", "enroll") else None, "at": time.monotonic(),
-                             "body": body if body["operation"] in ("enroll", "terminal", "admitted") else None,
+                             "text": response.text if body["operation"] in ("context", "enroll") else None, "at": time.monotonic(),
+                             "held_input": response.headers.get("Pallium-OpenCode-Wake-Input"),
+                             "body": body if body["operation"] in ("enroll", "terminal", "admitted") or
+                             outside_page and body["operation"] == "poll" else None,
                              "wake": response.json().get("wake") if in_page and body["operation"] == "poll"
                              and response.is_success else None})
                 note(f"relay op {body['operation']} status={response.status_code}" + (
@@ -189,6 +400,8 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                     return
             data = response.content
             self.send_response(response.status_code)
+            if hint := response.headers.get("Pallium-OpenCode-Wake-Input"):
+                self.send_header("Pallium-OpenCode-Wake-Input", hint)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -228,7 +441,29 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             prov["requests"].append(kind)
             note(f"model request #{len(prov['requests'])} kind={kind} tools={tools}")
             usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-            if kind == "ordinary" and tools:  # tool-less ordinary request = title generation: answer at once
+            if outside_page and "<template>" in json.dumps(req):
+                summary = """## Objective
+- Continue the fixture.
+## Requirements
+- (none)
+## Decisions
+- (none)
+## Work State
+### Completed
+- Initial fixture response.
+### Active
+- (none)
+### Blocked
+- (none)
+## Next Move
+1. Continue the fixture.
+## Relevant Files
+- (none)
+## Important Context
+- (none)
+"""
+                chunks = [chunk({"role": "assistant", "content": summary}), chunk({}, "stop", usage)]
+            elif kind == "ordinary" and tools and not outside_page:
                 prov["held"].set()
                 prov["hold"].wait(60)
                 name = "read" if "read" in tools else tools[0]
@@ -259,22 +494,40 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         # Test-only view: production's context no longer showed the old input. Everything else is the stock host.
         "import base from './pallium-v2.mjs';\nimport { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';\n"
         f"const flag = {json.dumps(str(hide))};\n"
+        + (f"const gate = {json.dumps(str(history_pages.with_suffix('.gate')))};\n"
+           f"const held = {json.dumps(str(history_pages.with_suffix('.held')))};\n" if outside_page else "")
+        + (f"const omittedIdle = {json.dumps(str(history_pages.with_suffix('.omit')))};\n" if outside_shape else "")
         + ((f"const observed = {json.dumps(str(hide_observed))}, pages = {json.dumps(str(history_pages))};\n"
+            "const observer = Symbol.for(pages);\n"
+            "if (!globalThis.fetch[observer]) {\n"
             "const fetchOriginal = globalThis.fetch;\n"
             "globalThis.fetch = async (input, options) => {\n"
             "  const response = await fetchOriginal(input, options), url = new URL(input?.url ?? input);\n"
+            + (f"  if (url.pathname.includes('/message') && url.pathname.startsWith('/api/session/'))\n"
+               f"    appendFileSync({json.dumps(str(history_pages.with_suffix('.reads')))}, "
+               "url.pathname.slice(url.pathname.indexOf('/message')) + url.search + '\\n');\n" if outside_page else "") +
             "  if (response.ok && url.pathname.endsWith('/message') && url.search === '?limit=200&order=desc')\n"
             "    appendFileSync(pages, JSON.stringify(await response.clone().json()) + '\\n');\n"
             "  return response;\n"
-            "};\n") if in_page else "const observed = null;\n")
+            "};\n"
+            "globalThis.fetch[observer] = true;\n"
+            "}\n") if in_page else "const observed = null;\n")
         +
         "const view = (session) => new Proxy(session, { get(target, key) {\n"
         "  const value = target[key];\n"
         "  if (key !== 'context') return typeof value === 'function' ? value.bind(target) : value;\n"
         "  return async (...args) => {\n"
+        + ("    if (existsSync(gate) && !existsSync(held) && args[0]?.sessionID === readFileSync(gate, 'utf8')) {\n"
+           "      writeFileSync(held, '');\n"
+           "      const deadline = performance.now() + 16000;\n"
+           "      while (existsSync(gate) && performance.now() < deadline) await new Promise(r => setTimeout(r, 20));\n"
+           "      if (existsSync(gate)) throw new Error('target proof gate timed out');\n"
+           "    }\n" if outside_page else "") +
         "    const result = await value.apply(target, args);\n"
-        "    if (!existsSync(flag)) return result;\n"
-        "    const hidden = readFileSync(flag, 'utf8'), list = Array.isArray(result?.data) ? result.data : result;\n"
+          + ("    const hideFile = existsSync(omittedIdle) ? omittedIdle : flag;\n" if outside_shape
+            else "    const hideFile = flag;\n") +
+         "    if (!existsSync(hideFile)) return result;\n"
+         "    const hidden = readFileSync(hideFile, 'utf8'), list = Array.isArray(result?.data) ? result.data : result;\n"
         "    const kept = list.filter((m) => m?.id !== hidden);\n"
         "    if (observed && kept.length !== list.length) writeFileSync(observed, hidden);\n"
         "    return Array.isArray(result?.data) ? { ...result, data: kept } : kept;\n"
@@ -301,6 +554,10 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         "TEMP": str(tmp_path / "temp"), "TMP": str(tmp_path / "temp"),
         **{"XDG_" + k + "_HOME": str(tmp_path / v) for k, v in (
             ("CONFIG", "config"), ("DATA", "data"), ("CACHE", "cache"), ("STATE", "state"))}})
+    if outside_page:
+        for key in ("PALLIUM_HOME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA"):
+            env[key] = str(tmp_path / "home" / key)
+            Path(env[key]).mkdir()
     logs = []
     host = subprocess.Popen([BINARY, "serve", "--service", "--hostname", "127.0.0.1", "--port", "0"],
         cwd=workspace, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -344,14 +601,18 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
         if in_page:
             info = api("GET", "/api/info")
             assert (info["pid"], info["version"]) == (host.pid, service["version"])
-            if info["version"] != "2.5.1":
-                pytest.skip(f"requires stock OpenCode 2.5.1, got {info['version']}")
+            expected_version = "2.6.6" if outside_shape else "2.5.1"
+            if info["version"] != expected_version:
+                pytest.skip(f"requires stock OpenCode {expected_version}, got {info['version']}")
         directory = str(workspace).replace("\\", "/")
         eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
                                for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
         session = api("POST", "/api/session", {"location": {"directory": directory}})["data"]["id"]
         assert client.post("/relay/turn", json={"runtime": "opencode", "session_ref": session, **scope}).is_success
         assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).is_success
+        if outside_page:
+            sibling = api("POST", "/api/session", {"location": {"directory": directory}})["data"]["id"]
+            assert client.post("/relay/turn", json={"runtime": "opencode", "session_ref": sibling, **scope}).is_success
 
         def waiter_held():
             enrolled = [o["owner"] for o in ops if o["op"] == "enroll" and o["status"] == 200]
@@ -404,6 +665,20 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 anchor_input, = [row for row in api("GET", page_path)["data"] if row["id"] == nid]
                 assert anchor_input["metadata"] == {"pallium_relay_wake": True, "generation": original["generation"],
                                                      "delivery_id": normalized["delivery_id"]}
+                if outside_page:
+                    if outside_shape:
+                        status, = client.get("/relay/messages/" + first.json()["message_id"],
+                                             params=scope).json()["deliveries"]
+                        assert (status["state"], status["attempts"]) == ("delivered", 1)
+                    _outside_page_reply(api, client, scope, session, sibling, directory, nid, first_idle, original,
+                                        ops, acks, fault, provider_payloads, history, history_pages, eventually,
+                                        outside_shape=outside_shape, baseline=baseline, drain_old_writers=drain_old_writers)
+                    assert not late_writes
+                    if outside_shape:
+                        old_delivery, = client.get("/relay/messages/" + first.json()["message_id"],
+                                                   params=scope).json()["deliveries"]
+                        assert (old_delivery["state"], old_delivery["attempts"]) == ("delivered", 1)
+                    return
                 hide.write_text(nid, encoding="utf-8")
                 eventually(hide_observed.is_file, 20)
                 second = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
@@ -434,8 +709,9 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                         for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
                     refusal = eventually(lambda: next((o for o in ops[boundary:] if o["op"] == "enroll"
                         and o["status"] == 409 and o.get("text")
-                        and json.loads(o["text"]) == {"detail": "OpenCode wake custody is unresolved"}), None), 65)
+                         and json.loads(o["text"]) == {"detail": "OpenCode wake custody is unresolved"}), None), 65)
                     assert refusal["owner"] != original["owner_id"]
+                    assert refusal["held_input"] == (None if reload_case == "admission-lost" else nid)
                     if reload_case == "baseline":
                         assert (next_status()["state"], next_status()["attempts"]) == ("pending", 0)
                         assert not any(o.get("body") and o["body"].get("terminal_message_id")

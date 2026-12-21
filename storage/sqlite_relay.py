@@ -24,6 +24,7 @@ from core.relay import (
     RELAY_RECENT_SECONDS,
     RELAY_TRACE_MAX_ROWS,
     RELAY_TRACE_MAX_SEQUENCE,
+    OpenCodeWakeCustodyError,
     RelayConflictError,
     RelayNotFoundError,
 )
@@ -498,6 +499,9 @@ class SQLiteRelayMixin:
                 if moved or wake.owner_id not in {None, owner_id}:
                     # No handoff or invalidation of a possibly issued, unsettled native wake: defer
                     # with no mutation; the original owner or ordinary pickup settles it.
+                    if (not moved and terminal_message_id is None and wake.admitted == 1
+                            and self._opencode_custody_unresolved(wake)):
+                        raise OpenCodeWakeCustodyError(self._opencode_native_id(wake))
                     self._defer_unresolved_opencode_custody(wake)
                 if moved:
                     self._invalidate_opencode_wake(wake)
