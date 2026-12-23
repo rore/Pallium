@@ -25,7 +25,7 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "success", "legacy-abort", "reload", "199", "200", "201", "unsupported", "empty", "error",
     "missing-anchor", "wrong-id", "wrong-text", "wrong-marker", "wrong-generation", "wrong-delivery",
     "missing-continuation", "oversize", "duplicate", "competing-user", "invalid-first-idle",
-    "failed", "interrupted", "changed-prefix", "changed-idle", "reordered", "native-move",
+    "failed", "interrupted", "interrupted-ack-timeout", "changed-prefix", "changed-idle", "reordered", "native-move",
     "native-revert", "native-delete", "backend-close", "terminal-close",
     "no-registration", "wrong-pid", "wrong-info-pid", "wrong-info-version", "no-auth",
     "remote-url", "url-auth", "url-path", "url-query", "redirect", "http-error",
@@ -46,9 +46,12 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "r251-o-final-move", "r251-o-late", "r251-o-peer", "r251-o-move-event", "r251-o-revert-event",
     "r266-first", "r266-later", "r266-absent", "r266-type", "r266-outcome", "r266-duplicate",
     "r266-malformed", "r266-order", "r266-prefix", "r266-swap", "r266-disappear", "r266-reappear",
-    "r266-no-hint", "r266-bad-hint", "r266-in-page", "r266-unknown", "r266-plain-cross",
+    "r266-no-hint", "r266-bad-hint", "r266-in-page", "r266-unknown",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeypatch, case):
+    delay_ack = case == "interrupted-ack-timeout"
+    if delay_ack:
+        case = "interrupted"
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     subprocess.run(["git", "init", "-q", str(workspace)], check=True)
@@ -57,6 +60,9 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
     base = _setup(client, session="ses_history_wake", location=str(workspace), enroll=False)
     sent = _send(client, base, "HISTORY_PAYLOAD_שלום_界").json()
     calls = []
+    ack_requests = []
+    ack_finished = threading.Event()
+    ack_aborted = threading.Event()
     host = {"pid": None, "page": {"data": [], "cursor": {"previous": None, "next": None}}, "exact": None}
     successor_reload = case.startswith(("r251-", "r266-"))
     version = "2.6.7" if case == "r266-unknown" else "2.6.6" if case.startswith("r266-") else \
@@ -94,6 +100,9 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
             elif self.path == "/fixture/peer":
                 response = client.post("/relay/turn", json={"runtime": "opencode", "session_ref": "ses_peer", **SCOPE})
                 assert response.is_success, response.text
+                value, status = {}, 200
+            elif self.path == "/fixture/ack-aborted" and delay_ack:
+                ack_aborted.set()
                 value, status = {}, 200
             elif successor_reload and body and body.get("operation") == "terminal":
                 value, status = {"detail": {"code": "relay_busy", "retryable": True}}, 503
@@ -146,6 +155,8 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
                 response = client.post("/relay/sessions/close", json={
                     "runtime": "opencode", "session_ref": base["session_ref"], **SCOPE})
             else:
+                if self.path == "/relay/deliveries/ack":
+                    ack_requests.append(body["delivery_id"])
                 if old_owner is not None and body and body.get("owner_id") == old_owner and \
                         body.get("operation") in {"enroll", "poll"}:
                     former_writes_after_lapse.append(body["operation"])
@@ -175,12 +186,22 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
                 observation["detail"] = response.json().get("detail")
             calls.append(observation)
             payload = response.content
+            if self.path == "/relay/deliveries/ack":
+                observation["response"] = response.json()
+                ack_finished.set()
+                if delay_ack:
+                    # The real API has committed. Hold only its reply until Node aborts.
+                    assert ack_aborted.wait(timeout=5), "ACK transport did not abort"
             self.send_response(response.status_code)
             self.send_header("Content-Length", str(len(payload)))
             if hint := response.headers.get("Pallium-OpenCode-Wake-Input"):
                 self.send_header("Pallium-OpenCode-Wake-Input", hint)
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                if self.path != "/relay/deliveries/ack":
+                    raise
 
         do_GET = do_POST = forward
 
@@ -207,8 +228,7 @@ const mode=process.env.HISTORY_CASE,cwd=process.env.HISTORY_DIRECTORY,id='ses_hi
  const outside266=mode.startsWith('r266-');
  const successorReload=mode.startsWith('r251-')||outside266;
  const outsideStock=mode.startsWith('r251-o-')||outside266;
-  const plainCross=mode==='r266-plain-cross';
-  const lateContext=plainCross||mode==='r266-disappear'||mode==='r266-reappear';
+ const lateContext=mode==='r266-disappear'||mode==='r266-reappear';
  const earlierIdle='msg_earlier_idle', laterIdle='msg_terminal_history';
 if(mode==='legacy-abort')Object.defineProperty(AbortSignal,'any',{value:undefined});
 const origin='http://localhost:'+process.env.PALLIUM_PORT, hooks={},native=[],prompts=[],logs=[];
@@ -221,7 +241,7 @@ let pageHeld=false,responseHeld=false,contextHeld=false,expireProof;
  let proofCommitted=false, finalContextRead=false, registrationHeld=false, registrationReleased=false;
  let lateContextObserved=false;
  const moveEvent=mode==='r251-o-move-event', revertEvent=mode==='r251-o-revert-event';
- let plainEnrollments=0, latePlainReady=false, releasePlain;
+  let plainEnrollments=0, releasePlain;
  const heldPlain=new Promise(resolve=>{releasePlain=resolve});
 const originalRead=fsPromises.readFile;
 if(moveEvent||revertEvent){
@@ -252,6 +272,7 @@ const turn=()=>new Promise(resolve=>setImmediate(resolve));
 const until=async check=>{const end=Date.now()+10000;while(!check()){
  assert.ok(Date.now()<end,JSON.stringify(logs));await new Promise(r=>setTimeout(r,5));}await turn();};
  const calls=[],dispatched=[],enrollRequests=[],originalFetch=globalThis.fetch;
+ let ackAbortNotice;
  const formerWriters=new Set();
 globalThis.fetch=async(input,options)=>{
  const url=new URL(input?.url??input);
@@ -282,22 +303,20 @@ globalThis.fetch=async(input,options)=>{
    if(mode==='r251-o-queued')exact.type='inbox';
   await originalFetch(origin+'/fixture/exact',{method:'POST',body:JSON.stringify(exact)});
  }
-     const plain = (revertEvent||plainCross)&&replaced&&body?.operation==='enroll'&&!body.terminal_message_id
+    const plain = revertEvent&&replaced&&body?.operation==='enroll'&&!body.terminal_message_id
      ? ++plainEnrollments : 0;
-    if(plain===2)await until(()=>proofCommitted);
-     const request=originalFetch(input,options);
+      if(process.env.HISTORY_DELAY_ACK==='1'&&url.pathname==='/relay/deliveries/ack'){
+       options.signal.addEventListener('abort',()=>{
+        ackAbortNotice=originalFetch(origin+'/fixture/ack-aborted',{method:'POST'});
+       },{once:true});
+      }
+      const request=originalFetch(input,options);
      const formerWriter=successorReload&&!replaced&&['enroll','poll'].includes(body?.operation);
      if(formerWriter)formerWriters.add(request);
      let response;
      try{response=await request}
      finally{if(formerWriter)formerWriters.delete(request)}
-    if(plain===1)await until(()=>plainEnrollments===2);
-    if(plain===2){
-     assert.equal(response.status,200,'overlapping plain enrollment commits after proof');
-     response=new Response(await response.text(),{status:response.status,headers:response.headers});
-     latePlainReady=true;
-     await heldPlain;
-    }
+     if(plain===1)await heldPlain;
     if(replaced&&body?.operation==='enroll'&&body.terminal_message_id&&response.ok)proofCommitted=true;
    const header='Pallium-OpenCode-Wake-Input', heldInput=response.headers.get(header);
     if(heldInput&&['r251-o-no-hint','r251-o-bad-hint','r266-no-hint','r266-bad-hint'].includes(mode)){
@@ -419,7 +438,7 @@ const session={
      if(mode==='r266-first'||['r266-type','r266-outcome','r266-duplicate'].includes(mode)||
         mode==='r266-swap'&&exactReads===2||mode==='r266-reappear'&&proofCommitted)return result;
      return result.filter(row=>row.id!==earlierIdle&&
-       (!(mode==='r266-absent'||(mode==='r266-disappear'||plainCross)&&proofCommitted)||row.id!==laterIdle));
+      (!(mode==='r266-absent'||mode==='r266-disappear'&&proofCommitted)||row.id!==laterIdle));
     }
    if(['native-idle-missing','r251-o-uncorroborated'].includes(mode))return result.filter(row=>row.type!=='idle');
   if(mode==='native-idle-outcome'&&++corroborations>1)result.at(-1).outcome='failed';
@@ -437,7 +456,7 @@ const session={
  },
  wait:async()=>{
   waits++;
-  if(compacted)return;
+  if(!prompts.length||compacted)return;
    const length=['199','200','201'].includes(mode)?Number(mode)-1:
      outsideStock||mode==='r251-outside'||mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
    for(let n=0;n<length-(outside266?3:1);n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
@@ -474,9 +493,14 @@ try{
    cleanup=await production.setup(ctx);
     const rival=()=>calls.find(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.status===409);
     const proofs=()=>calls.filter(c=>c.body?.operation==='enroll'&&c.body.owner_id!==enrolled&&c.body.terminal_message_id);
-     if(revertEvent||plainCross){
+     if(revertEvent){
       await until(()=>plainEnrollments===1);
-     emit({type:'session.created',data:{sessionID:id}});
+      const lookupsBeforeRestore=targetLookups;
+      emit({type:'session.created',data:{sessionID:id}});
+      await until(()=>targetLookups===lookupsBeforeRestore+3);
+      await turn();
+      assert.equal(plainEnrollments,1,'ordinary enrollment is single-flight before proof');
+      releasePlain();
     }
    await until(rival);
    const expected=mode==='r251-live-owner'?'OpenCode endpoint already has a live native owner':
@@ -517,7 +541,6 @@ try{
     }
     if(moveEvent||revertEvent){
      await until(()=>registrationHeld);
-     if(revertEvent)await until(()=>latePlainReady);
      const before=dispatched.filter(c=>c.operation==='enroll').length;
      emit(moveEvent
       ? {type:'session.moved',data:{sessionID:id},location:{directory:cwd+'/moved'}}
@@ -531,9 +554,7 @@ try{
     }
      const positives=['r251-context','r251-peer','r251-context-timeout','r251-o-success','r251-o-peer','r266-first','r266-later'];
      if(positives.includes(mode))await until(()=>proofs().length===1);
-     else if(plainCross){
-      await until(()=>latePlainReady&&logs.some(line=>line.includes('stock successor proof unavailable')));
-     } else if(lateContext)await until(()=>lateContextObserved);
+    else if(lateContext)await until(()=>lateContextObserved);
     else if(mode==='r251-stale')await until(()=>proofs().length===1&&proofs()[0].status===409);
    else if(!['r251-context-failed','r251-context-invalid','r251-visible','r251-live-owner','r251-generic'].includes(mode))
     await until(()=>logs.some(line=>line.includes('stock successor proof unavailable')));
@@ -541,7 +562,7 @@ try{
    await turn();
     const twoReads=['r251-o-success','r251-o-changed','r251-o-final-move','r251-o-late','r251-o-peer',
       'r251-o-move-event','r251-o-revert-event','r266-first','r266-later','r266-prefix','r266-swap',
-       'r266-disappear','r266-reappear','r266-plain-cross'];
+      'r266-disappear','r266-reappear'];
      const oneRead=['r251-outside','r251-o-missing','r251-o-queued','r251-o-no-idle','r251-o-uncorroborated',
       'r266-absent','r266-type','r266-outcome','r266-duplicate','r266-malformed','r266-order'];
     assert.equal(exactReads,twoReads.includes(mode)?2:oneRead.includes(mode)?1:0);
@@ -560,20 +581,15 @@ try{
      } else if(lateContext||['r251-late-response','r251-o-late','r251-o-revert-event'].includes(mode)){
      assert.equal(proofs().length,1);
      assert.equal(proofs()[0].status,200);
-      if(revertEvent||plainCross){
-       releasePlain();
-      await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.body.owner_id===rival().body.owner_id&&
-       !c.body.terminal_message_id&&c.status===200));
-     }
       moved=false; // Restore ownership without a hint or lifecycle retry.
       assert.equal(tickStartsTargetPoll(),false,'the rejected wake does not start a poll');
      await turn();
      assert.ok(!dispatched.some(body=>body.owner_id===rival().body.owner_id&&
       (body.wait_token||body.operation==='poll')), 'no stale token or poll dispatched');
-      if(revertEvent||plainCross){
-       emit({type:'session.created',data:{sessionID:id}});
+     if(revertEvent){
+      emit({type:'session.created',data:{sessionID:id}});
       await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
-      assert.equal(plainEnrollments,3,'fresh enrollment is accepted after the event');
+       assert.equal(plainEnrollments,2,'fresh enrollment is accepted after the event');
      }
      } else if(mode!=='r251-stale'){
       assert.equal(proofs().length,0);
@@ -602,10 +618,13 @@ try{
   await until(()=>{tick();return refusals()>=2||terminals().length>0});
   assert.equal(historyReads,1,'later polls must refuse the replacement before reading history');
  }
- if(positive)await until(()=>terminals().length===1);
- else assert.equal(terminals().length,0,JSON.stringify(calls));
- assert.equal(prompts.length,1);
- assert.equal(calls.filter(c=>c.body?.delivery_id&&c.body?.claim_token).length,1,'one public ACK');
+  if(positive)await until(()=>terminals().length===1);
+  else assert.equal(terminals().length,0,JSON.stringify(calls));
+  assert.equal(prompts.length,1);
+  if(process.env.HISTORY_DELAY_ACK==='1'){
+   assert.ok(ackAbortNotice,'ACK response was held beyond the caller deadline');
+   assert.equal((await ackAbortNotice).status,200);
+  }
  writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,waits,prompts,terminals:terminals(),logs}));
   }finally{releasePage();releasePlain();if(!retired)await cleanup?.()}
 })();
@@ -621,7 +640,7 @@ try{
     env.update(PALLIUM_PORT=str(server.server_port), HISTORY_CASE=case, HISTORY_DIRECTORY=str(workspace),
                HISTORY_PLUGIN=(root / "integrations/opencode/.opencode/plugins/pallium-v2.mjs").as_uri(),
                HISTORY_REPORT=str(tmp_path / "report.json"), HISTORY_VERSION=version,
-               HISTORY_POSITIVE=str(int(positive)))
+               HISTORY_POSITIVE=str(int(positive)), HISTORY_DELAY_ACK=str(int(delay_ack)))
     try:
         result = subprocess.run([shutil.which("node") or "node", str(program)], cwd=workspace, env=env,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -629,8 +648,15 @@ try{
         assert result.returncode == 0, result.stdout + result.stderr
         assert not former_writes_after_lapse
         assert not any(row["path"] == "/fixture/redirect-must-not-arrive" for row in calls)
+        assert ack_finished.wait(timeout=5), "no completed public ACK at the HTTP bridge"
         delivered, = client.get("/relay/messages/" + sent["message_id"], params=SCOPE).json()["deliveries"]
         assert (delivered["state"], delivered["attempts"]) == ("delivered", 1)
+        assert ack_requests == [delivered["delivery_id"]], "one public ACK for the original delivery"
+        ack, = [row for row in calls if row["path"] == "/relay/deliveries/ack"]
+        assert ack["status"] == 200
+        assert ack["response"]["delivery_id"] == delivered["delivery_id"]
+        assert ack["response"]["state"] == "delivered"
+        assert ack["response"]["already_delivered"] is False
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
         assert len(terminals) == int(positive)
         report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
@@ -641,7 +667,7 @@ try{
             assert (next_delivery["state"], next_delivery["attempts"]) == ("pending", 0)
             with sqlite3.connect((tmp_path / "test-relay.db").as_uri() + "?mode=ro", uri=True) as db:
                 held = db.execute("SELECT owner_id, issued, admitted, terminal FROM relay_opencode_wakes").fetchone()
-            if case in ("r251-late-response", "r251-o-late", "r251-o-revert-event", "r266-disappear", "r266-reappear", "r266-plain-cross"):
+            if case in ("r251-late-response", "r251-o-late", "r251-o-revert-event", "r266-disappear", "r266-reappear"):
                 proof, = report["proofs"]
                 assert any((row["body"] or {}).get("operation") == "detach"
                            and row["body"]["owner_id"] == proof["body"]["owner_id"]
@@ -673,6 +699,8 @@ try{
             assert closes and all(row["status"] == 409 for row in closes)
         if terminals:
             assert terminals[0]["body"]["terminal_message_id"] == "msg_terminal_history"
+            assert terminals[0]["body"]["delivery_id"] == delivered["delivery_id"]
+            assert terminals[0]["body"]["native_input_id"] == report["prompts"][0]["id"]
     finally:
         server.shutdown()
         thread.join(timeout=10)
