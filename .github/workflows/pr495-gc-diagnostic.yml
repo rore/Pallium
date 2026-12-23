@@ -1,0 +1,77 @@
+name: Relay acquisition and GC diagnostic
+
+on:
+  push:
+    branches: [diagnostic/pr495-gc-68523afd]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13']
+    defaults:
+      run:
+        working-directory: candidate
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 77b547a96ea9f2a4c8e01a724fdccc6627f76057
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - name: Verify source inputs
+        run: |
+          set -euo pipefail
+          candidate="$(git show -s --format='%H %T')"
+          test "$candidate" = '77b547a96ea9f2a4c8e01a724fdccc6627f76057 68523afd672f404bf22df8503a8eee9d63a5dfbb'
+          test -z "$(git status --porcelain)"
+          test "$(git -C ../diagnostic rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/pr495-gc-results"
+          {
+            printf 'Candidate: %s\nObserver: %s\n' "$candidate" "$GITHUB_SHA"
+            printf 'Runner: %s %s; CPUs: %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$(nproc)"
+            sha256sum ../diagnostic/diagnostics/pr495-gc/*.py
+          } | tee "$RUNNER_TEMP/pr495-gc-results/identity.txt"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: candidate/pyproject.toml
+      - name: Install dependencies
+        run: pip install -e ".[dev,vector,mcp]"
+      - name: Verify dependencies
+        run: |
+          python -c "import mcp; import app.mcp.server"
+          python -c "import platform, sqlite3, sqlalchemy; print('Runtime versions:', platform.python_version(), 'SQLite', sqlite3.sqlite_version, 'SQLAlchemy', sqlalchemy.__version__)" \
+            | tee -a "$RUNNER_TEMP/pr495-gc-results/identity.txt"
+          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/pr495-gc-results/dependencies.txt"
+      - name: Run the full manual Linux selection with the bounded observer
+        shell: bash
+        run: |
+          set -uo pipefail
+          results="$RUNNER_TEMP/pr495-gc-results"
+          export PYTHONPATH="$GITHUB_WORKSPACE/diagnostic/diagnostics/pr495-gc${PYTHONPATH:+:$PYTHONPATH}"
+          export RELAY_WRITER_RESULTS="$results/first-failure"
+          python -m pytest -p relay_gc_observer tests/ -q --durations=20 --junitxml="$results/full.xml" \
+            2>&1 | tee "$results/full.log"
+          status=("${PIPESTATUS[@]}")
+          printf 'pytest_exit=%s\ntee_exit=%s\n' "${status[0]}" "${status[1]}" | tee "$results/exit.txt"
+          if (( status[1] != 0 )); then exit "${status[1]}"; fi
+          exit "${status[0]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr495-gc-${{ matrix.python }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr495-gc-results
+          if-no-files-found: error
+          retention-days: 7
