@@ -3,7 +3,7 @@
 Each plugin instance (owner) holds at most one wait. A send to one of its enrolled endpoints
 wakes that wait with the endpoint ID. A hint is only a cue to run the existing wake flow; it
 grants no native authority and settles nothing. Everything here is bounded and disposable:
-state is lost on service restart or purge, the plugin re-enrolls on 401, and the due-mail
+state is lost on service restart or purge, the wait token changes, and the due-mail
 sweep re-hints whatever a dropped hint missed.
 """
 
@@ -31,6 +31,7 @@ class OpenCodeWakeHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._secret = secrets.token_bytes(32)  # wait tokens are derived, never stored
+        self._owner_nonce: dict[str, bytes] = {}  # stable until the resident owner is purged
         self._owner_of: dict[str, str] = {}      # endpoint_id -> enrolled owner_id
         self._endpoints: dict[str, set[str]] = {}  # owner_id -> its enrolled endpoint IDs
         self._pending: dict[str, set[str]] = {}  # owner_id -> hinted endpoint IDs not yet taken
@@ -40,8 +41,8 @@ class OpenCodeWakeHub:
         self._wait_ended: dict[str, float] = {}  # owner_id -> last wait end (for liveness)
         self._next_purge = 0.0
 
-    def _token(self, owner_id: str) -> str:
-        return hmac.new(self._secret, owner_id.encode(), hashlib.sha256).hexdigest()
+    def _token(self, owner_id: str, nonce: bytes) -> str:
+        return hmac.new(self._secret, nonce + owner_id.encode(), hashlib.sha256).hexdigest()
 
     def _drop_binding(self, endpoint_id: str) -> None:
         owner = self._owner_of.pop(endpoint_id, None)
@@ -62,6 +63,7 @@ class OpenCodeWakeHub:
             for endpoint_id in list(self._endpoints.pop(owner, ())):
                 self._drop_binding(endpoint_id)
             self._hints -= len(self._pending.pop(owner, ()))
+            del self._owner_nonce[owner]
             del self._seen[owner]
             self._wait_ended.pop(owner, None)
 
@@ -74,12 +76,17 @@ class OpenCodeWakeHub:
         with self._lock:
             now = time.monotonic()
             self._purge(now)
+            nonce = self._owner_nonce.get(owner_id)
+            if nonce is None:
+                nonce = secrets.token_bytes(32)
+            token = self._token(owner_id, nonce)
             if self._owner_of.get(endpoint_id) != owner_id:
                 self._drop_binding(endpoint_id)
                 self._owner_of[endpoint_id] = owner_id
                 self._endpoints.setdefault(owner_id, set()).add(endpoint_id)
+            self._owner_nonce[owner_id] = nonce
             self._seen[owner_id] = now
-        return self._token(owner_id)
+            return token
 
     def released(self, owner_id: str, endpoint_id: str) -> None:
         with self._lock:
@@ -113,14 +120,16 @@ class OpenCodeWakeHub:
             loop.call_soon_threadsafe(event.set)
 
     def _token_matches(self, owner_id: str, token: str) -> bool:
+        """Check the current lifetime under the hub lock."""
         if len(token) != 64 or token.strip("0123456789abcdef"):
             return False  # only the issued lowercase-hex form (compare_digest rejects non-ASCII str)
-        return hmac.compare_digest(self._token(owner_id), token)
+        nonce = self._owner_nonce.get(owner_id)
+        return nonce is not None and hmac.compare_digest(self._token(owner_id, nonce), token)
 
     def authorized(self, owner_id: str, token: str) -> bool:
-        if not self._token_matches(owner_id, token):
-            return False
         with self._lock:
+            if not self._token_matches(owner_id, token):
+                return False
             self._purge(time.monotonic())
             return bool(self._endpoints.get(owner_id))
 
@@ -129,12 +138,10 @@ class OpenCodeWakeHub:
 
         Raises OverflowError when MAX_WAITS waits are held, WaitConflict when this owner already waits.
         """
-        if not self._token_matches(owner_id, token):
-            return None
-        loop = asyncio.get_running_loop()
-        event = asyncio.Event()
         with self._lock:
-            # Purge, then check, then register under one lock: a purged owner cannot park a wait.
+            # Preflight may have run before a purge and reenrollment.
+            if not self._token_matches(owner_id, token):
+                return None
             self._purge(time.monotonic())
             if not self._endpoints.get(owner_id):
                 return None
@@ -142,6 +149,8 @@ class OpenCodeWakeHub:
                 raise WaitConflict(owner_id)
             if len(self._waiting) >= MAX_WAITS:
                 raise OverflowError("too many OpenCode wake waits")
+            loop = asyncio.get_running_loop()
+            event = asyncio.Event()
             self._waiting[owner_id] = (loop, event)
             ready = bool(self._pending.get(owner_id))
         try:

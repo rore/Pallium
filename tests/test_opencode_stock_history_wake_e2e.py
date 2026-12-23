@@ -47,11 +47,18 @@ from tests.test_opencode_relay_wake_e2e import _setup, _send, SCOPE
     "r266-first", "r266-later", "r266-absent", "r266-type", "r266-outcome", "r266-duplicate",
     "r266-malformed", "r266-order", "r266-prefix", "r266-swap", "r266-disappear", "r266-reappear",
     "r266-no-hint", "r266-bad-hint", "r266-in-page", "r266-unknown",
+    # 2.6.7 reuses the 2.5.1 in-page fixtures; its replacement proof must name the held input.
+    "267-in-page", "267-changed-prefix", "o-267-outside", "r267-peer", "r267-changed", "r267-stale",
+    "r267-intervening", "r267-no-idle", "r267-idle-changed", "r267-revert", "r267-outside",
+    "r267-no-hint", "r267-bad-hint",
 ])
 def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeypatch, case):
     delay_ack = case == "interrupted-ack-timeout"
     if delay_ack:
         case = "interrupted"
+    host_267 = "267" in case
+    case = case.replace("267", "251")
+    delivers = host_267 and case in ("251-in-page", "r251-peer")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     subprocess.run(["git", "init", "-q", str(workspace)], check=True)
@@ -65,7 +72,7 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
     ack_aborted = threading.Event()
     host = {"pid": None, "page": {"data": [], "cursor": {"previous": None, "next": None}}, "exact": None}
     successor_reload = case.startswith(("r251-", "r266-"))
-    version = "2.6.7" if case == "r266-unknown" else "2.6.6" if case.startswith("r266-") else \
+    version = "2.6.7" if host_267 else "2.6.8" if case == "r266-unknown" else "2.6.6" if case.startswith("r266-") else \
         "2.5.1" if successor_reload else {"o-244": "2.4.4", "o-unknown": "2.4.5",
                "251-in-page": "2.5.1", "251-changed-prefix": "2.5.1", "o-251-outside": "2.5.1"}.get(
                    case, "2.4.6" if case.startswith("o-") else "2.4.3")
@@ -104,13 +111,13 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
             elif self.path == "/fixture/ack-aborted" and delay_ack:
                 ack_aborted.set()
                 value, status = {}, 200
-            elif successor_reload and body and body.get("operation") == "terminal":
+            elif successor_reload and old_owner is None and body and body.get("operation") == "terminal":
                 value, status = {"detail": {"code": "relay_busy", "retryable": True}}, 503
             elif case == "r251-generic" and old_owner is not None and body and body.get("operation") == "enroll":
                 value, status = {"detail": "different conflict"}, 409
             elif self.path == "/fixture/history":
                 host["page"] = body
-                if negative_251 and not successor:
+                if (negative_251 or delivers) and not successor:
                     assert any(row["status"] == 200 and (row["body"] or {}).get("operation") == "admitted"
                                for row in calls)
                     sent_next = _send(client, base, "HISTORY_SUCCESSOR_界")
@@ -225,6 +232,7 @@ for(const name of ['exec','execFile','spawnSync','execSync','execFileSync']){
 }
 syncBuiltinESMExports();
 const mode=process.env.HISTORY_CASE,cwd=process.env.HISTORY_DIRECTORY,id='ses_history_wake';
+ const host267=process.env.HISTORY_VERSION==='2.6.7', delivers=process.env.HISTORY_DELIVERS==='1';
  const outside266=mode.startsWith('r266-');
  const successorReload=mode.startsWith('r251-')||outside266;
  const outsideStock=mode.startsWith('r251-o-')||outside266;
@@ -319,7 +327,7 @@ globalThis.fetch=async(input,options)=>{
      if(plain===1)await heldPlain;
     if(replaced&&body?.operation==='enroll'&&body.terminal_message_id&&response.ok)proofCommitted=true;
    const header='Pallium-OpenCode-Wake-Input', heldInput=response.headers.get(header);
-    if(heldInput&&['r251-o-no-hint','r251-o-bad-hint','r266-no-hint','r266-bad-hint'].includes(mode)){
+    if(heldInput&&['r251-no-hint','r251-bad-hint','r251-o-no-hint','r251-o-bad-hint','r266-no-hint','r266-bad-hint'].includes(mode)){
     const headers=new Headers(response.headers);
      if(mode.endsWith('-no-hint'))headers.delete(header);
     else headers.set(header,'msg_wrong_endpoint');
@@ -446,26 +454,32 @@ const session={
   return result;
  },
  prompt:async args=>{
-  prompts.push(args);assert.equal(prompts.length,1,'failed proof must never replay');
+  prompts.push(args);assert.ok(prompts.length<=(delivers?2:1),'failed proof must never replay');
+  assert.equal(new Set(prompts.map(p=>p.id)).size,prompts.length);
   native.push({type:'user',id:args.id,text:args.text,metadata:args.metadata});
   await hooks.prompt({sessionID:id,messageID:args.id,prompt:{text:args.text},metadata:args.metadata});
   const user={id:args.id,role:'user',content:[{type:'text',text:args.text}],metadata:args.metadata};
   await hooks.context({sessionID:id,messages:[user]});
-  assert.match(user.content.at(-1).text,/HISTORY_PAYLOAD_שלום_界/);
+  assert.match(user.content.at(-1).text,prompts.length===1?/HISTORY_PAYLOAD_שלום_界/:/HISTORY_SUCCESSOR_界/);
   return{id:args.id};
  },
  wait:async()=>{
   waits++;
+  if(delivers&&prompts.length===2&&!native.some(m=>m.id==='msg_terminal_successor'))
+   native.push({type:'idle',id:'msg_terminal_successor',outcome:'succeeded'});
   if(!prompts.length||compacted)return;
+   if(host267)native.push({type:'compaction',id:'msg_compaction'});
    const length=['199','200','201'].includes(mode)?Number(mode)-1:
      outsideStock||mode==='r251-outside'||mode.startsWith('o-')&&mode!=='o-in-page'?200:3;
-   for(let n=0;n<length-(outside266?3:1);n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
+   for(let n=host267?1:0;n<length-(outside266?3:1);n++)native.push({type:'synthetic',id:'msg_range_'+n,text:'界_'+n});
    if(outside266)native.push({type:'idle',id:earlierIdle,outcome:'succeeded'},
     {type:'user',id:'msg_ordinary',text:'later input'});
    native.push({type:'idle',id:laterIdle,outcome:['failed','interrupted'].includes(mode)?mode:'succeeded'});
   compacted=true;
  },interrupt:async()=>assert.fail('no interrupt'),
 };
+const successorDelivered=()=>until(()=>{tick();
+ return prompts.length===2&&terminals().some(c=>c.body.native_input_id===prompts[1].id);});
 const ctx={location:{directory:cwd},app:{log:entry=>logs.push(entry.message)},session,
  event:{subscribe:async function*({signal}){
   while(!signal.aborted){
@@ -555,7 +569,7 @@ try{
      const positives=['r251-context','r251-peer','r251-context-timeout','r251-o-success','r251-o-peer','r266-first','r266-later'];
      if(positives.includes(mode))await until(()=>proofs().length===1);
     else if(lateContext)await until(()=>lateContextObserved);
-    else if(mode==='r251-stale')await until(()=>proofs().length===1&&proofs()[0].status===409);
+    else if(mode==='r251-stale'&&!host267)await until(()=>proofs().length===1&&proofs()[0].status===409);
    else if(!['r251-context-failed','r251-context-invalid','r251-visible','r251-live-owner','r251-generic'].includes(mode))
     await until(()=>logs.some(line=>line.includes('stock successor proof unavailable')));
     else if(mode==='r251-context-failed')await until(()=>logs.some(line=>line.includes('successor proof deferred')));
@@ -565,8 +579,8 @@ try{
       'r266-disappear','r266-reappear'];
      const oneRead=['r251-outside','r251-o-missing','r251-o-queued','r251-o-no-idle','r251-o-uncorroborated',
       'r266-absent','r266-type','r266-outcome','r266-duplicate','r266-malformed','r266-order'];
-    assert.equal(exactReads,twoReads.includes(mode)?2:oneRead.includes(mode)?1:0);
-    assert.equal(prompts.length,1);
+    assert.equal(exactReads,twoReads.includes(mode)?2:!host267&&oneRead.includes(mode)?1:0);
+    if(!delivers)assert.equal(prompts.length,1);
     if(moveEvent)assert.ok(!dispatched.some(body=>body.operation==='enroll'&&body.terminal_message_id),
      'observed move prevents proof submission');
     if(positives.includes(mode)){
@@ -591,13 +605,14 @@ try{
       await until(()=>dispatched.some(body=>body.owner_id===rival().body.owner_id&&body.wait_token));
        assert.equal(plainEnrollments,2,'fresh enrollment is accepted after the event');
      }
-     } else if(mode!=='r251-stale'){
+     } else if(mode!=='r251-stale'||host267){
       assert.equal(proofs().length,0);
       if(outside266)assert.ok(!dispatched.some(body=>body.operation==='enroll'&&body.terminal_message_id));
      }
     assert.ok(proofs().every(proof=>proof.heldInput===null));
    if(['r251-context','r251-context-failed','r251-context-invalid','r251-visible','r251-revert','r251-live-owner','r251-generic','r251-context-timeout'].includes(mode))
     assert.equal(historyReads,0);
+   if(delivers)await successorDelivered();
    writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,prompts,proofs:proofs(),logs}));
    return;
   }
@@ -618,9 +633,10 @@ try{
   await until(()=>{tick();return refusals()>=2||terminals().length>0});
   assert.equal(historyReads,1,'later polls must refuse the replacement before reading history');
  }
-  if(positive)await until(()=>terminals().length===1);
+  if(delivers)await successorDelivered();
+  else if(positive)await until(()=>terminals().length===1);
   else assert.equal(terminals().length,0,JSON.stringify(calls));
-  assert.equal(prompts.length,1);
+  if(!delivers)assert.equal(prompts.length,1);
   if(process.env.HISTORY_DELAY_ACK==='1'){
    assert.ok(ackAbortNotice,'ACK response was held beyond the caller deadline');
    assert.equal((await ackAbortNotice).status,200);
@@ -640,7 +656,8 @@ try{
     env.update(PALLIUM_PORT=str(server.server_port), HISTORY_CASE=case, HISTORY_DIRECTORY=str(workspace),
                HISTORY_PLUGIN=(root / "integrations/opencode/.opencode/plugins/pallium-v2.mjs").as_uri(),
                HISTORY_REPORT=str(tmp_path / "report.json"), HISTORY_VERSION=version,
-               HISTORY_POSITIVE=str(int(positive)), HISTORY_DELAY_ACK=str(int(delay_ack)))
+               HISTORY_POSITIVE=str(int(positive)), HISTORY_DELAY_ACK=str(int(delay_ack)),
+               HISTORY_DELIVERS=str(int(delivers)))
     try:
         result = subprocess.run([shutil.which("node") or "node", str(program)], cwd=workspace, env=env,
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
@@ -651,14 +668,19 @@ try{
         assert ack_finished.wait(timeout=5), "no completed public ACK at the HTTP bridge"
         delivered, = client.get("/relay/messages/" + sent["message_id"], params=SCOPE).json()["deliveries"]
         assert (delivered["state"], delivered["attempts"]) == ("delivered", 1)
-        assert ack_requests == [delivered["delivery_id"]], "one public ACK for the original delivery"
-        ack, = [row for row in calls if row["path"] == "/relay/deliveries/ack"]
+        acknowledged = [delivered["delivery_id"]]
+        if delivers:
+            next_delivery, = client.get("/relay/messages/" + successor[0]["message_id"], params=SCOPE).json()["deliveries"]
+            assert (next_delivery["state"], next_delivery["attempts"]) == ("delivered", 1)
+            acknowledged.append(next_delivery["delivery_id"])
+        assert ack_requests == acknowledged, "one public ACK for each delivery"
+        ack, *_ = [row for row in calls if row["path"] == "/relay/deliveries/ack"]
         assert ack["status"] == 200
         assert ack["response"]["delivery_id"] == delivered["delivery_id"]
         assert ack["response"]["state"] == "delivered"
         assert ack["response"]["already_delivered"] is False
         terminals = [row for row in calls if (row["body"] or {}).get("operation") == "terminal" and row["status"] == 200]
-        assert len(terminals) == int(positive)
+        assert len(terminals) == int(positive) + int(delivers)
         report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
         if successor_reload and case not in ("r251-context", "r251-peer", "r251-context-timeout",
                                              "r251-o-success", "r251-o-peer", "r266-first", "r266-later"):
@@ -697,6 +719,8 @@ try{
         if case in ("backend-close", "terminal-close"):
             closes = [row for row in calls if row["path"] == "/fixture/close"]
             assert closes and all(row["status"] == 409 for row in closes)
+        if delivers:
+            assert terminals.pop()["body"]["terminal_message_id"] == "msg_terminal_successor"
         if terminals:
             assert terminals[0]["body"]["terminal_message_id"] == "msg_terminal_history"
             assert terminals[0]["body"]["delivery_id"] == delivered["delivery_id"]

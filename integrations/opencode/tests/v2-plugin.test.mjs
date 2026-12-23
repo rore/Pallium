@@ -761,6 +761,8 @@ async function callerFixture(options = {}) {
         hint = resolve;
         init?.signal?.addEventListener("abort", () => resolve(null), { once: true });
       });
+      if (endpointIds instanceof Error) throw endpointIds;
+      if (endpointIds instanceof Response) return endpointIds;
       if (endpointIds === null) return { ok: false, body: { cancel: async () => {} } };
       return { ok: true, text: async () => JSON.stringify({ endpoint_ids: endpointIds }) };
     }
@@ -1018,6 +1020,190 @@ async function checkSecondRestart(holdPreviousPass) {
     lateRefusal.release();
     await f.close();
   }
+}
+
+const reconnectCases = [
+  ["disconnect with replaced token", { response: "disconnect" }],
+  ["unreadable 401 with replaced token", { response: "unreadable" }],
+  ["disconnect with unchanged token", { response: "disconnect", restart: false }],
+  ["valid empty response with replaced token", { response: "empty" }],
+  ["valid hint with replaced token", { response: "hint" }],
+  ["decoded 401 with replaced token", { response: "unauthorized" }],
+  ["replacement during backoff", { response: "disconnect", duringBackoff: true }],
+  ["disposal during backoff", { response: "disconnect", duringBackoff: true, dispose: true }],
+];
+
+for (const [name, { response, restart = true, duringBackoff = false, dispose = false }] of reconnectCases) {
+  test(`second restart wait completion: ${name}`, async () => {
+    const sibling = { ...relaySession, session_ref: "ses_reconnect_sibling", endpoint_id: "relay-session-" + "c".repeat(32) };
+    const held = { ...relaySession, session_ref: "ses_reconnect_held", endpoint_id: "relay-session-" + "d".repeat(32) };
+    const hinted = { ...relaySession, session_ref: "ses_reconnect_hinted", endpoint_id: "relay-session-" + "e".repeat(32) };
+    const sessions = [relaySession, sibling, held];
+    const hasOldHint = response === "hint";
+    if (hasOldHint) sessions.push(hinted);
+    const slowLookup = barrier();
+    const hintedReenrollment = barrier();
+    const enrolled = new Set();
+    const currentWaits = [];
+    const enrolls = [];
+    let hintedRegistration;
+    let oldHintHandled = false;
+    let lifetime = 0;
+    let releaseBackoff;
+    const originalTimeout = globalThis.setTimeout;
+    const token = () => `fixture-reconnect-${lifetime}`;
+    const f = await callerFixture({
+      list: [sessions],
+      waitStatus: (_index, { wait_token }) => {
+        if (wait_token !== token()) return 401;
+        currentWaits.push(wait_token);
+        return 0;
+      },
+      get: async ({ sessionID: id }) => {
+        if (lifetime === 1 && id === sibling.session_ref) await slowLookup.wait();
+        return { id, location: { directory: location } };
+      },
+      fetch: async (path, body) => {
+        if (path !== "/relay/opencode/wake") return;
+      if (body.operation === "enroll") {
+        enrolls.push([lifetime, body.session_ref]);
+        if (body.session_ref === held.session_ref)
+          return new Response('{"detail":"OpenCode wake custody is unresolved"}', { status: 409 });
+        if (lifetime === 2 && body.session_ref === hinted.session_ref)
+          await hintedReenrollment.wait();
+      }
+      if (body.operation === "poll" && body.session_ref === hinted.session_ref) {
+        // Poll uses the writer's durable registration, even before a new hint route exists.
+        if (!hintedRegistration || ["owner_id", "endpoint_id", "container_ref", "scope_generation", "native_location"]
+          .some((key) => body[key] !== hintedRegistration[key])) {
+          return new Response('{"detail":"OpenCode registration is missing or stale"}', { status: 409 });
+        }
+      }
+      },
+      response: (_path, body) => {
+        const session = sessions.find((row) => row.session_ref === body.session_ref);
+        if (body.operation === "enroll") {
+          enrolled.add(session.endpoint_id);
+          if (session === hinted) hintedRegistration = body;
+          return { session, wake: null, wait_token: token() };
+        }
+        if (body.operation === "poll") {
+          if (session === hinted) oldHintHandled = true;
+          return { session, wake: null };
+        }
+      },
+    });
+    const enrollCount = (id) => enrolls.filter(([, candidate]) => candidate === id).length;
+    const pollCount = (id) => f.calls.filter(({ body }) => body.operation === "poll" && body.session_ref === id).length;
+    try {
+      await until(() => enrolled.size === sessions.length - 1 && currentWaits.includes(token()) &&
+        enrollCount(held.session_ref) === 1, "initial routes, active wait and custody refusal");
+      lifetime++;
+      enrolled.clear();
+      f.releaseWait();
+      await slowLookup.entered;
+      await until(() => currentWaits.includes(token()) && enrolled.has(relaySession.endpoint_id) &&
+        (!hasOldHint || enrolled.has(hinted.endpoint_id)), "first restart restores all but the held lookup");
+      await outageFlush();
+      assert.equal(enrolled.has(sibling.endpoint_id), false);
+
+      // Select the response from the old hub before clearing its routes, then delay delivery.
+      const oldReply = {
+        disconnect: () => new TypeError("fetch failed"),
+        unreadable: () => new Response("not-json", { status: 401 }),
+        unauthorized: () => new Response("{}", { status: 401 }),
+        empty: () => [],
+        hint: () => {
+          assert.ok(enrolled.has(hinted.endpoint_id), "the old hub could address this chat");
+          return [hinted.endpoint_id];
+        },
+      }[response]();
+      const needsBackoff = oldReply instanceof Error || response === "unreadable";
+      const waitCount = currentWaits.length;
+      if (needsBackoff) {
+        globalThis.setTimeout = (fn, ms, ...args) => {
+          if (ms !== 2500) return originalTimeout(fn, ms, ...args);
+          assert.equal(releaseBackoff, undefined);
+          releaseBackoff = () => fn(...args);
+          return { unref() {} };
+        };
+      }
+      if (restart) {
+        lifetime++;
+        enrolled.clear();
+      }
+      if (duringBackoff) {
+        f.hint(oldReply);
+        await until(() => releaseBackoff !== undefined, "old wait enters backoff before token publication");
+      }
+      slowLookup.release();
+      await until(() => enrolled.has(sibling.endpoint_id), "late sibling publishes its token");
+      await outageFlush();
+      assert.equal(enrollCount(sessionID), 2);
+      assert.equal(enrollCount(sibling.session_ref), 2);
+      assert.equal(enrolled.has(relaySession.endpoint_id), !restart);
+
+      if (!duringBackoff) f.hint(oldReply);
+      if (needsBackoff) {
+        await until(() => releaseBackoff !== undefined, "invalid response takes the existing wait backoff");
+        assert.equal(currentWaits.length, waitCount);
+      }
+      globalThis.setTimeout = originalTimeout;
+      if (dispose) {
+        const waitsBeforeDisposal = f.waits.length;
+        const enrollsBeforeDisposal = enrolls.length;
+        await f.dispose();
+        releaseBackoff();
+        await outageFlush();
+        assert.equal(f.waits.length, waitsBeforeDisposal);
+        assert.equal(enrolls.length, enrollsBeforeDisposal);
+        assert.ok(sessions.every(({ session_ref }) => pollCount(session_ref) === 0));
+        assert.deepEqual(f.native.prompt, []);
+        return;
+      }
+      releaseBackoff?.();
+      if (hasOldHint) {
+        await until(() => oldHintHandled, "the old hint polls with its durable registration");
+        assert.equal(enrolled.has(hinted.endpoint_id), false, "the old hint succeeds before re-enrollment");
+        assert.equal(pollCount(hinted.session_ref), 1);
+        hintedReenrollment.release();
+      }
+      for (let n = 0; n < 3; n++) {
+        await until(() => currentWaits.length === waitCount + n + 1, "authenticated wait resumes");
+        assert.equal(currentWaits.at(-1), token());
+        await outageFlush();
+        if (n === 0) {
+          f.hint([sibling.endpoint_id]);
+          await until(() => pollCount(sibling.session_ref) === 1, "sibling handles its current hint");
+        } else if (n === 1) {
+          f.hint(enrolled.has(relaySession.endpoint_id) ? [relaySession.endpoint_id] : []);
+        } else f.releaseWait();
+        await f.timer();
+      }
+      await until(() => currentWaits.length === waitCount + 4, "wait continues after maintenance");
+      assert.equal(f.listed(), 1, "no renewed discovery");
+      assert.equal(enrollCount(held.session_ref), 1, "unresolved custody is not re-enrolled");
+      assert.equal(pollCount(held.session_ref), 0);
+      assert.deepEqual(f.native.prompt, []);
+      assert.ok(!f.calls.some(({ body }) => ["issue", "admitted", "terminal"].includes(body.operation)));
+      if (hasOldHint) assert.equal(pollCount(hinted.session_ref), 1, "the old hint is dispatched once");
+      assert.ok(enrolled.has(relaySession.endpoint_id), "the new hub must regain the quiet route");
+      assert.equal(enrollCount(sessionID), restart ? 3 : 2, "one pass only for a replacement token");
+      assert.equal(enrollCount(sibling.session_ref), restart ? 3 : 2, "no repeat pass after successful waits");
+      assert.equal(pollCount(sessionID), 1, "only the addressed hint polls the quiet chat");
+      assert.equal(pollCount(sibling.session_ref), 1);
+      if (hasOldHint) {
+        assert.ok(enrolled.has(hinted.endpoint_id));
+        assert.equal(enrollCount(hinted.session_ref), 3);
+      }
+    } finally {
+      globalThis.setTimeout = originalTimeout;
+      slowLookup.release();
+      hintedReenrollment.release();
+      await f.dispose();
+      await f.close();
+    }
+  });
 }
 
 test("startup releases busy discovery slots at the lookup deadline and ignores retired results", async () => {
@@ -2620,14 +2806,23 @@ async function contextOutageFixture(t, options = {}) {
   }
   globalThis.performance = { now: () => mono };
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  const clearMockTimeout = globalThis.clearTimeout;
+  // Startup can leave a native wait timer alive when this fixture switches clocks.
+  globalThis.clearTimeout = (timer) => {
+    if (typeof timer?.[Symbol.dispose] === "function") timer[Symbol.dispose]();
+    else clearMockTimeout(timer);
+  };
   const advance = async (ms, elapsed = ms) => { mono += elapsed; t.mock.timers.tick(ms); await outageFlush(); };
   return { ...f, known, restored, logs, attempts: () => attempts, enrollments: () => enrollments,
     acks: () => f.calls.filter((c) => c.path === "/relay/deliveries/ack").length,
     run: (user = projectedWake()) => f.hooks.context({ sessionID, messages: [user] }),
     advance,
     close: async () => {
-      t.mock.timers.reset(); globalThis.performance = originalPerformance;
-      try { await f.close(); } finally { removeSessionPin(sessionID); }
+      try { await f.close(); } finally {
+        t.mock.timers.reset();
+        globalThis.performance = originalPerformance;
+        removeSessionPin(sessionID);
+      }
     },
   };
 }
@@ -4054,7 +4249,8 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
     try {
       if (generation === 2) {
         backend = wakeFor(1);
-        await f.tick();
+        // Observe settlement before the separate maintenance poll releases the wake.
+        await f.dispatchHint();
         assert.equal(backend.terminal, true, "warmup generation completed through normal prompt/admission/terminal");
         await f.tick();
         assert.equal(backend, null, "normal poll returned null release before the newer generation");
@@ -4065,7 +4261,7 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
       hold = true;
       await f.emit({ type: "session.created", data: { sessionID } });
       await gate.entered; // Enroll captured LOCAL null, but its backend G body is held.
-      await f.tick();
+      await f.dispatchHint();
       assert.equal(backend.admitted, true, "intervening normal poll drove genuine admission");
       assert.equal(backend.terminal, true, "intervening normal poll drove genuine terminal");
       assert.deepEqual(counts(), [generation, generation, generation]);
@@ -4079,7 +4275,7 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
       assert.equal(f.calls.filter((c) => c.body.operation === "context").length, 0, "no stale internal context request before repair poll");
       assert.deepEqual(counts(), retiredCounts, "no new native prompt, admission or terminal from the old response");
       backend = wakeFor(generation + 1);
-      await f.tick();
+      await f.dispatchHint();
       assert.equal(f.native.prompt.at(-1).id, backend.native_input_id, "current new generation still progresses after ABA rejection");
       assert.deepEqual(counts(), [generation + 1, generation + 1, generation + 1]);
       await f.tick();
@@ -4301,9 +4497,13 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
       hold = true;
       if (writer === "poll") await f.tick(); else await f.emit({ type: "session.created", data: { sessionID } });
       await responseGate.entered;
+      const oldRequest = f.calls.findLast((c) => c.body.operation === writer);
       advance = true;
       if (writer === "poll") await f.emit({ type: "session.created", data: { sessionID } }); else await f.tick();
-      await f.tick(); // NEW-scope request, not the old higher-registration response, learns the wake.
+      assert.equal(oldRequest.signal.aborted, true, `${writer}: the other writer retired the old scope`);
+      // Learn the new wake by enrollment. Polling now would start a stock-history wait before U.
+      await f.emit({ type: "session.created", data: { sessionID } });
+      assert.equal(f.native.wait, 0, `${writer}: only the fresh witness may enter the wait gate`);
       await observePrompt(f); f.history.push(freshUser()); await f.tick(); await waitGate.entered;
       responseGate.release(); await pause(); await f.tick();
       assert.equal(f.native.wait, 1, `${writer}: old-signal/base completion cannot clear the successor flight`);

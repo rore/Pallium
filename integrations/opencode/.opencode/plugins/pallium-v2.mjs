@@ -710,7 +710,7 @@ export default {
     // Stock hosts whose history contract was measured: the in-page proof needs a newest-first
     // contiguous page; the outside-page proof also needs an exact read that returns only
     // delivered history (404 for queued, missing or reverted-away messages).
-    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6", "2.5.1"]), OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6"]);
+    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6", "2.5.1", "2.6.7"]), OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6"]);
     const settleStockHistory = async (id, item, wake, current, fields, successor = null) => {
       if ((!successor && (!wake.admitted || wake.terminal)) || !/^ses_[A-Za-z0-9_-]{1,508}$/.test(id)) return;
       const binding = { ...base(id, item) }, pin = pallium.getPinnedContainer(id);
@@ -726,7 +726,7 @@ export default {
           if (typeof service?.url !== "string") throw new Error();
           const url = new URL(service.url);
           const supported = successor
-            ? service.version === "2.5.1" || (service.version === "2.6.6" && !!successor.heldInput)
+            ? service.version === "2.5.1" || (["2.6.6", "2.6.7"].includes(service.version) && !!successor.heldInput)
             : IN_PAGE_HOSTS.has(service.version);
           if (service.pid !== process.pid || !supported ||
               typeof service.id !== "string" || !service.id || service.id.length > 512 ||
@@ -812,6 +812,8 @@ export default {
           let messages = outside ? null : await readPage();
           if (successor && messages) {
             const candidate = outside266 ? null : settledWakeProof(messages, binding.endpoint_id);
+            // 2.6.7 is measured in-page only: the page must hold the exact input the writer still holds.
+            if (owner.service.version === "2.6.7" && candidate?.native_input_id !== successor.heldInput) throw new Error();
             if (candidate) {
               if (!Number.isSafeInteger(candidate.generation) || candidate.generation < 1 ||
                   successor.history.some((m) => m.id === candidate.native_input_id)) throw new Error();
@@ -1945,19 +1947,21 @@ export default {
         if (disposed) return;
         if (unauthorized) {
           if (waitToken === token) waitToken = null;
-          // A newer token can authorize a wait while siblings still need to rejoin.
-          requestEnrollmentPass();
-          continue;
+        } else if (!Array.isArray(result?.endpoint_ids)) {
+          await rest(backoff);
+          backoff = Math.min(backoff * 2, 30000);
+        } else {
+          backoff = POLL_MS;
+          for (const endpointId of result.endpoint_ids) {
+            const binding = wakeBindings.get(endpointId);
+            if (!binding) continue;
+            binding.hinted = true;
+            queuePoll(binding);
+          }
+          drainPolls();
         }
-        if (!Array.isArray(result?.endpoint_ids)) { await rest(backoff); backoff = Math.min(backoff * 2, 30000); continue; }
-        backoff = POLL_MS;
-        for (const endpointId of result.endpoint_ids) {
-          const binding = wakeBindings.get(endpointId);
-          if (!binding) continue;
-          binding.hinted = true;
-          queuePoll(binding);
-        }
-        drainPolls();
+        // A sibling can learn the new hub token while other bindings still need to rejoin.
+        if (!disposed && (unauthorized || (waitToken && waitToken !== token))) requestEnrollmentPass();
       }
     };
     void waitForMail();
