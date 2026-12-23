@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from app.claude_wake_transport import claude_wake_transport
 from core.errors import ImmediateTransactionBusyError
 from core.relay import RelayNotFoundError
+from core.claude_wake import consumer_mac
 from core.relay_activation import ActivationAttemptResult
 
 if TYPE_CHECKING:
@@ -262,6 +263,61 @@ def schedule_claude_relay_wake(
         return None
     assert worker is not None
     return worker
+
+
+def take_claude_consumer_wake(
+    registry: ClaudeWakeRegistry,
+    relay_service: Any,
+    *,
+    consumer_id: str,
+    frame_id: str,
+    mac: str,
+    trace_callback: Callable[[dict[str, object]], object] | None = None,
+) -> dict[str, str | None] | None:
+    """Reserve this enrollment's own pending mail; the mod builds the prompt itself.
+
+    None refuses the caller. The answer is signed, so only this service can grant.
+    """
+    if re.fullmatch(r"[0-9a-f]{32}", frame_id) is None:
+        raise ValueError("invalid frame")
+    owner = registry.authenticate_consumer("take", consumer_id, frame_id, mac)
+    if owner is None:
+        return None
+    session_ref, key, containers = owner
+    # A lost answer is asked for again: only the mail this frame holds, never newer or older mail.
+    held = {container_ref: delivery_id for container_ref, delivery_id in containers.items() if delivery_id}
+    taken = None
+    for container_ref, original in (held or containers).items():
+        scope = {"runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref}
+        found = relay_service.pending_candidate(**scope, delivery_id=original)
+        if not isinstance(found, dict) or found.get("state") != "pending":
+            continue
+        delivery_id, endpoint_id = found["delivery_id"], found["recipient_endpoint_id"]
+        view = relay_service.session_view_by_endpoint(endpoint_id)
+        if view.get("session_ref") != session_ref or view.get("container_ref") != container_ref:
+            continue
+        generation = view.get("scope_generation")
+
+        def still_pending() -> bool:
+            current = relay_service.pending_candidate(**scope, delivery_id=delivery_id, scope_generation=generation)
+            return isinstance(current, dict) and current.get("state") == "pending"
+
+        attempt_id = f"relay-activation-{uuid.uuid4().hex}"
+        started = time.monotonic()
+        _emit_trace(trace_callback, attempt_id, delivery_id, endpoint_id, "prepared")
+        attempt = registry.attempt(
+            **scope, transport=None, delivery_id=delivery_id, recipient_endpoint_id=endpoint_id,
+            still_pending=still_pending, recipient_scope_generation=generation, consumer=(consumer_id, frame_id),
+        )
+        _log_outcome(delivery_id, session_ref, attempt.reason, started)
+        _emit_trace(trace_callback, attempt_id, delivery_id, endpoint_id, "completed", attempt)
+        if attempt.outcome == "accepted":
+            taken = delivery_id
+            break
+    if taken is None:
+        return {"delivery_id": None}  # Nothing to grant, so nothing to sign.
+    return {"delivery_id": taken, "mac": consumer_mac(key, "taken", frame_id, taken)}
+
 
 def claude_wake_binding_verifier(relay_service: Any) -> Callable[..., bool | None]:
     """Idle authority: the scope must currently hold exactly this endpoint at this generation."""

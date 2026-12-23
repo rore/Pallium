@@ -1,0 +1,5 @@
+{
+  "name": "pallium-wake",
+  "version": "0.1.0",
+  "description": "Wakes this Claude session for pending Pallium Relay messages."
+}

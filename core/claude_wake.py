@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 import json
 import hashlib
+import hmac
 import uuid
 import logging
 import math
@@ -30,6 +31,16 @@ MAX_SOCKET_CHARS = 4096
 MAX_TOKEN_CHARS = 8192
 _ENDPOINT_RE = re.compile(r"^relay-session-[0-9a-f]{32}$")
 _FRAME_ID_RE = re.compile(r"[0-9a-f]{32}")
+# The mod's ordered frames: 4 hex digits of generation, 8 of wake, neither zero, then an "8".
+# Earlier mods sent a random UUID, which always has a "4" there.
+_ORDERED_FRAME_RE = re.compile(r"(?!0{4})[0-9a-f]{4}(?!0{8})[0-9a-f]{8}8[0-9a-f]{19}")
+
+
+def _spent(frame_id: str, last: str | None) -> bool:
+    """Whether this enrollment's last granted frame rules this one out for a new grant."""
+    if last is None or not _ORDERED_FRAME_RE.fullmatch(last):
+        return frame_id == last
+    return not _ORDERED_FRAME_RE.fullmatch(frame_id) or frame_id[:12] <= last[:12]
 # Reader-first rollout: this stage reads and enforces tagged frames but never creates them,
 # so a later tag-writing stage can always roll back to a reader that keeps their fences.
 _WRITE_FRAME_TAGS = True
@@ -156,9 +167,41 @@ class _Registration:
 Transport = Callable[[str, str], object]
 
 
+def _process(registration: _Registration) -> tuple[str, str, str]:
+    return registration.session_ref, registration.socket_path, _token_sha256(registration.token)
+
+
 def _revocation_file(runtime: str, session_ref: str, container_ref: str, admission_id: str) -> str:
     identity = json.dumps([runtime, session_ref, container_ref, admission_id], ensure_ascii=False, separators=(",", ":"))
     return "revoke-" + hashlib.sha256(identity.encode("utf-8")).hexdigest() + ".json"
+
+
+_CONSUMER_ID_RE = re.compile(r"[0-9a-f]{64}")
+_SIGNAL_CONTENT = b"pallium wake signal\n"
+
+
+def consumer_id(key: str) -> str:
+    """Public name of one enrollment. It reveals nothing about the key."""
+    return hashlib.sha256(key.encode("ascii")).hexdigest()
+
+
+def consumer_mac(key: str, *parts: str) -> str:
+    """Proof, in either direction, by someone holding this enrollment's key."""
+    return hmac.new(key.encode("ascii"), ":".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+@dataclass(frozen=True)
+class _Consumer:
+    """One mod instance, bound to the credentials its process had when it enrolled."""
+    session_ref: str
+    socket_path: str = field(repr=False)
+    token_sha256: str = field(repr=False)
+    key: str = field(repr=False)
+    frame_id: str | None = None  # The last frame granted to this enrollment, and to no other.
+
+
+def _token_sha256(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _valid(value: object, maximum: int) -> bool:
@@ -255,8 +298,12 @@ class ClaudeWakeRegistry:
         # (intent_id, stage). Stages: replay-persisted/replay-completed for a replayed
         # (unconfirmed) idle, live-applied/live-completed for a live idle registration.
         self._handled: dict[tuple[str, str, str], tuple[str, str]] = {}
+        # Processes whose own mod takes wakes: they get a file signal, never a peer frame.
+        self._set_consumers({})
         if state_dir is not None:
             self._load()
+            if not self._rehydration_refused:
+                self._prune_signals_locked()
 
     def register(
         self,
@@ -274,12 +321,15 @@ class ClaudeWakeRegistry:
         bound_scope_generation: int | None = None,
         verify_binding: Callable[..., bool | None] | None = None,
         frame_id: str | None = None,
+        consumer_key: str | None = None,
     ) -> bool | None:
         """Admit safety state, then consume intent only after completion (False defers).
 
         ``replayed`` marks an intent recovered from disk. A replayed idle is not live
         evidence: it is applied busy and kept, so only its own live request can confirm idle.
         A None result means the binding lookup failed before any registration mutation.
+        ``consumer_key`` enrolls the process's own mod with this exact registration, so an
+        older or delayed request can never enroll over a newer one.
         """
         if not isinstance(idle, bool) or not self._valid_registration(
             runtime, session_ref, container_ref, socket_path, token
@@ -296,6 +346,11 @@ class ClaudeWakeRegistry:
         if bound and not (
             isinstance(bound_endpoint_id, str) and _ENDPOINT_RE.fullmatch(bound_endpoint_id)
             and type(bound_scope_generation) is int and bound_scope_generation >= 0
+        ):
+            raise ValueError("invalid registration")
+        if consumer_key is not None and (
+            not isinstance(consumer_key, str) or not _CONSUMER_ID_RE.fullmatch(consumer_key)
+            or self._state_dir is None or not bound or idle or frame_id is not None
         ):
             raise ValueError("invalid registration")
         with self._lock, self._scoped_intent_lock(runtime, session_ref, container_ref) as acquired:
@@ -316,6 +371,7 @@ class ClaudeWakeRegistry:
                 if intent is None or intent.get("intent_id") != intent_id or not self._intent_matches(intent, runtime, session_ref, container_ref, socket_path, token, idle, frame_id) or (
                     intent.get("bound_endpoint_id") != bound_endpoint_id
                     or intent.get("bound_scope_generation") != bound_scope_generation
+                    or intent.get("consumer_key") != consumer_key
                 ):
                     return False
             if bound:
@@ -390,7 +446,29 @@ class ClaudeWakeRegistry:
                     bound_endpoint_id=bound_endpoint_id, bound_scope_generation=bound_scope_generation,
                 )
             )
-            if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: registration}):
+            consumers = None
+            if consumer_key is not None:
+                name = consumer_id(consumer_key)
+                consumers = {
+                    other: item for other, item in self._consumers.items()
+                    if other == name or (item.session_ref, item.socket_path) != (session_ref, socket_path)
+                }
+                if not self._create_signal(name):
+                    # Busy and unenrolled is safe. The kept intent enrolls once a watch can exist.
+                    consumers.pop(name, None)
+                    settled = existing is not None and replace(registration, generation=existing.generation) == existing
+                    if not (settled and consumers == self._consumers) and self._write_canonical_locked(
+                        {**self._registrations, key: registration}, consumers,
+                    ):
+                        self._registrations[key] = registration
+                        self._handled.pop(key, None)
+                    return False
+                consumers.setdefault(name, _Consumer(session_ref, socket_path, _token_sha256(token), consumer_key))
+            if self._state_dir is not None and not self._write_canonical_locked(
+                {**self._registrations, key: registration}, consumers,
+            ):
+                if consumer_key is not None and consumer_id(consumer_key) not in self._consumers:
+                    self._remove_signal(consumer_id(consumer_key))
                 if unconfirmed:
                     self._registrations[key] = registration  # Never wake on it; retry next pass.
                 return False
@@ -471,9 +549,14 @@ class ClaudeWakeRegistry:
         still_pending: Callable[[], bool] | None = None,
         on_unreachable: Callable[[], None] | None = None,
         recipient_scope_generation: int | None = None,
+        consumer: tuple[str, str] | None = None,
     ) -> ActivationAttemptResult:
-        if transport is None:
-            return ActivationAttemptResult("deferred", "transport_unavailable", native_retry_safe=True)
+        """Reserve and submit one wake.
+
+        ``consumer`` is (consumer_id, frame_id) from the enrolled mod itself. It reserves
+        that frame for the caller to submit, and replaces only the idle test: the host
+        holds the prompt until its own turn ends.
+        """
         if delivery_id is not None and (
             not _valid(delivery_id, 128)
             or not isinstance(recipient_endpoint_id, str)
@@ -483,16 +566,43 @@ class ClaudeWakeRegistry:
         notify = False
         with self._lock:
             registration = self._active_locked(runtime, session_ref, container_ref)
-            if registration is None or registration.container_ref != container_ref or not registration.idle:
+            enrolled = self._consumer_of(registration) if registration is not None else None
+            if transport is None and consumer is None and not enrolled:
+                return ActivationAttemptResult("deferred", "transport_unavailable", native_retry_safe=True)
+            if registration is None or registration.container_ref != container_ref:
+                return ActivationAttemptResult("deferred", "not_eligible")
+            if consumer is not None:
+                if (
+                    enrolled is None or enrolled != consumer[0]
+                    or not _FRAME_ID_RE.fullmatch(consumer[1]) or type(recipient_scope_generation) is not int
+                    or registration.bound_endpoint_id is None or registration.state == "unreachable"
+                ):
+                    return ActivationAttemptResult("deferred", "not_eligible")
+            elif enrolled is not None:
+                return ActivationAttemptResult(
+                    "deferred", "consumer_signaled" if self._touch_signal(registration) else "consumer_signal_failed",
+                    native_retry_safe=True,
+                )
+            elif not registration.idle:
                 return ActivationAttemptResult("deferred", "not_eligible")
             if registration.bound_endpoint_id is not None and (
                 registration.bound_endpoint_id != recipient_endpoint_id
                 or registration.bound_scope_generation != recipient_scope_generation
             ):
                 return ActivationAttemptResult("deferred", "not_eligible")
+            # Only the take response was lost: the enrollment that got this frame asks again.
+            repeated = consumer is not None and self._consumers[consumer[0]].frame_id == consumer[1] and registration.state == "wake_inflight" and (
+                registration.delivery_id, registration.frame_id, registration.frame_socket,
+                registration.frame_endpoint, registration.frame_generation,
+            ) == (delivery_id, consumer[1], registration.socket_path, recipient_endpoint_id, recipient_scope_generation)
+            if consumer is not None and not repeated and _spent(consumer[1], self._consumers[consumer[0]].frame_id):
+                # A frame is granted once. A late duplicate must not reserve anything new.
+                return ActivationAttemptResult("deferred", "reservation_exists")
             for current in self._registrations.values():
-                if current.state != "wake_inflight":
+                if current.state != "wake_inflight" or repeated:
                     continue
+                if consumer is not None and current.frame_id == consumer[1]:
+                    return ActivationAttemptResult("deferred", "reservation_exists")
                 same_endpoint = recipient_endpoint_id is not None and current.recipient_endpoint_id == recipient_endpoint_id
                 legacy_same_session = current.recipient_endpoint_id is None and current.runtime == runtime and current.session_ref == session_ref
                 if same_endpoint or legacy_same_session:
@@ -502,25 +612,32 @@ class ClaudeWakeRegistry:
                     return ActivationAttemptResult("deferred", "delivery_not_pending")
             except Exception:
                 return ActivationAttemptResult("deferred", "pending_check_failed")
+            if repeated:
+                return ActivationAttemptResult("accepted", "consumer_taken")
 
             self._generation += 1
             # Only bound attempts carry an authority the admitting hook can prove.
-            tagged = (_WRITE_FRAME_TAGS and getattr(transport, "accepts_frame_id", False) is True
-                      and type(recipient_scope_generation) is int)
+            tagged = consumer is not None or (
+                _WRITE_FRAME_TAGS and getattr(transport, "accepts_frame_id", False) is True
+                and type(recipient_scope_generation) is int)
             consumed = replace(
                 registration, generation=self._generation, idle=False,
                 state="wake_inflight", delivery_id=delivery_id,
                 attempted_at=self._wall_clock(),
                 recipient_endpoint_id=recipient_endpoint_id,
-                frame_id=uuid.uuid4().hex if tagged else None,
+                frame_id=(consumer[1] if consumer is not None else uuid.uuid4().hex) if tagged else None,
                 frame_socket=registration.socket_path if tagged else None,
                 frame_endpoint=recipient_endpoint_id if tagged else None,
                 frame_generation=recipient_scope_generation if tagged else None,
             )
             key = (runtime, session_ref, container_ref)
-            if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: consumed}):
+            granted = None if consumer is None else {
+                **self._consumers, consumer[0]: replace(self._consumers[consumer[0]], frame_id=consumer[1])}
+            if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: consumed}, granted):
                 return ActivationAttemptResult("deferred", "reservation_write_failed")
             self._registrations[key] = consumed
+            if consumer is not None:
+                return ActivationAttemptResult("accepted", "consumer_taken")
 
             try:
                 if tagged:
@@ -560,6 +677,158 @@ class ClaudeWakeRegistry:
             except Exception:
                 pass
         return result
+
+    def _set_consumers(self, consumers: dict[str, _Consumer]) -> None:
+        self._consumers = consumers
+        self._consumer_names = {(item.session_ref, item.socket_path): name for name, item in consumers.items()}
+
+    def _consumer_of(self, registration: _Registration) -> str | None:
+        # A new process, or a new token on the same inbox, is no longer this enrollment.
+        name = self._consumer_names.get((registration.session_ref, registration.socket_path))
+        if name is None or self._consumers[name].token_sha256 != _token_sha256(registration.token):
+            return None
+        return name
+
+    @staticmethod
+    def _valid_consumers(raw: object, rows: dict[tuple[str, str, str], _Registration]) -> dict[str, _Consumer] | None:
+        """Persisted enrollments, or None when any of them cannot be trusted."""
+        if not isinstance(raw, dict):
+            return None
+        processes = {_process(row) for row in rows.values()} if raw else set()
+        found: dict[str, _Consumer] = {}
+        for name, item in raw.items():
+            if not isinstance(item, dict) or set(item) != {"session_ref", "socket_path", "token_sha256", "key", "frame_id"}:
+                return None
+            if not all(isinstance(value, str) or (field_name == "frame_id" and value is None)
+                       for field_name, value in item.items()):
+                return None
+            consumer = _Consumer(**item)
+            if (
+                not _CONSUMER_ID_RE.fullmatch(consumer.key) or consumer_id(consumer.key) != name
+                or (consumer.frame_id is not None and not _FRAME_ID_RE.fullmatch(consumer.frame_id))
+                or (consumer.session_ref, consumer.socket_path, consumer.token_sha256) not in processes
+                or any((other.session_ref, other.socket_path) == (consumer.session_ref, consumer.socket_path)
+                       for other in found.values())
+            ):
+                return None
+            found[name] = consumer
+        return found
+
+    def _signal_path(self, name: str) -> Path:
+        assert self._state_dir is not None
+        # One directory per enrollment: a watch on one never sees a write meant for another.
+        return self._state_dir / "signals" / name / "wake"
+
+    @staticmethod
+    def _is_link(path: Path) -> bool:
+        return path.is_symlink() or path.is_junction()
+
+    def _owns_signal(self, path: Path) -> bool:
+        """Exactly the file this service writes, reached through no link."""
+        try:
+            return (
+                bool(_CONSUMER_ID_RE.fullmatch(path.parent.name))
+                and not any(self._is_link(item) for item in (path.parent.parent, path.parent, path))
+                and path.is_file() and path.stat().st_size == len(_SIGNAL_CONTENT)
+                and path.read_bytes() == _SIGNAL_CONTENT
+            )
+        except OSError:
+            return False
+
+    def _create_signal(self, name: str) -> bool:
+        """An inert hint: nothing in it chooses an address, a credential or a prompt."""
+        path = self._signal_path(name)
+        if self._owns_signal(path):
+            return True
+        try:
+            if self._is_link(path.parent.parent):
+                return False
+            path.parent.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                path.parent.mkdir()
+            except FileExistsError:  # Only an empty leftover is reused, never a link or another's files.
+                if self._is_link(path.parent) or any(path.parent.iterdir()):
+                    return False
+            try:
+                path.write_bytes(_SIGNAL_CONTENT)
+                return True
+            except OSError:
+                path.unlink(missing_ok=True)
+                path.parent.rmdir()
+                return False
+        except OSError:
+            return False
+
+    def _remove_signal(self, name: str) -> None:
+        path = self._signal_path(name)
+        try:
+            if self._owns_signal(path) and [item.name for item in path.parent.iterdir()] == [path.name]:
+                path.unlink()
+                path.parent.rmdir()
+        except OSError:
+            pass  # Harmless leftover; the next service start retries.
+
+    def _prune_signals_locked(self) -> None:
+        assert self._state_dir is not None
+        try:
+            names = [item.name for item in (self._state_dir / "signals").iterdir()]
+        except OSError:
+            return
+        for name in names:
+            if name not in self._consumers:
+                self._remove_signal(name)
+
+    def _touch_signal(self, registration: _Registration) -> bool:
+        name = self._consumer_of(registration)
+        path = self._signal_path(name) if name is not None else None
+        try:
+            if path is None or not self._owns_signal(path):
+                return False
+            os.utime(path)
+            return True
+        except OSError:
+            return False
+
+    def consumer_enrolled(self, session_ref: str, container_ref: str) -> bool:
+        with self._lock:
+            item = self._registrations.get((RUNTIME, session_ref, container_ref))
+            return item is not None and self._consumer_of(item) is not None
+
+    def authenticate_consumer(self, op: str, name: str, frame_id: str, mac: str) -> tuple[str, str, dict[str, str | None]] | None:
+        """(session, key, containers) for a request signed by this live enrollment.
+
+        Each container comes with the delivery it already holds under this frame, if any.
+        The first take from a reloaded copy also rules out every frame of the copies before
+        it, even when there is no mail yet. A live reservation keeps its frame instead.
+        """
+        with self._lock:
+            consumer = self._consumers.get(name)
+            if consumer is None or not hmac.compare_digest(
+                consumer_mac(consumer.key, op, frame_id).encode(), mac.encode("utf-8")
+            ):
+                return None
+            containers: dict[str, str | None] = {}
+            reserved = False
+            for row in self._registrations.values():
+                if row.session_ref == consumer.session_ref and self._consumer_of(row) == name:
+                    held = row.state == "wake_inflight"
+                    reserved = reserved or held
+                    containers[row.container_ref] = row.delivery_id if held and frame_id and row.frame_id == frame_id else None
+            if op == "take" and not reserved and _ORDERED_FRAME_RE.fullmatch(frame_id) and int(frame_id[:4], 16) > 1:
+                before = f"{int(frame_id[:4], 16) - 1:04x}ffffffff8{'0' * 19}"  # The highest order of the copy before.
+                if not _spent(before, consumer.frame_id) and not self._write_canonical_locked(
+                    self._registrations, {**self._consumers, name: replace(consumer, frame_id=before)},
+                ):
+                    return None  # The hint repeats while mail is due.
+            return consumer.session_ref, consumer.key, containers
+
+    def leave_consumer(self, name: str, mac: str) -> bool:
+        """Return exactly this enrollment to the peer path; an outstanding frame keeps its fence."""
+        with self._lock:
+            if self.authenticate_consumer("leave", name, "", mac) is None:
+                return False
+            return self._write_canonical_locked(
+                self._registrations, {other: item for other, item in self._consumers.items() if other != name})
 
     def release_delivery(self, delivery_id: str) -> bool:
         """Release only the exact ACK-authoritative activation reservation."""
@@ -649,7 +918,7 @@ class ClaudeWakeRegistry:
                     "attempted_at": registration.attempted_at,
                 }
                 for registration in self._registrations.values()
-                if registration.state in {"idle", "wake_inflight"}
+                if registration.state in {"idle", "wake_inflight"} and self._consumer_of(registration) is None
             ]
     def recover_intents(
         self, *, complete_registration: Callable[..., bool | None] | None = None,
@@ -694,6 +963,7 @@ class ClaudeWakeRegistry:
                                 bound_scope_generation=intent.get("bound_scope_generation"),
                                 verify_binding=verify_binding,
                                 frame_id=intent.get("frame_id"),
+                                consumer_key=intent.get("consumer_key"),
                             )
                     except (KeyError, ValueError):
                         applied = False
@@ -927,6 +1197,11 @@ class ClaudeWakeRegistry:
             self._rehydration_refused = True
             self._registrations = {}
             return
+        consumers = self._valid_consumers(raw.get("consumers", {}), loaded)
+        if consumers is None:
+            self._rehydration_refused = True
+            self._registrations = {}
+            return
         for key, registration in loaded.items():
             if registration.state == "wake_inflight" and registration.delivery_id in frames:
                 frame = frames[registration.delivery_id]
@@ -935,6 +1210,7 @@ class ClaudeWakeRegistry:
                     frame_endpoint=frame["endpoint_id"], frame_generation=frame["scope_generation"],
                 )
         self._registrations = loaded
+        self._set_consumers(consumers)
 
     @staticmethod
     def _valid_loaded_item(item: dict) -> bool:
@@ -1057,7 +1333,10 @@ class ClaudeWakeRegistry:
         except OSError:
             return False
 
-    def _write_canonical_locked(self, registrations: dict[tuple[str, str, str], _Registration]) -> bool:
+    def _write_canonical_locked(
+        self, registrations: dict[tuple[str, str, str], _Registration],
+        consumers: dict[str, _Consumer] | None = None,
+    ) -> bool:
         if self._canonical is None:
             return True
         rows = [asdict(item) for item in registrations.values()]
@@ -1075,7 +1354,24 @@ class ClaudeWakeRegistry:
         if frames:
             # Older strict readers ignore unknown top-level keys, so rollback still loads.
             payload["frame_ids"] = frames
-        return self._atomic_write(self._canonical, payload)
+        live = self._consumers if consumers is None else consumers
+        if live:
+            names = {(item.session_ref, item.socket_path): name for name, item in live.items()}
+            matched = {
+                names[process] for row in registrations.values()
+                if (process := (row.session_ref, row.socket_path)) in names
+                and live[names[process]].token_sha256 == _token_sha256(row.token)
+            }
+            live = {name: item for name, item in live.items() if name in matched}
+        if live:
+            payload["consumers"] = {name: asdict(item) for name, item in live.items()}
+        if not self._atomic_write(self._canonical, payload):
+            return False
+        gone = self._consumers.keys() - live.keys()
+        self._set_consumers(live)
+        for name in gone:
+            self._remove_signal(name)
+        return True
 
     def _quarantine_or_mark_unusable_locked(self) -> bool:
         assert self._canonical is not None and self._unusable is not None
