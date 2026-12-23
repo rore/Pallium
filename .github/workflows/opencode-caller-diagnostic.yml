@@ -1,0 +1,98 @@
+name: OpenCode caller diagnostic
+
+on:
+  push:
+    branches: [diagnostic/pr495-caller-68523afd]
+
+permissions:
+  contents: read
+
+jobs:
+  caller:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.14.1'
+      - name: Test the exact candidate with synthetic transport
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidate = git rev-parse HEAD^
+          if ($LASTEXITCODE -ne 0) { throw 'Missing candidate commit' }
+          $tree = git rev-parse "$candidate^{tree}"
+          if ($LASTEXITCODE -ne 0 -or $tree -cne '68523afd672f404bf22df8503a8eee9d63a5dfbb') {
+            throw 'Unexpected candidate tree'
+          }
+          git checkout --detach $candidate
+          if ($LASTEXITCODE -ne 0 -or (node --version) -cne 'v24.14.1') {
+            throw 'Unexpected checkout or Node version'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'opencode-caller-result'
+          $testHome = Join-Path $dir 'profile'
+          New-Item -ItemType Directory -Path $testHome -Force | Out-Null
+          $guard = Join-Path $dir 'block-network.cjs'
+          $violations = Join-Path $dir 'network-fallbacks'
+          @'
+          const fs = require("node:fs");
+          const { Socket } = require("node:net");
+          const rejectNetwork = () => {
+            fs.appendFileSync(process.env.CALLER_NETWORK_FALLBACKS, "blocked\n");
+            throw new Error("Unexpected real network in OpenCode caller test");
+          };
+          globalThis.fetch = rejectNetwork;
+          Socket.prototype.connect = rejectNetwork;
+          '@ | Set-Content -LiteralPath $guard -Encoding utf8NoBOM
+
+          $node = (Get-Command node).Source
+          $start = [System.Diagnostics.ProcessStartInfo]::new($node)
+          $start.WorkingDirectory = $PWD.Path
+          $start.UseShellExecute = $false
+          $start.Environment.Clear()
+          foreach ($name in @('SystemRoot', 'WINDIR', 'COMSPEC', 'PATH', 'PATHEXT', 'PROCESSOR_ARCHITECTURE')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($null -ne $value) { $start.Environment[$name] = $value }
+          }
+          foreach ($name in @('HOME', 'USERPROFILE', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'PALLIUM_HOME')) {
+            $start.Environment[$name] = $testHome
+          }
+          $start.Environment['PALLIUM_PORT'] = '1'
+          $start.Environment['CALLER_NETWORK_FALLBACKS'] = $violations
+          $tap = Join-Path $dir 'caller.tap'
+          foreach ($arg in @('--require', $guard, '--test', '--test-reporter=tap', "--test-reporter-destination=$tap", 'integrations/opencode/tests/v2-plugin.test.mjs')) {
+            $start.ArgumentList.Add($arg)
+          }
+          $process = [System.Diagnostics.Process]::Start($start)
+          if (!$process.WaitForExit(900000)) {
+            $process.Kill($true)
+            $process.WaitForExit()
+            $exit = 124
+          } else {
+            $exit = $process.ExitCode
+          }
+          $blocked = if (Test-Path -LiteralPath $violations) { @(Get-Content -LiteralPath $violations).Count } else { 0 }
+          @(
+            "candidate=$candidate"
+            "tree=$tree"
+            'node=24.14.1'
+            "exit=$exit"
+            "blocked_network_fallbacks=$blocked"
+          ) | Set-Content -LiteralPath (Join-Path $dir 'result.txt')
+          Get-Content -LiteralPath (Join-Path $dir 'result.txt')
+          if ($exit -ne 0 -or $blocked -ne 0 -or !(Select-String -LiteralPath $tap -Quiet -Pattern '^# tests [1-9][0-9]*$')) {
+            throw 'Caller qualification did not pass'
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencode-caller-result
+          path: |
+            ${{ runner.temp }}/opencode-caller-result/caller.tap
+            ${{ runner.temp }}/opencode-caller-result/result.txt
+          if-no-files-found: error
+          retention-days: 7
