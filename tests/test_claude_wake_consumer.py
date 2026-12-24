@@ -476,6 +476,124 @@ def test_a_repeat_after_the_scope_moved_grants_nothing(h):
     assert h.taken() is None
 
 
+def _close(h):
+    h.relay.close_session(runtime="claude-code", session_ref=SID, container_ref=A)
+
+
+def _around_final_check(h, monkeypatch, *, before=None, after=None):
+    """Run one step right before or right after the check that decides a grant."""
+    store = h.relay._store
+    original, steps = store.relay_pending_candidate, {"before": before, "after": after}
+
+    def check(**request):
+        final = request.get("scope_generation") is not None
+        if final and (step := steps.pop("before", None)):
+            step()
+        found = original(**request)
+        if final and (step := steps.pop("after", None)):
+            step()
+        return found
+
+    monkeypatch.setattr(store, "relay_pending_candidate", check)
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize("when", ["before the request", "before the final check"])
+def test_a_closed_session_is_granted_nothing(h, monkeypatch, when, repeated):
+    h.session_start()
+    delivery = h.send()
+    if repeated:
+        assert h.taken() == delivery
+    row, saved = h.row(), h.registry._canonical.read_bytes()
+    if when == "before the request":
+        _close(h)
+    else:
+        _around_final_check(h, monkeypatch, before=lambda: _close(h))
+    assert h.taken() is None
+    assert h.row() == row and h.registry._canonical.read_bytes() == saved
+    if not repeated:  # Opened again, the same session gets the mail that waited.
+        assert h.http.post("/relay/turn", json={"runtime": "claude-code", "session_ref": SID, "container_ref": A,
+                                                "max_chars": 1}).status_code == 200
+        assert h.taken() == delivery
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize("when", ["before the save", "before the signature"])
+def test_a_close_after_the_final_check_lets_that_grant_finish(h, monkeypatch, when, repeated):
+    from app import claude_wake
+
+    h.session_start()
+    delivery = h.send()
+    if repeated:
+        assert h.taken() == delivery
+    if when == "before the save":
+        _around_final_check(h, monkeypatch, after=lambda: _close(h))
+    else:
+        original = claude_wake.consumer_mac
+        monkeypatch.setattr(claude_wake, "consumer_mac", lambda *parts: _close(h) or original(*parts))
+    assert h.taken() == delivery
+    assert ClaudeWakeRegistry(state_dir=h.registry._state_dir)._registrations[ROW].delivery_id == delivery
+    assert h.taken() is None and h.row().state == "wake_inflight", "the next request sees the close"
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_session_without_the_mod_is_not_woken_once_closed(h, monkeypatch, closed):
+    h.run_stop()
+    assert h.row().state == "idle"
+    _around_final_check(h, monkeypatch, before=(lambda: _close(h)) if closed else None)
+    h.send()
+    drain_claude_relay_wakes(h.registry)
+    assert len(h.transport) == (0 if closed else 1)
+
+
+def test_a_grant_that_cannot_be_saved_is_not_given(h, monkeypatch):
+    h.session_start()
+    delivery = h.send()
+    with monkeypatch.context() as failing:
+        failing.setattr(h.registry, "_write_canonical_locked", lambda *_: False)
+        assert h.taken() is None
+    for registry in (h.registry, ClaudeWakeRegistry(state_dir=h.registry._state_dir)):
+        assert registry._registrations[ROW].state == "busy" and registry._registrations[ROW].frame_id is None
+    assert h.taken() == delivery
+
+
+@pytest.mark.parametrize("field", ["delivery_id", "recipient_endpoint_id"])
+def test_the_final_check_must_name_the_same_mail_and_endpoint(h, monkeypatch, field):
+    h.session_start()
+    h.send()
+    store = h.relay._store
+    original = store.relay_pending_candidate
+    monkeypatch.setattr(store, "relay_pending_candidate", lambda **request: {
+        **original(**request), **({field: "other"} if request.get("scope_generation") is not None else {})})
+    assert h.taken() is None and h.row().state == "busy"
+
+
+def test_the_final_check_is_one_read_and_other_reads_still_see_closed_sessions(h):
+    from sqlalchemy import event
+
+    delivery = h.send()
+    scope = {"runtime": "claude-code", "session_ref": SID, "container_ref": A, "delivery_id": delivery}
+    reads = []
+    with h.relay._store._relay_session_factory() as db:
+        engine = db.get_bind()
+
+    def count(_connection, _cursor, statement, *_):
+        if statement.lstrip().upper().startswith("SELECT"):
+            reads.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        found = h.relay.pending_candidate(**scope, scope_generation=0)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert found["delivery_id"] == delivery and len(reads) == 1
+    assert h.relay.pending_candidate(**scope, scope_generation=1) is None
+    assert h.relay.pending_candidate(**scope) == found
+    _close(h)
+    assert h.relay.pending_candidate(**scope, scope_generation=0) is None
+    assert h.relay.pending_candidate(**scope) == found
+
+
 def test_mail_read_by_another_turn_first_leaves_nothing_to_take(h):
     h.session_start()
     h.send()

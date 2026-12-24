@@ -65,4 +65,15 @@ The question named steps 1 and 2 of a171bf17 only, the exact match, the one fina
 
 ## Result review
 
-Not started. Nothing in the verification plan has been run.
+Implemented; the independent result review is pending.
+
+What changed:
+- With a scope generation, `relay_pending_candidate` now makes one read, which also requires that the session is not closed. Before, it read the session first and the delivery second.
+- The grant's final check requires the original delivery and endpoint. A missing generation was already refused by the registry, so that needed no code.
+- The native wake path uses the same check, so it no longer wakes a closed session either.
+
+Checks, offline on Windows with Python 3.13:
+- New tests against the old code: 11 of the first 13 failed. The two that passed cover a failed save, which already worked and is kept as a condition of the plan review. For the native wake path, the closed case also failed on the old code and the open case passed.
+- Claude wake test files with the fix: 606 passed, 4 skipped. In the parallel run, one scope-move case hit a time limit during its setup. That file passed alone afterwards (33).
+- Codex, Hermes, repair and end-to-end tests that use this check, limited to names with candidate, pending or wake: 323 passed, 1 skipped.
+- Not run: the full suite, Linux, and a native Claude session.

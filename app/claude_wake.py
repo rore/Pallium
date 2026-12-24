@@ -300,7 +300,9 @@ def take_claude_consumer_wake(
 
         def still_pending() -> bool:
             current = relay_service.pending_candidate(**scope, delivery_id=delivery_id, scope_generation=generation)
-            return isinstance(current, dict) and current.get("state") == "pending"
+            return isinstance(current, dict) and (
+                current.get("delivery_id"), current.get("recipient_endpoint_id"), current.get("state"),
+            ) == (delivery_id, endpoint_id, "pending")
 
         attempt_id = f"relay-activation-{uuid.uuid4().hex}"
         started = time.monotonic()
