@@ -72,7 +72,9 @@ Verification adequacy: The review found the joined SELECT, the exact match, the 
 Human result review: accepted for integration, 2026-12-24T09:31:25.557Z: "Accept closed-session result (Recommended)"
 The question named e48b61e1, asked in the architect's session. It covers closed sessions only. Recovery of a wake that is already stuck, hosted validation and deployment were named as separate. This is not the plan approval above.
 
-Still open: the persistence review checkpoint, and the full hosted checks.
+Persistence review: technical GO by @pallium-manager on 24258d9aced6fd0114676cbdff49ca09b2313679 against 090eaa93, 2026-12-24. No schema, record format, migration or write change. The existing evidence for save, refusal and reload is adequate.
+
+Still open: the repository's persistence checkpoint on the final pull request head, and the full hosted checks.
 
 What changed:
 - With a scope generation, `relay_pending_candidate` now makes one read, which also requires that the session is not closed. Before, it read the session first and the delivery second.
