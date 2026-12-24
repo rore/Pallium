@@ -52,13 +52,15 @@ Other callers -> a call without a generation returns the same as before for a cl
 Existing behavior -> the Claude wake test files
 
 **Plan review:**
-Pending. This is steps 1 and 2 of record `claude-wake-lost-registration.md` at revision a171bf17, split out unchanged in meaning. The rest of that record stays blocked.
+Agent technical review: @pallium-manager, clean-context review "Review Claude close-only plan" of a171bf17 steps 1 and 2, 2026-12-24
+Result: conditional GO for those two steps only. Its one open decision was the order set by the final SELECT, which the task owner then approved. This record splits those steps out unchanged in meaning; the rest of a171bf17 stays blocked.
+Conditions: one final SELECT that sees every close committed before it; the original endpoint and delivery, and a valid generation including zero; a new grant is saved before it is signed, and a failed save leaves no grant or reservation, also after the state is loaded again; a repeated grant returns only its original delivery without a new save; a refused repeat keeps its reservation and frame; the native wake path with a generation gets the same check; calls without a generation stay as they are.
 
 **Approvals:**
 Approved by user 2026-12-24T09:05:21.222Z: "Approve final check (Recommended)"
 The question named steps 1 and 2 of a171bf17 only, the exact match, the one final database check under the registry lock, both close orders and the pauses in the tests. It was asked and answered in the architect's session.
 
-**State:** Blocked or returned to planning
+**State:** Ready to implement
 <!-- agent-workflow:end -->
 
 ## Result review
