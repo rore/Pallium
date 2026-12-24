@@ -60,12 +60,19 @@ Conditions: one final SELECT that sees every close committed before it; the orig
 Approved by user 2026-12-24T09:05:21.222Z: "Approve final check (Recommended)"
 The question named steps 1 and 2 of a171bf17 only, the exact match, the one final database check under the registry lock, both close orders and the pauses in the tests. It was asked and answered in the architect's session.
 
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Result review
 
-Implemented; the independent result review is pending.
+Agent technical review: @pallium-manager, clean-context review "Review Claude closed-endpoint result", 2026-12-24, GO
+Reviewed revision: e48b61e18bf92b18367610626f965123252ce6ab against 090eaa93
+Verification adequacy: The review found the joined SELECT, the exact match, the approved order, the failed save and reload, the unchanged reservation on a repeat, and compatibility verified. It ran no tests of its own.
+
+Human result review: accepted for integration, 2026-12-24T09:31:25.557Z: "Accept closed-session result (Recommended)"
+The question named e48b61e1, asked in the architect's session. It covers closed sessions only. Recovery of a wake that is already stuck, hosted validation and deployment were named as separate. This is not the plan approval above.
+
+Still open: the persistence review checkpoint, and the full hosted checks.
 
 What changed:
 - With a scope generation, `relay_pending_candidate` now makes one read, which also requires that the session is not closed. Before, it read the session first and the delivery second.
@@ -76,4 +83,18 @@ Checks, offline on Windows with Python 3.13:
 - New tests against the old code: 11 of the first 12 failed. The one that passed covers a failed save, which already worked and is kept as a condition of the plan review. For the native wake path, the closed case also failed on the old code and the open case passed.
 - Claude wake test files with the fix: 606 passed, 4 skipped. In the parallel run, one scope-move case hit a time limit during its setup. That file passed alone afterwards (33).
 - Codex, Hermes, repair and end-to-end tests that use this check, limited to names with candidate, pending or wake: 323 passed, 1 skipped.
-- Not run: the full suite, Linux, and a native Claude session.
+- Architect's isolated checks on e48b61e1: with stock Claude 2.1.358, the open session was woken once and its mail acknowledged. After a close, the next request got nothing, and the mail stayed pending without a prompt. Four checks counted saves: one for the first grant, none for a repeated one, also when the session closed before the query, after the query or before the signature.
+- Not run: the full suite and Linux.
+
+Evidence for the persistence review. The change reads Relay state and adds no write, schema or saved field.
+
+| Point | Shown by |
+|---|---|
+| One joined SELECT decides, and generation zero works | `test_the_final_check_is_one_read_and_other_reads_still_see_closed_sessions` |
+| A close before the SELECT refuses the grant and leaves saved state byte for byte the same | `test_a_closed_session_is_granted_nothing` |
+| A close after it lets that grant finish, and the next request is refused | `test_a_close_after_the_final_check_lets_that_grant_finish` |
+| A failed save grants nothing, also after the state is loaded again | `test_a_grant_that_cannot_be_saved_is_not_given` |
+| A repeated grant saves nothing | The architect's four checks above. A temporary local test showed the same and is not in the tree. |
+| A call without a generation still sees a closed session | `test_the_final_check_is_one_read_and_other_reads_still_see_closed_sessions` |
+
+One limit: this covers the grant itself. Before that check, the first request from a reloaded mod can still save its marker that rules out older frames, as it did before this change.
