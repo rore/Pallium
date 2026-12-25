@@ -59,10 +59,16 @@ Existing behavior -> the Relay, wake, dashboard and MCP test files that deal wit
 Agent technical review: Pallium architect review over Relay, 2026-12-25, before the approval: design GO for this default, with the constraints and test cases above. The code, test and documentation edits were drafted at about 15:05Z that day, before the owner's approval at 16:01Z, and stayed uncommitted until then. They were not changed after it.
 
 **Approvals:**
-Approved by user 2026-12-25T16:01:52Z: "approved". That is the time of the reply in Session History; the architect recorded the decision at 16:02:06Z. It answered a request to approve the seven-day default for implementation and testing. Installation, publication and merge are not approved.
+Approved by user 2026-12-25T16:01:52Z: "approved". That is the time of the owner's reply in Session History. The architect forwarded it at 16:02:06Z. It answered a request to approve the seven-day default for implementation and testing. Installation, publication and merge are not approved.
 
 **State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: Pallium manager and architect reviews over Relay, 2026-12-25: technical GO from both on the code and test change. No finding on the shared default, omitted and explicit values, the deadline or the kept 24-hour retries.
+Reviewed revision: 647e61f553ab5409c990fe38451f5dfbc31917b3. Later commits change only this record.
+Verification adequacy: the reviewers read the code and reused the reported runs. The one failing test is unrelated and fails on the baseline too. The full suite, the redline check and the human result review are still open.
 
 ## Results
 
