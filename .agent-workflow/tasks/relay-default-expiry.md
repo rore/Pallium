@@ -56,7 +56,7 @@ Control -> the changed tests fail on the previous constant
 Existing behavior -> the Relay, wake, dashboard and MCP test files that deal with expiry; the full suite in CI
 
 **Plan review:**
-The architect gave a design GO on 2026-12-25 for this default, with the constraints and test cases above. The manager's workflow review is pending.
+Agent technical review: Pallium architect review over Relay, 2026-12-25: design GO for this default, with the constraints and test cases above. The code, test and documentation edits were drafted at about 15:05Z that day, before the owner's approval at 16:01Z, and stayed uncommitted until then. They were not changed after it.
 
 **Approvals:**
 Approved by user 2026-12-25T16:01:52Z: "approved". It answered a request to approve the seven-day default for implementation and testing. Installation, publication and merge are not approved.
