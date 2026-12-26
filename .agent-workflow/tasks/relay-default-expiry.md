@@ -59,7 +59,7 @@ Existing behavior -> the Relay, wake, dashboard and MCP test files that deal wit
 Agent technical review: Pallium architect review over Relay, 2026-12-25, before the approval: design GO for this default, with the constraints and test cases above. The code, test and documentation edits were drafted at about 15:05Z that day, before the owner's approval at 16:01Z, and stayed uncommitted until then. They were not changed after it.
 
 **Approvals:**
-Approved by user 2026-12-25T16:01:52Z: "approved". That is the time of the owner's reply in Session History. The architect forwarded it at 16:02:06Z. It answered a request to approve the seven-day default for implementation and testing. Installation, publication and merge are not approved.
+Approved by user 2026-12-25T16:01:52Z: "approved". The architect forwarded the reply at 16:02:06Z. This approval covered implementation and testing. The later result disposition below was separate.
 
 **State:** Ready for review
 <!-- agent-workflow:end -->
@@ -68,9 +68,13 @@ Approved by user 2026-12-25T16:01:52Z: "approved". That is the time of the owner
 
 Agent technical review: Pallium manager and architect reviews over Relay, 2026-12-25: technical GO from both on the code and test change. No finding on the shared default, omitted and explicit values, the deadline or the kept 24-hour retries.
 Reviewed revision: 647e61f553ab5409c990fe38451f5dfbc31917b3. Later commits change only this record.
-Verification adequacy: the reviewers read the code and reused the reported runs. The one failing test is unrelated and fails on the baseline too. The full suite, the redline check and the human result review are still open.
+Verification adequacy: the reviewers read the code and reused the reported runs. The local limiter failure also reproduced on the unchanged baseline. Hosted workflow and Redline passed; required Linux CI remains red as described below.
+
+Human result review: On December 26 the owner directed the team to complete the reviewed rollout after the architect reported the tested seven-day result and proposed deployment after final validation. The manager reconciled that direction with the unchanged implementation at `647e61f5`. Reuse it for this result. Required PR checks still apply.
 
 ## Results
 
 - On Windows, in four groups of Relay, wake, dashboard and MCP test files: 2,130 passed, 2 skipped, 1 failed. The failing test, `test_capacity_limiter_reserves_released_token_for_waiting_borrower`, fails the same on the unchanged baseline.
-- The full suite and Linux were not run.
+- [Hosted CI at `282d30b2`](https://github.com/rore/Pallium/actions/runs/51936689386) passed Python 3.13, including all 17 changed-function HTTP and MCP expiry cases, and Windows smoke. Both Python 3.12 attempts passed all six changed HTTP cases and did not reach MCP. The first attempt failed in OpenCode context restore (`relay_busy`) and passed the Codex and Hermes cases that failed on retry. The retry did not reach OpenCode context restore.
+- Archived JUnit reports for [both](https://github.com/rore/Pallium/actions/runs/51599287613) [baseline runs](https://github.com/rore/Pallium/actions/runs/51795116149) at `dd1c6480` show all three individual failure cases passed on both Linux versions. Other baseline cases failed. This compares existing runs; it does not establish a controlled reproduction or clear required CI. The Codex fixture substitutes turn and ACK. Hermes exceeded the SQLite setup budget before the next send.
+- The architect installed the unchanged expiry runtime with the reviewed close-only fix after 32 focused composition checks. Paired backup, restart, source readback and health checks passed. This was a local rollout over existing overlays; #500 is still a draft and has not merged.
