@@ -844,6 +844,7 @@ async function callerFixture(options = {}) {
     calls, trace, native, hooks, history, retired, dispose, listed: () => listed, eventRetired: () => eventRetired,
     emit: async (event) => { events.push(event); eventReady?.(); await pause(); },
     waits,
+    releaseWait: () => { const resolve = hint; hint = null; resolve?.([]); },
     timer: async () => { interval(); await pause(); }, // time passes, no hint
     tick: async () => {
       const resolve = hint; hint = null;
@@ -1608,6 +1609,175 @@ async function contextOutageFixture(t, options = {}) {
 
 const firstClaim = () => outageResponse({
   session: relaySession, wake: snapshot(), deliveries: [{ ...delivery, state: "claimed" }], restored: false,
+});
+
+for (const scenario of ["poll-first", "enroll-first", "busy", "busy without poll", "rejected poll", "prior poll", "fallback enroll",
+  "permanent", "invalid", "replacement", "higher scope", "wrong attempt", "second 409", "cutoff",
+  "unconfirmed poll-first", "unconfirmed enroll-first"]) {
+  test(`direct post-ACK registration recovery: ${scenario}`, async (t) => {
+    const enrollment = barrier(), polling = barrier();
+    const fallback = barrier();
+    const pollBeforeContext = ["prior poll", "fallback enroll"].includes(scenario);
+    const unconfirmed = scenario.startsWith("unconfirmed");
+    const registrationMissing = () => outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+    const f = await contextOutageFixture(t, {
+      confirm: unconfirmed ? "admitted" : undefined,
+      reply: (attempt, _body, _init, restored) => {
+        if (attempt === 1 || scenario === "second 409") return registrationMissing();
+        if (unconfirmed) return outageResponse({ session: relaySession, wake: f.known, deliveries: [delivery], restored: false });
+        if (scenario === "wrong attempt") {
+          const response = restored();
+          response.deliveries[0].attempts++;
+          return outageResponse(response);
+        }
+      },
+      enroll: async () => {
+        if (scenario === "fallback enroll" && f.enrollments() === 1) {
+          await fallback.wait();
+          return outageResponse({ session: relaySession, wake: f.known });
+        }
+        await enrollment.wait();
+        if (["busy", "busy without poll", "rejected poll", "prior poll", "fallback enroll"].includes(scenario))
+          return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+        if (scenario === "permanent") return outageResponse({ detail: "refused" }, 422);
+        if (scenario === "invalid") return outageResponse({ session: relaySession, wake: null });
+        const session = scenario === "higher scope" ? { ...relaySession, scope_generation: 1 } : relaySession;
+        return outageResponse({ session, wake: f.known, wait_token: "guarded-enrollment" });
+      },
+      poll: async () => {
+        await polling.wait();
+        if (scenario === "fallback enroll") return registrationMissing();
+        const wake = scenario === "replacement" ? snapshot({
+          generation: 2, native_input_id: "msg_successor", delivery_id: "relay-delivery-" + "c".repeat(32),
+          admitted: true,
+        }) : f.known;
+        const session = scenario === "rejected poll" ? { ...relaySession, destination_health: "closed" } : relaySession;
+        return outageResponse({ session, wake });
+      },
+    });
+    const user = projectedWake();
+    let tick, result;
+    try {
+      if (pollBeforeContext) {
+        tick = f.tick();
+        await polling.entered;
+        polling.release();
+        if (scenario === "fallback enroll") await fallback.entered;
+        else { await outageFlush(); await f.advance(20); await tick; }
+      }
+      result = f.run(user).then(() => null, (error) => error);
+      await enrollment.entered;
+      if (scenario === "fallback enroll") {
+        fallback.release();
+        await outageFlush();
+      } else if (!pollBeforeContext && !["busy without poll", "cutoff"].includes(scenario)) {
+        tick = f.tick();
+        await polling.entered;
+        if (scenario.endsWith("enroll-first")) {
+          enrollment.release();
+          await outageUntil(() => f.attempts() === 2);
+        }
+        polling.release();
+        await outageFlush();
+      }
+      if (scenario === "cutoff") await f.advance(120000);
+      enrollment.release();
+      await outageFlush();
+      await f.advance(20);
+      await tick;
+      if (scenario === "busy") await f.advance(2500);
+
+      const succeeds = ["poll-first", "enroll-first", "busy", "unconfirmed enroll-first"].includes(scenario);
+      const error = await result;
+      if (succeeds) {
+        assert.ifError(error);
+        assert.equal(user.content.filter(({ text }) => text?.includes("שלום wake payload")).length, 1);
+      } else {
+        assert.ok(error, "continuation must refuse");
+        assert.equal(user.content.length, 1);
+      }
+      const sendsSecondContext = succeeds || ["wrong attempt", "second 409"].includes(scenario);
+      assert.equal(f.attempts(), sendsSecondContext ? 2 : 1);
+      assert.equal(f.enrollments(), scenario === "fallback enroll" ? 2 : 1);
+      assert.equal(f.acks(), scenario === "unconfirmed poll-first" ? 0 : 1);
+      assert.deepEqual(f.native.prompt, []);
+      assert.equal(f.calls.filter(({ body }) => body.operation === "issue").length, 0);
+      // Observe the next actual wait, including the positive publication control.
+      const waitsBefore = f.waits.length;
+      f.releaseWait();
+      await outageUntil(() => f.waits.length > waitsBefore);
+      assert.equal(f.waits.at(-1).wait_token, scenario.endsWith("enroll-first")
+        ? "guarded-enrollment" : "fixture-wait-token");
+      if (scenario === "higher scope") {
+        const pollsBefore = f.calls.filter(({ body }) => body.operation === "poll").length;
+        const maintenance = f.timer();
+        await outageFlush();
+        await f.advance(20);
+        await maintenance;
+        assert.equal(f.calls.filter(({ body }) => body.operation === "poll").length, pollsBefore,
+          "higher scope retires the old active wake");
+      }
+    } finally {
+      enrollment.release();
+      polling.release();
+      fallback.release();
+      await f.close();
+      await tick;
+      await result;
+    }
+  });
+}
+
+test("direct post-ACK registration recovery refuses a poll applied after busy enrollment settles", async (t) => {
+  const initial = barrier(), resume = barrier();
+  const f = await contextOutageFixture(t, {
+    reply: async (attempt) => {
+      if (attempt !== 1) return;
+      await initial.wait();
+      return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+    },
+    enroll: () => outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503),
+  });
+  const user = projectedWake();
+  const result = f.run(user).then(() => null, (error) => error);
+  try {
+    await initial.entered;
+    const race = Promise.race;
+    // The context read is already waiting. Pause its next guarded wait after
+    // the enrollment promise settles, before the hook can use that result.
+    const held = t.mock.method(Promise, "race", function (promises) {
+      held.mock.restore();
+      return race.call(this, promises).then(async (value) => {
+        assert.equal(f.enrollments(), 1);
+        assert.equal(value, undefined);
+        await resume.wait();
+        return value;
+      });
+    });
+    initial.release();
+    await resume.entered;
+    const pollsBefore = f.calls.filter(({ body }) => body.operation === "poll").length;
+    const tick = f.timer();
+    await outageFlush();
+    await f.advance(20);
+    await tick;
+    assert.equal(f.calls.filter(({ body }) => body.operation === "poll").length, pollsBefore + 1);
+    assert.equal(f.attempts(), 1);
+    resume.release();
+    await outageFlush();
+    await f.advance(2500);
+    assert.match((await result)?.message ?? "", /registration recovery refused/);
+    assert.equal(f.attempts(), 1, "a poll after enrollment cannot authorize another context lookup");
+    assert.equal(user.content.length, 1);
+    assert.equal(f.acks(), 1);
+    assert.deepEqual(f.native.prompt, []);
+    assert.equal(f.calls.filter(({ body }) => body.operation === "issue").length, 0);
+  } finally {
+    initial.release();
+    resume.release();
+    await f.close();
+    await result;
+  }
 });
 
 test("first exact context retries typed writer refusal once", async (t) => {
