@@ -11,13 +11,13 @@ A Claude Code session whose move to another project is refused, because the dest
 The handling of a saved move in `relay_turn` in the Claude Code hook helper, focused tests, and this Work Record.
 
 **Constraints:**
-A saved move is given up only when a read shows a different address of the same session in its exact destination, the service then accepts a turn for the exact confirmed address and generation, and the local state is saved. Otherwise the saved move stays. This applies only back in the move's own source project. A Stop never replays a move to another project, never claims mail and never changes the saved move. No HTTP error handling change. In the occupied project the hook fails closed. Existing deadlines and claim budgets stay. No service, schema, route or saved-format change. No Codex, endpoint-merge or MCP change.
+A saved move is given up only when a read shows a different address of the same session in its exact destination, the service then accepts a turn for the exact confirmed address and generation, and the local state is saved. Otherwise the saved move stays and nothing is armed. This applies only back in the move's own source project. A Stop never replays a move to another project and never claims mail. No HTTP error handling change and no change to wake admission or its pending-move guard. In the occupied project the hook fails closed. Existing deadlines and claim budgets stay. No service, schema, route or saved-format change. No Codex, endpoint-merge or MCP change.
 
 **Completion criteria:**
-With a refused move saved, a Stop back in the confirmed project registers an idle state bound to the exact confirmed address and generation, and leaves the saved move unchanged. The next natural prompt settles the move and delivers that address's mail once. A committed move whose answer was lost still completes. Neither address, its mail or its generation changes because of a refusal. All existing tests pass unmodified.
+With a refused move saved, a Stop back in the confirmed project settles it and registers an idle state bound to the exact confirmed address and generation. Two later messages then each cause one tagged wake and are each delivered once, with no typed prompt. A natural prompt back home recovers in the same way. A committed move whose answer was lost still completes. Neither address, its mail or its generation changes because of a refusal. All existing tests pass unmodified.
 
 **Requirement baseline:**
-{"source": "work-record-initial", "outcome": "A Claude Code session whose move to another project is refused, because the destination already holds its other Relay address, is served and woken again once it is back in its confirmed project.", "scope": "The handling of a saved move in `relay_turn` in the Claude Code hook helper, focused tests, and this Work Record.", "constraints": "A saved move is given up only when a read shows a different address of the same session in its exact destination, the service then accepts a turn for the exact confirmed address and generation, and the local state is saved. Otherwise the saved move stays. This applies only back in the move's own source project. A Stop never replays a move to another project, never claims mail and never changes the saved move. No HTTP error handling change. In the occupied project the hook fails closed. Existing deadlines and claim budgets stay. No service, schema, route or saved-format change. No Codex, endpoint-merge or MCP change.", "completion_criteria": "With a refused move saved, a Stop back in the confirmed project registers an idle state bound to the exact confirmed address and generation, and leaves the saved move unchanged. The next natural prompt settles the move and delivers that address's mail once. A committed move whose answer was lost still completes. Neither address, its mail or its generation changes because of a refusal. All existing tests pass unmodified."}
+{"source": "work-record-initial", "outcome": "A Claude Code session whose move to another project is refused, because the destination already holds its other Relay address, is served and woken again once it is back in its confirmed project.", "scope": "The handling of a saved move in `relay_turn` in the Claude Code hook helper, focused tests, and this Work Record.", "constraints": "A saved move is given up only when a read shows a different address of the same session in its exact destination, the service then accepts a turn for the exact confirmed address and generation, and the local state is saved. Otherwise the saved move stays and nothing is armed. This applies only back in the move's own source project. A Stop never replays a move to another project and never claims mail. No HTTP error handling change and no change to wake admission or its pending-move guard. In the occupied project the hook fails closed. Existing deadlines and claim budgets stay. No service, schema, route or saved-format change. No Codex, endpoint-merge or MCP change.", "completion_criteria": "With a refused move saved, a Stop back in the confirmed project settles it and registers an idle state bound to the exact confirmed address and generation. Two later messages then each cause one tagged wake and are each delivered once, with no typed prompt. A natural prompt back home recovers in the same way. A committed move whose answer was lost still completes. Neither address, its mail or its generation changes because of a refusal. All existing tests pass unmodified."}
 
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}
@@ -45,37 +45,39 @@ Baseline `dd1c6480`. Tracked as RW-039.
 
 **Plan:**
 All steps run under the existing session lock and need a saved move whose source, address and generation equal the confirmed ones, with the current project equal to that source.
-1. Natural prompt: read the exact destination for this session.
-   - A different address is there: skip the replay. Send the normal turn for the confirmed address with the one normal claim budget. The saved move is dropped only by the state write that follows an accepted answer.
-   - Anything else (empty, the same address, malformed, failed read): replay the saved move as today.
-2. Stop: send the existing one-character metadata request for the confirmed address and bind idle to the answer. Do not read, replay, change or remove the saved move. A timed-out move can still commit later; the bound idle state then wakes nothing.
-3. Every other case is unchanged: the occupied project, a third project, and a saved move that does not match the confirmed address.
+1. Read the exact destination for this session. A different address there proves that the saved move never committed. Any other result keeps today's behavior: a natural prompt replays the move, a Stop sends nothing.
+2. With that proof, skip the replay and send the normal turn for the confirmed address: with the one claim budget on a prompt, metadata only on a Stop. The state write after an accepted answer drops the saved move. If the answer or the write fails, the saved move stays.
+3. A Stop then binds idle to the answer as today.
 
-Cost: one extra read on a prompt that has such a saved move. No cost otherwise.
+The Stop must settle the move itself. A saved move makes the hook omit the binding from the admission of a tagged wake. The service then never settles that wake, and every later message is blocked. Settling first avoids a change to wake admission.
+
+Cost: one extra read on a prompt or Stop that has such a saved move. No cost otherwise.
+
+What an accepted turn proves: the address is in the confirmed project at the confirmed generation. It does not prove that the address was healthy before; the turn also makes an unreachable address active again, as any turn does today.
 
 Known limits:
 - Staying in the occupied project gives no mail and no wake there. That is deliberate.
-- Going from the occupied project straight to a third project stays stuck as today until the session returns to its confirmed project. The same proof would cover it, but it is outside the reviewed scope.
-- If the destination is free again, a prompt back home replays the old move there and then moves back, as today.
+- Going from the occupied project straight to a third project stays stuck as today until the session returns to its confirmed project.
+- If the destination is free again, a Stop back home arms nothing. The next natural prompt replays the old move and moves back, as today.
 
 **Verification plan:**
-Stop alone, back home, no prompt before it -> one accepted metadata request, idle bound, state file byte-identical, then one wake and one delivery
+Stop alone, back home, no prompt before it -> one read, one metadata request, saved move gone, idle bound
+Then two later messages with the real tagged frame, prompt ID and ACK -> one wake, one delivery and one return to idle for each
 Prompt back home -> one read, no replay, one claim; both addresses and the other project's mail unchanged; saved move gone
+Destination read empty, failed, malformed or for another identity -> state file byte-identical; Stop sends nothing; the prompt replays as today
+Turn refused, timed out or home address moved after the proof -> state file byte-identical, nothing armed
 Destination address closed or unreachable -> same recovery as an active one
-Destination read empty, failed, malformed or showing the same address -> no early drop; the existing replay runs
-Turn refused, timed out or malformed after the proof -> state file byte-identical, no mail shown
 Failed state write -> saved move kept, no mail shown
 Occupied project -> nothing claimed, idle or woken; the saved move stays
 Third project -> unchanged from the baseline, for Stop and for the prompt
 Committed move with lost answers, then home -> Stop arms nothing; the prompt completes both moves
-Move that commits after the home Stop -> the old idle state wakes nothing; the next prompt delivers
 Address closed or moved between the read and the turn -> the service refuses; the saved move stays
 Control -> the recovery cases fail on the unchanged baseline
 Existing behavior -> Claude, Codex, shared-hook and scope-move test files unmodified; the full suite in CI
 Installed acceptance -> the affected session finishes its work and receives a distinct later message unattended; owned by the architect
 
 **Plan review:**
-Agent technical review: Pallium architect over Relay, 2026-12-26: changes required on the first plan (`4af30c41`): Claude only, no decision on a 409 alone, prove the occupying address with a read, no replay at Stop. The manager asked for the same revision. This revision follows that direction and is not reviewed yet.
+Agent technical review: Pallium architect over Relay, 2026-12-26: changes required on the first plan (`4af30c41`): Claude only, no decision on a 409 alone, prove the occupying address with a read, no replay at Stop. The manager asked for the same revision. Changes required on the second plan (`6dc4865e`): cover real tagged wakes and a second message. This plan answers both and is not reviewed yet.
 
 **Approvals:**
 Pending.
@@ -90,9 +92,9 @@ Throwaway copies of the baseline. No product or test file on this branch has cha
 | Prototype | New cases | Existing related tests |
 |---|---|---|
 | First plan (`4af30c41`): any 409, Claude and Codex | baseline 7 of 11 failed; with it 1 failed (staying in the occupied project) | 953 passed, 2 skipped |
-| Second plan (`6dc4865e`): exact 409 text plus a read of the confirmed address, Claude only | baseline 21 of 24 failed; with it all passed | 953 passed, 2 skipped, before a last small edit; affected files passed again after it |
+| Second plan (`6dc4865e`): exact 409 text plus a read of the confirmed address, Claude only | baseline 21 of 24 failed; with it all passed, but with untagged wakes and one message | 953 passed, 2 skipped, before a last small edit; affected files passed again after it |
+| This plan | baseline 4 of 22 failed; with it all passed. The other 18 are controls for behavior that must not change | the scope-move and wake-admission files: 49 passed |
 
-- Step 2 of this plan is unchanged from the second prototype. In its Stop-only case the saved move and the refused destination were in place and no prompt ran first. Stop sent one same-project request and got 200. The state file stayed byte-identical and idle was registered. One later message caused one wake and was delivered once.
-- Step 1 replaces the 409 handling of the second prototype and has not been run.
+- The second prototype armed idle at Stop and kept the saved move. With real tagged wakes its first message was delivered, but the wake was still held after the acknowledgment (three of three runs). A held wake blocks later ones. The architect found this gap in review.
 - The Codex helper showed the same loop in the first prototype. It is follow-up evidence only.
-- Not run: the full suite, Linux and a native session.
+- Not run: the full suite, the wider related files on this version, Linux and a native session.
