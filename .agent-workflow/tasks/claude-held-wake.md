@@ -94,7 +94,7 @@ Result review of `2c3f7afd` and `74592c63` by the architect on Dec 26: changes r
 Installed-port review of `013f6a8a` by the architect on Dec 26: the native run is accepted for its path, and a correction is required. The exception also covered an unanswered turn that stays in the same project. It must cover only a refused move to another project. Only a session's own mod may look past an unanswered turn in the same project. Sending an already valid waiting confirmation again is a separate case and stays.
 
 **Approvals:**
-Approved by user 2026-12-26T15:02:33Z: general authorization to fix delivery problems. The original Work Record retains the exact wording privately. It predates this plan. Specific human plan and result review remain open.
+Blocked. General authorization predates this plan. The previous public summary did not establish the required human plan approval. Private evidence stays outside this record. Human plan and result review remain open.
 
 **State:** Blocked
 <!-- agent-workflow:end -->
@@ -120,6 +120,8 @@ The native peer run below used the earlier adapter on the unchanged
 cross-project path. It does not establish standalone completion of the
 failed task, native mod behavior or recovery of an existing held frame.
 Release remains blocked on the dependency, CI and human reviews.
+The forward privacy correction from #501 (`16e00f66`) also applies here.
+Neither public record provides the required verbatim approval evidence.
 
 ## Correction and chronology
 
