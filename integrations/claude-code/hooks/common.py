@@ -1601,8 +1601,70 @@ def _wake_intent_path(
     )
 
 
-def _write_wake_intent(payload: dict[str, object]) -> bool:
-    """Durably publish the exact registration before its loopback request."""
+def _same_json(left: object, right: object) -> bool:
+    """Equality that keeps false, 0 and 0.0 apart."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _holds_wake_frame(payload: dict[str, object]) -> bool:
+    """Whether the service's saved state still holds this exact frame for this process.
+
+    Call it under the intent lock: every registration is applied under that same lock.
+    """
+    row, state = _saved_wake_row(payload["session_ref"], payload["container_ref"]) or ({}, {})
+    frames = state.get("frame_ids")
+    return (
+        row.get("state") == "wake_inflight" and isinstance(frames, dict)
+        and all(row[key] == payload[key] for key in ("socket_path", "token"))
+        and row.get("recipient_endpoint_id") == payload["bound_endpoint_id"]
+        and _same_json(frames.get(row["delivery_id"]), {
+            "frame_id": payload["frame_id"], "socket_path": payload["socket_path"],
+            "endpoint_id": payload["bound_endpoint_id"], "scope_generation": payload["bound_scope_generation"],
+        })
+    )
+
+
+def _may_confirm_wake_frame(payload: dict[str, object], target: Path) -> bool:
+    """Whether the service still holds this exact frame for this process, with nothing newer waiting."""
+    if target.exists():
+        # Only a well-formed plain registration of this process, or this same confirmation, may go.
+        pending = _read_wake_intent(target) or {}
+        plain = {key: value for key, value in payload.items() if key != "frame_id"}
+        if "bound_endpoint_id" not in pending and "bound_scope_generation" not in pending:
+            del plain["bound_endpoint_id"], plain["bound_scope_generation"]
+        plain |= {key: pending.get(key) for key in ("idle", "intent_id")}
+        if not (
+            _same_json(pending, payload) or type(plain["idle"]) is bool
+            and _credential_value(plain["intent_id"], 128) and _same_json(pending, plain)
+        ):
+            return False
+    return _holds_wake_frame(payload)
+
+
+def _keep_waiting_completion(payload: dict[str, object], waiting: dict[str, object]) -> bool:
+    """Take along the frame of this process's waiting idle, its only proof. False: leave that idle in place.
+
+    Call it under the intent lock.
+    """
+    binding = {key: waiting.get(key) for key in ("bound_endpoint_id", "bound_scope_generation")}
+    completion = {
+        **{key: payload[key] for key in ("runtime", "session_ref", "container_ref", "socket_path", "token")},
+        **binding, "idle": True, "intent_id": waiting.get("intent_id"), "frame_id": waiting.get("frame_id"),
+    }
+    if not _same_json(waiting, completion) or not _holds_wake_frame(completion):
+        return True
+    if payload["idle"] is True and not _same_json(binding, {key: payload.get(key) for key in binding}):
+        return False
+    payload.update(binding, frame_id=completion["frame_id"])
+    return True
+
+
+def _write_wake_intent(payload: dict[str, object], *, guard: Callable[[Path], bool] | None = None) -> bool:
+    """Durably publish the exact registration before its loopback request.
+
+    ``guard`` decides under the lock, in place of the usual rule for a waiting registration.
+    Without it ``payload`` may take over the frame of a waiting idle, and must be sent as it is then.
+    """
     identity = tuple(
         payload.get(key)
         for key in ("runtime", "session_ref", "container_ref")
@@ -1628,23 +1690,33 @@ def _write_wake_intent(payload: dict[str, object]) -> bool:
             return False
         temporary = target.with_name(target.name + ".tmp")
         try:
+            if guard is not None and not guard(target):
+                return False
             if payload.get("closed") is True and "expected_admission_id" in payload and target.exists():
                 # Preserve every pending intent; reconciliation arbitrates the captured admission.
                 return False
-            if payload.get("closed") is not True and target.exists():
+            if guard is None and payload.get("closed") is not True and target.exists():
                 existing = _read_wake_intent(target)
                 if existing is None:
                     return False
                 if existing.get("idle") is False and existing.get("frame_id") is not None:
                     # Let the service settle this native admission before replacing it.
                     return existing == payload
+                if existing.get("frame_id") is not None and "frame_id" not in payload and (
+                    not _keep_waiting_completion(payload, existing)
+                ):
+                    return False
             temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
             if os.name != "nt":
                 try:
                     os.chmod(temporary, 0o600)
                 except OSError:
                     pass
-            os.replace(temporary, target)
+            try:
+                os.replace(temporary, target)
+            except PermissionError:
+                # On Windows an open reader, such as the service's own pass, refuses the plain call.
+                _replace_atomic_state_file(temporary, target)
             return True
         except (OSError, TypeError, ValueError):
             try:
@@ -1688,25 +1760,107 @@ def register_claude_wake(
     bound = _confirmed_wake_binding(session_ref, container_ref) if idle is True or frame_id is not None else None
     prompt_key = source_turn_key(prompt_id)
     intent_id = _wake_frame_intent_id(frame_id, prompt_key) if frame_id and prompt_key else None
+    if idle is True and prompt_key and CLAUDE_WAKE_INTENTS_DIR is not None and claude_wake_credentials_usable():
+        waiting = _waiting_confirmation(session_ref, container_ref, prompt_key)
+        if waiting is not None:
+            return _end_unconfirmed_wake_turn(waiting)
+    guard = None
+    if bound is None and intent_id is not None and idle is False:
+        # An unbound admission would leave this frame held, and every later wake with it.
+        bound = _confirmed_wake_binding(session_ref, container_ref, True)
+        guard = _may_confirm_wake_frame if bound is not None else None
     return _register_claude_wake(
         session_ref, container_ref, idle=idle, bound=bound, frame_id=frame_id, intent_id=intent_id,
+        guard=guard,
     )
 
 
-def _confirmed_wake_binding(session_ref: object, container_ref: object) -> tuple[str, int] | None:
+def _end_unconfirmed_wake_turn(waiting: dict[str, object]) -> bool:
+    """End a woken turn whose own confirmation never reached the service, with one request.
+
+    That request also ends idle once no move is saved. Before that it only confirms the wake.
+    """
+    session_ref, container_ref = waiting["session_ref"], waiting["container_ref"]
+    authority = waiting["bound_endpoint_id"], waiting["bound_scope_generation"]
+    sid = _safe_session_id(session_ref)
+    lock_file = _acquire_session_lock(sid) if sid is not None else None
+    if lock_file is None:
+        return False
+    try:
+        if _confirmed_wake_binding(session_ref, container_ref) == authority:
+            payload = {**waiting, "idle": True, "intent_id": uuid.uuid4().hex}
+        elif _confirmed_wake_binding(session_ref, container_ref, True, True) == authority:
+            payload = waiting
+        else:
+            return False
+        if not _write_wake_intent(payload, guard=lambda target: (
+            _same_json(_read_wake_intent(target), waiting) and _holds_wake_frame(waiting)
+        )):
+            return False
+    finally:
+        _release_session_lock(lock_file)
+    return _post_claude_wake_registration(payload, bound=True)
+
+
+def _waiting_confirmation(session_ref: object, container_ref: object, prompt_key: str) -> dict[str, object] | None:
+    """This process's own confirmation of this prompt's wake frame, still waiting to reach the service."""
+    if not isinstance(session_ref, str) or not isinstance(container_ref, str):
+        return None
+    waiting = _read_wake_intent(_wake_intent_path("claude-code", session_ref, container_ref)) or {}
+    frame_id, endpoint_id, generation = (
+        waiting.get(key) for key in ("frame_id", "bound_endpoint_id", "bound_scope_generation")
+    )
+    return waiting if (
+        isinstance(frame_id, str) and re.fullmatch(r"[0-9a-f]{32}", frame_id)
+        and isinstance(endpoint_id, str) and re.fullmatch(r"relay-session-[0-9a-f]{32}", endpoint_id)
+        and type(generation) is int and generation >= 0 and _same_json(waiting, {
+            "runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref,
+            "socket_path": os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"),
+            "token": os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN"), "idle": False,
+            "intent_id": _wake_frame_intent_id(frame_id, prompt_key), "frame_id": frame_id,
+            "bound_endpoint_id": endpoint_id, "bound_scope_generation": generation,
+        })
+    ) else None
+
+
+def _confirmed_wake_binding(
+    session_ref: object, container_ref: object, past_saved_move: bool = False, same_project: bool = False,
+) -> tuple[str, int] | None:
     sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
     state = (_read_session_state(sid) or {}) if sid is not None else {}
     endpoint_id = state.get("last_confirmed_endpoint_id")
     generation = state.get("last_confirmed_scope_generation")
     if (
         state.get("last_confirmed_wake_binding") is True
-        and state.get("relay_turn_intent") is None
+        and (state.get("relay_turn_intent") is None or past_saved_move and _is_saved_move_from(
+            state["relay_turn_intent"], container_ref, endpoint_id, generation,
+        ) and (same_project or state["relay_turn_intent"]["destination_container_ref"] != container_ref))
         and state.get("last_confirmed_container_ref") == container_ref
         and isinstance(endpoint_id, str) and re.fullmatch(r"relay-session-[0-9a-f]{32}", endpoint_id)
         and type(generation) is int and generation >= 0
     ):
         return endpoint_id, generation
     return None
+
+
+def _is_project_ref(value: object) -> bool:
+    return (
+        isinstance(value, str) and 1 <= len(value) <= 512 and value == value.strip()
+        and not re.match(r"^(?:[A-Za-z]:[\\/]|/|\\\\)", value)
+        and not re.search(r"[\ud800-\udfff]", value) and _safe_scope_value(value) is not None
+    )
+
+
+def _is_saved_move_from(intent: object, container_ref: object, endpoint_id: object, generation: object) -> bool:
+    """Whether an unanswered turn left exactly this confirmed authority."""
+    destination = intent.get("destination_container_ref") if isinstance(intent, dict) else None
+    return (
+        _is_project_ref(destination) and type(intent.get("scope_generation")) is int
+        and intent == {
+            "runtime": "claude-code", "source_container_ref": container_ref,
+            "destination_container_ref": destination, "endpoint_id": endpoint_id, "scope_generation": generation,
+        }
+    )
 
 
 def recover_claude_wake_admission(session_ref: str, container_ref: str, prompt_id: object) -> bool:
@@ -1754,6 +1908,7 @@ def _register_claude_wake(
     bound: tuple[str, int] | None = None,
     frame_id: str | None = None,
     intent_id: str | None = None,
+    guard: Callable[[dict[str, object], Path], bool] | None = None,
 ) -> bool:
     socket_path = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
     token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
@@ -1779,9 +1934,10 @@ def _register_claude_wake(
     if len(json.dumps(body_data).encode("utf-8")) > _CREDENTIAL_BODY_MAX_BYTES:
         close_claude_wake(session_ref, container_ref, credential_loss=True)
         return False
-    if not _write_wake_intent(body_data):
+    options = {} if guard is None else {"guard": lambda target: guard(body_data, target)}
+    if not _write_wake_intent(body_data, **options):
         return False
-    return _post_claude_wake_registration(body_data, bound=bound is not None)
+    return _post_claude_wake_registration(body_data, bound="bound_endpoint_id" in body_data)
 
 
 def _post_claude_wake_registration(payload: dict[str, object], *, bound: bool) -> bool:
@@ -1869,47 +2025,48 @@ def claude_scope_move_then_bind_idle(
         session_ref, container_ref, session.get("endpoint_id"), session.get("scope_generation"),
     ) else "unknown"
 
-def _captured_wake_admission(session_ref: str, container_ref: str) -> tuple[bool, str | None]:
+def _saved_wake_row(session_ref: object, container_ref: object) -> tuple[dict[str, object], dict[str, object]] | None:
+    """The one saved row of this scope with the whole state, or None unless all of it is well formed."""
     if CLAUDE_WAKE_DIR is None or not _wake_binding_matches_service():
-        return False, None
+        return None
     try:
         with _open_atomic_state_file(CLAUDE_WAKE_DIR / "capabilities.json") as stream:
             text = stream.read()
         raw = json.loads(text)
         if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("registrations"), list):
-            return False, None
+            return None
         required = {
             "runtime", "session_ref", "container_ref", "socket_path", "token", "generation",
             "expires_at", "idle", "state", "delivery_id", "attempted_at",
         }
         seen, matches = set(), []
         if len(raw["registrations"]) > 256:
-            return False, None
+            return None
         for row in raw["registrations"]:
             if not isinstance(row, dict) or not required <= set(row) or set(row) - required - {
                 "recipient_endpoint_id", "admission_id", "bound_endpoint_id", "bound_scope_generation",
             }:
-                return False, None
+                return None
             if ("bound_endpoint_id" in row) != ("bound_scope_generation" in row) or ("bound_endpoint_id" in row and not (
                 isinstance(row["bound_endpoint_id"], str)
                 and re.fullmatch(r"relay-session-[0-9a-f]{32}", row["bound_endpoint_id"])
                 and type(row["bound_scope_generation"]) is int and row["bound_scope_generation"] >= 0
             )):
-                return False, None
+                return None
             identity = tuple(row[key] for key in ("runtime", "session_ref", "container_ref", "socket_path", "token"))
             if row["runtime"] != "claude-code" or not all(_credential_value(value, maximum) for value, maximum in zip(identity, _CREDENTIAL_LIMITS, strict=True)):
-                return False, None
+                return None
             scope = identity[:3]
             if scope in seen or type(row["generation"]) is not int or row["generation"] < 0 or type(row["idle"]) is not bool:
-                return False, None
+                return None
             seen.add(scope)
             if type(row["state"]) is not str or row["state"] not in {"idle", "busy", "wake_inflight", "unreachable"} or row["idle"] != (row["state"] == "idle") or type(row["expires_at"]) not in (int, float):
-                return False, None
+                return None
             if "admission_id" in row and not _credential_value(row["admission_id"], 128):
-                return False, None
+                return None
             if row["state"] != "wake_inflight":
                 if any(row.get(key) is not None for key in ("delivery_id", "attempted_at", "recipient_endpoint_id")):
-                    return False, None
+                    return None
             elif (
                 not _credential_value(row["delivery_id"], 128)
                 or type(row["attempted_at"]) not in (int, float)
@@ -1919,18 +2076,20 @@ def _captured_wake_admission(session_ref: str, container_ref: str) -> tuple[bool
                     or re.fullmatch(r"relay-session-[0-9a-f]{32}", row["recipient_endpoint_id"]) is None
                 ))
             ):
-                return False, None
+                return None
             if scope == ("claude-code", session_ref, container_ref):
                 matches.append(row)
         if len(matches) != 1:
-            return False, None
-        row = matches[0]
-        if "admission_id" not in row:
-            return True, None  # Verified old-format row, fenced against a modern replacement.
-        admission = row["admission_id"]
-        return (_credential_value(admission, 128), admission if _credential_value(admission, 128) else None)
+            return None
+        return matches[0], raw
     except (OSError, ValueError):
-        return False, None
+        return None
+
+
+def _captured_wake_admission(session_ref: str, container_ref: str) -> tuple[bool, str | None]:
+    saved = _saved_wake_row(session_ref, container_ref)
+    # A row without an admission is a verified old-format one, fenced against a modern replacement.
+    return (False, None) if saved is None else (True, saved[0].get("admission_id"))
 
 
 def close_claude_wake(session_ref: object, container_ref: object, *, credential_loss: bool = False) -> bool:
@@ -2864,6 +3023,7 @@ def relay_turn(
     request: Callable[..., dict[str, Any] | list[Any] | None] | None = None,
     claude_turn_admission: str | None = None,
     frozen_move: bool = False,
+    legacy_stop: bool = False,
 ) -> dict[str, Any] | None:
     """Serialize a turn, recover durable intent, and confirm its exact scope.
 
@@ -2918,8 +3078,40 @@ def relay_turn(
             if type(intent["scope_generation"]) is not int or intent["scope_generation"] < 0:
                 return None
 
-        if frozen_move and isinstance(intent, dict) and intent["destination_container_ref"] != container_ref:
-            return None  # Intermediate replay belongs to a natural turn.
+        impossible_move = False
+        if isinstance(intent, dict) and intent["destination_container_ref"] != container_ref:
+            # The legacy Stop pickup has a claim budget. Only the metadata-only
+            # Stop path may settle a refused move.
+            if legacy_stop:
+                return None
+            destination = intent["destination_container_ref"]
+            if not _is_project_ref(destination):
+                return None
+            source_scope = (intent["source_container_ref"], intent["endpoint_id"], intent["scope_generation"])
+            address = re.compile(r"relay-session-[0-9a-f]{32}")
+            if (
+                register_session is True and container_ref == source_scope[0]
+                and source_scope == (
+                    state.get("last_confirmed_container_ref"), state.get("last_confirmed_endpoint_id"),
+                    state.get("last_confirmed_scope_generation"),
+                )
+                and isinstance(intent["endpoint_id"], str) and address.fullmatch(intent["endpoint_id"])
+            ):
+                # Back home. One project holds one address per session, so a different one in the
+                # destination now rules this move out. Only the exact turn below confirms home, and
+                # the saved move goes with the state write after it.
+                target = {"runtime": runtime, "session_ref": sid, "container_ref": destination}
+                options = {"timeout": timeout} if deadline is None else {"timeout": timeout, "deadline": deadline}
+                rows = (request or relay_request)("GET", "/relay/sessions", target, **options)
+                row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+                occupant = row.get("endpoint_id")
+                impossible_move = (
+                    isinstance(occupant, str) and address.fullmatch(occupant) is not None
+                    and occupant != intent["endpoint_id"]
+                    and {key: row.get(key) for key in target} == target
+                )
+            if frozen_move and not impossible_move:
+                return None  # Intermediate replay belongs to a natural turn.
 
         # Older hook state persisted only the pin. Read the live old endpoint
         # without claiming messages so a later atomic move keeps its alias and
@@ -2986,7 +3178,7 @@ def relay_turn(
             if not _write_session_state_locked(sid, state):
                 return None
 
-        turn_intent = intent if intent is not None else {
+        turn_intent = intent if intent is not None and not impossible_move else {
             "runtime": runtime,
             "source_container_ref": state.get("last_confirmed_container_ref"),
             "destination_container_ref": container_ref,
@@ -2997,7 +3189,7 @@ def relay_turn(
             destination = turn_intent["destination_container_ref"]
             if not isinstance(destination, str) or _safe_scope_value(destination) is None:
                 return None
-            if state.get("relay_turn_intent") != turn_intent:
+            if not impossible_move and state.get("relay_turn_intent") != turn_intent:
                 state["relay_turn_intent"] = dict(turn_intent)
                 if not _write_session_state_locked(sid, state):
                     return None
@@ -3055,6 +3247,24 @@ def relay_turn(
             session = response.get("session")
             if not isinstance(session, dict):
                 return invalid_response
+            if impossible_move:
+                if "error" in response or session.get("runtime") != runtime or session.get("session_ref") != sid:
+                    return invalid_response
+                deliveries = response.get("deliveries")
+                remaining = response.get("remaining_count")
+                if (
+                    type(remaining) is not int or remaining < 0 or response.get("has_more") is not (remaining > 0)
+                    or not isinstance(deliveries, list)
+                    or any(not isinstance(d, dict) or d.get("recipient_endpoint_id") != endpoint for d in deliveries)
+                ):
+                    return invalid_response
+                _, rendered = format_relay(deliveries, budget_chars=max_chars)
+                if len({d["delivery_id"] for d in rendered}) != len(deliveries):
+                    return invalid_response
+                # An old listener would send Stop on to its claiming fallback.
+                binding = response.get("claude_wake_binding")
+                if frozen_move and (type(binding) is not int or binding != 1 or deliveries):
+                    return invalid_response
             endpoint_id = session.get("endpoint_id")
             confirmed_container = session.get("container_ref")
             generation_value = session.get("scope_generation")
