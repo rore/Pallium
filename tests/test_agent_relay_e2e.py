@@ -791,7 +791,7 @@ def test_default_expiry_exact_deadline_preserves_history_and_rejects_claim_ack_r
     _turn(client, "claude-code", "sender")
     _turn(client, "codex", "target")
     sent = _send(client, "claude-code", "sender", "codex:target", "deadline → 你好").json()
-    clock[0] += timedelta(days=1, seconds=-1)
+    clock[0] += timedelta(days=7, seconds=-1)
     claimed = _turn(client, "codex", "target")["deliveries"][0]
     assert _status(client, sent["message_id"]).json()["deliveries"][0]["state"] == "claimed"
     clock[0] += timedelta(seconds=1)
@@ -821,11 +821,11 @@ def test_delivered_source_after_expiry_allows_one_reply_and_preserves_retry_expi
     source = _send(client, "claude-code", "sender", "codex:target", "source → 你好").json()
     claimed = _turn(client, "codex", "target")["deliveries"][0]
     assert _ack(client, claimed).status_code == 200
-    clock[0] += timedelta(days=1, seconds=1)
+    clock[0] += timedelta(days=7, seconds=1)
     first = _reply(client, claimed["delivery_id"], "answer", receipt=claimed["receipt"])
     assert first.status_code == 200
     reply = _status(client, first.json()["message_id"]).json()
-    assert datetime.fromisoformat(reply["expires_at"]) - datetime.fromisoformat(reply["created_at"]) == timedelta(days=1)
+    assert datetime.fromisoformat(reply["expires_at"]) - datetime.fromisoformat(reply["created_at"]) == timedelta(days=7)
     clock[0] += timedelta(seconds=1)
     again = _reply(client, claimed["delivery_id"], "answer", receipt=claimed["receipt"])
     assert again.status_code == 200
@@ -840,24 +840,24 @@ def test_delivered_source_after_expiry_allows_one_reply_and_preserves_retry_expi
     assert [item["message_id"] for item in _turn(client, "claude-code", "sender")["deliveries"]] == [reply["message_id"]]
 
 
-def test_http_omitted_expiry_defaults_new_send_and_reply_to_one_day(client):
+def test_http_omitted_expiry_defaults_new_send_and_reply_to_seven_days(client):
     _turn(client, "claude-code", "sender")
     _turn(client, "codex", "target")
     sent = _send(client, "claude-code", "sender", "codex:target", "שלום → 你好")
     assert sent.status_code == 200
     original = sent.json()
     assert original["expires_at"] is not None
-    assert datetime.fromisoformat(original["expires_at"]) - datetime.fromisoformat(original["created_at"]) == timedelta(days=1)
+    assert datetime.fromisoformat(original["expires_at"]) - datetime.fromisoformat(original["created_at"]) == timedelta(days=7)
     claimed = _turn(client, "codex", "target")["deliveries"][0]
     reply = _reply(client, claimed["delivery_id"], "answer", receipt=claimed["receipt"])
     assert reply.status_code == 200
     result = _status(client, reply.json()["message_id"]).json()
-    assert datetime.fromisoformat(result["expires_at"]) - datetime.fromisoformat(result["created_at"]) == timedelta(days=1)
+    assert datetime.fromisoformat(result["expires_at"]) - datetime.fromisoformat(result["created_at"]) == timedelta(days=7)
     assert _status(client, original["message_id"]).json()["deliveries"][0]["state"] == "delivered"
 
 
 @pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
-@pytest.mark.parametrize("original_expiry", [None, 600])
+@pytest.mark.parametrize("original_expiry", [None, 600, 86400])  # 86400: the default before it became 7 days
 def test_http_omitted_existing_send_and_reply_preserve_original_ttl(client, original_expiry, request, relay_admission_clock):
     from storage import sqlite_queue
 
