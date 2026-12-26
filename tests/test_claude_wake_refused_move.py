@@ -93,10 +93,12 @@ def stuck(harness, monkeypatch):  # noqa: F811
 
         fresh._urlopen = urlopen
 
-        def request(method, path, body, *, real=fresh.relay_request, **options):
-            result = real(method, path, body, **options)
+        def request(method, path, body, *, real=fresh.relay_request, deadline_for=common["hook_deadline"], **options):
+            options.setdefault("deadline", deadline_for())
             if path == "/relay/sessions":
                 h.reads.append(body["container_ref"])
+            result = real(method, path, body, **options)
+            if path == "/relay/sessions":
                 return h.answer(result) if h.answer else result
             return h.reply(result) if h.reply and path == "/relay/turn" else result
 
@@ -144,9 +146,9 @@ def test_stop_back_home_then_two_unattended_messages(stuck) -> None:
     assert "relay_turn_intent" not in _saved(h) and _home(h) == home and _addresses(h) == addresses
     assert _state(h.registry, A) == "idle" and _state(h.registry, B) is None
     assert [row[1:] for row in _mail(h, h.home)] == [("pending", 0, "")], "the metadata-only Stop claims nothing"
-    for number in (1, 2):
-        if number == 2:
-            _post(h, h.home, A, "mail-2")
+    for number in (1, 2, 3):
+        if number > 1:
+            _post(h, h.home, A, f"mail-{number}")
         h.sweep()
         assert len(h.frames) == number and "[pallium-wake:v1:" in h.frames[-1]
         assert _state(h.registry, A) == "wake_inflight"
@@ -155,10 +157,10 @@ def test_stop_back_home_then_two_unattended_messages(stuck) -> None:
         assert _state(h.registry, A) == "busy", "this frame's own admission settled its wake"
         h.end()
         assert _state(h.registry, A) == "idle"
-    assert len(set(h.frames)) == 2 and [row[1:3] for row in _mail(h, h.home)] == [("delivered", 1)] * 2
+    assert len(set(h.frames)) == 3 and [row[1:3] for row in _mail(h, h.home)] == [("delivered", 1)] * 3
     assert _mail(h, h.other) == other_mail
     h.sweep()
-    assert len(h.frames) == 2
+    assert len(h.frames) == 3
 
 
 def test_prompt_back_home_delivers_without_touching_the_other_address(stuck) -> None:
@@ -213,6 +215,14 @@ def test_without_an_exact_occupant_the_move_stays(stuck, answer) -> None:
 
 @pytest.mark.parametrize("key,value", [
     ("destination_container_ref", "git:github.com/x/bad\nline"),
+    ("destination_container_ref", ""),
+    ("destination_container_ref", "  "),
+    ("destination_container_ref", B + " "),
+    ("destination_container_ref", "/raw/path"),
+    ("destination_container_ref", r"C:\raw\path"),
+    ("destination_container_ref", r"\\host\share"),
+    ("destination_container_ref", "界" * 513),
+    ("destination_container_ref", "git:example/\ud800"),
     ("endpoint_id", OTHER_ID),
     ("scope_generation", 7),
     ("source_container_ref", C),
@@ -225,6 +235,48 @@ def test_a_saved_move_that_is_not_this_exact_address_is_never_read_or_dropped(st
     before = _file(h).read_bytes()
     h.end()
     assert h.reads == [] and h.moves == [] and _file(h).read_bytes() == before and _state(h.registry, A) != "idle"
+
+
+def test_maximum_unicode_destination_is_read_exactly(stuck) -> None:
+    h = stuck
+    dest = "界" * 512
+    assert h.http.post("/relay/turn", json={"runtime": "claude-code", "session_ref": SID, "container_ref": dest}).status_code == 200
+    state = _saved(h)
+    state["relay_turn_intent"]["destination_container_ref"] = dest
+    _file(h).write_text(json.dumps(state), encoding="utf-8")
+    h.end()
+    assert h.reads == [dest] and h.moves == [A] and _state(h.registry, A) == "idle"
+
+
+def test_missing_confirmed_generation_is_not_proof_of_generation_zero(stuck) -> None:
+    h = stuck
+    state = _saved(h)
+    assert state.pop("last_confirmed_scope_generation") == 0
+    _file(h).write_text(json.dumps(state), encoding="utf-8")
+    before = _file(h).read_bytes()
+    h.end()
+    assert not h.reads and not h.moves and _file(h).read_bytes() == before and _state(h.registry, A) != "idle"
+
+
+@pytest.mark.parametrize("case", ["no-credentials", "old-listener", "false", "boolean", "error", "unexpected-mail"])
+def test_stop_recovery_never_falls_through_to_claiming_pickup(stuck, monkeypatch, case) -> None:
+    h = stuck
+    _post(h, h.home, A, "waiting")
+    before, mail = _file(h).read_bytes(), _mail(h, h.home)
+    if case == "no-credentials":
+        monkeypatch.delenv("CLAUDE_CODE_MESSAGING_TOKEN")
+    elif case == "old-listener":
+        h.reply = lambda r: {k: v for k, v in r.items() if k != "claude_wake_binding"}
+    elif case == "error":
+        h.reply = lambda r: {**r, "error": "refused"}
+    elif case == "unexpected-mail":
+        h.reply = lambda r: {**r, "deliveries": [{}]}
+    else:
+        h.reply = lambda r: {**r, "claude_wake_binding": case == "boolean"}
+    h.end()
+    assert h.moves == ([] if case == "no-credentials" else [A])
+    assert _file(h).read_bytes() == before and _state(h.registry, A) != "idle"
+    assert _mail(h, h.home) == mail
 
 
 def _http(code):
@@ -243,7 +295,8 @@ def test_an_unclear_home_turn_keeps_the_move(stuck, fault) -> None:
 
 @pytest.mark.parametrize("change", [
     None, {"endpoint_id": OTHER_ID}, {"scope_generation": 1}, {"scope_generation": True}, {"container_ref": B},
-], ids=["no-session", "address", "generation", "boolean", "container"])
+    {"session_ref": "another"}, {"runtime": "codex"},
+], ids=["no-session", "address", "generation", "boolean", "container", "session", "runtime"])
 def test_a_malformed_or_mismatched_home_answer_keeps_the_move(stuck, change) -> None:
     h = stuck
     before = _file(h).read_bytes()
@@ -252,13 +305,46 @@ def test_a_malformed_or_mismatched_home_answer_keeps_the_move(stuck, change) -> 
     assert h.reads == [B] and _file(h).read_bytes() == before and _state(h.registry, A) != "idle"
 
 
-def test_home_moving_between_the_read_and_the_turn_keeps_the_move(stuck) -> None:
+@pytest.mark.parametrize("change", [
+    {"deliveries": None}, {"deliveries": "bad"}, {"deliveries": [None]}, {"deliveries": [{}]},
+    {"has_more": 1}, {"remaining_count": True}, {"remaining_count": -1},
+    {"has_more": True}, "wrong-endpoint", "no-token", "duplicate",
+])
+def test_malformed_prompt_result_keeps_the_move_and_does_not_ack(stuck, change) -> None:
+    h = stuck
+    _post(h, h.home, A, "waiting")
+    before = _file(h).read_bytes()
+
+    def reply(r):
+        if isinstance(change, dict):
+            return {**r, **change}
+        delivery, = r["deliveries"]
+        if change == "duplicate":
+            r["deliveries"].append(dict(delivery))
+        elif change == "wrong-endpoint":
+            delivery["recipient_endpoint_id"] = h.other
+        else:
+            delivery.pop("claim_token")
+        return r
+
+    h.reply = reply
+    assert "waiting" not in h.turn()
+    assert h.reads == [B] and h.moves == [A] and _file(h).read_bytes() == before
+    assert _mail(h, h.home)[0][1:3] == ("claimed", 1)
+
+
+@pytest.mark.parametrize("change", ["move", "close"])
+def test_home_changing_between_the_read_and_the_turn_keeps_the_move(stuck, change) -> None:
     h = stuck
     before = _file(h).read_bytes()
 
     def answer(rows):
         with h.relay._store._relay_session_factory.begin() as db:
-            db.get(RelaySessionRecord, h.home).container_ref = C
+            home = db.get(RelaySessionRecord, h.home)
+            if change == "move":
+                home.container_ref = C
+            else:
+                home.state = "closed"
         return rows
 
     h.answer = answer

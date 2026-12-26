@@ -2864,6 +2864,7 @@ def relay_turn(
     request: Callable[..., dict[str, Any] | list[Any] | None] | None = None,
     claude_turn_admission: str | None = None,
     frozen_move: bool = False,
+    legacy_stop: bool = False,
 ) -> dict[str, Any] | None:
     """Serialize a turn, recover durable intent, and confirm its exact scope.
 
@@ -2920,21 +2921,32 @@ def relay_turn(
 
         impossible_move = False
         if isinstance(intent, dict) and intent["destination_container_ref"] != container_ref:
+            # The legacy Stop pickup has a claim budget. Only the metadata-only
+            # Stop path may settle a refused move.
+            if legacy_stop:
+                return None
+            destination = intent["destination_container_ref"]
+            if (
+                not 1 <= len(destination) <= 512 or destination != destination.strip()
+                or re.match(r"^(?:[A-Za-z]:[\\/]|/|\\\\)", destination)
+                or re.search(r"[\ud800-\udfff]", destination)
+                or _safe_scope_value(destination) is None
+            ):
+                return None
             source_scope = (intent["source_container_ref"], intent["endpoint_id"], intent["scope_generation"])
             address = re.compile(r"relay-session-[0-9a-f]{32}")
             if (
-                container_ref == source_scope[0]
+                register_session is True and container_ref == source_scope[0]
                 and source_scope == (
                     state.get("last_confirmed_container_ref"), state.get("last_confirmed_endpoint_id"),
-                    confirmed_generation,
+                    state.get("last_confirmed_scope_generation"),
                 )
                 and isinstance(intent["endpoint_id"], str) and address.fullmatch(intent["endpoint_id"])
-                and _safe_scope_value(intent["destination_container_ref"]) is not None
             ):
                 # Back home. One project holds one address per session, so a different one in the
                 # destination now rules this move out. Only the exact turn below confirms home, and
                 # the saved move goes with the state write after it.
-                target = {"runtime": runtime, "session_ref": sid, "container_ref": intent["destination_container_ref"]}
+                target = {"runtime": runtime, "session_ref": sid, "container_ref": destination}
                 options = {"timeout": timeout} if deadline is None else {"timeout": timeout, "deadline": deadline}
                 rows = (request or relay_request)("GET", "/relay/sessions", target, **options)
                 row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
@@ -3081,6 +3093,24 @@ def relay_turn(
             session = response.get("session")
             if not isinstance(session, dict):
                 return invalid_response
+            if impossible_move:
+                if "error" in response or session.get("runtime") != runtime or session.get("session_ref") != sid:
+                    return invalid_response
+                deliveries = response.get("deliveries")
+                remaining = response.get("remaining_count")
+                if (
+                    type(remaining) is not int or remaining < 0 or response.get("has_more") is not (remaining > 0)
+                    or not isinstance(deliveries, list)
+                    or any(not isinstance(d, dict) or d.get("recipient_endpoint_id") != endpoint for d in deliveries)
+                ):
+                    return invalid_response
+                _, rendered = format_relay(deliveries, budget_chars=max_chars)
+                if len({d["delivery_id"] for d in rendered}) != len(deliveries):
+                    return invalid_response
+                # An old listener would send Stop on to its claiming fallback.
+                binding = response.get("claude_wake_binding")
+                if frozen_move and (type(binding) is not int or binding != 1 or deliveries):
+                    return invalid_response
             endpoint_id = session.get("endpoint_id")
             confirmed_container = session.get("container_ref")
             generation_value = session.get("scope_generation")

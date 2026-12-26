@@ -5,10 +5,10 @@
 A Claude Code session whose move to another project is refused, because the destination already holds its other Relay address, is served and woken again once it is back in its confirmed project.
 
 **Target:**
-`integrations/claude-code/hooks/common.py`
+`integrations/claude-code/hooks/common.py` and the Stop caller in `integrations/claude-code/hooks/stop.py`
 
 **Scope:**
-The handling of a saved move in `relay_turn` in the Claude Code hook helper, focused tests, and this Work Record.
+The handling of a saved move in the Claude Code hook helper and its Stop caller, focused tests, and this Work Record.
 
 **Constraints:**
 A saved move is given up only when a read shows a different address of the same session in its exact destination, the service then accepts a turn for the exact confirmed address and generation, and the local state is saved. Otherwise the saved move stays and nothing is armed. This applies only back in the move's own source project. A Stop never replays a move to another project and never claims mail. No HTTP error handling change and no change to wake admission or its pending-move guard. In the occupied project the hook fails closed. Existing deadlines and claim budgets stay. No service, schema, route or saved-format change. No Codex, endpoint-merge or MCP change.
@@ -17,7 +17,15 @@ A saved move is given up only when a read shows a different address of the same 
 With a refused move saved, a Stop back in the confirmed project settles it and registers an idle state bound to the exact confirmed address and generation. Two later messages then each cause one tagged wake and are each delivered once, with no typed prompt. A natural prompt back home recovers in the same way. A committed move whose answer was lost still completes. Neither address, its mail or its generation changes because of a refusal. All existing tests pass unmodified.
 
 **Requirement baseline:**
-{"source": "work-record-initial", "outcome": "A Claude Code session whose move to another project is refused, because the destination already holds its other Relay address, is served and woken again once it is back in its confirmed project.", "scope": "The handling of a saved move in `relay_turn` in the Claude Code hook helper, focused tests, and this Work Record.", "constraints": "A saved move is given up only when a read shows a different address of the same session in its exact destination, the service then accepts a turn for the exact confirmed address and generation, and the local state is saved. Otherwise the saved move stays and nothing is armed. This applies only back in the move's own source project. A Stop never replays a move to another project and never claims mail. No HTTP error handling change and no change to wake admission or its pending-move guard. In the occupied project the hook fails closed. Existing deadlines and claim budgets stay. No service, schema, route or saved-format change. No Codex, endpoint-merge or MCP change.", "completion_criteria": "With a refused move saved, a Stop back in the confirmed project settles it and registers an idle state bound to the exact confirmed address and generation. Two later messages then each cause one tagged wake and are each delivered once, with no typed prompt. A natural prompt back home recovers in the same way. A committed move whose answer was lost still completes. Neither address, its mail or its generation changes because of a refusal. All existing tests pass unmodified."}
+{"source": "work-record-initial", "outcome": "A session whose move to another project is refused by the Relay service keeps receiving mail and wakes at its last confirmed address.", "scope": "The refusal handling in `relay_request` and `relay_turn` in the Claude Code and Codex hook helpers, focused tests, and this Work Record.", "constraints": "Only a 409 answer to `/relay/turn` counts as a refusal. Timeouts, 503, 404 and other failures keep the saved move for its exact retry. No service, schema, route, saved-format or timer change. Neither address, its mail or its scope generation changes on a refusal, and mail is never picked up across scopes.", "completion_criteria": "After a refused move, a turn in the last confirmed project delivers that address's mail once and a Claude session registers idle and can be woken. A session already holding a refused move recovers without a manual state edit. A committed move whose answer was lost still completes. Both addresses, their mail and their scope generation are unchanged by a refusal."}
+
+**Behavior changes:**
+[
+  {"target":"task-context.outcome","classification":"requirement-change","before":"A session whose move to another project is refused by the Relay service keeps receiving mail and wakes at its last confirmed address.","after":"A Claude Code session whose move to another project is refused, because the destination already holds its other Relay address, is served and woken again once it is back in its confirmed project.","reason":"Only the original project has a confirmed return address.","impact":"No recovery while in the occupied or a third project.","alternatives":"Keep the move pending until another ordinary turn.","authority":{"scope":"task","name":"task-owner"},"approval":{"by":"user","reference":"Dec 26 owner decision on RW-039 versus the original scope","verbatim":"i approve whatever we need to fix reliability issues already!"}},
+  {"target":"task-context.scope","classification":"requirement-change","before":"The refusal handling in `relay_request` and `relay_turn` in the Claude Code and Codex hook helpers, focused tests, and this Work Record.","after":"The handling of a saved move in the Claude Code hook helper and its Stop caller, focused tests, and this Work Record.","reason":"The installed incident is in Claude Code. Its Stop hook has a separate metadata path.","impact":"Codex remains separate under RW-040.","alternatives":"Couple both integrations in one release.","authority":{"scope":"task","name":"task-owner"},"approval":{"by":"user","reference":"Dec 26 owner decision on RW-039 versus the original scope","verbatim":"i approve whatever we need to fix reliability issues already!"}},
+  {"target":"task-context.constraints","classification":"requirement-change","before":"Only a 409 answer to `/relay/turn` counts as a refusal. Timeouts, 503, 404 and other failures keep the saved move for its exact retry. No service, schema, route, saved-format or timer change. Neither address, its mail or its scope generation changes on a refusal, and mail is never picked up across scopes.","after":"A saved move is given up only when a read shows a different address of the same session in its exact destination, the service then accepts a turn for the exact confirmed address and generation, and the local state is saved. Otherwise the saved move stays and nothing is armed. This applies only back in the move's own source project. A Stop never replays a move to another project and never claims mail. No HTTP error handling change and no change to wake admission or its pending-move guard. In the occupied project the hook fails closed. Existing deadlines and claim budgets stay. No service, schema, route or saved-format change. No Codex, endpoint-merge or MCP change.","reason":"A conflict alone cannot distinguish stale state from an occupied destination.","impact":"Recovery requires two matching service answers and a successful local save.","alternatives":"Treat any 409 as sufficient and risk dropping an unresolved move.","authority":{"scope":"task","name":"task-owner"},"approval":{"by":"user","reference":"Dec 26 owner decision on RW-039 versus the original scope","verbatim":"i approve whatever we need to fix reliability issues already!"}},
+  {"target":"task-context.completion_criteria","classification":"requirement-change","before":"After a refused move, a turn in the last confirmed project delivers that address's mail once and a Claude session registers idle and can be woken. A session already holding a refused move recovers without a manual state edit. A committed move whose answer was lost still completes. Both addresses, their mail and their scope generation are unchanged by a refusal.","after":"With a refused move saved, a Stop back in the confirmed project settles it and registers an idle state bound to the exact confirmed address and generation. Two later messages then each cause one tagged wake and are each delivered once, with no typed prompt. A natural prompt back home recovers in the same way. A committed move whose answer was lost still completes. Neither address, its mail or its generation changes because of a refusal. All existing tests pass unmodified.","reason":"A first delivery can be acknowledged while its wake still blocks a successor.","impact":"Two subsequent tagged wake cycles must settle without typing.","alternatives":"Check a single delivery and miss a held wake.","authority":{"scope":"task","name":"task-owner"},"approval":{"by":"user","reference":"Dec 26 owner decision on RW-039 versus the original scope","verbatim":"i approve whatever we need to fix reliability issues already!"}}
+]
 
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}
@@ -42,6 +50,7 @@ Baseline `dd1c6480`. Tracked as RW-039.
 **Material assumptions:**
 - The database allows one address per project, runtime and session. While a different address of this session is in the destination, the saved move cannot have committed. The exact lookup returns that address in any state, also closed or unreachable.
 - The service checks the previous project, address and generation in one transaction. A same-project turn that it accepts proves the confirmed address at that moment.
+- Stop has two paths. The legacy pickup can run without credentials or after a listener omits binding support. It uses the ordinary claim budget, so only the frozen metadata call can recover a refused move at Stop.
 
 **Plan:**
 All steps run under the existing session lock and need a saved move whose source, address and generation equal the confirmed ones, with the current project equal to that source.
@@ -89,11 +98,31 @@ Approved by user 2026-12-26T12:57:38Z: "i always approve bug fixes!" This answer
 **State:** Ready for review
 <!-- agent-workflow:end -->
 
+## Implementation
+
+The initial baseline from `4af30c41` is restored here. Plan revisions `6dc4865e`, `b02603da` and `3f52df7b` had replaced it. After the isolated implementation, the owner explicitly approved the changes from that baseline on Dec 26. The manager confirmed the decision before publication. The revised plan defers Codex to RW-040, requires return to the original project and uses destination occupancy plus a confirmed home turn instead of a 409.
+
+Review of `61691467` found that the legacy Stop caller could claim and acknowledge waiting mail during recovery. In a disposable copy, missing credentials and a missing or false binding advertisement each left the delivery at `delivered/1`. Wrong runtime, wrong session and an absent confirmed generation allowed idle. An error with a session cleared the intent. An empty destination caused a read. A closed source correctly refused the turn.
+
+Correct the existing recovery in `integrations/claude-code/hooks/common.py`. Mark the legacy pickup at its `stop.py` call site so it cannot replay or recover a saved cross-project move. Require explicit generation, a valid destination and an exact successful home answer. Frozen recovery needs advertised binding support before saving so it cannot fall through to claiming pickup. Keep ordinary legacy moves unchanged. Extend `tests/test_claude_wake_refused_move.py` with these controls. The requirement and risk stay the same.
+
+The follow-up checks the 512-character limit and rejects unpaired surrogates before encoding. It uses the hook's existing renderer to validate claimed deliveries before saving. The tests now pass the hook deadline to the transport and exercise one waiting message plus two subsequent sends.
+
 ## Result review
 
-Pending.
+Agent technical review: independent non-implementer review on Dec 26 of helper `86ad6c05`, Stop `a4535698` and tests `f7c57021` requested changes. Enforce the destination query length and Unicode limits before the read. Reject malformed prompt deliveries before saving. Exercise two successor sends after the waiting message and pass the caller deadline through the test transport. The two-step proof and Stop distinction were sound. Follow-up on `cb6b1aea` found duplicate deliveries could still render twice. The final review cleared the unique rendered ID check and its regression test.
 
-## Results
+Reviewed revision: Git blobs `061b9e5f6679da1bac61a9337c544edd75bc2efa` (helper), `a4535698b0c0e2fef294b321a108a31721851f73` (Stop), `5e68ef80175d6e0c4de3ed3757c8b1b8c21f917f` (tests).
+
+Verification adequacy: the reviewer inspected the real hook, request, route, storage and admission paths and the duplicate-row control. The tests check the saved bytes, claim state, output, acknowledgments and return to idle. The host and socket remain simulated. Human result review, hosted validation and native and installed checks remain open.
+
+## Evidence
+
+On the first correction, 15 of 26 selected cases failed against `61691467`. All 50 new and 49 unchanged scope and admission cases passed on the corrected Windows copy. The native host and socket were simulated. Nine follow-up cases reproduced missing destination and response checks on `86ad6c05`. Import boundaries passed.
+
+All 63 cases then passed with `cb6b1aea`. The added duplicate-row test failed on that helper. With the final reviewed helper the 14 affected tests passed, including the duplicate, malformed replies, maximum Unicode destination, prompt pickup and three consecutive tagged wake cycles. The other cases did not change. Full non-slow validation runs in hosted CI. Roadmap linkage is pending draft creation and confirmation by the owner of the shared roadmap.
+
+## Earlier results at `61691467`
 
 On this branch, on Windows, with stock test files unmodified:
 
