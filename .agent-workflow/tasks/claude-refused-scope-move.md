@@ -45,13 +45,15 @@ Baseline `dd1c6480`. Tracked as RW-039.
 
 **Plan:**
 All steps run under the existing session lock and need a saved move whose source, address and generation equal the confirmed ones, with the current project equal to that source.
-1. Read the exact destination for this session. A different address there proves that the saved move never committed. Any other result keeps today's behavior: a natural prompt replays the move, a Stop sends nothing.
-2. With that proof, skip the replay and send the normal turn for the confirmed address: with the one claim budget on a prompt, metadata only on a Stop. The state write after an accepted answer drops the saved move. If the answer or the write fails, the saved move stays.
+1. Check that the saved destination is a valid project reference, then read the exact destination for this session. The answer counts only if it is one row for the same project, runtime and session with a well-formed address ID that differs from the confirmed one. Any other result keeps today's behavior: a natural prompt replays the move, a Stop sends nothing.
+2. With that proof, skip the replay and send the normal turn for the confirmed address: with the one claim budget on a prompt, metadata only on a Stop. The state write after an accepted answer drops the saved move. If the answer is malformed or does not match the confirmed address and generation, or the write fails, the saved move stays.
 3. A Stop then binds idle to the answer as today.
 
 The Stop must settle the move itself. A saved move makes the hook omit the binding from the admission of a tagged wake. The service then never settles that wake, and every later message is blocked. Settling first avoids a change to wake admission.
 
 Cost: one extra read on a prompt or Stop that has such a saved move. No cost otherwise.
+
+The two checks prove different things and both are needed. The read shows only that another address occupies the destination now. The accepted turn shows that the original address is still in the confirmed project at the confirmed generation.
 
 What an accepted turn proves: the address is in the confirmed project at the confirmed generation. It does not prove that the address was healthy before; the turn also makes an unreachable address active again, as any turn does today.
 
@@ -62,10 +64,12 @@ Known limits:
 
 **Verification plan:**
 Stop alone, back home, no prompt before it -> one read, one metadata request, saved move gone, idle bound
+Mail already waiting for the confirmed address at that Stop -> still pending with 0 attempts until the tagged pickup; the other project's unread mail unchanged
 Then two later messages with the real tagged frame, prompt ID and ACK -> one wake, one delivery and one return to idle for each
 Prompt back home -> one read, no replay, one claim; both addresses and the other project's mail unchanged; saved move gone
-Destination read empty, failed, malformed or for another identity -> state file byte-identical; Stop sends nothing; the prompt replays as today
-Turn refused, timed out or home address moved after the proof -> state file byte-identical, nothing armed
+Destination read empty, failed, malformed, with a blank or badly formed address ID, or for another identity -> state file byte-identical; Stop sends nothing; the prompt replays as today
+Invalid saved destination -> no read
+Turn refused, timed out, malformed or mismatched, or home address moved after the proof -> state file byte-identical, nothing armed
 Destination address closed or unreachable -> same recovery as an active one
 Failed state write -> saved move kept, no mail shown
 Occupied project -> nothing claimed, idle or woken; the saved move stays
@@ -77,10 +81,10 @@ Existing behavior -> Claude, Codex, shared-hook and scope-move test files unmodi
 Installed acceptance -> the affected session finishes its work and receives a distinct later message unattended; owned by the architect
 
 **Plan review:**
-Agent technical review: Pallium architect over Relay, 2026-12-26: changes required on the first plan (`4af30c41`): Claude only, no decision on a 409 alone, prove the occupying address with a read, no replay at Stop. The manager asked for the same revision. Changes required on the second plan (`6dc4865e`): cover real tagged wakes and a second message. This plan answers both and is not reviewed yet.
+Agent technical review: Pallium architect over Relay, 2026-12-26: changes required on the first plan (`4af30c41`): Claude only, no decision on a 409 alone, prove the occupying address with a read, no replay at Stop. The manager asked for the same revision. Changes required on the second plan (`6dc4865e`): cover real tagged wakes and a second message. GO for the third plan (`3f52df7b`), with refinements: validate the saved destination and the address ID, reject malformed or mismatched answers, and test waiting mail and a failed save. They are included here. The review is technical guidance on the plan. It is not a result review or a human approval.
 
 **Approvals:**
-Pending.
+Pending. The human approval for this exact change is not recorded. Product and test edits wait for it.
 
 **State:** Blocked
 <!-- agent-workflow:end -->
