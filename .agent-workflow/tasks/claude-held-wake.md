@@ -20,7 +20,7 @@ After an API error with a refused move saved, each of three later messages wakes
 {"source": "work-record-initial", "outcome": "A Claude Code session that holds a refused project move and has a turn end on an API error keeps waking for later messages, without typing or a restart.", "scope": "How a woken prompt confirms its own wake while a project move is saved, the same confirmation at the end of a failed turn, focused tests, and this Work Record. It builds on pull request 501.", "constraints": "A saved move still blocks an idle registration from carrying a binding. Only the confirmation of a wake that was already sent changes. It carries the exact last confirmed address and generation, and the service must still find that address live at that generation and matching the reserved wake. No new lock, route, schema, service change, replay, forced release or helper mode. A newer busy registration and a conflicting saved registration are not replaced by the confirmation. No repair of a wake that is already held.", "completion_criteria": "After an API error with a refused move saved, each of three later messages wakes the running session once and is acknowledged once, including one whose own turn fails, and the session ends idle. A move that completed, a changed generation or a different wake is refused as before. A lost confirmation is retried at the failed turn's end for that prompt only. All existing tests pass unmodified."}
 
 **Relationships:**
-{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":["https://github.com/rore/Pallium/pull/501"]}
+{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":["https://github.com/rore/Pallium/pull/501","https://github.com/rore/Pallium/pull/503"]}
 
 **Risk:**
 High
@@ -101,7 +101,7 @@ Approved by user 2026-12-26T15:02:33Z: general authorization to fix delivery pro
 
 ## Implementation
 
-This draft packages the reviewed changes in `common.py`, `stop_failure.py`
+Draft [#503](https://github.com/rore/Pallium/pull/503) packages the reviewed changes in `common.py`, `stop_failure.py`
 and `tests/test_claude_wake_refused_move.py` on top of #501 (`244fc7b0`).
 It targets `main` for the required CI jobs. Merge #501 first and check
 the resulting base before release. The intermediate revisions cited
