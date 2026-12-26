@@ -2918,8 +2918,34 @@ def relay_turn(
             if type(intent["scope_generation"]) is not int or intent["scope_generation"] < 0:
                 return None
 
-        if frozen_move and isinstance(intent, dict) and intent["destination_container_ref"] != container_ref:
-            return None  # Intermediate replay belongs to a natural turn.
+        impossible_move = False
+        if isinstance(intent, dict) and intent["destination_container_ref"] != container_ref:
+            source_scope = (intent["source_container_ref"], intent["endpoint_id"], intent["scope_generation"])
+            address = re.compile(r"relay-session-[0-9a-f]{32}")
+            if (
+                container_ref == source_scope[0]
+                and source_scope == (
+                    state.get("last_confirmed_container_ref"), state.get("last_confirmed_endpoint_id"),
+                    confirmed_generation,
+                )
+                and isinstance(intent["endpoint_id"], str) and address.fullmatch(intent["endpoint_id"])
+                and _safe_scope_value(intent["destination_container_ref"]) is not None
+            ):
+                # Back home. One project holds one address per session, so a different one in the
+                # destination now rules this move out. Only the exact turn below confirms home, and
+                # the saved move goes with the state write after it.
+                target = {"runtime": runtime, "session_ref": sid, "container_ref": intent["destination_container_ref"]}
+                options = {"timeout": timeout} if deadline is None else {"timeout": timeout, "deadline": deadline}
+                rows = (request or relay_request)("GET", "/relay/sessions", target, **options)
+                row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+                occupant = row.get("endpoint_id")
+                impossible_move = (
+                    isinstance(occupant, str) and address.fullmatch(occupant) is not None
+                    and occupant != intent["endpoint_id"]
+                    and {key: row.get(key) for key in target} == target
+                )
+            if frozen_move and not impossible_move:
+                return None  # Intermediate replay belongs to a natural turn.
 
         # Older hook state persisted only the pin. Read the live old endpoint
         # without claiming messages so a later atomic move keeps its alias and
@@ -2986,7 +3012,7 @@ def relay_turn(
             if not _write_session_state_locked(sid, state):
                 return None
 
-        turn_intent = intent if intent is not None else {
+        turn_intent = intent if intent is not None and not impossible_move else {
             "runtime": runtime,
             "source_container_ref": state.get("last_confirmed_container_ref"),
             "destination_container_ref": container_ref,
@@ -2997,7 +3023,7 @@ def relay_turn(
             destination = turn_intent["destination_container_ref"]
             if not isinstance(destination, str) or _safe_scope_value(destination) is None:
                 return None
-            if state.get("relay_turn_intent") != turn_intent:
+            if not impossible_move and state.get("relay_turn_intent") != turn_intent:
                 state["relay_turn_intent"] = dict(turn_intent)
                 if not _write_session_state_locked(sid, state):
                     return None

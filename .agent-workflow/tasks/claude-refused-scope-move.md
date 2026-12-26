@@ -84,14 +84,28 @@ Installed acceptance -> the affected session finishes its work and receives a di
 Agent technical review: Pallium architect over Relay, 2026-12-26: changes required on the first plan (`4af30c41`): Claude only, no decision on a 409 alone, prove the occupying address with a read, no replay at Stop. The manager asked for the same revision. Changes required on the second plan (`6dc4865e`): cover real tagged wakes and a second message. GO for the third plan (`3f52df7b`), with refinements: validate the saved destination and the address ID, reject malformed or mismatched answers, and test waiting mail and a failed save. They are included here. The review is technical guidance on the plan. It is not a result review or a human approval.
 
 **Approvals:**
-Pending. The human approval for this exact change is not recorded. Product and test edits wait for it.
+Approved by user 2026-12-26T12:57:38Z: "i always approve bug fixes!" This answered a request to approve implementing this fix in the Claude hook, on its own branch, with tests and without installing it. Product and test edits started after it.
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Pending.
+
+## Results
+
+On this branch, on Windows, with stock test files unmodified:
+
+- New file `tests/test_claude_wake_refused_move.py`: 34 passed. On the unchanged baseline 14 of them fail and 20 pass as controls. The failing ones include both recovery paths.
+- Two unattended messages after a Stop alone: the message already waiting stayed pending with 0 attempts through that Stop. Each message then caused one tagged wake and one delivery, and the session returned to idle each time. The other project's unread mail did not change.
+- Existing Claude hook, wake, scope-move, shared-hook and Relay hook files: 1,117 passed, 4 skipped.
+- The tests use the real hooks, routes, database and frame text. The native socket and the host's prompt submission are simulated.
+- Not run: the full suite, Linux and a native session.
 
 ## Prototype evidence
 
-Throwaway copies of the baseline. No product or test file on this branch has changed.
+Throwaway copies of the baseline, before the branch had any product or test change.
 
 | Prototype | New cases | Existing related tests |
 |---|---|---|
