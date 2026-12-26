@@ -28,7 +28,7 @@ With a refused move saved, a Stop back in the confirmed project settles it and r
 ]
 
 **Relationships:**
-{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}
+{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":["https://github.com/rore/Pallium/pull/501"]}
 
 **Risk:**
 High
@@ -120,7 +120,9 @@ Verification adequacy: the reviewer inspected the real hook, request, route, sto
 
 On the first correction, 15 of 26 selected cases failed against `61691467`. All 50 new and 49 unchanged scope and admission cases passed on the corrected Windows copy. The native host and socket were simulated. Nine follow-up cases reproduced missing destination and response checks on `86ad6c05`. Import boundaries passed.
 
-All 63 cases then passed with `cb6b1aea`. The added duplicate-row test failed on that helper. With the final reviewed helper the 14 affected tests passed, including the duplicate, malformed replies, maximum Unicode destination, prompt pickup and three consecutive tagged wake cycles. The other cases did not change. Full non-slow validation runs in hosted CI. Roadmap linkage is pending draft creation and confirmation by the owner of the shared roadmap.
+All 63 cases then passed with `cb6b1aea`. The added duplicate-row test failed on that helper. With the final reviewed helper the 14 affected tests passed, including the duplicate, malformed replies, maximum Unicode destination, prompt pickup and three consecutive tagged wake cycles. The other cases did not change. The local workflow check confirmed the original baseline at `a68433c7`. Full non-slow validation runs in hosted CI. The roadmap owner has the [draft PR](https://github.com/rore/Pallium/pull/501) for linkage.
+
+On a disposable copy of the installed overlays, 19 of 20 selected tests passed immediately. The first idle assertion saw busy. The persisted registration subsequently showed idle, and the unchanged test passed on its own. This is compatibility evidence only.
 
 ## Earlier results at `61691467`
 
