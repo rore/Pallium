@@ -561,10 +561,10 @@ def test_safe_reset_write_failure_remains_fenced_across_restart(
     writes = 0
     original_write = registry._write_canonical_locked
 
-    def write_reservation_then_fail_reset(records):
+    def write_reservation_then_fail_reset(records, *consumers):
         nonlocal writes
         writes += 1
-        return original_write(records) if writes == 1 else False
+        return original_write(records, *consumers) if writes == 1 else False
 
     monkeypatch.setattr(
         registry, "_write_canonical_locked", write_reservation_then_fail_reset,
@@ -1712,10 +1712,10 @@ def test_unreachable_feedback_requires_durable_registry_transition(tmp_path: Pat
     original_write = failed_registry._write_canonical_locked
     writes = 0
 
-    def fail_unreachable_persist(state: object) -> bool:
+    def fail_unreachable_persist(state: object, *consumers: object) -> bool:
         nonlocal writes
         writes += 1
-        return original_write(state) if writes == 1 else False
+        return original_write(state, *consumers) if writes == 1 else False
 
     monkeypatch.setattr(failed_registry, "_write_canonical_locked", fail_unreachable_persist)
     assert not failed_registry.probe(
@@ -2005,10 +2005,10 @@ def test_legacy_intent_fences_memory_when_canonical_removal_fails(
     original_write = registry._write_canonical_locked
     attempts = 0
 
-    def fail_once(registrations) -> bool:
+    def fail_once(registrations, *consumers) -> bool:
         nonlocal attempts
         attempts += 1
-        return False if attempts == 1 else original_write(registrations)
+        return False if attempts == 1 else original_write(registrations, *consumers)
 
     monkeypatch.setattr(registry, "_write_canonical_locked", fail_once)
     monkeypatch.setattr(registry, "_quarantine_or_mark_unusable_locked", lambda: False)
@@ -2592,11 +2592,11 @@ def _count_writes(registry: ClaudeWakeRegistry, monkeypatch: pytest.MonkeyPatch,
     original = registry._write_canonical_locked
     writes: list[int] = []
 
-    def counted(registrations):
+    def counted(registrations, *consumers):
         writes.append(1)
         if fail:
-            return fail.pop(0) and original(registrations)
-        return original(registrations)
+            return fail.pop(0) and original(registrations, *consumers)
+        return original(registrations, *consumers)
 
     monkeypatch.setattr(registry, "_write_canonical_locked", counted)
     return writes

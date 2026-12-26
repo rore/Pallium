@@ -1,0 +1,13 @@
+{
+  "name": "pallium",
+  "owner": {
+    "name": "Pallium"
+  },
+  "plugins": [
+    {
+      "name": "pallium-wake",
+      "source": "./mod",
+      "description": "Wakes this Claude session for pending Pallium Relay messages."
+    }
+  ]
+}

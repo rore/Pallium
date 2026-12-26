@@ -1685,7 +1685,9 @@ def register_claude_wake(
     endpoint/generation, so a return trip (B -> C -> B) refreshes an older binding.
     """
     # A wake admission carries the confirmed binding so it can only settle that exact authority.
-    bound = _confirmed_wake_binding(session_ref, container_ref) if idle is True or frame_id is not None else None
+    bound = _confirmed_wake_binding(
+        session_ref, container_ref, frame=frame_id is not None,
+    ) if idle is True or frame_id is not None else None
     prompt_key = source_turn_key(prompt_id)
     intent_id = _wake_frame_intent_id(frame_id, prompt_key) if frame_id and prompt_key else None
     return _register_claude_wake(
@@ -1693,14 +1695,26 @@ def register_claude_wake(
     )
 
 
-def _confirmed_wake_binding(session_ref: object, container_ref: object) -> tuple[str, int] | None:
+def _confirmed_wake_binding(
+    session_ref: object, container_ref: object, *, frame: bool = False,
+) -> tuple[str, int] | None:
+    """The exact endpoint and generation of the last confirmed turn, or None while a turn is unanswered.
+
+    ``frame``: in a session whose own Pallium mod takes its wakes, admitting a wake frame may look
+    past an unanswered turn that stays in this same confirmed scope. Such a turn cannot change the
+    binding, and the service still verifies it.
+    """
     sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
     state = (_read_session_state(sid) or {}) if sid is not None else {}
     endpoint_id = state.get("last_confirmed_endpoint_id")
     generation = state.get("last_confirmed_scope_generation")
+    intent = state.get("relay_turn_intent")
     if (
         state.get("last_confirmed_wake_binding") is True
-        and state.get("relay_turn_intent") is None
+        and (intent is None or frame and intent == {
+            "runtime": "claude-code", "source_container_ref": container_ref,
+            "destination_container_ref": container_ref, "endpoint_id": endpoint_id, "scope_generation": generation,
+        } and type(intent["scope_generation"]) is int and claude_consumer_key(session_ref) is not None)
         and state.get("last_confirmed_container_ref") == container_ref
         and isinstance(endpoint_id, str) and re.fullmatch(r"relay-session-[0-9a-f]{32}", endpoint_id)
         and type(generation) is int and generation >= 0
@@ -1718,7 +1732,7 @@ def recover_claude_wake_admission(session_ref: str, container_ref: str, prompt_i
     if intent is None:
         return False
     frame_id = intent.get("frame_id")
-    bound = _confirmed_wake_binding(session_ref, container_ref)
+    bound = _confirmed_wake_binding(session_ref, container_ref, frame=True)
     if not (isinstance(frame_id, str) and re.fullmatch(r"[0-9a-f]{32}", frame_id) and bound):
         return False
     if intent == {
@@ -1754,7 +1768,8 @@ def _register_claude_wake(
     bound: tuple[str, int] | None = None,
     frame_id: str | None = None,
     intent_id: str | None = None,
-) -> bool:
+    consumer_key: str | None = None,
+) -> bool | None:
     socket_path = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
     token = os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
     values = ("claude-code", session_ref, container_ref, socket_path, token)
@@ -1776,6 +1791,8 @@ def _register_claude_wake(
         body_data["bound_endpoint_id"], body_data["bound_scope_generation"] = bound
     if frame_id is not None:
         body_data["frame_id"] = frame_id  # native admission of this exact wake frame
+    if consumer_key is not None:
+        body_data["consumer_key"] = consumer_key
     if len(json.dumps(body_data).encode("utf-8")) > _CREDENTIAL_BODY_MAX_BYTES:
         close_claude_wake(session_ref, container_ref, credential_loss=True)
         return False
@@ -1784,7 +1801,52 @@ def _register_claude_wake(
     return _post_claude_wake_registration(body_data, bound=bound is not None)
 
 
-def _post_claude_wake_registration(payload: dict[str, object], *, bound: bool) -> bool:
+def claude_consumer_key(session_ref: object = None, *, starting: object = None) -> str | None:
+    """Key the Pallium mod made for this exact host process, or None without the mod.
+
+    The value also names the inbox it was made for. A child session inherits the
+    variable but has an inbox of its own, so it never matches. ``session_ref`` also
+    requires the session the mod recorded once its SessionStart had finished.
+    ``starting`` instead requires the invitation the mod wrote for this session's own
+    start: a marker left by an earlier enrollment is not one. Earlier mods name no session.
+    """
+    try:
+        value = json.loads(os.environ.get("PALLIUM_CLAUDE_CONSUMER") or "null")
+    except ValueError:
+        return None
+    socket_path = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
+    if not isinstance(value, dict) or not socket_path or value.get("socket") != socket_path:
+        return None
+    if session_ref is not None and value.get("session") != session_ref:
+        return None
+    if starting is not None and (
+        value.keys() - {"start"} != {"socket", "key"} or value.get("start", starting) != starting
+    ):
+        return None
+    key = value.get("key")
+    usable = isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) and claude_wake_credentials_usable()
+    return key if usable else None
+
+
+def register_claude_consumer(session_ref: str, container_ref: str, key: str) -> tuple[bool, str | None]:
+    """Register busy and enroll the mod's key in one write-ahead intent.
+
+    Returns (may_claim, file to watch). ``may_claim`` is True only when this service
+    certainly does not know enrollment. Any unclear answer claims nothing: the intent
+    stays, and the service may still apply it.
+    """
+    bound = _confirmed_wake_binding(session_ref, container_ref)
+    if bound is None or CLAUDE_WAKE_DIR is None:
+        return False, None
+    if _register_claude_wake(
+        session_ref, container_ref, idle=False, bound=bound, consumer_key=key,
+    ) is None:
+        return True, None
+    # Watching is safe while unsure: a take works only if the service enrolled this key.
+    return False, str(CLAUDE_WAKE_DIR / "signals" / hashlib.sha256(key.encode("ascii")).hexdigest() / "wake")
+
+
+def _post_claude_wake_registration(payload: dict[str, object], *, bound: bool) -> bool | None:
     request = urllib.request.Request(
         f"{PALLIUM_BASE_URL}{CLAUDE_WAKE_REGISTER_PATH}",
         data=json.dumps(payload).encode("utf-8"),
@@ -1811,6 +1873,8 @@ def _post_claude_wake_registration(payload: dict[str, object], *, bound: bool) -
                     return True
             except urllib.error.HTTPError as exc:
                 with exc:
+                    if "consumer_key" in payload and exc.code in (400, 404):
+                        return None  # First answer, and the contract itself was refused.
                     if request_deadline is None or exc.code != 503 or json.loads(exc.read(256)) != {
                         "detail": "claude_wake_binding_unavailable",
                     }:

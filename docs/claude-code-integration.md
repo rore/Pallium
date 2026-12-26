@@ -136,6 +136,86 @@ Claude Code wake is qualified on Windows and on the installed Linux UDS path
 tested on Ubuntu 24.04 with Claude Code 2.1.250. macOS wake remains
 qualification work and retains next-turn delivery.
 
+### Opt-in wake mod
+
+A session that was resumed and left alone has not run a turn, so Pallium cannot
+tell that it is idle. It does not wake until someone types. The Pallium mod
+removes that limit, because Claude Code itself holds a mod's prompt until the
+session is idle. It applies to interactive terminal sessions; `-p` runs and
+sessions without it keep the usual wake path.
+
+`pallium setup claude-code` does not install the mod. You install it once for each
+Claude profile. Before you start:
+
+- Pallium's hooks must already work in that profile, and the hooks, the running
+  service and the mod must come from the same Pallium version. Without them the mod
+  does nothing useful.
+- Setup writes hooks, instructions and the skill to `~/.claude`, even when
+  `CLAUDE_CONFIG_DIR` selects another profile. The commands below follow
+  `CLAUDE_CONFIG_DIR`, so check that both use the same profile.
+- Use the stable checkout that Pallium is installed from, not a temporary worktree.
+  Claude Code runs the mod directly from that folder.
+
+Install, with the full path to that checkout:
+
+```bash
+claude plugin marketplace add /path/to/pallium/integrations/claude-code
+claude plugin install pallium-wake@pallium
+```
+
+This uses Claude Code's user scope, so it covers every project in the profile. New
+sessions then load the mod with plain `claude`, `claude --resume` and
+`claude --continue`. A session that is already open does not change automatically.
+
+- **Trust:** this was tested with an ordinary interactive start in a folder that was
+  already trusted. Accept Claude Code's trust prompt for a new folder, then start a
+  new session there.
+- **Limits:** `--bare`, `--safe-mode`, `disableAllHooks` or an organization's plugin
+  policy can keep the mod from loading.
+- **Updates:** the next new session runs the mod that is in the checkout, with no
+  update command. Claude Code also keeps a copy in its plugin cache. That copy and
+  the version it reports can be out of date, and are not what runs.
+
+Remove it before you move or delete the checkout:
+
+```bash
+claude plugin uninstall pallium-wake@pallium
+claude plugin marketplace remove pallium
+```
+
+This does not touch Pallium's hooks or MCP server. `pallium setup claude-code
+--uninstall` does not remove the mod.
+
+To try the mod in one session without installing it:
+
+```bash
+claude --plugin-dir /path/to/pallium/integrations/claude-code/mod
+```
+
+Install, plain, resumed and continued starts, updates between sessions and removal
+were checked on Windows with Claude Code 2.1.357.
+
+How it works:
+
+- Pallium touches one small file for each due session and Claude Code reports the
+  change to the mod. There is no polling.
+- The file is only a hint. It holds no address, credential or prompt text.
+- The mod never sends Claude's credentials. It makes a key for the session, and the
+  SessionStart hook registers that key with the pinned local service. The mod and the
+  service then sign every request and answer with it. The mod writes the wake prompt
+  itself.
+- Each wake is submitted once. If the outcome is unknown, Pallium does not submit it
+  again and does not wake that session for later messages either. They stay pending
+  until the session's next prompt, or until they expire. A typed prompt reads the
+  mail, but does not always clear the unfinished wake, so the session may still not
+  wake by itself afterwards.
+- At startup the mod waits until Claude Code says whether a person is at the prompt, for
+  one second at most. If the answer does not come in time, the session keeps the usual
+  wake path. A `-p` run started from inside another Claude session may start up to a
+  second later for this reason.
+- If the service's answer is unclear when a session resumes, nothing is claimed. The
+  mail waits for a wake or for the next prompt.
+
 ### Hooks (Automatic)
 
 Four hooks run automatically during Claude Code sessions:

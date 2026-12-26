@@ -294,7 +294,7 @@ def test_stop_recovers_exact_admission_before_pickup(client, tmp_path, monkeypat
         assert common._write_wake_intent(stale)
         monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", PAYLOAD["socket_path"])
         monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", PAYLOAD["token"])
-        monkeypatch.setattr(common, "_confirmed_wake_binding", lambda *_: (
+        monkeypatch.setattr(common, "_confirmed_wake_binding", lambda *_, **_kwargs: (
             session["endpoint_id"], session["scope_generation"],
         ))
 
