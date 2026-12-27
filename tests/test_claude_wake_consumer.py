@@ -639,6 +639,18 @@ def test_the_sweep_signals_for_later_mail_when_the_first_is_gone_by_the_recheck(
     assert rechecked == [None, first, second]
 
 
+def test_mail_swept_before_an_enrollment_does_not_hold_back_the_signal_after_it(h, monkeypatch):
+    h.session_start()
+    h.send(), h.send()
+    drain_claude_relay_wakes(h.registry)
+    answers, enrolled = [False], h.registry.consumer_enrolled
+    monkeypatch.setattr(h.registry, "consumer_enrolled", lambda *a: answers.pop() if answers else enrolled(*a))
+    dispatched = []
+    monkeypatch.setattr("app.dependencies.dispatch_relay_wake", lambda result, *_, **__: dispatched.append(result))
+    recover_expired_relay_wakes(h.relay, h.registry)
+    assert len(dispatched) == 2
+
+
 class Consumers(dict):
     """Counts walks over every enrollment."""
     walks = 0

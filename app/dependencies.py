@@ -751,17 +751,16 @@ def recover_expired_relay_wakes(
     signaled: set[str] = set()
     for candidate in relay_service.wake_candidates(include_coalesced=True):
         try:
-            if candidate["recipient_runtime"] == "claude-code" and registry.consumer_enrolled(
+            enrolled = candidate["recipient_runtime"] == "claude-code" and registry.consumer_enrolled(
                 candidate["recipient_session_ref"], candidate["container_ref"],
-            ):
-                if candidate["recipient_endpoint_id"] in signaled:
-                    continue  # One hint covers everything due for this session.
+            )
+            if enrolled and candidate["recipient_endpoint_id"] in signaled:
+                continue  # One hint covers everything due for this session.
             current = relay_service.wake_candidates(
                 delivery_id=candidate["delivery_id"]
             )
             if current != [candidate]:
                 continue
-            signaled.add(candidate["recipient_endpoint_id"])
             runtime = candidate["recipient_runtime"]
             if runtime == "codex" and candidate["delivery_id"] in reserved_delivery_ids:
                 continue
@@ -801,6 +800,8 @@ def recover_expired_relay_wakes(
                 codex_registry=codex_registry,
                 trace_callback=trace_callback,
             )
+            if enrolled:
+                signaled.add(candidate["recipient_endpoint_id"])
         except Exception:
             logger.exception("Relay wake recovery failed")
 
