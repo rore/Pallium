@@ -47,7 +47,7 @@ See Exact plan below.
 See Verification below.
 
 **Plan review:**
-The architect gave a conditional GO for isolated work on two earlier revisions. This revision records those corrections and the manager's.
+Agent technical review: architect, conditional GO for isolated work on revisions 267e0368 (2026-12-27T16:46:10Z) and ac33341c (2026-12-27T16:47:27Z). This revision records those corrections and the manager's.
 
 **Approvals:**
 The owner directed that Relay session identity must not depend on the working project, and stated on 2026-12-26: "i already approved all that is needed for fixing problems!!!" The Behavior changes name the exact owner words. No approval covers a weaker requirement, a release or a live change. Those words came before this exact plan. Whether they are enough for it is pending with the manager.
@@ -100,14 +100,18 @@ works. The service owns it. Hosts supply the identity and their native wake.
 A verified registering turn binds once, in its write transaction:
 
 1. A bound row exists: use it, whatever project the turn names.
-2. The caller gives a saved endpoint and generation: they must match one unbound row
-   of this runtime and session id. Then bind it. Otherwise answer 409.
-3. No saved endpoint, but unbound rows exist, one or more: answer 409. A row alone,
-   or being the only open one, proves nothing.
-4. No row at all: create it in the project of the turn, already bound.
+2. No row of this runtime and session id: create it in the project of the turn, already bound.
+3. Only unbound rows exist, one or more: answer 409.
 
 A 409 changes nothing and claims nothing. The unique index makes concurrent first
 turns converge.
+
+No request ever takes over an old row. The saved hook state is shared by all profiles,
+so an endpoint in it does not prove the profile. Old rows get their profile once, at the
+switch, from an approved list of exact endpoints and generations. An entry needs evidence
+from the host's own session store that the session belongs to that one profile. The
+service writes the profile only when endpoint, generation, runtime and session id
+still match, all entries or none. Rows not on the list stay as they are.
 
 ### Which requests may do what
 
@@ -132,8 +136,8 @@ turns converge.
 
 OpenCode pins one project for a session and never moves it, so it does not have this
 defect. It does not send the field yet, and its host code does not change. The service
-rule is ready for it. Sending it now would refuse existing sessions, because they have
-no saved endpoint. A count on the present installation found about 400 recent ones.
+rule is ready for it. Sending it now would need about 400 recent sessions on the present
+installation to be on the list first.
 
 ### Moves, sends and close
 
@@ -153,8 +157,7 @@ draft only and run again on this design. The tools' reading of hook state is dro
 ## Verification
 
 - One contract test set for the service with every runtime name: free and occupied
-  second project, concurrent first turns, saved endpoint, stale or wrong saved endpoint,
-  one or more old rows without proof, closed, unreachable, restart, and a claim that must not create.
+  second project, concurrent first turns, one or more old rows (refused, nothing changed), closed, unreachable, restart, and a claim that must not create.
 - The same id in two profiles, in one project and in two: separate mailboxes, claims
   and wakes. A request without a profile returns neither.
 - Closed mailbox: a new host turn reopens it from another project. A managed receive,
@@ -166,6 +169,7 @@ draft only and run again on this design. The tools' reading of hook state is dro
 - Exact send and reply to an additional address, a move saved before the switch, and a
   move request on a bound mailbox.
 - Hookless use, configured scope and the existing OpenCode tests: unchanged.
+- The list of old rows: exact match, one stale entry (nothing written), a repeated run.
 - Table rebuild on a copy with many rows, a failure in the middle, and a second start.
 - The turn stays one indexed lookup, checked on a large table.
 - One isolated native Claude run, and a Codex run where the host allows it.
