@@ -17,7 +17,8 @@ def main() -> None:
         session_id = payload.get("session_id")
         container_ref = resolve_container_ref(payload.get("cwd", "."), session_id, True, False)
         # Without this the registration stays busy and every later wake is not_eligible.
-        register_claude_wake(session_id, container_ref, idle=True)
+        prompt = {"prompt_id": payload["prompt_id"]} if payload.get("prompt_id") else {}
+        register_claude_wake(session_id, container_ref, idle=True, **prompt)
     except Exception:
         pass
     sys.exit(0)
