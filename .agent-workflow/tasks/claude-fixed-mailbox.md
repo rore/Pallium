@@ -54,7 +54,7 @@ Approved by user 2026-12-27T16:53:57Z: "i approve, let's make sure we don't scre
 
 **Exceptions:** —
 
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Exact plan
@@ -271,9 +271,14 @@ change does not touch and which needs a package that is not installed there.
 Not run: a native Codex client. Its wakes are tested with the real hook and a fixture
 desktop connection.
 
+## Result review
+
+Agent technical review: Independent architect, RW-043 result review of the candidate and two corrected revisions on 2026-12-27.
+Reviewed revision: dcb6af937ef7c38f79978310d3ff0d900eabe33f
+Verification adequacy: The first review found four gaps, the second found one more. All are corrected. The architect's 15 independent checks pass on the reviewed revision, with the real hook code over isolated FastMCP, HTTP routes and SQLite. The native Claude run is reported by the developer and was not matched independently. Linux and the full suite remain for hosted CI. No installation was changed.
+
 ## Handoff
 
-Technical result review, hosted tests and the switch of an installation are open. The
-switch needs its own approval, the checked list, a backup, and no unresolved active
+Hosted tests and the switch of an installation are open. The switch needs its own approval, the checked list, a backup, and no unresolved active
 session or waiting message. See the
 [operations guide](../../docs/context/operations.md#record-the-profile-of-older-relay-addresses).
