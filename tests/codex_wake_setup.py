@@ -1,6 +1,7 @@
 """Opt-in empty offline setup for functional journeys, with native refusal guards."""
 
 from contextlib import contextmanager
+from itertools import count
 from pathlib import Path
 import os
 import re
@@ -8,6 +9,7 @@ import sqlite3
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 from core.errors import ImmediateTransactionBusyError
 
@@ -249,3 +251,18 @@ def initialize_empty_wake_registry(
         assert attempts[-1] == {'result': True}
         assert len(attempts) == 1 or (len(attempts) == 2 and type(attempts[0].get('error')) is ImmediateTransactionBusyError)
     assert relay.codex_wake_initialize == original_initialize
+
+
+@contextmanager
+def relay_prerequisite_clock(monkeypatch):
+    """Give a functional-test prerequisite logical acquisition time on its calling thread."""
+    from storage import sqlite_queue
+
+    native_time = sqlite_queue.time
+    thread = threading.get_ident()
+    tick = count(step=.001).__next__
+    clock = SimpleNamespace(**vars(native_time))
+    clock.monotonic = lambda: tick() if threading.get_ident() == thread else native_time.monotonic()
+    with monkeypatch.context() as prerequisite:
+        prerequisite.setattr(sqlite_queue, "time", clock)
+        yield
