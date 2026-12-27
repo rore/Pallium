@@ -490,21 +490,35 @@ def test_a_wake_sent_before_a_move_settles_and_the_next_message_wakes(live, fail
     assert len(h.frames) == 2 and h.turn(h.frames[-1]).count("mail-2") == 1
 
 
-def test_a_late_answer_from_before_a_move_does_not_cost_the_next_wake(live, fail) -> None:
+@pytest.mark.parametrize("registers", [False, True], ids=["tool or Stop", "typed prompt"])
+@pytest.mark.parametrize("late", [1, 2])
+def test_late_answers_from_before_a_move_do_not_cost_the_next_wake(live, fail, late, registers) -> None:
     h = live
     common = h.stop.relay_turn.__globals__
-    late = {"session": dict(zip(("container_ref", "endpoint_id", "scope_generation"), (A, h.home, 0)))}
-    _commit(h)
-    h.turn()
-    assert _home(h) == (C, h.home, 1)
-    common["relay_turn"]("claude-code", SID, A, request=lambda *_args, **_options: late)
-    common["_unsaved_mailboxes"].clear()  # The next hook is a process of its own.
+    _save_move(h)
+
+    def overlapping(count):
+        def request(method, path, body, **_options):
+            answer = h.http.request(method, path, json=body)
+            if "previous_endpoint_id" not in body:
+                assert answer.json()["session"]["scope_generation"] == 0
+                if count > 1:
+                    overlapping(count - 1)
+                else:
+                    h.turn()  # Another hook completes the saved move meanwhile.
+                    assert _home(h) == (C, h.home, 1)
+            return answer.json() if answer.status_code == 200 else {"error": "conflict", "refused": True}
+        common["relay_turn"]("claude-code", SID, A, register_session=registers, request=request)
+        common["_unsaved_mailboxes"].clear()  # The next hook is a process of its own.
+
+    overlapping(late)
+    assert _home(h) == (C, h.home, 1) and "relay_turn_intent" not in _saved(h)
+    assert _addresses(h)[1] == [(h.home, 1)]
     fail()
     assert _state(h.registry, C) == "idle"
     _post(h, h.home, C, "mail-1")
     h.sweep()
     assert len(h.frames) == 1 and h.turn(h.frames[-1]).count("mail-1") == 1
-    assert _home(h) == (C, h.home, 1)
 
 
 @pytest.mark.parametrize("case", ["slot-locked", "canonical-unreadable",

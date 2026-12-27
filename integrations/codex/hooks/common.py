@@ -2547,6 +2547,10 @@ def session_mailbox(session_ref: object) -> tuple[str, str, int] | None:
     if sid in _unsaved_mailboxes:
         return _unsaved_mailboxes[sid]
     state = (_read_session_state(sid) or {}) if sid is not None else {}
+    return _confirmed_mailbox(state)
+
+
+def _confirmed_mailbox(state: dict[str, Any]) -> tuple[str, str, int] | None:
     mailbox = tuple(state.get(f"last_confirmed_{key}") for key in ("container_ref", "endpoint_id", "scope_generation"))
     return mailbox if _is_mailbox(*mailbox) else None
 
@@ -2646,6 +2650,7 @@ def relay_turn(
         payload["max_messages"] = max_messages
     if wake_delivery_id is not None:
         payload["wake_delivery_id"] = wake_delivery_id
+    before = _read_session_state(sid) or {}
     response = send(payload)
     if not isinstance(response, dict):
         return None
@@ -2654,7 +2659,7 @@ def relay_turn(
         nothing_yet = register_session is not True and "error" not in response and response.get("session", 0) is None
         return response if nothing_yet else {"error": "invalid relay turn response"}
 
-    move = _saved_move(_read_session_state(sid) or {}, runtime)
+    move = _saved_move(before, runtime)
     unsettled = False
     if move is not None and mailbox == move[0]:
         # The service never carried out this saved move. Ask for exactly it, reading no mail.
@@ -2672,22 +2677,20 @@ def relay_turn(
             elif isinstance(moved, dict) and moved.get("refused") is True:
                 unsettled = False  # Another address holds that project. The mailbox stays here.
 
-    newer = None
-
     def confirm(state: dict[str, Any]) -> dict[str, Any]:
-        nonlocal newer
-        keys = [f"last_confirmed_{key}" for key in ("container_ref", "endpoint_id", "scope_generation")]
-        saved = tuple(state.get(key) for key in keys)
-        newer = saved if _is_mailbox(*saved) and saved[1] == mailbox[1] and saved[2] > mailbox[2] else None
-        for key, value in zip(keys, mailbox):
-            # Older than the saved one: a late answer, or the service was restored. Save neither; the next hook asks.
-            state[key] = None if newer else value
+        nonlocal mailbox
+        saved = _confirmed_mailbox(state)
+        if (saved is not None and saved != _confirmed_mailbox(before)
+                and saved[1] == mailbox[1] and saved[2] > mailbox[2]):
+            mailbox = saved  # Saved while this request was open: this answer is late. Otherwise the service is right.
+        for key, value in zip(("container_ref", "endpoint_id", "scope_generation"), mailbox):
+            state[f"last_confirmed_{key}"] = value
         state.setdefault("container_ref", container_ref)
         if not unsettled:
             state.pop("relay_turn_intent", None)
         return state
 
     _unsaved_mailboxes.pop(sid, None)
-    if not _update_session_state(sid, confirm) or newer:
-        _unsaved_mailboxes[sid] = newer or mailbox  # A failed save must not cost this session its wakes.
+    if not _update_session_state(sid, confirm):
+        _unsaved_mailboxes[sid] = mailbox  # A failed save must not cost this session its wakes.
     return response

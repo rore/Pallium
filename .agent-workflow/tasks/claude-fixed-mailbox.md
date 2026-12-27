@@ -234,9 +234,12 @@ draft only and run again on this design. The tools' reading of hook state is dro
   the end of a turn on an API error and the end of the session. It is one bounded read, and
   only when nothing usable is saved. A state file that cannot be inspected no longer stops
   a hook.
-- An answer older than the saved mailbox is either late or comes from a restored service.
-  Neither is saved, and the next hook asks the service. Always keeping the newer one would
-  hold a session to a generation that a restored service no longer has.
+- A turn's answer does not replace a newer mailbox of the same address that was saved while
+  the request was open. If the newer one was already saved when the request started, the
+  answer is right: the service was restored to an earlier state.
+- A Claude tool that reads mail does not mark its window busy. If the prompt hook could
+  neither save nor report the start of a turn, one early, empty wake is possible. Marking it
+  busy would cost wakes when a background task reads mail after the turn ended.
 - Tests that needed a second confirmation while a move was waiting are gone with that
   mechanism. On main without a waiting move, 26 of those 65 cases already behave
   differently, so they did not describe a general rule.
@@ -264,7 +267,7 @@ draft only and run again on this design. The tools' reading of hook state is dro
 | Reading mail through a tool leaves a waiting window wakeable | `test_a_tool_that_reads_mail_leaves_a_waiting_window_wakeable` |
 | Codex Relay profile with its own environment names | `test_codex_relay_profile_with_its_own_environment_names_gets_the_needed_ones` |
 | Wakes when no state can be saved, each hook as a fresh process | `test_a_session_whose_state_cannot_be_saved_still_wakes`, `test_hooks_without_a_turn_find_a_mailbox_that_could_not_be_saved` |
-| A late answer, or a restored service | `test_a_late_answer_from_before_a_move_does_not_cost_the_next_wake`, `test_two_answers_that_disagree_leave_no_saved_mailbox_until_the_next_turn` |
+| A late answer, or a restored service | `test_late_answers_from_before_a_move_do_not_cost_the_next_wake`, `test_a_late_answer_keeps_the_mailbox_saved_since_and_a_restored_service_is_believed` |
 | State that cannot be read or inspected | `test_with_unreadable_state_the_service_names_the_mailbox_and_the_confirmation_settles`, `test_state_that_cannot_be_inspected_stops_no_hook_and_imports_nothing` |
 | Table rebuild, failure in the middle, one index row per lookup | tests/test_relay_session_identity.py |
 

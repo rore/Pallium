@@ -1428,19 +1428,26 @@ def test_state_that_cannot_be_inspected_stops_no_hook_and_imports_nothing(monkey
 
 
 @pytest.mark.parametrize("common", [cc_common, codex_common], ids=["claude", "codex"])
-@pytest.mark.parametrize("truth", [1, 0], ids=["late-answer", "restored-service"])
-def test_two_answers_that_disagree_leave_no_saved_mailbox_until_the_next_turn(monkeypatch, tmp_path, common, truth):
+@pytest.mark.parametrize("late", [1, 2])
+def test_a_late_answer_keeps_the_mailbox_saved_since_and_a_restored_service_is_believed(monkeypatch, tmp_path, common, late):
     monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "sessions" / "profile")
     monkeypatch.setattr(common, "_unsaved_mailboxes", {})
     homes = [("git:a", "relay-session-e1", 0), ("git:b", "relay-session-e1", 1)]
 
-    def turn(generation):
-        session = dict(zip(("container_ref", "endpoint_id", "scope_generation"), homes[generation]))
-        common.relay_turn("codex", "late", "git:a", request=lambda *_args, **_options: {"session": session})
+    def turn(generation, meanwhile=lambda: None):
+        def answer(*_args, **_options):
+            meanwhile()
+            return {"session": dict(zip(("container_ref", "endpoint_id", "scope_generation"), homes[generation]))}
+        common.relay_turn("codex", "late", "git:a", request=answer)
         here = common.session_mailbox("late")
         common._unsaved_mailboxes.clear()  # The next hook is a process of its own.
-        return here, common.session_mailbox("late")
+        assert common.session_mailbox("late") == here
+        return here
 
-    assert turn(1) == (homes[1], homes[1])
-    assert turn(0) == (homes[1], None)
-    assert turn(truth) == (homes[truth], homes[truth])
+    def overlapping(count):
+        """Requests answered before the move, whose answers all arrive after the newer one was saved."""
+        assert turn(0, (lambda: overlapping(count - 1)) if count > 1 else (lambda: turn(1))) == homes[1]
+
+    turn(0)
+    overlapping(late)
+    assert turn(0) == homes[0], "asked after the newer one was saved: the service was restored"
