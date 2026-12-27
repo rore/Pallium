@@ -130,7 +130,7 @@ Focused isolated Node 24.14.1: the malformed bootstrap case failed before the co
 
 The architect gave independent technical GO on guarded-token tree `b8d73935`. The fixture-only patch SHA-256 `cf74267e6bc575350741325f3dce3be39803cd6815b744d431ae44239056c56b` replays from that tree to `cf5eab4ff313939aef7da5ff160cf10719477ea6` and changes only `tests/test_opencode_stock_history_wake_e2e.py` (blob `178d21a45d0e2e1e8562f416e9d7cfa648aff1c5`). Both `test_first_custody_refusal_preserves_quiet_recovery` cases passed in 9.09 s. Each observed the first held refusal and stock history read before the quiet route's addressed hint and poll. The quiet delivery had one prompt and ACK and became terminal. The original held wake stayed unchanged and its distinct successor stayed `pending/0`. Earlier fixture failures remain archived.
 
-The publication check found that this record's Scope had drifted to describe the separate replacement-owner work. Its original baseline Scope is restored above. The permanent stock 2.6.7 component's High-risk plan evidence remains a separate publication blocker.
+The publication check found that this record's Scope had drifted to describe the separate replacement-owner work. Its original baseline Scope is restored above. The owner reaffirmed authorization after the exact permanent stock 2.6.7 component was presented; that record captures the current disposition without claiming pre-implementation approval. The architect independently verified the fixture and both passing archived traces. This clears the candidate for draft validation, with full hosted evidence and the combined result review still pending.
 
 ## Issued but unadmitted recovery: plan only
 

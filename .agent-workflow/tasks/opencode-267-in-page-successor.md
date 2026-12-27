@@ -22,8 +22,8 @@
 - Held custody → 2.6.7 negatives for both ownership paths, asserting the old wake is nonterminal and the successor is pending/0.
 - Other versions → the complete existing stock-history file; the unknown-version control moves to 2.6.8.
 **Plan review:** Agent technical review: independent retrospective §9.4 GO on the permanent stock 2.6.7 in-page component of `e4b032f5`, reported December 26, 2026, after implementation. Hold custody if the stock page contract or exact in-page proof cannot be established. See the [release review](../../roadmap/features/harden-relay-wake-reliability.md).
-**Approvals:** No exact pre-implementation human plan approval was found. Human plan disposition and release approval remain open.
-**State:** Blocked
+**Approvals:** Approved by user 2026-12-27T11:20:05.149895Z: "i approve all that is needed for fixing and closing these prs". The owner reaffirmed that authorization after this exact component was presented. The current disposition covers OpenCode 2.6.7 in-page recovery only when the proof matches the held input exactly; missing, mismatched or outside-page proof retains custody. This records a post-implementation disposition. No pre-implementation approval was found.
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Implementation
@@ -42,7 +42,7 @@ Three plugin conditions changed: the in-page version set, the replacement versio
 ## Remaining gaps
 
 - No native 2.6.7 host was launched for this change. The queued-stale file contains only slow native tests and was not run.
-- The full non-slow suite, exact-head Redline verdict and task-owner approval are outstanding. The component result review below does not qualify the combined release.
+- Full non-slow validation and exact-head checks are tracked in the integration Work Record. The component result review below does not qualify the combined release.
 - Support stays version-listed. An unlisted later release holds custody again until it is measured or the host publishes a history contract.
 - Outside-page wakes on 2.6.7 remain held.
 
