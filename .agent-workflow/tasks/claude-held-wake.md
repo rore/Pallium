@@ -94,17 +94,19 @@ Result review of `2c3f7afd` and `74592c63` by the architect on Dec 26: changes r
 Installed-port review of `013f6a8a` by the architect on Dec 26: the native run is accepted for its path, and a correction is required. The exception also covered an unanswered turn that stays in the same project. It must cover only a refused move to another project. Only a session's own mod may look past an unanswered turn in the same project. Sending an already valid waiting confirmation again is a separate case and stays.
 
 **Approvals:**
-Blocked. General authorization predates this plan. The previous public summary did not establish the required human plan approval. Private evidence stays outside this record. Human plan and result review remain open.
+Approved by user 2026-12-27T11:20:05.149895Z: "i approve all that is needed for fixing and closing these prs"
+This release decision covers the reviewed #503 plan at `13b039f5e4a3aab5335cb26b6b03beeb62c5d920`, including the failed-turn retry and the cross-project restriction. It followed implementation.
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Implementation
 
 Draft [#503](https://github.com/rore/Pallium/pull/503) packages the reviewed changes in `common.py`, `stop_failure.py`
 and `tests/test_claude_wake_refused_move.py` on top of #501 (`244fc7b0`).
-It targets `main` for the required CI jobs. Merge #501 first and check
-the resulting base before release. The intermediate revisions cited
+#501 merged at `9c1bfdfe`. Its Work Record was taken unchanged from
+`main`. The two hooks and the test file match `13b039f5` exactly.
+The intermediate revisions cited
 below belong to the original development branch. Its first record
 (`ed573141`) predates the first code change (`509d9e0a`).
 
@@ -119,9 +121,22 @@ successor. The final correction restores all five same-project checks.
 The native peer run below used the earlier adapter on the unchanged
 cross-project path. It does not establish standalone completion of the
 failed task, native mod behavior or recovery of an existing held frame.
-Release remains blocked on the dependency, CI and human reviews.
-The forward privacy correction from #501 (`16e00f66`) also applies here.
-Neither public record provides the required verbatim approval evidence.
+
+Human result review: The owner accepted the #503 result at `13b039f5`
+on 2026-12-27 at 11:20:05 UTC. Full CI on the merged base is pending.
+
+On [the reviewed head](https://github.com/rore/Pallium/actions/runs/51981587072),
+both Linux versions passed all 327 selected Claude cases. Windows smoke
+and Linux 3.13 passed. Linux 3.12 failed during Hermes registration
+before the bridge was created.
+
+On Dec 27, isolated stock Claude Code 2.1.358 passed the same journey
+on the standalone hooks and on the deployment variant with both peer
+and mod transport. After a refused move, a provider error and a lost
+confirmation, the next turn answered the first two messages. A third
+message completed separately. Each message triggered one wake and
+one ACK. The same process returned to idle without typing. The first
+message needed the second turn. Existing held wakes remain out of scope.
 
 ## Correction and chronology
 
