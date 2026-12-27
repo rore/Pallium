@@ -2373,7 +2373,6 @@ def test_codex_short_prompt_delivers_relay_before_memory_gate(monkeypatch):
 @pytest.mark.parametrize(
     ("relative", "runtime", "batch"),
     [
-        ("integrations/claude-code/hooks/common.py", "claude-code", False),
         ("integrations/codex/hooks/common.py", "codex", False),
         ("integrations/codex/hooks/common.py", "codex", True),
     ],
@@ -2509,7 +2508,6 @@ def test_failed_provisional_switch_does_not_bounce_to_pinned_scope(
 @pytest.mark.parametrize((
     "runtime", "relative",
 ), [
-    ("claude-code", "integrations/claude-code/hooks/common.py"),
     ("codex", "integrations/codex/hooks/common.py"),
 ])
 def test_confirmed_switch_does_not_attach_old_identity_to_new_pin(
@@ -2684,7 +2682,52 @@ def test_claude_ordinary_batch_captures_then_flushes_before_individual_ack(clien
         assert delivery["state"] == "delivered" and delivery["attempts"] == 1
 
 
-@pytest.mark.parametrize("runtime", ["claude-code", "codex"])
+@pytest.mark.parametrize("health", ["active", "unreachable", "closed"])
+def test_claude_legacy_pin_keeps_its_project_and_queued_mail(client, monkeypatch, tmp_path: Path, health):
+    """Older hook state kept only the pin. The session turns there, wherever it works now.
+    A closed address stays closed."""
+    from storage.sqlite_schema import RelaySessionRecord
+
+    common = _load("legacy_claude_pin", "integrations/claude-code/hooks/common.py")
+    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "sessions")
+    common.SESSIONS_DIR.mkdir(parents=True)
+    old, new = "git:legacy/old", "git:legacy/new"
+    target = {"runtime": "claude-code", "session_ref": "legacy-target", "container_ref": old}
+    endpoint = client.post("/relay/turn", json=target).json()["session"]["endpoint_id"]
+    assert client.post("/relay/turn", json={**target, "session_ref": "sender"}).status_code == 200
+    sent = client.post("/relay/messages", json={
+        "sender_runtime": "claude-code", "sender_session_ref": "sender",
+        "recipient": endpoint, "payload": "queued legacy delivery", "container_ref": old,
+    })
+    assert sent.status_code == 200
+    store = client.app.state.pallium_service._storage
+    with store._relay_session_factory.begin() as db:
+        db.get(RelaySessionRecord, endpoint).state = health
+    state_path = common.SESSIONS_DIR / "legacy-target.json"
+    state_path.write_text(json.dumps({"container_ref": old}), encoding="utf-8")
+    calls = []
+
+    def request(method, path, body, *, timeout):
+        calls.append((method, path, body["container_ref"]))
+        response = client.request(method, path, **({"params": body} if method == "GET" else {"json": body}))
+        return response.json() if response.status_code == 200 else None
+
+    result = common.relay_turn("claude-code", "legacy-target", new, max_chars=1000, request=request)
+    assert calls == [("GET", "/relay/sessions", old), ("POST", "/relay/turn", old)]
+    assert client.get("/relay/sessions", params={**target, "container_ref": new}).json() == []
+    with store._relay_session_factory() as db:
+        assert db.get(RelaySessionRecord, endpoint).state == ("closed" if health == "closed" else "active")
+    if health == "closed":
+        message = client.get(f"/relay/messages/{sent.json()['message_id']}", params={"container_ref": old}).json()
+        assert result is None and message["deliveries"][0]["attempts"] == 0
+        return
+    assert [item["payload"] for item in result["deliveries"]] == ["queued legacy delivery"]
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert (state["last_confirmed_container_ref"], state["last_confirmed_endpoint_id"],
+            state["last_confirmed_scope_generation"]) == (old, endpoint, 0)
+
+
+@pytest.mark.parametrize("runtime", ["codex"])
 def test_legacy_pin_bootstraps_endpoint_alias_and_queued_delivery(
     client, monkeypatch, tmp_path: Path, runtime: str, *, held_writer: bool = False,
 ):
@@ -2776,14 +2819,14 @@ def test_legacy_pin_bootstraps_endpoint_alias_and_queued_delivery(
     assert status.json()["deliveries"][0]["state"] == "delivered"
 
 
-@pytest.mark.parametrize("runtime", ["claude-code", "codex"])
+@pytest.mark.parametrize("runtime", ["codex"])
 def test_legacy_pin_identity_read_does_not_acquire_held_writer(client, monkeypatch, tmp_path, runtime):
     test_legacy_pin_bootstraps_endpoint_alias_and_queued_delivery(
         client, monkeypatch, tmp_path, runtime, held_writer=True,
     )
 
 
-@pytest.mark.parametrize("runtime", ["claude-code", "codex"])
+@pytest.mark.parametrize("runtime", ["codex"])
 @pytest.mark.parametrize("state", ["closed", "unreachable"])
 def test_legacy_pin_read_preserves_final_inactive_move_refusal(
     client, monkeypatch, tmp_path, runtime, state, *, preflight="functional",
@@ -2853,10 +2896,11 @@ def test_legacy_pin_delayed_preflight_keeps_native_deadline_and_scope_semantics(
     )
 
 
-@pytest.mark.parametrize("runtime", ["claude-code", "codex"])
-@pytest.mark.parametrize("invalid", [
-    "none", "not_list", "empty", "multiple", "not_object", "runtime", "session",
-    "container", "endpoint", "bool_generation", "negative_generation", "fraction_generation",
+@pytest.mark.parametrize(("invalid", "runtime"), [
+    (invalid, runtime) for runtime in ("claude-code", "codex") for invalid in (
+        "none", "not_list", "empty", "multiple", "not_object", "runtime", "session",
+        "container", "endpoint", "bool_generation", "negative_generation", "fraction_generation",
+    ) if (runtime, invalid) != ("claude-code", "empty")  # no address yet: a Claude turn creates it there
 ])
 def test_legacy_pin_identity_read_rejects_ambiguous_or_mismatched_response(monkeypatch, tmp_path, runtime, invalid):
     relative = "integrations/claude-code/hooks/common.py" if runtime == "claude-code" else "integrations/codex/hooks/common.py"
@@ -2906,6 +2950,8 @@ def test_project_switch_uses_atomic_turn_transition_without_relay_close(
     session_id = "target"
     old_container = "git:old/repo"
     new_container = "git:new/repo"
+    # Codex moves its address with the project. A Claude session keeps the mailbox it has.
+    mailbox, generation = (new_container, 1) if imported else (old_container, 0)
     session_dir = hook.relay_turn.__globals__["SESSIONS_DIR"]
     session_dir.mkdir(parents=True, exist_ok=True)
     (session_dir / f"{session_id}.json").write_text(json.dumps({
@@ -2952,8 +2998,8 @@ def test_project_switch_uses_atomic_turn_transition_without_relay_close(
         calls.append((method, path, body, timeout))
         assert path == "/relay/turn"
         return _turn_response(
-            [], container_ref=new_container,
-            endpoint_id="relay-session-old", scope_generation=1,
+            [], container_ref=mailbox,
+            endpoint_id="relay-session-old", scope_generation=generation,
         )
 
     monkeypatch.setattr(hook, "relay_request", relay)
@@ -2968,14 +3014,14 @@ def test_project_switch_uses_atomic_turn_transition_without_relay_close(
 
     assert len(calls) == 1, diagnostics
     assert calls[0][1] == "/relay/turn"
-    assert calls[0][2]["container_ref"] == new_container
+    assert calls[0][2]["container_ref"] == mailbox
     assert calls[0][2]["previous_container_ref"] == old_container
     assert calls[0][2]["previous_endpoint_id"] == "relay-session-old"
     assert calls[0][2]["previous_scope_generation"] == 0
     state = json.loads((session_dir / f"{session_id}.json").read_text(encoding="utf-8"))
-    assert state["last_confirmed_container_ref"] == new_container
+    assert state["last_confirmed_container_ref"] == mailbox
     assert state["last_confirmed_endpoint_id"] == "relay-session-old"
-    assert state["last_confirmed_scope_generation"] == 1
+    assert state["last_confirmed_scope_generation"] == generation
 
 @pytest.mark.parametrize(
     ("relative", "imported"),
@@ -3273,7 +3319,7 @@ def test_claude_stop_output_failure_stays_busy_without_ack(monkeypatch):
     assert events == [("register", False), ("pickup",)]
 
 
-def test_claude_turn_admission_rides_every_remap_request(monkeypatch, tmp_path: Path):
+def test_claude_turn_admission_rides_the_saved_move(monkeypatch, tmp_path: Path):
     common = _load("claude_turn_admission_remap", "integrations/claude-code/hooks/common.py")
     state_dir = tmp_path / "sessions"
     state_dir.mkdir()
@@ -3287,20 +3333,17 @@ def test_claude_turn_admission_rides_every_remap_request(monkeypatch, tmp_path: 
     }), encoding="utf-8")
     calls = []
 
-    def request(_method, _path, body, **_kwargs):
+    def request(method, _path, body, **_kwargs):
+        if method == "GET":
+            return []  # the saved first turn never reached the service
         calls.append(body)
-        middle = body["container_ref"] == "git:middle/repo"
-        return _turn_response(
-            [], container_ref=body["container_ref"],
-            endpoint_id="relay-session-remap", scope_generation=0 if middle else 1,
-        )
+        return _turn_response([], container_ref=body["container_ref"], endpoint_id="relay-session-remap")
 
     assert common.relay_turn(
         "claude-code", "remap-session", "git:new/repo",
         request=request, claude_turn_admission="none",
     )
-    assert [body["container_ref"] for body in calls] == ["git:middle/repo", "git:new/repo"]
-    assert all(body["claude_turn_admission"] == "none" for body in calls)
+    assert [(body["container_ref"], body["claude_turn_admission"]) for body in calls] == [("git:middle/repo", "none")]
 
 
 def test_claude_stop_invalid_scope_never_claims(monkeypatch):
@@ -4854,19 +4897,19 @@ def test_claude_session_start_compact_leaves_relay_custody_for_ordinary_pickup(c
 
 
 @pytest.mark.parametrize("source", ["startup", "clear"])
-def test_claude_session_start_move_keeps_pending_delivery_for_prompt_at_destination(
+def test_claude_session_start_elsewhere_keeps_the_mailbox_and_its_pending_delivery(
     client, monkeypatch, tmp_path, source,
 ):
-    """Same session A->B->C through real SessionStart: each move only registers
-    (generations 1 and 2, one-character turns, no claim or ACK) and the prompt
-    at C emits the original delivery before its exact ACK."""
+    """Same session in A, B, C through real SessionStart: each one only registers in A
+    (generation 0, one-character turns, no claim or ACK) and the prompt at C emits
+    the original delivery, with C as its scope, before its exact ACK in A."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
     from fastapi.testclient import TestClient
 
     loopback = TestClient(client.app, client=("127.0.0.1", 50000))
-    payload_text = "queued at A before two moves"
+    payload_text = "queued at A before working in B and C"
     events, acks, turn_bodies = [], [], []
 
     class HTTP(BaseHTTPRequestHandler):
@@ -4896,7 +4939,7 @@ def test_claude_session_start_move_keeps_pending_delivery_for_prompt_at_destinat
     profile = tmp_path / "profile"
     projects = [tmp_path / name for name in ("project-a", "project-b", "project-c")]
     for project in projects:
-        # Only a recognized Git project moves a pinned session's container.
+        # Only a recognized Git project changes where a pinned session works.
         project.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=project, check=True, timeout=20)
         subprocess.run(
@@ -4958,18 +5001,17 @@ def test_claude_session_start_move_keeps_pending_delivery_for_prompt_at_destinat
             return found["delivery_id"], found["state"], found["attempts"]
 
         seeded_id, *_ = delivery()
-        moved = []
-        for project, expected_generation in ((projects[1], 1), (projects[2], 2)):
+        c = "git:example.test/move/project-c"
+        for project in projects[1:]:
             run, start_events, start_acks, start_turns = start(project)
-            container = start_turns[-1]["container_ref"]
-            moved.append(container)
-            assert endpoint(container) == (endpoint_id, container, expected_generation)
+            assert [body["container_ref"] for body in start_turns] == [a]
+            assert endpoint(a) == (endpoint_id, a, 0)
             assert delivery() == (seeded_id, "pending", 0)
             assert start_acks == [] and "/relay/deliveries/ack" not in start_events
             assert start_turns and all(body["max_chars"] == 1 for body in start_turns)
             assert payload_text not in run.stdout
-        b, c = moved
-        assert len({a, b, c}) == 3
+            assert f'"container_ref":"{a.replace("project-a", project.name)}"' in run.stdout.replace(": ", ":")
+        assert a == c.replace("project-c", "project-a")
 
         # The prompt runs in-process against the same profile state.
         monkeypatch.setenv("USERPROFILE", str(profile))
@@ -5008,7 +5050,7 @@ def test_claude_session_start_move_keeps_pending_delivery_for_prompt_at_destinat
         server.server_close()
         thread.join(timeout=2)
 
-    assert [(body["container_ref"], body["max_chars"] > 1) for body in turn_bodies] == [(c, True)]
+    assert [(body["container_ref"], body["max_chars"] > 1) for body in turn_bodies] == [(a, True)]
     (emitted_before_ack, acked, ack_scope), = observed
     assert payload_text in emitted_before_ack
     assert f"delivery_id: {seeded_id}" in emitted_before_ack
@@ -5018,10 +5060,10 @@ def test_claude_session_start_move_keeps_pending_delivery_for_prompt_at_destinat
         "container_ref": c, "thread_ref": session, "actor_ref": "actor",
         "agent_ref": "claude-code", "visibility": "private",
     }
-    assert ack_scope == {"container_ref": c}
+    assert ack_scope == {"container_ref": a}
     delivery_ack, = acked
     assert delivery_ack["delivery_id"] == seeded_id
-    assert acks == [{"delivery_id": seeded_id, "claim_token": delivery_ack["claim_token"], "container_ref": c}]
+    assert acks == [{"delivery_id": seeded_id, "claim_token": delivery_ack["claim_token"], "container_ref": a}]
     assert final == (seeded_id, "delivered", 1)
 
 
@@ -6019,7 +6061,7 @@ def test_claude_session_start_startup_clear_registration_keeps_helper_semantics(
     else:
         monkeypatch.setitem(helper, "_acquire_session_lock", lambda *_a, **_k: None)
     calls, acknowledged, oriented = [], [], []
-    generations = {"git:old/repo": 0, "git:middle/repo": 1, "git:new/repo": 2 if state_case == "intent" else 1}
+    generations = {"git:old/repo": 0, "git:middle/repo": 1}
 
     def request(method, path, body, **_k):
         calls.append((method, path, body))
@@ -6039,24 +6081,18 @@ def test_claude_session_start_startup_clear_registration_keeps_helper_semantics(
     monkeypatch.setattr(hook, "_fetch_orientation", lambda *args: oriented.append(args) or [])
     with pytest.raises(SystemExit):
         hook.main()
-    posts = [(body["container_ref"], body["max_chars"], body.get("max_messages"))
-             for method, _path, body in calls if method == "POST"]
     assert acknowledged == [] and len(oriented) == 1
     if state_case in ("invalid", "locked"):
         # The helper's early returns are unchanged: no request, orientation still runs.
         assert calls == []
         return
-    if state_case == "intent":
-        assert posts == [("git:middle/repo", 1, 1), ("git:new/repo", 1, None)]
-    else:
-        assert [method for method, _path, _body in calls] == ["GET", "POST"]
-        assert posts == [("git:new/repo", 1, None)]
-    final = calls[-1][2]
-    assert final["previous_endpoint_id"] == "relay-session-old"
+    assert [method for method, _path, _body in calls] == (["POST"] if state_case == "intent" else ["GET", "POST"])
+    mailbox, body = "git:middle/repo" if state_case == "intent" else "git:old/repo", calls[-1][2]
+    assert (body["container_ref"], body["max_chars"], body["previous_endpoint_id"]) == (mailbox, 1, "relay-session-old")
     state = json.loads(state_file.read_text(encoding="utf-8"))
-    assert state["last_confirmed_container_ref"] == "git:new/repo"
+    assert state["last_confirmed_container_ref"] == mailbox
     assert state["last_confirmed_endpoint_id"] == "relay-session-old"
-    assert state["last_confirmed_scope_generation"] == generations["git:new/repo"]
+    assert state["last_confirmed_scope_generation"] == generations[mailbox]
 
 
 def test_claude_prompt_wake_notice_matching_is_strict(monkeypatch):

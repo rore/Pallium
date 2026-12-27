@@ -14,6 +14,7 @@ from common import (
     acknowledge_relay,
     build_work_trace_metadata,
     build_work_refs_metadata,
+    claude_mailbox,
     claude_scope_move_pending,
     claude_scope_move_then_bind_idle,
     claude_wake_credentials_usable,
@@ -33,6 +34,7 @@ from common import (
     relay_turn,
 
     start_hook_deadline,
+    turn_mailbox,
     work_ref_warning,
 )
 CONTENT_LENGTH_GATE = 20_000
@@ -52,9 +54,10 @@ def main() -> None:
         transcript_path = payload.get("transcript_path", "")
         container_ref = resolve_container_ref(cwd, session_id, True, False)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
+        mailbox = claude_mailbox(session_id, container_ref)
         has_session = isinstance(session_id, str) and bool(session_id)
         admitted_busy = has_session and recover_claude_wake_admission(
-            session_id, container_ref, payload.get("prompt_id"),
+            session_id, mailbox, payload.get("prompt_id"),
         )
         # A credentialed scope move never arms idle before the move is confirmed:
         # metadata-only move, then idle bound to the confirmed endpoint/generation.
@@ -62,15 +65,16 @@ def main() -> None:
         if (
             has_session
             and claude_wake_credentials_usable()
-            and claude_scope_move_pending(session_id, container_ref)
+            and claude_scope_move_pending(session_id, mailbox)
         ):
             move = claude_scope_move_then_bind_idle(session_id, container_ref)
+            mailbox = claude_mailbox(session_id, container_ref)
         legacy = move in (None, "legacy")
         if legacy and has_session and payload.get("stop_hook_active") is True:
-            register_claude_wake(session_id, container_ref, idle=True)
+            register_claude_wake(session_id, mailbox, idle=True)
         elif legacy and has_session:
             try:
-                busy_confirmed = admitted_busy or register_claude_wake(session_id, container_ref, idle=False) is True
+                busy_confirmed = admitted_busy or register_claude_wake(session_id, mailbox, idle=False) is True
                 relay_scope = format_injection(
                     [], container_ref, budget_chars=RELAY_OUTPUT_BUDGET,
                     thread_ref=session_id, actor_ref=actor_ref,
@@ -84,6 +88,7 @@ def main() -> None:
                         claude_turn_admission="none" if busy_confirmed else None,
                     )
                 ) if relay_scope else None
+                mailbox = turn_mailbox(turn, mailbox)
                 deliveries = turn.get("deliveries") if isinstance(turn, dict) and "error" not in turn else None
                 if isinstance(deliveries, list):
                     remaining_count = turn.get("remaining_count")
@@ -91,7 +96,7 @@ def main() -> None:
                         not deliveries and turn.get("has_more") is False
                         and type(remaining_count) is int and remaining_count == 0
                     ):
-                        register_claude_wake(session_id, container_ref, idle=True)
+                        register_claude_wake(session_id, mailbox, idle=True)
                     elif deliveries:
                         rendered, claimed = format_relay(
                             deliveries, budget_chars=RELAY_OUTPUT_BUDGET,
@@ -100,10 +105,10 @@ def main() -> None:
                         if rendered and (
                             busy_confirmed
                             or not claude_wake_credentials_usable()
-                            or register_claude_wake(session_id, container_ref, idle=False) is True
+                            or register_claude_wake(session_id, mailbox, idle=False) is True
                         ):
                             _emit_relay("\n\n".join((rendered, relay_scope)))
-                            acknowledge_relay(claimed, container_ref=container_ref)
+                            acknowledge_relay(claimed, container_ref=mailbox)
                             raise SystemExit(2)
             except Exception:
                 pass
@@ -131,7 +136,7 @@ def main() -> None:
             return
 
         confirmed_refs, work_refs_status = (
-            fetch_confirmed_work_refs("claude-code", session_id, container_ref)
+            fetch_confirmed_work_refs("claude-code", session_id, mailbox)
             if isinstance(session_id, str) and session_id
             else ([], None)
         )

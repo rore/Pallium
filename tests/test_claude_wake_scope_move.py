@@ -200,12 +200,12 @@ def harness(
             return [(row.state, row.attempts, row.recipient_container_ref) for row in db.query(RelayDeliveryRecord)
                     .filter(RelayDeliveryRecord.recipient_session_ref == SID)]
 
-    def send(container=A):
+    def send(container=A, recipient="claude-code:" + SID):
         assert http.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender",
                                               "container_ref": container}).status_code == 200
         response = http.post("/relay/messages", json={
             "sender_runtime": "codex", "sender_session_ref": "sender",
-            "recipient": "claude-code:" + SID, "payload": "D-payload", "container_ref": container,
+            "recipient": recipient, "payload": "D-payload", "container_ref": container,
         })
         assert response.status_code == 200
         return response.json()["deliveries"][0]["delivery_id"]
@@ -245,6 +245,18 @@ def harness(
             http.close()
 
 
+def _saved_move(h, destination=B) -> None:
+    """The A -> destination move that earlier hooks saved before asking for it."""
+    path = Path(h.common["SESSIONS_DIR"]) / f"{SID}.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["relay_turn_intent"] = {
+        "runtime": "claude-code", "source_container_ref": A, "destination_container_ref": destination,
+        "endpoint_id": state["last_confirmed_endpoint_id"],
+        "scope_generation": state["last_confirmed_scope_generation"],
+    }
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+
 def _wake_and_emit_once(h) -> None:
     from app.claude_wake import recover_claude_relay_wakes
 
@@ -265,6 +277,7 @@ def test_move_time_stop_arms_bound_idle_and_wake_delivers_once(harness, ordering
     if ordering == "sent_before_stop":
         h.send()                                  # busy in A: not eligible yet
     h.lose = [lost]
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
     assert len(h.turns) == (2 if lost else 1), "one frozen request plus at most one exact retry"
@@ -288,6 +301,7 @@ def test_both_move_responses_lost_arms_nothing_and_natural_turn_delivers(harness
     h = harness
     h.send()
     h.lose = ["after", "after"]
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
     assert len(h.turns) == 2 and h.turns[0] == h.turns[1]
@@ -322,49 +336,41 @@ def test_slow_move_answer_still_arms_bound_idle(harness) -> None:
     h = harness
     h.send()
     h.lose = ["slow"]
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
     assert len(h.turns) == 1 and _state(h.registry) == "idle"
     _wake_and_emit_once(h)
 
 
-def test_intermediate_intent_is_left_to_the_natural_turn(harness) -> None:
+def test_stop_finishes_a_saved_move_to_a_third_project(harness) -> None:
     h = harness
     h.send()
-    path = Path(h.common["SESSIONS_DIR"]) / f"{SID}.json"
-    state = json.loads(path.read_text(encoding="utf-8"))
-    state["relay_turn_intent"] = {
-        "runtime": "claude-code", "source_container_ref": A, "destination_container_ref": C,
-        "endpoint_id": state["last_confirmed_endpoint_id"],
-        "scope_generation": state["last_confirmed_scope_generation"],
-    }
-    path.write_text(json.dumps(state), encoding="utf-8")
+    _saved_move(h, C)
     h.cwd[0] = B
     h.run_stop()
-    assert h.turns == [], "no replay of the intermediate destination at Stop"
-    assert _state(h.registry) is None and h.transport == []
-    assert h.deliveries() == [("pending", 0, A)]
-    assert h.natural_prompt().count("D-payload") == 1
-    assert h.deliveries() == [("delivered", 1, A)]
+    assert [t["container_ref"] for t in h.turns] == [C], "one exact leg, whatever project the session works in"
+    assert _state(h.registry) is None and h.registry._registrations[("claude-code", SID, C)].state == "idle"
+    _wake_and_emit_once(h)
 
 
-def test_occupied_destination_conflicts_without_idle_claim_or_wake(harness) -> None:
-    from app.claude_wake import recover_claude_relay_wakes
-
+def test_working_where_another_address_lives_still_wakes_the_mailbox(harness) -> None:
     h = harness
-    h.send()
+    home, = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=A)
     h.relay.turn(runtime="claude-code", session_ref=SID, container_ref=B)  # F already holds B
     h.cwd[0] = B
     h.run_stop()
-    recover_claude_relay_wakes(h.registry, h.relay)
-    assert h.deliveries() == [("pending", 0, A)] and h.transport == []
-    assert _state(h.registry) is None
+    assert [t["container_ref"] for t in h.turns] == [A]
+    assert _state(h.registry, A) == "idle" and _state(h.registry) is None
+    h.send(recipient=home["endpoint_id"])
+    _wake_and_emit_once(h)
 
 
 def test_refused_binding_arms_nothing_and_claims_nothing(harness, monkeypatch) -> None:
     h = harness
     h.send()
     monkeypatch.setattr(type(h.relay), "session_view_by_endpoint", lambda *_: None)
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
     assert len(h.turns) == 1 and h.deliveries() == [("pending", 0, A)] and h.transport == []
@@ -395,6 +401,7 @@ def test_bound_stop_retries_transient_lookup_once_without_replaying_idle(harness
 
     failures_left = [failures]
     monkeypatch.setattr(type(h.relay), "session_view_by_endpoint", lookup)
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
 
@@ -421,6 +428,7 @@ def test_old_listener_runs_the_whole_legacy_stop_path(harness) -> None:
     h = harness
     h.capability[0] = False
     h.send()
+    _saved_move(h)
     h.cwd[0] = B
     with pytest.raises(SystemExit) as emitted:
         h.stop.main()
@@ -446,6 +454,7 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
     native_time = sqlite_queue.time
     native_writer = storage._begin_relay_immediate
 
+    _saved_move(h)
     h.cwd[0] = B
     # The metadata-only move and registration's mark_active are separate writes.
     with relay_admission_clock(storage, expected_admissions=2):
@@ -515,6 +524,7 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
 
 def test_bound_readiness_tracks_scope_generation_in_api_and_dashboard(harness, client, monkeypatch):
     h = harness
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
     monkeypatch.setattr(client.app.state, "claude_wake_registry", h.registry)
@@ -544,6 +554,7 @@ def test_retargeted_unreachable_wake_leaves_old_scope_endpoint_active(harness, m
 
     h = harness
     h.send()
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
     endpoint = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=B)[0]["endpoint_id"]
@@ -561,8 +572,7 @@ def test_retargeted_unreachable_wake_leaves_old_scope_endpoint_active(harness, m
     assert len(h.transport) == 1 and _state(h.registry) == "unreachable"
 
 
-@pytest.mark.parametrize("lost", ["before", "after"])
-def test_legacy_pin_bootstraps_before_the_tuple_is_frozen(harness, lost) -> None:
+def test_legacy_pin_is_the_mailbox(harness) -> None:
     h = harness
     path = Path(h.common["SESSIONS_DIR"]) / f"{SID}.json"
     state = json.loads(path.read_text(encoding="utf-8"))
@@ -570,29 +580,27 @@ def test_legacy_pin_bootstraps_before_the_tuple_is_frozen(harness, lost) -> None
         state.pop(key, None)
     state["container_ref"] = A                   # older hook state: pin only
     path.write_text(json.dumps(state), encoding="utf-8")
-    h.send()
-    h.lose = [lost]
     h.cwd[0] = B
     h.run_stop()
-    assert len(h.turns) == 2 and h.turns[0] == h.turns[1]
-    assert h.turns[0]["previous_container_ref"] == A and h.turns[0]["max_chars"] == 1
-    assert _state(h.registry) == "idle"
-    assert h.deliveries() == [("pending", 0, A)]
+    assert [t["container_ref"] for t in h.turns] == [A]
+    assert _state(h.registry, A) == "idle" and _state(h.registry) is None
+    h.send()
     _wake_and_emit_once(h)
 
 
 def test_return_trip_refreshes_binding_and_wake_delivers_once(harness) -> None:
-    """Bound at B/g, then ordinary turns go B -> C -> B (generation g+2): idle must follow."""
+    """Bound at B/g, then ordinary turns work in C and B again: the address and binding stay."""
     h = harness
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()                                   # move-time Stop binds E at B/g
     g = h.registry._registrations[("claude-code", SID, B)].bound_scope_generation
-    for container in (C, B):                       # ordinary prompt confirms each move
+    for container in (C, B):                       # the mailbox stays in B
         h.cwd[0] = container
         h.natural_prompt()
         h.run_stop()
     row = h.registry._registrations[("claude-code", SID, B)]
-    assert (row.state, row.bound_scope_generation) == ("idle", g + 2)
+    assert (row.state, row.bound_scope_generation) == ("idle", g)
     h.send(B)
     assert h.woke.wait(timeout=5)
     assert len(h.transport) == 1
@@ -602,6 +610,7 @@ def test_return_trip_refreshes_binding_and_wake_delivers_once(harness) -> None:
 
 def test_credential_loss_close_removes_a_valid_bound_row(harness) -> None:
     h = harness
+    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()                                   # bound idle row at B
     assert h.registry._registrations[("claude-code", SID, B)].bound_endpoint_id is not None

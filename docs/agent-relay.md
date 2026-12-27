@@ -418,7 +418,9 @@ its existing `409 recipient session is unreachable` result.
 
 ## Project scope transitions
 
-Claude Code and Codex keep the same Relay endpoint when a session deliberately moves to another Git project. The hooks persist and retry an exact source/destination intent, while the server accepts the move only for the supplied endpoint and scope generation. A confirmed move preserves the alias, manual work references, and pending or claimed deliveries. Historical delivery records keep their original container snapshots; follow-up wake routing resolves the endpoint's current container.
+A Claude Code session has one Relay mailbox: the project, endpoint and scope generation its hooks last confirmed. It keeps that mailbox whatever project it works in, also after a restart and when the other project already holds another address of the same session. Wakes, injected messages, acknowledgements and the session's own Relay tools use the mailbox. Session History, memory and the injected scope use the working project. If the saved mailbox is damaged or incomplete, the hooks and tools use no project instead of guessing one.
+
+Codex keeps the same Relay endpoint when a session deliberately moves to another Git project. Claude Code sessions no longer move; their hooks only finish a move that an earlier version saved. The hooks persist and retry an exact source/destination intent, while the server accepts the move only for the supplied endpoint and scope generation. A confirmed move preserves the alias, manual work references, and pending or claimed deliveries. Historical delivery records keep their original container snapshots; follow-up wake routing resolves the endpoint's current container.
 
 A stale, missing, closed, unreachable, or occupied transition fails without moving either endpoint. Pallium never searches globally for a source session or takes over a destination. OpenCode remains pinned to one project for the life of its current session.
 

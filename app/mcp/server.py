@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from pydantic import BeforeValidator, Field, StrictInt, StrictStr
 
 from app.mcp.client import PalliumMcpClient
-from app.mcp.context import current_hermes_request, resolve_codex_thread_ref, resolve_context, resolve_opencode_thread_ref, resolve_relay_context
+from app.mcp.context import claude_mailbox_context, current_hermes_request, resolve_codex_thread_ref, resolve_context, resolve_opencode_thread_ref, resolve_relay_context
 from core.history_presentation import compact_history
 from core.relay import RELAY_TRACE_MAX_SEQUENCE, _RELAY_EXPIRY_OMITTED, _opaque, parse_selector, validate_alias, validate_runtime
 from core.work_ref import readable_work_ref
@@ -1846,6 +1846,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
         runtime, session_ref, identity_error = current_relay_identity(ctx, request_ctx)
         if identity_error:
             return identity_error
+        ctx, mailbox_error = claude_mailbox_context(ctx, runtime, session_ref)
+        if mailbox_error:
+            return mailbox_error
         result = await PalliumMcpClient(ctx).relay_recipients(
             runtime=runtime,
             session_ref=session_ref,
@@ -1962,6 +1965,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
             return scope_error
         if not ctx.is_configured:
             return NOT_CONFIGURED_MSG
+        ctx, mailbox_error = claude_mailbox_context(ctx, current_runtime, current_session_ref)
+        if mailbox_error:
+            return mailbox_error
         result = await PalliumMcpClient(ctx).relay_name(
             alias=name,
             current_runtime=current_runtime,
@@ -1983,6 +1989,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
         runtime, session_ref, identity_error = current_relay_identity(ctx, request_ctx)
         if identity_error:
             return identity_error
+        ctx, mailbox_error = claude_mailbox_context(ctx, runtime, session_ref)
+        if mailbox_error:
+            return mailbox_error
         result = await PalliumMcpClient(ctx).relay_work_refs(
             current_runtime=runtime,
             current_session_ref=session_ref,
@@ -2015,6 +2024,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
         runtime, session_ref, identity_error = current_relay_identity(ctx, request_ctx)
         if identity_error:
             return identity_error
+        ctx, mailbox_error = claude_mailbox_context(ctx, runtime, session_ref)
+        if mailbox_error:
+            return mailbox_error
         result = await PalliumMcpClient(ctx).relay_attach_work_ref(
             current_runtime=runtime,
             current_session_ref=session_ref,
@@ -2049,6 +2061,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
         runtime, session_ref, identity_error = current_relay_identity(ctx, request_ctx)
         if identity_error:
             return identity_error
+        ctx, mailbox_error = claude_mailbox_context(ctx, runtime, session_ref)
+        if mailbox_error:
+            return mailbox_error
         result = await PalliumMcpClient(ctx).relay_detach_work_ref(
             current_runtime=runtime,
             current_session_ref=session_ref,
@@ -2142,6 +2157,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
             return scope_error
         if not ctx.is_configured:
             return NOT_CONFIGURED_MSG
+        ctx, mailbox_error = claude_mailbox_context(ctx, sender_runtime, sender_session_ref)
+        if mailbox_error:
+            return mailbox_error
         result = await PalliumMcpClient(ctx).relay_send(
             message=message,
             recipient=recipient,
@@ -2252,6 +2270,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
         runtime, session_ref, identity_error = current_relay_identity(ctx, request_ctx)
         if identity_error:
             return identity_error
+        ctx, mailbox_error = claude_mailbox_context(ctx, runtime, session_ref)
+        if mailbox_error:
+            return mailbox_error
         result = await PalliumMcpClient(ctx).relay_receive(
             runtime=runtime, session_ref=session_ref, max_response_chars=effective_max_chars,
         )

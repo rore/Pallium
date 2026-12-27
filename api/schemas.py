@@ -949,7 +949,28 @@ class RelayTurnRequest(BaseModel):
         return self
 
 
-class RelaySessionMutationRequest(BaseModel):
+class RelayExpectedEndpoint(BaseModel):
+    """Optional: refuse the write with 409 unless this session still has exactly this active endpoint."""
+
+    expected_endpoint_id: str | None = Field(default=None, pattern=r"^relay-session-[0-9a-f]{32}$")
+    expected_scope_generation: int | None = Field(default=None, ge=0, le=2**63 - 1, strict=True)
+
+    @model_validator(mode="after")
+    def validate_expected_endpoint(self):
+        if (self.expected_endpoint_id is None) != (self.expected_scope_generation is None):
+            raise ValueError("expected_endpoint_id and expected_scope_generation are required together")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_expected_endpoint(self, serialize):
+        data = serialize(self)
+        if self.expected_endpoint_id is None:
+            data.pop("expected_endpoint_id", None)
+            data.pop("expected_scope_generation", None)
+        return data
+
+
+class RelaySessionMutationRequest(RelayExpectedEndpoint):
     runtime: RelayRuntime
     session_ref: str = Field(min_length=1, max_length=255)
     container_ref: str = Field(min_length=1, max_length=512)
@@ -1019,7 +1040,7 @@ class RelaySessionNameRequest(RelaySessionMutationRequest):
     replace_existing: bool = False
 
 
-class RelaySendRequest(BaseModel):
+class RelaySendRequest(RelayExpectedEndpoint):
     sender_runtime: RelayRuntime
     sender_session_ref: str = Field(min_length=1, max_length=255)
     recipient: str = Field(min_length=1, max_length=320)

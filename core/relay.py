@@ -324,18 +324,32 @@ class RelayService:
                 raise RelayUnavailableError(
                     "relay work associations are not supported by configured storage"
                 )
+            # A second transaction: it may only reach the endpoint this turn just used.
+            session = result.get("session")
+            if not session:
+                raise RelayNotFoundError("this turn found no Relay session")
             result["work_refs"] = operation(
                 runtime=runtime,
                 session_ref=session_ref,
                 container_ref=container,
                 work_refs=normalized,
                 now=now,
+                **self._expected(session["endpoint_id"], session["scope_generation"]),
             )
             result["structural_work_refs_status"] = "complete"
         except Exception:
             result["structural_work_refs_status"] = "unavailable"
             result["structural_work_refs_error"] = "structural work-reference refresh failed"
         return result
+
+    @staticmethod
+    def _expected(endpoint_id: str | None, scope_generation: int | None) -> dict[str, Any]:
+        """The endpoint a write must still find, or nothing for callers that name none."""
+        if endpoint_id is None and scope_generation is None:
+            return {}
+        if endpoint_id is None or type(scope_generation) is not int or scope_generation < 0:
+            raise ValueError("expected_endpoint_id and expected_scope_generation are required together")
+        return {"expected": (_opaque(endpoint_id, "expected_endpoint_id", maximum=128), scope_generation)}
 
     @staticmethod
     def _work_ref_input(scope_ref: str, local_ref: str) -> dict[str, str]:
@@ -378,6 +392,8 @@ class RelayService:
         container_ref: str,
         scope_ref: str,
         local_ref: str,
+        expected_endpoint_id: str | None = None,
+        expected_scope_generation: int | None = None,
     ) -> dict[str, Any]:
         operation = getattr(self._store, "relay_attach_work_ref", None)
         if not callable(operation):
@@ -390,6 +406,7 @@ class RelayService:
             session_ref=_opaque(session_ref, "session_ref"),
             container_ref=self._scope(container_ref),
             work_ref=value,
+            **self._expected(expected_endpoint_id, expected_scope_generation),
         )
         result["history_guidance"] = self._work_ref_guidance(value["work_ref"])
         return result
@@ -402,6 +419,8 @@ class RelayService:
         container_ref: str,
         scope_ref: str,
         local_ref: str,
+        expected_endpoint_id: str | None = None,
+        expected_scope_generation: int | None = None,
     ) -> dict[str, Any]:
         operation = getattr(self._store, "relay_detach_work_ref", None)
         if not callable(operation):
@@ -414,6 +433,7 @@ class RelayService:
             session_ref=_opaque(session_ref, "session_ref"),
             container_ref=self._scope(container_ref),
             work_ref=value["work_ref"],
+            **self._expected(expected_endpoint_id, expected_scope_generation),
         )
         result.update(
             work_ref=value["work_ref"],
@@ -558,6 +578,7 @@ class RelayService:
             runtime=validate_runtime(scope["runtime"]),
             session_ref=_opaque(scope["session_ref"], "session_ref"),
             container_ref=container,
+            **self._expected(scope.get("expected_endpoint_id"), scope.get("expected_scope_generation")),
         )
 
     def list_sessions(
@@ -599,6 +620,8 @@ class RelayService:
         container_ref: str,
         alias: str | None,
         replace_existing: bool = False,
+        expected_endpoint_id: str | None = None,
+        expected_scope_generation: int | None = None,
     ) -> dict[str, Any]:
         container = self._scope(container_ref)
         return self._store.relay_name_session(
@@ -607,6 +630,7 @@ class RelayService:
             container_ref=container,
             alias=None if alias is None else validate_alias(alias),
             replace_existing=replace_existing,
+            **self._expected(expected_endpoint_id, expected_scope_generation),
         )
 
     def mark_unreachable(
@@ -642,6 +666,8 @@ class RelayService:
         in_reply_to: str | None = None,
         message_id: str | None = None,
         now: datetime | None = None,
+        expected_endpoint_id: str | None = None,
+        expected_scope_generation: int | None = None,
     ) -> dict[str, Any]:
         container = self._scope(container_ref)
         expiry_supplied = expires_in_seconds is not _RELAY_EXPIRY_OMITTED
@@ -670,6 +696,7 @@ class RelayService:
             expiry_supplied=expiry_supplied,
             in_reply_to=None if in_reply_to is None else _opaque(in_reply_to, "in_reply_to", maximum=128),
             now=now,
+            **self._expected(expected_endpoint_id, expected_scope_generation),
         ))
 
     def _hint_opencode(self, result: dict[str, Any]) -> dict[str, Any]:

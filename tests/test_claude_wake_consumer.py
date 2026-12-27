@@ -22,7 +22,7 @@ import core.claude_wake
 from app.claude_wake import drain_claude_relay_wakes, recover_claude_relay_wakes
 from app.dependencies import recover_expired_relay_wakes
 from core.claude_wake import ClaudeWakeRegistry, _Consumer, _Registration, _token_sha256, consumer_id
-from tests.test_claude_wake_scope_move import A, B, CRED, SID, harness  # noqa: F401 - shared fixture
+from tests.test_claude_wake_scope_move import A, B, CRED, SID, _saved_move, harness  # noqa: F401 - shared fixture
 
 FRAME, OTHER = "a" * 32, "b" * 32
 KEY, NEWER = "1" * 64, "2" * 64
@@ -220,9 +220,14 @@ def test_a_delayed_older_registration_cannot_enroll_over_a_newer_one(h):
 def test_enrollment_replaces_a_binding_left_by_an_earlier_idle(h):
     h.run_stop()
     assert h.row().idle and h.row().bound_scope_generation == 0
-    h.cwd[0] = B
-    h.run_stop()
-    h.cwd[0] = A
+    path = Path(h.common["SESSIONS_DIR"]) / f"{SID}.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    for generation, (source, project) in enumerate(((A, B), (B, A))):
+        assert h.http.post("/relay/turn", json={
+            "runtime": "claude-code", "session_ref": SID, "container_ref": project, "previous_container_ref": source,
+            "previous_endpoint_id": state["last_confirmed_endpoint_id"], "previous_scope_generation": generation,
+        }).status_code == 200
+    path.write_text(json.dumps({**state, "last_confirmed_scope_generation": 2}), encoding="utf-8")
     h.session_start()
     assert h.row().bound_scope_generation == 2 and not h.row().idle
     assert h.taken() is None
@@ -472,7 +477,7 @@ def test_a_repeat_after_the_scope_moved_grants_nothing(h):
     h.session_start()
     h.send()
     assert h.taken()
-    h.cwd[0] = B
+    _saved_move(h)
     h.run_stop()
     assert h.taken() is None
 
@@ -956,8 +961,8 @@ def test_a_cached_binding_cannot_replace_an_unconfirmed_turn(h, monkeypatch):
 def test_take_follows_the_session_to_its_current_container(h):
     h.session_start()
     delivery = h.send()
-    h.cwd[0] = B
-    h.run_stop()  # The Stop hook moves the endpoint and binds the new scope.
+    _saved_move(h)
+    h.run_stop()  # The Stop hook finishes the saved move and binds the new scope.
     assert h.taken() == delivery
     assert h.registry._registrations[("claude-code", SID, B)].state == "wake_inflight"
 
@@ -1727,12 +1732,13 @@ def test_overlapping_starts_that_all_fail_leave_nothing_enrolled(h, copies, orde
 
 
 def waiting_elsewhere(h, copies):
-    """Overlapping starts share a key, and the later one can run in another project: A is live, B only saved."""
+    """Overlapping starts share a key, and the later one can finish a saved move: A is live, B only saved."""
     copy = overlapping(h, copies)
     key = copy.begin("a")
     assert copy.begin("b") == key
     copy.finish("a")
-    h.cwd[0], h.fault[:] = B, ["before"]
+    _saved_move(h)
+    h.fault[:] = ["before"]
     copy.finish("b")
     waiting = h.registry._intent_path("claude-code", SID, B)
     assert set(h.registry._consumers) == {consumer_id(key)} and json.loads(waiting.read_bytes())["consumer_key"] == key

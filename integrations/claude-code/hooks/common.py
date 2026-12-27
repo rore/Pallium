@@ -887,7 +887,12 @@ def _sweep_old_session_pins() -> None:
         for entry in SESSIONS_DIR.glob("*.json"):
             try:
                 if entry.is_file() and entry.stat().st_mtime < cutoff:
-                    entry.unlink()
+                    state = _read_session_state(entry.stem)
+                    if state is None or state.get("last_confirmed_endpoint_id"):
+                        # The only record of a mailbox. ponytail: small files stay; looked at every 30 days.
+                        os.utime(entry)
+                    else:
+                        entry.unlink()
             except OSError:
                 continue
     except OSError:
@@ -982,6 +987,47 @@ def _replace_atomic_state_file(source: Path, destination: Path) -> None:
             raise failure
 
 
+def _mailbox(state: dict[str, Any], container_ref: str) -> str:
+    """The project of this session's one Relay mailbox, whatever project it works in; "" if uncertain."""
+    if state.get("mailbox_lost"):
+        return ""
+    confirmed = state.get("last_confirmed_container_ref")
+    endpoint_id = state.get("last_confirmed_endpoint_id")
+    if confirmed or endpoint_id:
+        generation = state.get("last_confirmed_scope_generation")
+        return confirmed if (
+            _is_project_ref(confirmed) and type(generation) is int and generation >= 0
+            and isinstance(endpoint_id, str) and endpoint_id
+        ) else ""
+    # No turn was ever answered. The first project asked for may already hold the mailbox.
+    intent = state.get("relay_turn_intent")
+    first = intent.get("destination_container_ref") if isinstance(intent, dict) else state.get("container_ref")
+    return first if isinstance(first, str) and first else container_ref
+
+
+def claude_mailbox(session_id: object, container_ref: str) -> str:
+    """The mailbox project before a turn. relay_turn decides again under the session lock."""
+    sid = _safe_session_id(session_id if isinstance(session_id, str) else None)
+    if sid is None:
+        return container_ref
+    state = _read_session_state(sid)
+    if state is None:
+        return "" if (SESSIONS_DIR / f"{sid}.json").exists() else container_ref
+    return _mailbox(state, container_ref)
+
+
+def turn_mailbox(response: object, mailbox: str) -> str:
+    """The project an accepted turn confirmed; a saved move may have finished in it."""
+    session = response.get("session") if isinstance(response, dict) else None
+    confirmed = session.get("container_ref") if isinstance(session, dict) else None
+    return confirmed if isinstance(confirmed, str) and confirmed else mailbox
+
+
+def _work_pin(state: dict[str, Any]) -> object:
+    """The project the session works in. Never a Relay move source."""
+    return state.get("work_container_ref") or state.get("container_ref")
+
+
 def _read_session_state(session_id: str) -> dict[str, Any] | None:
     try:
         with _open_atomic_state_file(SESSIONS_DIR / f"{session_id}.json") as stream:
@@ -990,6 +1036,18 @@ def _read_session_state(session_id: str) -> dict[str, Any] | None:
     except (json.JSONDecodeError, OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _session_state_to_update(session_id: str) -> dict[str, Any]:
+    """The state to change under the lock. A damaged file keeps saying so: it may have named a mailbox."""
+    try:
+        with _open_atomic_state_file(SESSIONS_DIR / f"{session_id}.json") as stream:
+            data = json.loads(stream.read())
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        data = None
+    return data if isinstance(data, dict) else {"mailbox_lost": True}
 
 
 def _report_session_state_failure(phase: str, error: BaseException | None = None) -> None:
@@ -1115,7 +1173,7 @@ def _update_session_state(
     temporary: Path | None = None
     phase = "state_read"
     try:
-        current = _read_session_state(session_id) or {}
+        current = _session_state_to_update(session_id)
         phase = "state_update"
         updated = update(dict(current))
         if updated is None:
@@ -1209,7 +1267,7 @@ def _cache_identity_context(
         return False
 
     def update(state: dict[str, Any]) -> dict[str, Any] | None:
-        if expected_container_ref is not None and state.get("container_ref") != expected_container_ref:
+        if expected_container_ref is not None and _work_pin(state) != expected_container_ref:
             return None
         if not _identity_context_matches(state, context):
             state.pop("actor_ref", None)
@@ -1318,8 +1376,25 @@ def get_pinned_container(session_id: str | None) -> str | None:
     if sid is None:
         return None
     data = _read_session_state(sid)
-    ref = data.get("container_ref") if data is not None else None
+    ref = _work_pin(data) if data is not None else None
     return ref if isinstance(ref, str) and ref else None
+
+
+def _pin_work_project(session_id: str | None, container_ref: str) -> bool:
+    """Save the project a session with a mailbox now works in, whether or not Relay answers."""
+    sid = _safe_session_id(session_id)
+    state = _read_session_state(sid) if sid is not None else None
+    if not state:
+        return False
+
+    def update(state: dict[str, Any]) -> dict[str, Any] | None:
+        for key in ("identity_cwd", "repo_config_fingerprint", "identity_container_ref", "actor_ref",
+                    "provisional_identity_context"):
+            state.pop(key, None)
+        state["work_container_ref"] = container_ref
+        return state
+
+    return _update_session_state(sid, update)
 
 
 def get_pending_relay_closes(session_id: str | None) -> list[str]:
@@ -1422,10 +1497,10 @@ def resolve_container_ref(
     current = derive_container_ref(cwd)
     if current.startswith(("git:", "repo:")) and current != pinned:
         if not persist_switch:
-            _cache_provisional_identity_context(session_id, context)
-            return current
-        updated = pin_container(session_id, current)
-        if not updated:
+            if not _pin_work_project(session_id, current):
+                _cache_provisional_identity_context(session_id, context)
+                return current
+        elif not pin_container(session_id, current):
             return pinned or current
         pinned = current
     _cache_identity_context(session_id, context, expected_container_ref=pinned or current)
@@ -1462,7 +1537,7 @@ def derive_actor_ref(
                 expected_container_ref is None
                 or (
                     isinstance(binding, dict)
-                    and binding.get("container_ref") == state.get("container_ref") == expected_container_ref
+                    and binding.get("container_ref") == _work_pin(state) == expected_container_ref
                     and _identity_context_matches(binding, context)
                 )
             )
@@ -2089,7 +2164,7 @@ def claude_scope_move_then_bind_idle(
         return "legacy"
     session = response["session"]
     return "armed" if register_claude_wake_bound(
-        session_ref, container_ref, session.get("endpoint_id"), session.get("scope_generation"),
+        session_ref, turn_mailbox(response, container_ref), session.get("endpoint_id"), session.get("scope_generation"),
     ) else "unknown"
 
 def _saved_wake_row(session_ref: object, container_ref: object) -> tuple[dict[str, object], dict[str, object]] | None:
@@ -2159,8 +2234,22 @@ def _captured_wake_admission(session_ref: str, container_ref: str) -> tuple[bool
     return (False, None) if saved is None else (True, saved[0].get("admission_id"))
 
 
-def close_claude_wake(session_ref: object, container_ref: object, *, credential_loss: bool = False) -> bool:
-    """Write a closed intent before best-effort loopback removal."""
+def _wake_taken_over(target: Path, session_ref: str, container_ref: str) -> bool:
+    """Whether another Claude process registered this session after this one. Call it under the intent lock."""
+    ours = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"), os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
+    newest = _read_wake_intent(target) or {}
+    if "socket_path" not in newest:
+        newest = (_saved_wake_row(session_ref, container_ref) or ({},))[0]
+    return all(ours) and "socket_path" in newest and (newest["socket_path"], newest.get("token")) != ours
+
+
+def close_claude_wake(
+    session_ref: object, container_ref: object, *, credential_loss: bool = False, ending: bool = False,
+) -> bool:
+    """Write a closed intent before best-effort loopback removal.
+
+    ``ending``: this process ends. It never closes the registration of a window that took the session over.
+    """
     if not all(_credential_value(value, maximum) for value, maximum in zip(("claude-code", session_ref, container_ref), _CREDENTIAL_LIMITS[:3], strict=True)):
         return False
     payload: dict[str, object] = {
@@ -2173,7 +2262,8 @@ def close_claude_wake(session_ref: object, container_ref: object, *, credential_
         if not captured:
             return False
         payload["expected_admission_id"] = admission_id
-    if not _write_wake_intent(payload):
+    options = {"guard": lambda target: not _wake_taken_over(target, session_ref, container_ref)} if ending else {}
+    if not _write_wake_intent(payload, **options):
         # Reader-first stage consumes modern notices but does not publish them.
         return False
     request = urllib.request.Request(
@@ -3095,7 +3185,8 @@ def relay_turn(
     """Serialize a turn, recover durable intent, and confirm its exact scope.
 
     ``frozen_move``: one move of the confirmed E/A/g to exactly this destination, with
-    one exact retry under the same lock. No bootstrap and no intermediate replay.
+    one exact retry under the same lock.
+    A Claude session keeps its mailbox; ``container_ref`` is only where it works.
     """
     sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
     if sid is None or not isinstance(runtime, str) or not runtime:
@@ -3145,7 +3236,31 @@ def relay_turn(
             if type(intent["scope_generation"]) is not int or intent["scope_generation"] < 0:
                 return None
 
-        impossible_move = False
+        def address(project: str) -> tuple[Any, dict[str, Any]]:
+            """This session's addresses in a project, and the one row that exactly names it."""
+            target = {"runtime": runtime, "session_ref": sid, "container_ref": project}
+            options = {"timeout": timeout} if deadline is None else {"timeout": timeout, "deadline": deadline}
+            rows = (request or relay_request)("GET", "/relay/sessions", target, **options)
+            row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+            return rows, row if {key: row.get(key) for key in target} == target else {}
+
+        working_in = container_ref
+        container_ref = _mailbox(state, container_ref)
+        if not container_ref:
+            return None
+        if register_session is True and container_ref != working_in and not state.get("last_confirmed_endpoint_id"):
+            # Only the project is known, not the address. Name the exact one, so that a closed address
+            # is refused and not reopened from another project. With none there, this turn creates it.
+            rows, row = address(container_ref)
+            if rows != []:
+                endpoint_id, generation = row.get("endpoint_id"), row.get("scope_generation")
+                if not (isinstance(endpoint_id, str) and endpoint_id and type(generation) is int and generation >= 0):
+                    return None
+                intent = None
+                state["last_confirmed_container_ref"] = container_ref
+                state["last_confirmed_endpoint_id"] = endpoint_id
+                state["last_confirmed_scope_generation"] = generation
+        impossible_move = exact_move = False
         if isinstance(intent, dict) and intent["destination_container_ref"] != container_ref:
             # The legacy Stop pickup has a claim budget. Only the metadata-only
             # Stop path may settle a refused move.
@@ -3155,95 +3270,28 @@ def relay_turn(
             if not _is_project_ref(destination):
                 return None
             source_scope = (intent["source_container_ref"], intent["endpoint_id"], intent["scope_generation"])
-            address = re.compile(r"relay-session-[0-9a-f]{32}")
+            exact_id = re.compile(r"relay-session-[0-9a-f]{32}")
             if (
                 register_session is True and container_ref == source_scope[0]
                 and source_scope == (
                     state.get("last_confirmed_container_ref"), state.get("last_confirmed_endpoint_id"),
                     state.get("last_confirmed_scope_generation"),
                 )
-                and isinstance(intent["endpoint_id"], str) and address.fullmatch(intent["endpoint_id"])
+                and isinstance(intent["endpoint_id"], str) and exact_id.fullmatch(intent["endpoint_id"])
             ):
                 # Back home. One project holds one address per session, so a different one in the
                 # destination now rules this move out. Only the exact turn below confirms home, and
                 # the saved move goes with the state write after it.
-                target = {"runtime": runtime, "session_ref": sid, "container_ref": destination}
-                options = {"timeout": timeout} if deadline is None else {"timeout": timeout, "deadline": deadline}
-                rows = (request or relay_request)("GET", "/relay/sessions", target, **options)
-                row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else {}
+                rows, row = address(destination)
                 occupant = row.get("endpoint_id")
+                exact_move = rows == [] or occupant == intent["endpoint_id"]
                 impossible_move = (
-                    isinstance(occupant, str) and address.fullmatch(occupant) is not None
-                    and occupant != intent["endpoint_id"]
-                    and {key: row.get(key) for key in target} == target
+                    not exact_move and isinstance(occupant, str) and exact_id.fullmatch(occupant) is not None
                 )
-            if frozen_move and not impossible_move:
-                return None  # Intermediate replay belongs to a natural turn.
-
-        # Older hook state persisted only the pin. Read the live old endpoint
-        # without claiming messages so a later atomic move keeps its alias and
-        # queued deliveries attached to the same endpoint row.
-        source_candidate = (
-            intent.get("source_container_ref")
-            if isinstance(intent, dict)
-            else state.get("last_confirmed_container_ref")
-        ) or state.get("container_ref")
-        endpoint_candidate = (
-            intent.get("endpoint_id")
-            if isinstance(intent, dict)
-            else state.get("last_confirmed_endpoint_id")
-        ) or state.get("last_confirmed_endpoint_id")
-        if (
-            isinstance(source_candidate, str)
-            and source_candidate != container_ref
-            and endpoint_candidate is None
-        ):
-            bootstrap_payload: dict[str, Any] = {
-                "runtime": runtime,
-                "session_ref": sid,
-                "container_ref": source_candidate,
-            }
-            request_options = {"timeout": timeout}
-            if deadline is not None:
-                request_options["deadline"] = deadline
-            bootstrap = (request or relay_request)(
-                "GET", "/relay/sessions", bootstrap_payload, **request_options
-            )
-            if not isinstance(bootstrap, list) or len(bootstrap) != 1:
-                return None
-            bootstrap_session = bootstrap[0]
-            if not isinstance(bootstrap_session, dict):
-                return None
-            bootstrap_endpoint = bootstrap_session.get("endpoint_id")
-            bootstrap_container = bootstrap_session.get("container_ref")
-            bootstrap_generation = bootstrap_session.get("scope_generation")
-            if not (
-                isinstance(bootstrap_endpoint, str)
-                and bootstrap_endpoint
-                and bootstrap_session.get("runtime") == runtime
-                and bootstrap_session.get("session_ref") == sid
-                and bootstrap_container == source_candidate
-                and type(bootstrap_generation) is int
-                and bootstrap_generation >= 0
-            ):
-                return None
-            source_candidate = bootstrap_container
-            endpoint_candidate = bootstrap_endpoint
-            confirmed_generation = bootstrap_generation
-            state["last_confirmed_container_ref"] = source_candidate
-            state["last_confirmed_endpoint_id"] = endpoint_candidate
-            state["last_confirmed_scope_generation"] = confirmed_generation
-            state["container_ref"] = source_candidate
-            if isinstance(intent, dict):
-                intent = dict(intent)
-                intent.update(
-                    source_container_ref=source_candidate,
-                    endpoint_id=endpoint_candidate,
-                    scope_generation=confirmed_generation,
-                )
-                state["relay_turn_intent"] = intent
-            if not _write_session_state_locked(sid, state):
-                return None
+            if not impossible_move:
+                if frozen_move and not exact_move:
+                    return None  # Unclear: Stop leaves the saved move to the next natural turn.
+                container_ref = destination  # Finish the saved move. The mailbox stays there from now on.
 
         turn_intent = intent if intent is not None and not impossible_move else {
             "runtime": runtime,
@@ -3252,136 +3300,120 @@ def relay_turn(
             "endpoint_id": state.get("last_confirmed_endpoint_id"),
             "scope_generation": state.get("last_confirmed_scope_generation", confirmed_generation),
         }
-        for _ in range(2):
-            destination = turn_intent["destination_container_ref"]
-            if not isinstance(destination, str) or _safe_scope_value(destination) is None:
+        destination = turn_intent["destination_container_ref"]
+        if not isinstance(destination, str) or _safe_scope_value(destination) is None:
+            return None
+        if not impossible_move and state.get("relay_turn_intent") != turn_intent:
+            state["relay_turn_intent"] = dict(turn_intent)
+            if not _write_session_state_locked(sid, state):
                 return None
-            if not impossible_move and state.get("relay_turn_intent") != turn_intent:
-                state["relay_turn_intent"] = dict(turn_intent)
-                if not _write_session_state_locked(sid, state):
-                    return None
-            intermediate = destination != container_ref
-            payload: dict[str, Any] = {
-                "runtime": runtime,
-                "session_ref": sid,
-                "container_ref": destination,
-                "max_chars": 1 if intermediate else max_chars,
-            }
-            if intermediate:
-                # Replaying an old destination only advances endpoint state.
-                # A one-character HTTP budget is below the smallest rendered delivery,
-                # so the final destination owns the single claim budget.
-                payload["max_messages"] = 1
-            if title is not None:
-                payload["title"] = title
-            if structural_work_refs is not None and not intermediate:
-                payload["structural_work_refs"] = structural_work_refs
-            if register_session is not True:
-                payload["register_session"] = register_session
-            if claude_turn_admission is not None:
-                payload["claude_turn_admission"] = claude_turn_admission
-            source = turn_intent.get("source_container_ref")
-            endpoint = turn_intent.get("endpoint_id")
-            generation = turn_intent.get("scope_generation")
-            if register_session is True and (
-                source is not None or endpoint is not None or generation != 0
+        payload: dict[str, Any] = {
+            "runtime": runtime,
+            "session_ref": sid,
+            "container_ref": destination,
+            "max_chars": max_chars,
+        }
+        if title is not None:
+            payload["title"] = title
+        if structural_work_refs is not None:
+            payload["structural_work_refs"] = structural_work_refs
+        if register_session is not True:
+            payload["register_session"] = register_session
+        if claude_turn_admission is not None:
+            payload["claude_turn_admission"] = claude_turn_admission
+        source = turn_intent.get("source_container_ref")
+        endpoint = turn_intent.get("endpoint_id")
+        generation = turn_intent.get("scope_generation")
+        if register_session is True and (
+            source is not None or endpoint is not None or generation != 0
+        ):
+            if not (
+                isinstance(source, str)
+                and isinstance(endpoint, str)
+                and type(generation) is int
             ):
-                if not (
-                    isinstance(source, str)
-                    and isinstance(endpoint, str)
-                    and type(generation) is int
-                ):
-                    return None
-                payload.update(
-                    previous_container_ref=source,
-                    previous_endpoint_id=endpoint,
-                    previous_scope_generation=generation,
-                )
-            request_options = {"timeout": timeout}
-            if deadline is not None:
-                request_options["deadline"] = deadline
+                return None
+            payload.update(
+                previous_container_ref=source,
+                previous_endpoint_id=endpoint,
+                previous_scope_generation=generation,
+            )
+        request_options = {"timeout": timeout}
+        if deadline is not None:
+            request_options["deadline"] = deadline
+        response = (request or relay_request)(
+            "POST", "/relay/turn", payload, **request_options
+        )
+        if frozen_move and not isinstance(response, dict):
+            # One exact retry of the same frozen payload under the same lock.
             response = (request or relay_request)(
                 "POST", "/relay/turn", payload, **request_options
             )
-            if frozen_move and not isinstance(response, dict):
-                # One exact retry of the same frozen payload under the same lock.
-                response = (request or relay_request)(
-                    "POST", "/relay/turn", payload, **request_options
-                )
-            if not isinstance(response, dict):
-                return None
-            invalid_response = {"error": "invalid relay turn response"}
-            session = response.get("session")
-            if not isinstance(session, dict):
+        if not isinstance(response, dict):
+            return None
+        invalid_response = {"error": "invalid relay turn response"}
+        session = response.get("session")
+        if not isinstance(session, dict):
+            return invalid_response
+        if impossible_move:
+            if "error" in response or session.get("runtime") != runtime or session.get("session_ref") != sid:
                 return invalid_response
-            if impossible_move:
-                if "error" in response or session.get("runtime") != runtime or session.get("session_ref") != sid:
-                    return invalid_response
-                deliveries = response.get("deliveries")
-                remaining = response.get("remaining_count")
-                if (
-                    type(remaining) is not int or remaining < 0 or response.get("has_more") is not (remaining > 0)
-                    or not isinstance(deliveries, list)
-                    or any(not isinstance(d, dict) or d.get("recipient_endpoint_id") != endpoint for d in deliveries)
-                ):
-                    return invalid_response
-                _, rendered = format_relay(deliveries, budget_chars=max_chars)
-                if len({d["delivery_id"] for d in rendered}) != len(deliveries):
-                    return invalid_response
-                # An old listener would send Stop on to its claiming fallback.
-                binding = response.get("claude_wake_binding")
-                if frozen_move and (type(binding) is not int or binding != 1 or deliveries):
-                    return invalid_response
-            endpoint_id = session.get("endpoint_id")
-            confirmed_container = session.get("container_ref")
-            generation_value = session.get("scope_generation")
-            if not (
-                isinstance(endpoint_id, str)
-                and endpoint_id
-                and isinstance(confirmed_container, str)
-                and confirmed_container == destination
-                and type(generation_value) is int
-                and generation_value >= 0
+            deliveries = response.get("deliveries")
+            remaining = response.get("remaining_count")
+            if (
+                type(remaining) is not int or remaining < 0 or response.get("has_more") is not (remaining > 0)
+                or not isinstance(deliveries, list)
+                or any(not isinstance(d, dict) or d.get("recipient_endpoint_id") != endpoint for d in deliveries)
             ):
                 return invalid_response
-            if endpoint is not None and endpoint_id != endpoint:
+            _, rendered = format_relay(deliveries, budget_chars=max_chars)
+            if len({d["delivery_id"] for d in rendered}) != len(deliveries):
                 return invalid_response
-            if source is not None and generation_value != (
-                generation if destination == source else generation + 1
-            ):
+            # An old listener would send Stop on to its claiming fallback.
+            binding = response.get("claude_wake_binding")
+            if frozen_move and (type(binding) is not int or binding != 1 or deliveries):
                 return invalid_response
+        endpoint_id = session.get("endpoint_id")
+        confirmed_container = session.get("container_ref")
+        generation_value = session.get("scope_generation")
+        if not (
+            isinstance(endpoint_id, str)
+            and endpoint_id
+            and isinstance(confirmed_container, str)
+            and confirmed_container == destination
+            and type(generation_value) is int
+            and generation_value >= 0
+        ):
+            return invalid_response
+        if endpoint is not None and endpoint_id != endpoint:
+            return invalid_response
+        if source is not None and generation_value != (
+            generation if destination == source else generation + 1
+        ):
+            return invalid_response
 
-            if isinstance(source, str) and source != confirmed_container:
-                pending = state.get("pending_relay_closes")
-                state["pending_relay_closes"] = [
-                    ref for ref in dict.fromkeys([
-                        *(pending if isinstance(pending, list) else []), source,
-                    ]) if ref != confirmed_container
-                ]
-                for key in ("identity_cwd", "repo_config_fingerprint", "identity_container_ref", "actor_ref", "provisional_identity_context"):
-                    state.pop(key, None)
-                close_generation = state.get("container_generation", 0)
-                state["container_generation"] = (
-                    close_generation + 1 if isinstance(close_generation, int) else 1
-                )
-            state["last_confirmed_container_ref"] = confirmed_container
-            state["last_confirmed_endpoint_id"] = endpoint_id
-            state["last_confirmed_scope_generation"] = generation_value
-            # The confirming listener advertises whether idle may carry this exact binding.
-            state["last_confirmed_wake_binding"] = response.get("claude_wake_binding") == 1
-            state["container_ref"] = confirmed_container
-            state.pop("relay_turn_intent", None)
-            if not _write_session_state_locked(sid, state):
-                return None
-            if not intermediate:
-                return response
-            turn_intent = {
-                "runtime": runtime,
-                "source_container_ref": confirmed_container,
-                "destination_container_ref": container_ref,
-                "endpoint_id": endpoint_id,
-                "scope_generation": generation_value,
-            }
-        return None
+        if isinstance(source, str) and source != confirmed_container:
+            pending = state.get("pending_relay_closes")
+            state["pending_relay_closes"] = [
+                ref for ref in dict.fromkeys([
+                    *(pending if isinstance(pending, list) else []), source,
+                ]) if ref != confirmed_container
+            ]
+            for key in ("identity_cwd", "repo_config_fingerprint", "identity_container_ref", "actor_ref", "provisional_identity_context"):
+                state.pop(key, None)
+            close_generation = state.get("container_generation", 0)
+            state["container_generation"] = (
+                close_generation + 1 if isinstance(close_generation, int) else 1
+            )
+        state["last_confirmed_container_ref"] = confirmed_container
+        state["last_confirmed_endpoint_id"] = endpoint_id
+        state["last_confirmed_scope_generation"] = generation_value
+        # The confirming listener advertises whether idle may carry this exact binding.
+        state["last_confirmed_wake_binding"] = response.get("claude_wake_binding") == 1
+        state["container_ref"] = confirmed_container
+        state.pop("relay_turn_intent", None)
+        if not _write_session_state_locked(sid, state):
+            return None
+        return response
     finally:
         _release_session_lock(lock_file)

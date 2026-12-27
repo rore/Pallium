@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterator
 
@@ -26,6 +27,8 @@ class PalliumContext:
     actor_ref: str | None = None
     agent_ref: str | None = None
     visibility: str | None = None
+    # The calling session's own endpoint and generation, when a Relay write must check them.
+    relay_endpoint: tuple[str, int] | None = None
 
     @property
     def is_configured(self) -> bool:
@@ -136,6 +139,66 @@ def _host_claude_session(socket: str) -> str | None:
             _claude_host_pid[socket], session = found[0]
             return session
     return None
+
+
+def _hook_state_dir() -> Path:
+    return Path.home() / ".pallium" / "hooks" / "state"
+
+
+def _follows_mailbox(agent_ref: str | None) -> bool:
+    """Whether hooks, not a configured scope or session, say where this Claude session is addressed."""
+    return agent_ref == "claude-code" and not any(
+        os.environ.get(name) is not None for name in ("PALLIUM_CONTAINER_REF", "PALLIUM_THREAD_REF")
+    )
+
+
+def claude_mailbox_context(
+    ctx: PalliumContext, runtime: str | None, session_ref: str | None,
+) -> tuple[PalliumContext, str | None]:
+    """The scope of this Claude session's one mailbox, with the exact endpoint every write must still find.
+
+    Hooks save it when a turn is confirmed. The project the session works in does not matter.
+    """
+    if not _follows_mailbox(ctx.agent_ref) or not (ctx.thread_ref or os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")):
+        return ctx, None
+    if runtime != "claude-code" or not session_ref or session_ref != ctx.thread_ref:
+        return ctx, (
+            "Error: the runtime and session must be this session's own. Copy agent_ref and thread_ref "
+            "from the injected Pallium scope. Nothing was sent or changed."
+        )
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_ref):
+        return ctx, None  # Hooks keep no state for it.
+    from core.claude_wake import _open_atomic_state_file
+
+    state = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.02)
+        try:
+            with _open_atomic_state_file(_hook_state_dir() / "sessions" / f"{session_ref}.json") as stream:
+                state = json.loads(stream.read())
+            break
+        except FileNotFoundError:
+            return ctx, None  # No hooks: this call may be what creates the address.
+        except (OSError, ValueError):
+            continue
+    unsure = (
+        "Error: this session's Relay mailbox is not confirmed. Nothing was sent or claimed. "
+        "Retry after the next prompt."
+    )
+    if not isinstance(state, dict) or state.get("mailbox_lost"):
+        return ctx, unsure
+    container_ref = state.get("last_confirmed_container_ref")
+    endpoint_id = state.get("last_confirmed_endpoint_id")
+    generation = state.get("last_confirmed_scope_generation")
+    # Where hooks run, only their first answered turn creates the address.
+    if not (
+        isinstance(container_ref, str) and container_ref and isinstance(endpoint_id, str)
+        and re.fullmatch(r"relay-session-[0-9a-f]{32}", endpoint_id)
+        and type(generation) is int and generation >= 0
+    ):
+        return ctx, unsure
+    return replace(ctx, container_ref=container_ref, relay_endpoint=(endpoint_id, generation)), None
 
 
 def _runtime_thread_ref(agent_ref: str | None) -> str | None:

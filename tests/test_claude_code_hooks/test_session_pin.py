@@ -691,6 +691,11 @@ class TestRelayTurnIntentRecovery:
 
         monkeypatch.setattr(common, "relay_request", relay)
         assert common.relay_turn("claude-code", "recover", "git:a")
+        path = tmp_state / "sessions" / "recover.json"
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "relay_turn_intent": {
+            "runtime": "claude-code", "source_container_ref": "git:a", "destination_container_ref": "git:b",
+            "endpoint_id": "e1", "scope_generation": 0,
+        }}), encoding="utf-8")
         assert common.relay_turn("claude-code", "recover", "git:b") is None
         state = json.loads((tmp_state / "sessions" / "recover.json").read_text(encoding="utf-8"))
         assert state["relay_turn_intent"]["destination_container_ref"] == "git:b"
@@ -701,19 +706,16 @@ class TestRelayTurnIntentRecovery:
         assert calls[-1]["previous_endpoint_id"] == "e1"
         assert calls[-1]["previous_scope_generation"] == 0
 
-    def test_scope_can_round_trip_a_b_a_and_continue_to_c(self, tmp_state, monkeypatch):
+    def test_a_b_a_and_c_all_keep_the_one_mailbox(self, tmp_state, monkeypatch):
         responses = [
             {"session": {"endpoint_id": "e1", "container_ref": "git:a", "scope_generation": 0}, "deliveries": []},
-            {"session": {"endpoint_id": "e1", "container_ref": "git:b", "scope_generation": 1}, "deliveries": []},
-            {"session": {"endpoint_id": "e1", "container_ref": "git:a", "scope_generation": 2}, "deliveries": []},
-            {"session": {"endpoint_id": "e1", "container_ref": "git:c", "scope_generation": 3}, "deliveries": []},
-        ]
+        ] * 4
         calls = []
         monkeypatch.setattr(common, "relay_request", lambda _m, _p, payload, **_k: calls.append(payload) or responses.pop(0))
         pending = []
         for destination in ("git:a", "git:b", "git:a", "git:c"):
             assert common.relay_turn("claude-code", "roundtrip", destination)
             pending.append(common.get_pending_relay_closes("roundtrip"))
-        assert [call["container_ref"] for call in calls] == ["git:a", "git:b", "git:a", "git:c"]
-        assert [call.get("previous_scope_generation") for call in calls] == [None, 0, 1, 2]
-        assert pending == [[], ["git:a"], ["git:b"], ["git:b", "git:a"]]
+        assert [call["container_ref"] for call in calls] == ["git:a"] * 4
+        assert [call.get("previous_scope_generation") for call in calls] == [None, 0, 0, 0]
+        assert pending == [[]] * 4

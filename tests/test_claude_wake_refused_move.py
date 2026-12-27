@@ -13,7 +13,7 @@ import pytest
 from app.claude_wake import drain_claude_relay_wakes, recover_claude_relay_wakes
 from app.claude_wake_transport import _wake_frame
 from storage.sqlite_schema import RelayDeliveryRecord, RelayEndpointGenerationRecord, RelaySessionRecord
-from tests.test_claude_wake_scope_move import A, B, SID, _state, harness  # noqa: F401 - pytest fixture
+from tests.test_claude_wake_scope_move import A, B, SID, _saved_move, _state, harness  # noqa: F401 - pytest fixture
 
 C = "git:github.com/x/free"
 OTHER_ID = "relay-session-" + "0" * 32
@@ -127,10 +127,7 @@ def stuck(harness, monkeypatch):  # noqa: F811
     h.home = _home(h)[1]
     other = h.http.post("/relay/turn", json={"runtime": "claude-code", "session_ref": SID, "container_ref": B})
     h.other = other.json()["session"]["endpoint_id"]
-    h.cwd[0] = B
-    h.end()
-    assert _saved(h)["relay_turn_intent"]["destination_container_ref"] == B
-    h.cwd[0] = A
+    _saved_move(h)
     h.moves.clear()
     h.reads.clear()
     return h
@@ -202,15 +199,20 @@ def test_an_inactive_address_still_occupies_the_destination(stuck, state) -> Non
     lambda h, rows: [{**rows[0], "runtime": "codex"}],
 ], ids=["failed", "empty", "two", "object", "null-row", "error", "no-id", "blank-id", "long-id", "newline-id",
         "same-address", "container", "session", "runtime"])
-def test_without_an_exact_occupant_the_move_stays(stuck, answer) -> None:
+def test_without_an_exact_occupant_the_move_stays(stuck, answer, request) -> None:
     h = stuck
+    exact = request.node.callspec.id in ("empty", "same-address")
     _post(h, h.home, A, "HOME-mail")
-    addresses, mail, before = _addresses(h), _mail(h, h.home), _file(h).read_bytes()
+    _post(h, h.other, B, "OTHER-mail")
+    addresses, mail, before = _addresses(h), (_mail(h, h.home), _mail(h, h.other)), _file(h).read_bytes()
     h.answer = lambda rows: answer(h, rows)
     h.end()
-    assert h.moves == [] and _file(h).read_bytes() == before and _state(h.registry, A) != "idle"
-    assert "HOME-mail" not in h.turn() and h.moves == [B], "the natural turn replays the move as before"
-    assert _file(h).read_bytes() == before and _addresses(h) == addresses and _mail(h, h.home) == mail
+    # Free or already ours: Stop may finish the move, and the service still refuses it here.
+    tried = [B, B] if exact else []
+    assert h.moves == tried and _file(h).read_bytes() == before and _state(h.registry, A) != "idle"
+    assert "HOME-mail" not in h.turn() and h.moves == [*tried, B], "the natural turn replays the move as before"
+    assert _file(h).read_bytes() == before and _addresses(h) == addresses
+    assert (_mail(h, h.home), _mail(h, h.other)) == mail
 
 
 @pytest.mark.parametrize("key,value", [
@@ -363,30 +365,32 @@ def test_a_failed_save_keeps_the_move(stuck, monkeypatch) -> None:
     assert "HOME-mail" not in h.turn() and _file(h).read_bytes() == before
 
 
-def test_the_occupied_and_a_third_project_stay_closed(stuck) -> None:
+def test_work_in_the_occupied_or_a_third_project_uses_only_the_mailbox(stuck) -> None:
     h = stuck
-    _post(h, h.home, A, "HOME-mail")
     _post(h, h.other, B, "OTHER-mail")
-    addresses, mail, before = _addresses(h), (_mail(h, h.home), _mail(h, h.other)), _file(h).read_bytes()
-    for project in (B, C):
+    addresses, home, other_mail = _addresses(h), _home(h), _mail(h, h.other)
+    for number, project in enumerate((B, C), 1):
         h.cwd[0] = project
-        assert "-mail" not in h.turn()
         h.end()
+        assert _state(h.registry, A) == "idle" and _state(h.registry, project) is None
+        _post(h, h.home, A, f"mail-{number}")
         h.sweep()
-        assert _state(h.registry, project) != "idle"
-    assert h.reads == [] and h.frames == [] and _file(h).read_bytes() == before
-    assert _addresses(h) == addresses and (_mail(h, h.home), _mail(h, h.other)) == mail
+        assert len(h.frames) == number
+        output = h.turn(h.frames[-1])
+        assert output.count(f"mail-{number}") == 1 and "OTHER-mail" not in output
+    assert h.reads == [B] and "relay_turn_intent" not in _saved(h) and _home(h) == home
+    assert _addresses(h) == addresses and _mail(h, h.other) == other_mail
 
 
 def test_a_committed_move_with_lost_answers_is_completed(harness) -> None:  # noqa: F811
     h = harness
-    h.lose, h.cwd[0] = ["after", "after"], B
-    h.run_stop()
-    h.cwd[0], before = A, _file(h).read_bytes()
+    _saved_move(h)
+    h.lose, before = ["after", "after"], _file(h).read_bytes()
     h.run_stop()
     assert _state(h.registry, A) != "idle" and _file(h).read_bytes() == before
-    h.natural_prompt()
-    assert "relay_turn_intent" not in _saved(h) and _home(h)[0] == A and _home(h)[2] == 2
+    h.run_stop()
+    assert "relay_turn_intent" not in _saved(h) and (_home(h)[0], _home(h)[2]) == (B, 1)
+    assert _state(h.registry) == "idle"
 
 
 @pytest.fixture
