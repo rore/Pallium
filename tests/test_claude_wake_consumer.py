@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+import core.claude_wake
 from app.claude_wake import drain_claude_relay_wakes, recover_claude_relay_wakes
 from app.dependencies import recover_expired_relay_wakes
 from core.claude_wake import ClaudeWakeRegistry, _Consumer, _Registration, _token_sha256, consumer_id
@@ -1725,9 +1726,8 @@ def test_overlapping_starts_that_all_fail_leave_nothing_enrolled(h, copies, orde
     assert h.deliveries() == [("pending", 0, A)]
 
 
-@pytest.mark.parametrize("reopened", [False, True])
-def test_a_leave_ends_a_registration_still_waiting_in_the_project_the_session_moved_to(h, copies, reopened):
-    """Overlapping starts share a key, and the later one can run in another project."""
+def waiting_elsewhere(h, copies):
+    """Overlapping starts share a key, and the later one can run in another project: A is live, B only saved."""
     copy = overlapping(h, copies)
     key = copy.begin("a")
     assert copy.begin("b") == key
@@ -1737,6 +1737,55 @@ def test_a_leave_ends_a_registration_still_waiting_in_the_project_the_session_mo
     waiting = h.registry._intent_path("claude-code", SID, B)
     assert set(h.registry._consumers) == {consumer_id(key)} and json.loads(waiting.read_bytes())["consumer_key"] == key
     assert ("claude-code", SID, B) not in h.registry._registrations
+    return copy, key, waiting
+
+
+@pytest.mark.parametrize("fault", ["folder", "file"])
+def test_a_leave_that_cannot_read_every_saved_registration_changes_nothing(h, copies, monkeypatch, fault):
+    copy, key, waiting = waiting_elsewhere(h, copies)
+    before = waiting.read_bytes(), dict(h.registry._consumers), h.registry._canonical.read_bytes()
+    with monkeypatch.context() as failing:
+        if fault == "folder":
+            listdir, glob = os.listdir, Path.glob
+            def refused(path):
+                if Path(path) == waiting.parent:
+                    raise PermissionError(13, "denied")
+                return listdir(path)
+            failing.setattr(os, "listdir", refused)
+            failing.setattr(Path, "glob", lambda path, *a: iter(()) if path == waiting.parent else glob(path, *a))
+        else:
+            read = core.claude_wake._open_atomic_state_file
+            def unreadable(path):
+                if path == waiting:
+                    raise PermissionError(13, "denied")
+                return read(path)
+            failing.setattr(core.claude_wake, "_open_atomic_state_file", unreadable)
+        assert h.leave(key).status_code == 409
+    assert (waiting.read_bytes(), h.registry._consumers, h.registry._canonical.read_bytes()) == before
+    assert h.leave(key).status_code == 200
+    reopen(h)
+    recover_claude_relay_wakes(h.registry, h.relay)
+    assert h.registry._consumers == {}
+
+
+@pytest.mark.parametrize("missing", ["file", "folder"])
+def test_a_leave_ignores_saved_files_that_are_gone_or_damaged(h, monkeypatch, missing):
+    h.session_start()
+    folder, listdir = h.registry._intents, os.listdir
+    (folder / "damaged.json").write_text("{")
+    def gone(path):
+        if Path(path) != folder:
+            return listdir(path)
+        if missing == "folder":
+            raise FileNotFoundError(2, "gone")
+        return [*listdir(path), "gone.json"]
+    monkeypatch.setattr(os, "listdir", gone)
+    assert h.leave().status_code == 200 and h.registry._consumers == {}
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_a_leave_ends_a_registration_still_waiting_in_the_project_the_session_moved_to(h, copies, reopened):
+    copy, _, _ = waiting_elsewhere(h, copies)
     copy.serve(copy.step(event="session.end", input={"reason": "unload"}))
     if reopened:
         reopen(h)

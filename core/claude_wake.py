@@ -838,12 +838,16 @@ class ClaudeWakeRegistry:
             owner = self.authenticate_consumer("leave", name, "", mac)
             scopes = set() if owner is None else {(RUNTIME, owner[0], container_ref) for container_ref in owner[2]}
             # The same key can still wait in a project the session moved to. Locks none but its own.
+            # A folder or file that cannot be read may hold it, so that ends nothing. glob() hides this.
             try:
-                for path in self._intents.glob("*.json") if self._intents else ():
-                    if signed(intent := self._read_json(path)):
+                for saved in os.listdir(self._intents) if self._intents else ():
+                    path = self._intents / saved
+                    if path.suffix == ".json" and signed(intent := self._read_present_json(path)):
                         scope = tuple(intent.get(part) for part in ("runtime", "session_ref", "container_ref"))
                         if all(isinstance(part, str) for part in scope) and path == self._intent_path(*scope):
                             scopes.add(scope)
+            except FileNotFoundError:
+                pass  # No folder, so nothing is saved.
             except OSError:
                 return False
             left = owner is not None
@@ -1462,12 +1466,17 @@ class ClaudeWakeRegistry:
             return False
 
     @staticmethod
-    def _read_json(path: Path | None) -> object:
-        if path is None:
-            return None
+    def _read_present_json(path: Path) -> object:
+        """None for a missing or damaged file. One that is there but cannot be read raises OSError."""
         try:
             with _open_atomic_state_file(path) as source:
-                contents = source.read()
-            return json.loads(contents)
-        except (OSError, ValueError, json.JSONDecodeError):
+                return json.loads(source.read())
+        except (FileNotFoundError, ValueError):
+            return None
+
+    @classmethod
+    def _read_json(cls, path: Path | None) -> object:
+        try:
+            return None if path is None else cls._read_present_json(path)
+        except OSError:
             return None
