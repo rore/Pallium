@@ -229,6 +229,11 @@ draft only and run again on this design. The tools' reading of hook state is dro
   of the window. A tool that reads mail no longer marks a waiting window as busy: without a
   later Stop, that window would get no more wakes. The Codex setup accepts a Relay profile
   that lists its own environment names.
+- Each hook is a process of its own. When no state could be saved, or it cannot be read, a
+  hook that reads no mail asks the service for the mailbox of its own profile. This covers
+  the end of a turn on an API error and the end of the session. It is one bounded read, and
+  only when nothing usable is saved. A state file that cannot be inspected no longer stops
+  a hook.
 - Tests that needed a second confirmation while a move was waiting are gone with that
   mechanism. On main without a waiting move, 26 of those 65 cases already behave
   differently, so they did not describe a general rule.
@@ -255,7 +260,8 @@ draft only and run again on this design. The tools' reading of hook state is dro
 | A failed second write leaves records that load | `test_a_failed_second_write_leaves_wake_records_that_still_load` |
 | Reading mail through a tool leaves a waiting window wakeable | `test_a_tool_that_reads_mail_leaves_a_waiting_window_wakeable` |
 | Codex Relay profile with its own environment names | `test_codex_relay_profile_with_its_own_environment_names_gets_the_needed_ones` |
-| Wakes when no state can be saved | `test_a_session_whose_state_cannot_be_saved_still_wakes` |
+| Wakes when no state can be saved, each hook as a fresh process | `test_a_session_whose_state_cannot_be_saved_still_wakes`, `test_hooks_without_a_turn_find_a_mailbox_that_could_not_be_saved` |
+| State that cannot be read or inspected | `test_with_unreadable_state_the_service_names_the_mailbox_and_the_confirmation_settles`, `test_state_that_cannot_be_inspected_stops_no_hook_and_imports_nothing` |
 | Table rebuild, failure in the middle, one index row per lookup | tests/test_relay_session_identity.py |
 
 Native Claude 2.1.358 with the real hooks, mod and tools on an isolated service and a
@@ -273,6 +279,11 @@ Also on unchanged main: the two prompt cases of
 8 second limit on Windows. The hook prints its answer in time, after about 6.1 seconds.
 Its process then sometimes ends late while a request is still held open. Unchanged main
 did this in 11 of 40 runs, several at a time. It is a separate defect and is not changed here.
+
+Slow tests, which pull request jobs do not run: the setup of the Relay load tests and of one
+Hermes identity test did not name a profile, and does now. The two load tests with 50
+simultaneous callers exceed their limits on the development machine: 9 of 12 runs here and
+8 of 12 on unchanged main.
 
 Not run on the development machine: `tests/test_hermes_terminal_screen.py`, which this
 change does not touch and which needs a package that is not installed there.

@@ -1406,3 +1406,22 @@ def test_repository_scope_fallback_uses_full_root_hash(monkeypatch, module):
 
     monkeypatch.setattr(module.subprocess, "run", run)
     assert module.repository_scope_ref("checkout") == "repo:" + root.lower()
+
+
+@pytest.mark.parametrize("common", [cc_common, codex_common], ids=["claude", "codex"])
+@pytest.mark.parametrize("problem, imported", [
+    (PermissionError("denied"), False), (OSError(36, "File name too long"), False), (FileNotFoundError(), True),
+], ids=["denied", "name too long", "missing"])
+def test_state_that_cannot_be_inspected_stops_no_hook_and_imports_nothing(monkeypatch, tmp_path, common, problem, imported):
+    """Only a missing file lets the one from before profiles speak for this session."""
+    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "profile")
+    (tmp_path / "s.json").write_text(json.dumps({"container_ref": "git:example/old"}), encoding="utf-8")
+    stat = Path.stat
+
+    def inspect(path, **kwargs):
+        if path.parent == common.SESSIONS_DIR:
+            raise problem
+        return stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", inspect)
+    assert common._read_session_state("s") == ({"container_ref": "git:example/old"} if imported else None)

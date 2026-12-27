@@ -474,7 +474,7 @@ def test_a_failed_turn_recovers_its_own_lost_confirmation_in_one_request(live, f
     assert [row[1:3] for row in _mail(h, h.home)] == [("delivered", 1)] * 2
 
 
-@pytest.mark.parametrize("case", ["slot-locked", "state-unreadable", "canonical-unreadable",
+@pytest.mark.parametrize("case", ["slot-locked", "canonical-unreadable",
                                   "generation", "frame", "recipient"])
 def test_nothing_is_sent_when_the_confirmation_cannot_be_checked(live, fail, monkeypatch, case) -> None:
     h = live
@@ -484,8 +484,6 @@ def test_nothing_is_sent_when_the_confirmation_cannot_be_checked(live, fail, mon
     slot, lock = _slot(h).read_bytes(), None
     if case == "slot-locked":
         lock = h.common["_acquire_file_lock"](_slot(h).with_suffix(".lock"), 0.1)
-    elif case == "state-unreadable":
-        _file(h).write_text("{", encoding="utf-8")
     elif case == "canonical-unreadable":
         canonical.write_text("{", encoding="utf-8")
     elif case == "generation":
@@ -503,6 +501,18 @@ def test_nothing_is_sent_when_the_confirmation_cannot_be_checked(live, fail, mon
         if lock is not None:
             h.common["_release_file_lock"](lock)
     assert h.registrations == [] and _row(h) == held and _slot(h).read_bytes() == slot
+
+
+def test_with_unreadable_state_the_service_names_the_mailbox_and_the_confirmation_settles(live, fail, monkeypatch) -> None:
+    h = live
+    _woken(h, fail)
+    _lose_the_confirmation(h, monkeypatch)
+    _file(h).write_text("{", encoding="utf-8")
+    fail()
+    assert _state(h.registry, A) == "idle" and len(h.frames) == 1
+    _post(h, h.home, A, "mail-2")
+    h.sweep()
+    assert len(h.frames) == 2 and h.turn(h.frames[-1]).count("mail-2") == 1
 
 
 def test_a_newer_turn_that_only_marked_the_wake_busy_is_not_visible(live, fail, monkeypatch) -> None:

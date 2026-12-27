@@ -1002,8 +1002,15 @@ def _read_state_file(path: Path) -> dict[str, Any] | None:
 def _read_session_state(session_id: str) -> dict[str, Any] | None:
     path = SESSIONS_DIR / f"{session_id}.json"
     state = _read_state_file(path)
-    if state is not None or path.exists():
+    if state is not None:
         return state
+    try:
+        path.stat()
+        return None  # It is there, but unreadable. The older file would only guess.
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
     # All profiles used to share one file. It proves no mailbox, but it still names the project
     # the session works in and a move that no answer has settled yet.
     shared = _read_state_file(SESSIONS_DIR.parent / f"{session_id}.json") or {}
@@ -1622,7 +1629,7 @@ def register_claude_wake(
 
     The intent is written ahead, and an ambiguous answer leaves it intact.
     """
-    mailbox = session_mailbox(session_ref)
+    mailbox = _own_mailbox(session_ref)
     if mailbox is None:
         return False
     prompt_key = source_turn_key(prompt_id)
@@ -1885,7 +1892,7 @@ def close_claude_wake(session_ref: object, *, credential_loss: bool = False, end
 
     ``ending``: this process ends. It never closes the registration of a window that took the session over.
     """
-    container_ref = (session_mailbox(session_ref) or (None,))[0]
+    container_ref = (_own_mailbox(session_ref) or (None,))[0]
     if not all(_credential_value(value, maximum) for value, maximum in zip(("claude-code", session_ref, container_ref), _CREDENTIAL_LIMITS[:3], strict=True)):
         return False
     payload: dict[str, object] = {
@@ -2785,6 +2792,22 @@ def session_mailbox(session_ref: object) -> tuple[str, str, int] | None:
     state = (_read_session_state(sid) or {}) if sid is not None else {}
     mailbox = tuple(state.get(f"last_confirmed_{key}") for key in ("container_ref", "endpoint_id", "scope_generation"))
     return mailbox if _is_mailbox(*mailbox) else None
+
+
+def _own_mailbox(session_ref: object) -> tuple[str, str, int] | None:
+    """The saved mailbox. When none could be saved, the service names it: each hook is a process of its own."""
+    mailbox = session_mailbox(session_ref)
+    sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
+    if mailbox is not None or sid is None:
+        return mailbox
+    rows = relay_request("GET", "/relay/sessions", {
+        "runtime": "claude-code", "session_ref": sid, "session_namespace": SESSION_NAMESPACE,
+        "container_ref": "any",  # Required, but the profile alone selects the mailbox.
+    }, timeout=0.75)
+    mailbox = _answered_mailbox({"session": rows[0]}) if isinstance(rows, list) and len(rows) == 1 else None
+    if mailbox is not None:
+        _unsaved_mailboxes[sid] = mailbox
+    return mailbox
 
 
 def _is_mailbox(container_ref: object, endpoint_id: object, generation: object) -> bool:

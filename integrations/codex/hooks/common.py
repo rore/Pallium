@@ -1010,8 +1010,15 @@ def _read_state_file(path: Path) -> dict[str, Any] | None:
 def _read_session_state(session_id: str) -> dict[str, Any] | None:
     path = SESSIONS_DIR / f"{session_id}.json"
     state = _read_state_file(path)
-    if state is not None or path.exists():
+    if state is not None:
         return state
+    try:
+        path.stat()
+        return None  # It is there, but unreadable. The older file would only guess.
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
     # All profiles used to share one file. It proves no mailbox, but it still names the project
     # the session works in and a move that no answer has settled yet.
     shared = _read_state_file(SESSIONS_DIR.parent / f"{session_id}.json") or {}

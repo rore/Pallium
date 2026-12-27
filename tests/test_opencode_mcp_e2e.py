@@ -174,9 +174,9 @@ async def _session(transport, monkeypatch, env):
                     yield session
 
 
-def _register(client, session_id, runtime="opencode"):
+def _register(client, session_id, runtime="opencode", **profile):
     response = client.post("/relay/turn", json={"runtime": runtime,
-        "session_ref": session_id, "container_ref": CONTAINER})
+        "session_ref": session_id, "container_ref": CONTAINER, **profile})
     assert response.status_code == 200, response.text
     return response.json()["session"]
 
@@ -413,7 +413,7 @@ def test_expired_receive_claim_recovers_without_any_plugin_hook(client, relay_ht
 
 def test_hermes_bound_stdio_identity_keeps_precedence(client, relay_http):
     base, calls, _ = relay_http
-    endpoint = _register(client, "hermes-session", runtime="hermes")["endpoint_id"]
+    endpoint = _register(client, "hermes-session", runtime="hermes", session_namespace="a" * 64)["endpoint_id"]
     params = StdioServerParameters(command=os.sys.executable, args=["-m", "app.mcp.hermes",
         "--base-url", base, "--container-ref", CONTAINER, "--actor-ref", "fixture-actor",
         "--visibility", "private", "--session-namespace", "a" * 64], env=_environment(base, PALLIUM_AGENT_REF="opencode",

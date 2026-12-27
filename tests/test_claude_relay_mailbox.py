@@ -226,22 +226,62 @@ def test_a_tool_that_reads_mail_leaves_a_waiting_window_wakeable(harness, monkey
     assert h.natural_prompt().count("D-payload") == 1 and len(h.transport) == 1
 
 
-def test_a_session_whose_state_cannot_be_saved_still_wakes(harness, monkeypatch):
+def _unsavable(h, monkeypatch, tmp_path):
+    """No hook can save state. Returns a function that starts the next hook, each a process of its own."""
+    blocked = tmp_path / "a file, not a folder"
+    blocked.write_text("", encoding="utf-8")
+    commons = [getattr(h, name).relay_turn.__globals__ for name in ("stop", "prompt")]
+    for common in commons:
+        monkeypatch.setitem(common, "SESSIONS_DIR", blocked / "sessions")
+
+    def fresh():
+        assert blocked.read_text(encoding="utf-8") == "" and h.common["_read_session_state"](SID) is None
+        for common in commons:
+            common["_unsaved_mailboxes"].clear()
+    fresh()
+    return fresh
+
+
+def test_a_session_whose_state_cannot_be_saved_still_wakes(harness, monkeypatch, tmp_path):
     h = harness
-    for name in ("stop", "prompt"):  # Nothing on disk, and every save fails, as with a path that is too long.
-        common = getattr(h, name).relay_turn.__globals__
-        monkeypatch.setitem(common, "SESSIONS_DIR", common["SESSIONS_DIR"] / "missing" / ("x" * 250) / "x")
+    fresh = _unsavable(h, monkeypatch, tmp_path)
     h.registry._registrations.clear()
     h.natural_prompt()
+    fresh()
     h.run_stop()
     for number in (1, 2):
         delivery = h.send()
         assert h.woke.wait(5), number
         h.woke.clear()
         drain_claude_relay_wakes(h.registry)
+        fresh()
         assert h.natural_prompt().count("D-payload") == 1 and h.acks[-1] == (delivery, 200)
+        fresh()
         h.run_stop()
     assert len(h.transport) == 2 and h.deliveries() == [("delivered", 1, A)] * 2
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["", "profile without a mailbox"])
+def test_hooks_without_a_turn_find_a_mailbox_that_could_not_be_saved(harness, monkeypatch, tmp_path, known):
+    """A turn that ends on an API error, and the end of the session, ask only for this profile's own mailbox."""
+    h = harness
+    fresh = _unsavable(h, monkeypatch, tmp_path)
+    if not known:
+        with h.relay._store._relay_session_factory.begin() as db:
+            db.query(RelaySessionRecord).filter(RelaySessionRecord.session_ref == SID).update({"session_namespace": None})
+    for name, state in (("stop_failure", "idle"), ("session_end", None)):
+        fresh()
+        hook = _load_claude_hook(name, monkeypatch)
+        for function in ("register_claude_wake", "close_claude_wake", "start_hook_deadline"):
+            if hasattr(hook, function):
+                monkeypatch.setattr(hook, function, h.common[function])
+        monkeypatch.setattr(hook, "read_hook_input", lambda: {"session_id": SID, "cwd": "."})
+        try:
+            hook.main()
+        except SystemExit as exited:
+            assert exited.code == 0
+        row = _row(h.registry)
+        assert (row and row.state) == (state if known else "busy"), name
 
 
 # --- an address from before profiles were recorded ---------------------------
