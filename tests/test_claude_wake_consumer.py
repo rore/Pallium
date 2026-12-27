@@ -1733,6 +1733,26 @@ def test_a_leave_ends_a_registration_still_waiting_in_the_project_the_session_mo
     assert h.registry._consumers == {} and not h.registry.consumer_enrolled(SID, B)
 
 
+@pytest.mark.parametrize("turn_first", [False, True])
+def test_a_restart_whose_registration_was_lost_still_wakes(h, copies, turn_first):
+    copy = overlapping(h, copies)
+    first = copy.begin("a")
+    copy.finish("a")
+    h.fault[:] = ["before"]
+    second = copy.begin("b")
+    copy.finish("b")
+    assert first != second and consumer_id(first) not in h.registry._consumers
+    if turn_first:
+        h.run_stop()  # Its request replaces the lost one, so nothing enrolls the new key.
+    recover_claude_relay_wakes(h.registry, h.relay)
+    if turn_first:
+        h.send()
+        drain_claude_relay_wakes(h.registry)
+        assert h.registry._consumers == {} and len(h.transport) == 1, "the usual wake path is back"
+    else:
+        wakes(h, copy, second)
+
+
 @pytest.mark.parametrize("order", ["ab", "ba"])
 def test_overlapping_starts_of_two_sessions_share_nothing(copies, order):
     copy, keys = copies(), {}

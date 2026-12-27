@@ -173,8 +173,8 @@ export function register(on) {
         enrollment = owner
         hint()  // Mail may have been waiting already.
       } else await mark($, at)  // The hook's output or the marker was lost. Skipped if a newer start took over.
-      // The service already replaced an older enrollment of this same session.
-      if (previous && !(kept && previous.session === owner.session)) retire($, previous)
+      // Also when this start enrolled: its registration may not have reached the service yet.
+      if (previous) retire($, previous)
       return result
     } finally {
       if (!--owner.users) {
