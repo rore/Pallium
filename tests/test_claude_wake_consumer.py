@@ -483,18 +483,21 @@ def _close(h):
 def _around_final_check(h, monkeypatch, *, before=None, after=None):
     """Run one step right before or right after the check that decides a grant."""
     store = h.relay._store
-    original, steps = store.relay_pending_candidate, {"before": before, "after": after}
+    original, steps, ran = store.relay_pending_candidate, {"before": before, "after": after}, []
 
     def check(**request):
         final = request.get("scope_generation") is not None
         if final and (step := steps.pop("before", None)):
+            ran.append("before")
             step()
         found = original(**request)
         if final and (step := steps.pop("after", None)):
+            ran.append("after")
             step()
         return found
 
     monkeypatch.setattr(store, "relay_pending_candidate", check)
+    return ran
 
 
 @pytest.mark.parametrize("repeated", [False, True])
@@ -505,11 +508,13 @@ def test_a_closed_session_is_granted_nothing(h, monkeypatch, when, repeated):
     if repeated:
         assert h.taken() == delivery
     row, saved = h.row(), h.registry._canonical.read_bytes()
+    ran = []
     if when == "before the request":
         _close(h)
     else:
-        _around_final_check(h, monkeypatch, before=lambda: _close(h))
+        ran = _around_final_check(h, monkeypatch, before=lambda: _close(h))
     assert h.taken() is None
+    assert ran == ([] if when == "before the request" else ["before"])
     assert h.row() == row and h.registry._canonical.read_bytes() == saved
     if not repeated:  # Opened again, the same session gets the mail that waited.
         assert h.http.post("/relay/turn", json={"runtime": "claude-code", "session_ref": SID, "container_ref": A,
@@ -540,9 +545,10 @@ def test_a_close_after_the_final_check_lets_that_grant_finish(h, monkeypatch, wh
 def test_a_session_without_the_mod_is_not_woken_once_closed(h, monkeypatch, closed):
     h.run_stop()
     assert h.row().state == "idle"
-    _around_final_check(h, monkeypatch, before=(lambda: _close(h)) if closed else None)
+    ran = _around_final_check(h, monkeypatch, before=(lambda: _close(h)) if closed else None)
     h.send()
     drain_claude_relay_wakes(h.registry)
+    assert ran == (["before"] if closed else [])
     assert len(h.transport) == (0 if closed else 1)
 
 
