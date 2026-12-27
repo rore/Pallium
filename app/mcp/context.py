@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 
@@ -71,12 +74,70 @@ def _canonicalize_container_ref(value: str | None) -> str | None:
     return canonicalize_container_ref(value)
 
 
+@lru_cache(maxsize=1)
+def _ancestor_pids(parent: int) -> tuple[int, ...]:
+    """This process's parents, nearest first. A launcher may sit between Claude and this server."""
+    if sys.platform == "win32":
+        from app.codex_bridge_pipe import _parent_pids
+
+        parent_of = _parent_pids().get
+    else:
+        def parent_of(pid: int) -> int | None:
+            try:
+                return int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
+            except (OSError, ValueError, IndexError):
+                return None  # /proc is Linux only; elsewhere the direct parent must do.
+    pids = [parent]
+    while len(pids) < 8 and (pid := parent_of(pids[-1])) and pid not in pids:
+        pids.append(pid)
+    return tuple(pids)
+
+
+_claude_file_seen: set[str] = set()
+
+
+def _host_claude_session(socket: str) -> tuple[bool, str | None]:
+    """(found, session) from the file this Claude process keeps about itself.
+
+    The session ID inherited at launch goes stale when /clear or /resume changes the session of a
+    running process. Once this process's file was seen, a missing or different one names no session.
+    """
+    try:
+        ancestors = _ancestor_pids(os.getppid())
+    except Exception:
+        return True, None  # Not cached, so the next call looks again.
+    sessions = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.02)  # Claude may be replacing the file right now.
+        for pid in ancestors:
+            try:
+                record = json.loads((sessions / f"{pid}.json").read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                record = None
+            _claude_file_seen.add(socket)
+            if not isinstance(record, dict) or record.get("pid") != pid or record.get("messagingSocketPath") != socket:
+                continue
+            session_id = record.get("sessionId")
+            if isinstance(session_id, str) and 0 < len(session_id) <= 255 and session_id == session_id.strip():
+                return True, session_id
+        if socket not in _claude_file_seen:
+            return False, None
+    return True, None
+
+
 def _runtime_thread_ref(agent_ref: str | None) -> str | None:
     """Resolve a session ID supplied by the owning runtime, never by the model."""
     if agent_ref == "codex":
         return None
     if agent_ref != "claude-code":
         return None
+    if socket := os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"):
+        found, session_id = _host_claude_session(socket)
+        if found:
+            return session_id
     inherited = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if inherited:
         return inherited
