@@ -215,6 +215,13 @@ draft only and run again on this design. The tools' reading of hook state is dro
   native run showed that a failed save would otherwise cost the session its wakes. The
   folder of a profile has a short name, because Windows limits the length of a path.
 - The Codex fault observer script follows the renamed state writer.
+- The first result review found four gaps between this plan and the code. All four are
+  closed: a move request with a profile uses only the mailbox of that profile, also in the
+  same project; a wake notice that arrives after a close no longer reopens the mailbox;
+  send and name are refused unless they come from the calling session itself; and an
+  entry that is already in place is checked for its generation like any other.
+- A turn that only reads mail still counts as a sign of life for a mailbox that is not
+  closed. Otherwise a session that works on wakes alone would look inactive after a day.
 - Tests that needed a second confirmation while a move was waiting are gone with that
   mechanism. On main without a waiting move, 26 of those 65 cases already behave
   differently, so they did not describe a general rule.
@@ -233,6 +240,10 @@ draft only and run again on this design. The tools' reading of hook state is dro
 | Two profiles with one session id | `test_two_profiles_with_one_session_id_stay_apart`, `test_two_profiles_with_one_session_id_wake_apart` |
 | List: all or nothing, repeated, stale, conflicting | `test_a_list_is_written_whole_or_not_at_all` |
 | Saved move, both interruption points, stale and occupied | tests/test_claude_wake_saved_move.py |
+| Only the mailbox of the profile moves, same project included | `test_an_unlisted_address_is_never_moved_or_read_by_a_profile` |
+| A late wake leaves a closed mailbox closed, a typed prompt reopens it | `test_a_wake_that_arrives_after_the_close_leaves_the_mailbox_closed`, `test_a_real_wake_that_arrives_after_the_close_leaves_the_mailbox_closed`, `test_a_codex_wake_that_arrives_after_the_close_leaves_the_mailbox_closed` |
+| Tools send and name only as their own session, Claude and Codex | `test_a_managed_tool_sends_and_names_only_as_its_own_session` |
+| Reading mail keeps a live mailbox active | `test_a_turn_that_only_reads_keeps_a_live_mailbox_active` |
 | Wakes when no state can be saved | `test_a_session_whose_state_cannot_be_saved_still_wakes` |
 | Table rebuild, failure in the middle, one index row per lookup | tests/test_relay_session_identity.py |
 
@@ -246,10 +257,11 @@ address and its mail did not change, and History has both projects.
 Known failure on unchanged main too, on the Windows development machine only:
 `test_capacity_limiter_reserves_released_token_for_waiting_borrower`.
 
-Load-sensitive on main too: the `prompt-two-second-delay` case of
-`test_codex_hook_subprocess_preserves_scope_across_startup_delay` can pass its 8 second
-limit when many test processes run at once. Under equal load it did so in 2 of 12 runs on
-main and 1 of 12 here, with the same hook times.
+Also on unchanged main: the two prompt cases of
+`test_codex_hook_subprocess_preserves_scope_across_startup_delay` sometimes pass their
+8 second limit on Windows. The hook prints its answer in time, after about 6.1 seconds.
+Its process then sometimes ends late while a request is still held open. Unchanged main
+did this in 11 of 40 runs, several at a time. It is a separate defect and is not changed here.
 
 Not run on the development machine: `tests/test_hermes_terminal_screen.py`, which this
 change does not touch and which needs a package that is not installed there.

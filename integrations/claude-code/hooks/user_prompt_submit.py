@@ -92,8 +92,9 @@ def main() -> None:
         ) if has_session else ""
         if relay_scope:
             work_refs_status = "unavailable"
+            # A wake may arrive after the session closed: it reads mail but never reopens the mailbox.
             # No person waits on a marked wake turn; a late answer there would commit the claim and drop the payload.
-            relay_response = relay_turn("claude-code", session_id, container_ref, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=3 if internal_wake else 0.75, request=relay_request)
+            relay_response = relay_turn("claude-code", session_id, container_ref, register_session=not internal_wake, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=3 if internal_wake else 0.75, request=relay_request)
             relay_response = relay_response or {}
             if session_mailbox(session_id) != mailbox:
                 register_claude_wake(session_id, idle=False, **admission)  # This turn first named the mailbox.

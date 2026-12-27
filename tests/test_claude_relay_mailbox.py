@@ -39,6 +39,13 @@ def _call(tool, **arguments) -> str:
         return str(refused)
 
 
+def _typed_prompt(h) -> str:
+    """The harness prompt is a wake notice. This one comes from a person."""
+    with pytest.MonkeyPatch.context() as scoped:
+        scoped.setattr(h.prompt, "read_hook_input", lambda: {"session_id": SID, "cwd": ".", "prompt": "a typed prompt"})
+        return h.natural_prompt()
+
+
 def _addresses(h) -> list:
     with h.relay._store._relay_session_factory() as db:
         return sorted((row.id, row.container_ref, row.state) for row in db.query(RelaySessionRecord)
@@ -168,6 +175,20 @@ def test_the_window_that_ends_still_closes_its_own_enrollment(harness):
     assert _row(h.registry) is None
 
 
+def test_a_wake_that_arrives_after_the_close_leaves_the_mailbox_closed(harness):
+    h = harness
+    endpoint = _addresses(h)[0][0]
+    delivery = h.send()
+    assert h.http.post("/relay/sessions/close", json={
+        "runtime": "claude-code", "session_ref": SID, "container_ref": A,
+        "session_namespace": h.common["SESSION_NAMESPACE"]}).status_code == 200
+    assert "D-payload" not in h.natural_prompt()
+    h.run_stop()
+    assert _addresses(h) == [(endpoint, A, "closed")] and h.deliveries() == [("pending", 0, A)]
+    assert _typed_prompt(h).count("D-payload") == 1
+    assert _addresses(h) == [(endpoint, A, "active")] and h.acks == [(delivery, 200)]
+
+
 def test_a_session_whose_state_cannot_be_saved_still_wakes(harness, monkeypatch):
     h = harness
     for name in ("stop", "prompt"):  # Nothing on disk, and every save fails, as with a path that is too long.
@@ -211,10 +232,10 @@ def test_a_session_left_off_the_list_keeps_its_mail_and_works_once_it_is_added(h
     endpoint = _before_profiles(h)
     delivery = h.send(recipient=endpoint)
     h.cwd[0] = project
-    for _ in range(2):
-        assert "D-payload" not in h.natural_prompt()
+    for typed in (True, False):  # A wake notice only looks for mail. A typed prompt gets the refusal.
+        assert "D-payload" not in (_typed_prompt(h) if typed else h.natural_prompt())
         h.run_stop()
-    assert 409 in h.turn_statuses and 200 not in h.turn_statuses[:1]
+    assert h.turn_statuses[0] == 409
     assert h.deliveries() == [("pending", 0, A)] and h.acks == [] and _addresses(h) == [(endpoint, A, "active")]
 
     assert _bind(h, endpoint) == 1
@@ -295,7 +316,7 @@ def test_a_managed_tool_cannot_act_for_an_address_outside_its_profile(harness, m
         ("send", {"sender_runtime": "claude-code", "sender_session_ref": "other", "recipient": other["endpoint_id"], "message": "x"}),
         ("name", {"current_runtime": "claude-code", "current_session_ref": "other", "name": "taken-over"}),
     ):
-        assert '"status_code":404' in _call(tool, container_ref=A, **arguments)
+        assert "are not this session" in _call(tool, container_ref=A, **arguments)
     assert saved() == before
     assert h.relay.pending_candidate(runtime="claude-code", session_ref="other", container_ref=A, **profile) is None
 

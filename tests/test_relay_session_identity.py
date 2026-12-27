@@ -155,6 +155,12 @@ def test_a_list_is_written_whole_or_not_at_all(client):
     before = rows(client)
     with pytest.raises(RelayConflictError):
         storage.relay_bind_sessions([entry(good, "good"), entry(foreign, "foreign")])
+    # An entry that is already in place still has to be the one the list was made for.
+    turn(client, C, session="foreign", profile=OTHER, previous_container_ref=A, previous_endpoint_id=foreign, previous_scope_generation=0)
+    before = rows(client)
+    with pytest.raises(RelayConflictError):
+        storage.relay_bind_sessions([entry(good, "good"), entry(foreign, "foreign", profile=OTHER)])
+    assert rows(client) == before
     # Two old addresses cannot both become the one mailbox.
     second = endpoint(turn(client, B, session="good", profile=None))
     with pytest.raises(RelayConflictError):
@@ -177,6 +183,39 @@ def test_only_a_host_turn_opens_a_mailbox(client, runtime):
     assert rows(client)[0][4] == "closed"
     back = turn(client, B, runtime)["session"]
     assert (back["endpoint_id"], back["container_ref"], back["state"], back["alias"]) == (mailbox, A, "recent", None)
+
+
+@pytest.mark.parametrize("runtime", ["claude-code", "codex", "hermes"])
+def test_a_turn_that_only_reads_keeps_a_live_mailbox_active(client, runtime):
+    """A session may work for days on wakes alone. That is a sign of life, but it reopens nothing."""
+    mailbox = endpoint(turn(client, A, runtime))
+    delivery = send(client, mailbox, project=C)
+    with sqlite3.connect(db_path(client)) as db:
+        db.execute("UPDATE relay_sessions SET state = 'unreachable', last_seen_at = '2020-01-01 00:00:00' WHERE id = ?", (mailbox,))
+    answer = turn(client, B, runtime, register_session=False, max_chars=4000)
+    assert [item["delivery_id"] for item in answer["deliveries"]] == [delivery]
+    assert answer["session"]["state"] == "recent" and answer["session"]["destination_health"] == "active"
+
+
+@pytest.mark.parametrize("destination, taken", [(A, False), (B, False), (B, True)],
+                         ids=["same project", "other project", "a move already made"])
+@pytest.mark.parametrize("own", [False, True], ids=["nothing listed", "another address listed"])
+def test_an_unlisted_address_is_never_moved_or_read_by_a_profile(client, own, destination, taken):
+    old = endpoint(turn(client, A, profile=None))
+    delivery = send(client, old, project=C)
+    move = {"previous_container_ref": A, "previous_endpoint_id": old, "previous_scope_generation": 0}
+    if taken:
+        turn(client, B, profile=None, max_chars=1, **move)
+    if own:
+        listed = endpoint(turn(client, C, profile=None))
+        client.app.state.pallium_service._storage.relay_bind_sessions([{
+            "endpoint_id": listed, "runtime": "codex", "session_ref": "s", "scope_generation": 0, "session_namespace": HOME}])
+    before = rows(client)
+    response = client.post("/relay/turn", json={
+        "runtime": "codex", "session_ref": "s", "session_namespace": HOME, "container_ref": destination, "max_chars": 4000, **move})
+    assert response.status_code in {404, 409} and rows(client) == before
+    with sqlite3.connect(db_path(client)) as db:
+        assert db.execute("SELECT state, attempts FROM relay_deliveries WHERE id = ?", (delivery,)).fetchone() == ("pending", 0)
 
 
 def test_the_mailbox_can_still_be_moved_and_stays_the_same(client):
@@ -371,3 +410,79 @@ def test_the_real_hook_and_tools_share_the_mailbox_from_another_project(client, 
     with sqlite3.connect(db_path(client)) as db:
         assert db.execute("SELECT state, attempts FROM relay_deliveries WHERE recipient_endpoint_id = ?", (mailbox,)
                           ).fetchall() == [("delivered", 1)] * 2
+
+
+@pytest.mark.parametrize("runtime", ["claude-code", "codex"])
+@pytest.mark.parametrize("own", ["s", None], ids=["another session", "own session unknown"])
+def test_a_managed_tool_sends_and_names_only_as_its_own_session(client, monkeypatch, runtime, own):
+    """Another session of the same profile is as foreign as one of another profile."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+    from mcp.server.fastmcp import Context
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    from app.mcp import context
+    from app.mcp.server import create_server
+
+    monkeypatch.setenv("PALLIUM_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("PALLIUM_AGENT_REF", runtime)
+    monkeypatch.delenv("PALLIUM_CONTAINER_REF", raising=False)
+    monkeypatch.delenv("PALLIUM_THREAD_REF", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "fixture-socket")
+    monkeypatch.setattr(context, "_host_claude_session", lambda _: own)
+    if runtime == "codex":
+        monkeypatch.setattr(Context, "request_context", property(lambda _: SimpleNamespace(meta={"threadId": own} if own else {})))
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
+        **{"transport": httpx.ASGITransport(app=client.app, client=("127.0.0.1", 50000)), **kwargs}))
+    profile = context.host_namespace(runtime)
+    turn(client, A, runtime, profile=profile)
+    other = endpoint(turn(client, B, runtime, session="other", profile=profile))
+    before = rows(client)
+    for session in ("other", "s") if own is None else ("other",):
+        for name, arguments in (
+            ("send", {"sender_runtime": runtime, "sender_session_ref": session, "recipient": other, "message": "x"}),
+            ("name", {"current_runtime": runtime, "current_session_ref": session, "name": "taken-over"}),
+        ):
+            with pytest.raises(ToolError, match="not this session|identity|THREAD_REF|thread"):
+                asyncio.run(create_server().call_tool("pallium_relay_" + name, {"container_ref": A, **arguments}))
+    assert rows(client) == before
+    with sqlite3.connect(db_path(client)) as db:
+        assert db.execute("SELECT count(*) FROM relay_deliveries").fetchone() == (0,)
+
+
+def test_a_codex_wake_that_arrives_after_the_close_leaves_the_mailbox_closed(client, monkeypatch, tmp_path):
+    from app.codex_wake import _wake_prompt
+    from tests.test_agent_relay_hooks import _load
+
+    hook = _load("closed_codex_prompt", "integrations/codex/hooks/user_prompt_submit.py")
+    common = hook._common
+    profile = common.SESSION_NAMESPACE
+    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "hooks")
+    mailbox = endpoint(turn(client, A, profile=profile))
+    delivery = send(client, mailbox, project=C)
+    assert close(client, A, profile=profile).status_code == 200
+
+    def request(method, path, body, **_):
+        response = client.request(method, path, json=body)
+        return response.json() if response.content else None
+
+    monkeypatch.setattr(hook, "relay_request", request)
+    monkeypatch.setattr(common, "relay_request", request)
+    monkeypatch.setattr(hook, "pallium_request", lambda *_a, **_k: None)
+    monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: A)
+
+    def prompt(text):
+        monkeypatch.setattr(hook, "read_hook_input", lambda: {"session_id": "s", "cwd": str(tmp_path), "prompt": text})
+        hook._HOOK_STARTED_AT = time.monotonic()
+        with pytest.raises(SystemExit):
+            hook.main()
+        with sqlite3.connect(db_path(client)) as db:
+            mail = db.execute("SELECT state, attempts FROM relay_deliveries WHERE id = ?", (delivery,)).fetchone()
+        return [row[4] for row in rows(client) if row[0] == mailbox], mail
+
+    assert prompt(_wake_prompt(delivery)) == (["closed"], ("pending", 0))
+    assert prompt(hook.RELAY_WAKE_PROMPT) == (["closed"], ("pending", 0))
+    assert prompt("a typed prompt") == (["active"], ("delivered", 1))

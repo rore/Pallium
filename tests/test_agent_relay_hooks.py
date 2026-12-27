@@ -425,12 +425,12 @@ def test_codex_batch_callback_preserves_a_saved_move_request_and_installed_signa
             return None
         return real_request(method, path, body, timeout=timeout, deadline=deadline)
     def installed_turn(runtime, session_ref, container_ref, *, max_chars, timeout, structural_work_refs,
-                       wake_delivery_id, deadline, request):
+                       wake_delivery_id, deadline, request, register_session):
         request("POST", "/relay/turn", intermediate, timeout=timeout)
         assert intermediate == before
         return real_turn(runtime, session_ref, container_ref, max_chars=max_chars, timeout=timeout,
                          structural_work_refs=structural_work_refs, wake_delivery_id=wake_delivery_id,
-                         deadline=deadline, request=request)
+                         deadline=deadline, request=request, register_session=register_session)
     monkeypatch.setattr(state.hook, "relay_request", request)
     monkeypatch.setattr(state.hook, "relay_turn", installed_turn)
     assert state.run() == 0
@@ -645,6 +645,7 @@ def _exercise_short_prompt(hook, monkeypatch, *, codex: bool):
     if codex:
         expected_body["max_chars"] = hook.RELAY_BATCH_TURN_BUDGET
         expected_body["max_messages"] = hook.RELAY_BATCH_MAX_MESSAGES
+        expected_body["register_session"] = False  # A wake never opens or reopens a mailbox.
     if codex:
         expected_body["wake_delivery_id"] = embedded_delivery_id
         expiry = turn_calls[0][2]["claim_expires_at_ms"]

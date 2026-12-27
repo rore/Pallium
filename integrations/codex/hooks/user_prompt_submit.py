@@ -239,6 +239,8 @@ def main() -> None:
                 relay_response = relay_turn(
                     "codex", session_id, container_ref,
                     max_chars=RELAY_BATCH_TURN_BUDGET,
+                    # A wake may arrive after the session closed: it reads mail but never reopens the mailbox.
+                    register_session=not internal_wake,
                     structural_work_refs=(
                         None if wake_delivery_id else structural_work_refs_payload(
                             container_ref, discovery, cwd

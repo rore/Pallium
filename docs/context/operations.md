@@ -437,7 +437,7 @@ Take `session_namespace` from evidence in the host's own profile that the sessio
 
 4. Run the same command with `--apply`, then start the service.
 
-The list is applied in one transaction. One unknown, changed or conflicting entry refuses all of it, and repeating an applied list changes nothing. A session found later is added the same way, with a list of its own. Older versions are not tested with the upgraded database. To go back, restore the backup together with the older code.
+The list is applied in one transaction. One unknown, changed or conflicting entry refuses all of it, and repeating an applied list changes nothing. A list whose address has moved since is refused too, also when that address is already recorded. A session found later is added the same way, with a list of its own. Older versions are not tested with the upgraded database. To go back, restore the backup together with the older code.
 
 ### Repair Relay endpoints offline
 

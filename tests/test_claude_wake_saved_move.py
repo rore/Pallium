@@ -130,6 +130,22 @@ def live(harness, monkeypatch):  # noqa: F811
     return h
 
 
+def test_a_real_wake_that_arrives_after_the_close_leaves_the_mailbox_closed(live) -> None:
+    h = live
+    h.end()
+    _post(h, h.home, A, "one")
+    h.sweep()
+    own = {"runtime": "claude-code", "session_ref": SID, "container_ref": A, "session_namespace": h.common["SESSION_NAMESPACE"]}
+    assert h.http.post("/relay/sessions/close", json=own).status_code == 200
+    h.turn(h.frames[0])
+
+    def state():
+        return h.http.get("/relay/sessions", params=own).json()[0]["state"]
+
+    assert len(h.frames) == 1 and (state(), h.deliveries()) == ("closed", [("pending", 0, A)])
+    assert "one" in h.turn() and (state(), h.deliveries()) == ("recent", [("delivered", 1, A)])
+
+
 # --- a move an earlier version saved ---------------------------------------
 
 def _save_move(h, destination=C, *, where="profile", source=A, endpoint=None, generation=0) -> None:

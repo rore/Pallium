@@ -1921,12 +1921,16 @@ class SQLiteRelayMixin:
                 if session_namespace is None:
                     source = self._relay_session(db, container_ref=previous_container_ref, runtime=runtime, session_ref=session_ref)
                 else:
-                    # The same checks on the one bound mailbox. An unbound address still occupies its project.
-                    mailbox = registered
-                    source = mailbox if mailbox is not None and mailbox.container_ref == previous_container_ref else None
-                    registered = mailbox if mailbox is not None and mailbox.container_ref == container_ref else (
-                        self._relay_session(db, container_ref=container_ref, runtime=runtime, session_ref=session_ref)
-                    )
+                    # The same checks, but only on the one bound mailbox. An unbound address is never used here.
+                    if registered is None:
+                        raise RelayConflictError("this session has no mailbox recorded for its profile, so none can move")
+                    source = registered if registered.container_ref == previous_container_ref else None
+                    if registered.container_ref != container_ref:
+                        registered = None
+                        if self._relay_session(
+                            db, container_ref=container_ref, runtime=runtime, session_ref=session_ref,
+                        ) is not None:
+                            raise RelayConflictError("Relay scope destination is occupied or stale")
                 if container_ref == previous_container_ref:
                     if registered is None or registered.state not in {"active", "unreachable"} or registered.id != previous_endpoint_id or generation != previous_scope_generation:
                         raise RelayConflictError("stale or invalid Relay scope transition")
@@ -1987,6 +1991,10 @@ class SQLiteRelayMixin:
                 db.add(registered)
                 db.flush()
             else:
+                if not register_session and session_namespace is not None and registered.state != "closed":
+                    # Its own hook or tool is asking, so it is alive. Only a closed mailbox stays as it is.
+                    registered.state = "active"
+                    registered.last_seen_at = current
                 if not register_session and registered.state != "active":
                     return finalize({
                         "session": self._relay_session_view(db, registered, current, 24 * 60 * 60),
@@ -2590,13 +2598,13 @@ class SQLiteRelayMixin:
                 row = db.get(RelaySessionRecord, entry["endpoint_id"])
                 if row is None or (row.runtime, row.session_ref) != (entry["runtime"], entry["session_ref"]):
                     raise RelayConflictError(f"{entry['endpoint_id']} is not this session")
-                if row.session_namespace == entry["session_namespace"]:
-                    continue
-                if row.session_namespace is not None:
+                if row.session_namespace not in (None, entry["session_namespace"]):
                     raise RelayConflictError(f"{row.id} belongs to another profile")
                 saved = db.get(RelayEndpointGenerationRecord, row.id)
                 if (int(saved.generation) if saved is not None else 0) != entry["scope_generation"]:
                     raise RelayConflictError(f"{row.id} moved since the list was made")
+                if row.session_namespace is not None:
+                    continue
                 if self._relay_session(
                     db, container_ref=row.container_ref, runtime=row.runtime, session_ref=row.session_ref,
                     session_namespace=entry["session_namespace"],
