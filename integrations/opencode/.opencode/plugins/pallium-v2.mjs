@@ -256,6 +256,7 @@ export default {
       item.wake = wake;
       item.wakeRevision = {}; // Null releases also advance freshness; null itself can recur.
       item.wakeRegistration = item.wakeRevision;
+      item.pollRevision = fromPoll ? item.wakeRevision : null;
       for (const guard of item.contextGuards || []) guard.check();
       return true;
     };
@@ -295,10 +296,13 @@ export default {
         if (item.wakeRevision === request.revision) void settleSuccessor(id, item, request, current, heldInput);
         return;
       }
-      publishEnrollment(item, response);
+      if (!recovery) publishEnrollment(item, response);
       if (guard && !guard.valid) return;
       if (recovery && !recovery.accept(request, response)) return;
-      if (applyWakeResponse(id, item, request, response)) return response;
+      if (applyWakeResponse(id, item, request, response)) {
+        if (recovery) publishEnrollment(item, response);
+        return response;
+      }
     };
     const terminalAfter = (messages, inputId) => {
       const index = messages.findIndex((m) => m?.type === "user" && m.id === inputId);
@@ -1360,26 +1364,40 @@ export default {
           if (registrationMissing && !enrollmentUsed && (outage ? continuationProof() : proof())) {
             enrollmentUsed = true;
             const enrollment = observe();
-            let equivalent = false;
+            const directContinuation = !outage && continuationProof();
+            let equivalent = false, directFallback = false;
+            const overlappingPoll = (request) => directContinuation &&
+              request.revision !== item.wakeRevision && item.pollRevision === item.wakeRevision &&
+              continuationProof();
             recovery = { guard, request: enrollment.request, onHttpError: enrollment.onHttpError,
-              current: () => guard.valid && (outage ? continuationProof() : proof()),
+              current: () => guard.valid && (outage ? continuationProof() : proof() &&
+                (!directFallback || continuationProof())),
               accept: (request, result) => {
                 enrollment.valueSeen = result != null;
-                if (!guard.valid || !bound() || request.signal !== signal || !sessionMatches(result?.session)) return false;
+                if (!guard.valid || !bound() || request.signal !== signal) return false;
+                if (!enrollment.valueSeen) {
+                  // Capture the overlap before enrollment resolves, not when the hook resumes.
+                  directFallback = enrollment.status === 503 && enrollment.errorSeen &&
+                    enrollment.error?.detail?.code === "relay_busy" && enrollment.error.detail.retryable === true &&
+                    overlappingPoll(request);
+                  return false;
+                }
+                if (!sessionMatches(result?.session)) return false;
                 // Preserve lifetime retirement ahead of opaque revision checks.
                 if (result.session.scope_generation > binding.scope_generation) return true;
                 const matches = result.session.scope_generation === binding.scope_generation &&
                   (outage ? sameWakeIdentity(confirmed.wake, result.wake) && result.wake.admitted === true : sameWake(known, result.wake));
                 if (!matches || !recovery.current() || item.witness && !sameWake(item.witness.wake, item.wake)) return false;
                 if (request.revision !== item.wakeRevision) {
-                  equivalent = outage && item.wakeRegistration === item.wakeRevision;
+                  directFallback = overlappingPoll(request);
+                  equivalent = directFallback || outage && item.wakeRegistration === item.wakeRevision;
                   return false; // Never adopt an obsolete enrollment response.
                 }
                 return true;
               } };
             const restored = await wait(enroll(id, item, recovery));
             if (!restored && !equivalent) {
-              if (!outage || !continuationProof() || enrollment.valueSeen || !unavailable(enrollment))
+              if (!directFallback && (!outage || !continuationProof() || enrollment.valueSeen || !unavailable(enrollment)))
                 throw new Error("Pallium internal wake registration recovery refused");
               await guard.pause();
             }
