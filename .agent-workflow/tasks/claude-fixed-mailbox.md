@@ -50,7 +50,7 @@ See Verification below.
 Agent technical review: architect, conditional GO for isolated work on revisions 267e0368 (2026-12-27T16:46:10Z) and ac33341c (2026-12-27T16:47:27Z). This revision records those corrections and the manager's.
 
 **Approvals:**
-The owner directed that Relay session identity must not depend on the working project, and stated on 2026-12-26: "i already approved all that is needed for fixing problems!!!" The Behavior changes name the exact owner words. No approval covers a weaker requirement, a release or a live change. Those words came before this exact plan. Whether they are enough for it is pending with the manager.
+The owner directed that Relay session identity must not depend on the working project, and stated on 2026-12-26: "i already approved all that is needed for fixing problems!!!" The Behavior changes name the exact owner words. No approval covers a weaker requirement, a release or a live change. The owner then approved the shared approach, relayed by the manager on 2026-12-27T16:51:43Z: "i approve going to a generic approacg". Still pending: the treatment of sessions from before the switch.
 
 **Exceptions:** —
 
