@@ -82,6 +82,21 @@ native wake.
 - `runtime:session` as a recipient means the bound row. New mail to another row
   of a bound session answers 409 and names the mailbox, so it is not lost silently.
 
+### Same session id in two profiles
+
+- A host whose ids are unique only within a profile sends its own profile name as
+  the namespace. Today that is Hermes, in its plugin and in its tool requests. The
+  working folder and the shared hook state file are never used as proof of a profile.
+- The existing key allows one row per project, runtime and session id. If that row
+  belongs to another namespace, the turn answers 409 and changes nothing. A lookup
+  without a namespace never returns a row that has one. The second session gets no
+  mailbox in that project, but it can never read or send as the first.
+- Two rows in one project would need a rebuild of the sessions table. That is left
+  out, because it needs equal ids in two profiles of one project.
+- Claude, Codex and OpenCode ids do not repeat between profiles, unless a user copies
+  a session file to another profile. Both copies then share one mailbox. Within one
+  project that is already so today.
+
 ### Callers
 
 - Claude and Codex hooks send their working project and session id, plus the
@@ -124,7 +139,10 @@ Unread mail in an additional address needs an explicit decision before it.
   project, concurrent first turns, one row, saved endpoint, several rows without
   evidence, closed, unreachable, restart, stale write, and a claim that must not
   create an address.
-- The same session id in two Hermes profiles stays two mailboxes.
+- The same session id in two Hermes profiles: two mailboxes in two projects. In one
+  project the second is refused and the first is unchanged.
+- The architect's two-runtime test, reversed: a stale tool call from the first project
+  uses the one mailbox, creates nothing, and the return turn succeeds.
 - Real Claude and Codex hooks and the real MCP tools over HTTP and SQLite: exact
   mail and a reply each wake once from the second project.
 - A tool call before the first hook turn, and a session without hooks.
