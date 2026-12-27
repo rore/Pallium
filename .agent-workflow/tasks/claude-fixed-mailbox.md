@@ -256,7 +256,7 @@ draft only and run again on this design. The tools' reading of hook state is dro
 | A late wake leaves a closed mailbox closed, a typed prompt reopens it | `test_a_wake_that_arrives_after_the_close_leaves_the_mailbox_closed`, `test_a_real_wake_that_arrives_after_the_close_leaves_the_mailbox_closed`, `test_a_codex_wake_that_arrives_after_the_close_leaves_the_mailbox_closed` |
 | Tools send and name only as their own session, Claude and Codex | `test_a_managed_tool_sends_and_names_only_as_its_own_session` |
 | Reading mail keeps an active mailbox recent and revives no other | `test_a_turn_that_only_reads_keeps_an_active_mailbox_recent_and_revives_no_other`, `test_a_tool_never_revives_an_unreachable_mailbox_but_its_own_window_does` |
-| A move keeps a wake on its way and the enrollment | `test_a_wake_still_on_its_way_follows_the_mailbox_to_its_new_project`, `test_an_enrolled_window_stays_enrolled_when_its_mailbox_moves` |
+| A move, also away and back, keeps a wake on its way and the enrollment | `test_a_wake_still_on_its_way_follows_the_mailbox`, `test_a_wake_sent_before_a_move_settles_and_the_next_message_wakes`, `test_an_enrolled_window_stays_enrolled_when_its_mailbox_moves` |
 | A failed second write leaves records that load | `test_a_failed_second_write_leaves_wake_records_that_still_load` |
 | Reading mail through a tool leaves a waiting window wakeable | `test_a_tool_that_reads_mail_leaves_a_waiting_window_wakeable` |
 | Codex Relay profile with its own environment names | `test_codex_relay_profile_with_its_own_environment_names_gets_the_needed_ones` |

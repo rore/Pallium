@@ -410,7 +410,9 @@ class ClaudeWakeRegistry:
                     self._delete_intent_locked(*key, expected_intent_id=intent_id)
                     return False
             old = [
-                (other, row) for other, row in self._registrations.items() if other != key and session_namespace is not None
+                (other, row) for other, row in self._registrations.items() if session_namespace is not None
+                # Moved away and back, the row keeps its key, but its wake is of an earlier generation.
+                and (other != key or row.frame_generation not in (None, bound_scope_generation))
                 and (row.runtime, row.session_ref) == key[:2]
                 and bound_endpoint_id in (row.bound_endpoint_id, row.recipient_endpoint_id)
             ]

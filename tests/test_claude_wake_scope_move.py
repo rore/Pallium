@@ -141,21 +141,24 @@ def _wake(registry, container, generation, transport):
                             delivery_id="d-1", recipient_endpoint_id=E, recipient_scope_generation=generation).reason
 
 
-def test_a_wake_still_on_its_way_follows_the_mailbox_to_its_new_project(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("project, generation", [(B, 1), (A, 2)], ids=["moved", "moved and back"])
+def test_a_wake_still_on_its_way_follows_the_mailbox(tmp_path: Path, monkeypatch, project, generation) -> None:
     """No second wake is sent beside it, and its own arrival still settles it."""
     monkeypatch.setattr("core.claude_wake._WRITE_FRAME_TAGS", True)
     registry, transport = ClaudeWakeRegistry(state_dir=tmp_path), _Tagged()
     assert _publish(registry, A, "i1", 0, idle=True) is True
     assert _wake(registry, A, 0, transport) == "transport_accepted"
-    assert _publish(registry, B, "i2", 1) is True
-    assert _publish(registry, B, "i3", 1, idle=True) is True
+    assert _publish(registry, project, "i2", generation) is True
+    assert _publish(registry, project, "i3", generation, idle=True) is True
     for current in (registry, ClaudeWakeRegistry(state_dir=tmp_path)):
-        assert [(row.container_ref, row.state) for row in current._registrations.values()] == [(B, "wake_inflight")]
-        assert _wake(current, B, 1, transport) != "transport_accepted" and len(transport.frames) == 1
-    assert _publish(registry, B, "i4", 1, frame_id=transport.frames[0]) is True
-    assert _state(registry) == "busy"
-    assert _publish(registry, B, "i5", 1, idle=True) is True
-    assert _wake(registry, B, 1, transport) == "transport_accepted" and len(transport.frames) == 2
+        assert [(row.container_ref, row.state) for row in current._registrations.values()] == [(project, "wake_inflight")]
+        assert _wake(current, project, generation, transport) != "transport_accepted" and len(transport.frames) == 1
+    assert _publish(registry, project, "i4", generation, frame_id="0" * 32) is True
+    assert _state(registry, project) == "wake_inflight", "another frame settles nothing"
+    assert _publish(registry, project, "i5", generation, frame_id=transport.frames[0]) is True
+    assert _state(registry, project) == "busy"
+    assert _publish(registry, project, "i6", generation, idle=True) is True
+    assert _wake(registry, project, generation, transport) == "transport_accepted" and len(transport.frames) == 2
 
 
 def test_an_enrolled_window_stays_enrolled_when_its_mailbox_moves(tmp_path: Path) -> None:
