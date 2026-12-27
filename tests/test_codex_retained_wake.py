@@ -2926,7 +2926,7 @@ def test_concurrent_spent_retry_rearm_spends_one_new_generation(http_wake, monke
 
 @pytest.mark.parametrize("contention", ["released", "held", "exhausted"])
 @pytest.mark.parametrize("script", ["session_start", "user_prompt_submit"])
-def test_a_held_state_lock_never_holds_back_the_mail(
+def test_session_start_lock_budget_claims_emits_and_acks_once(
     http_wake, monkeypatch, capsys, tmp_path, contention, script,
 ):
     http, _, _, _, desktop, send, _ = http_wake
