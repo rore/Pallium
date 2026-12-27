@@ -50,7 +50,7 @@ See Verification below.
 The architect gave a conditional GO for isolated work on two earlier revisions. This revision records those corrections and the manager's.
 
 **Approvals:**
-The owner directed that Relay session identity must not depend on the working project, and stated on 2026-12-26: "i already approved all that is needed for fixing problems!!!" The Behavior changes name the exact owner words. No approval covers a weaker requirement, a release or a live change.
+The owner directed that Relay session identity must not depend on the working project, and stated on 2026-12-26: "i already approved all that is needed for fixing problems!!!" The Behavior changes name the exact owner words. No approval covers a weaker requirement, a release or a live change. Those words came before this exact plan. Whether they are enough for it is pending with the manager.
 
 **Exceptions:** —
 
