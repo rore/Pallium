@@ -1393,7 +1393,7 @@ test("three native waits do not occupy any dispatcher poll slot", async () => {
       if (index < 0) return;
       if (body.operation === "poll") polls.push(index);
       const wake = index < 3 && body.operation !== "enroll"
-        ? snapshot({ native_input_id: `msg_held_native_${index}` }) : null;
+        ? snapshot({ native_input_id: `msg_held_native_${index}`, unissued: true }) : null;
       return { session: bindings[index], wake, deliveries: [] };
     },
   });
@@ -6446,7 +6446,9 @@ test("retired wake history continuation cannot issue a native prompt", async () 
 
 test("retired admitted response cannot start native wait", async () => {
   const gate = barrier();
-  const f = await callerFixture({ wake: snapshot(), response: async (_route, body) => {
+  const marker = projectedWake();
+  const history = [{ type: "user", id: marker.id, text: marker.content[0].text, metadata: marker.metadata }];
+  const f = await callerFixture({ wake: snapshot(), history, response: async (_route, body) => {
     if (body.operation === "admitted") { await gate.wait(); return { session: relaySession, wake: snapshot({ admitted: true }) }; }
   } });
   try {
@@ -6480,8 +6482,11 @@ test("retired native admission history cannot initiate admitted HTTP", async () 
 
 test("retired native wait continuation cannot settle terminal state", async () => {
   const gate = barrier();
-  const f = await callerFixture({ wake: snapshot(), wait: async (history) => {
-    await gate.wait(); history.push({ type: "idle", id: "msg_terminal_retired" });
+  const marker = projectedWake();
+  const history = [{ type: "user", id: marker.id, text: marker.content[0].text, metadata: marker.metadata }];
+  const f = await callerFixture({ wake: snapshot({ admitted: true }), history, wait: async () => {
+    await gate.wait();
+    history.push({ type: "idle", id: "msg_terminal_retired", outcome: "succeeded" });
   } });
   try {
     await f.tick();
