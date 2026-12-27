@@ -415,13 +415,15 @@ class ClaudeWakeRegistry:
                 and bound_endpoint_id in (row.bound_endpoint_id, row.recipient_endpoint_id)
             ]
             if old:
-                # One mailbox has one row. A row from before its profile was recorded moves along with its
-                # outstanding frame: left behind, nothing could settle it and no wake would follow.
-                # A row of the project the mailbox has left goes.
+                # One mailbox has one row. It takes the binding just verified, and keeps its enrollment and a
+                # wake still on its way: dropped, a second wake would go out beside that one.
                 moved = {other: row for other, row in self._registrations.items() if other not in dict(old)}
-                for other, row in old:
-                    if other == key[:3]:
-                        moved.setdefault(key, replace(row, session_namespace=session_namespace))
+                row = next((row for _, row in old if row.state == "wake_inflight"), old[0][1])
+                moved.setdefault(key, replace(
+                    row, container_ref=container_ref, session_namespace=session_namespace,
+                    bound_endpoint_id=bound_endpoint_id, bound_scope_generation=bound_scope_generation,
+                    frame_generation=None if row.frame_generation is None else bound_scope_generation,
+                ))
                 if not self._write_canonical_locked(moved):
                     return False
                 self._registrations = moved

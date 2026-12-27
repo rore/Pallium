@@ -111,6 +111,87 @@ def test_unbound_writer_keeps_the_binding(tmp_path: Path) -> None:
     assert _attempt(registry, E, 3, sent) == "transport_accepted" and sent == [1]   # still-current E/g only
 
 
+NS = "a" * 64
+
+
+def _publish(registry, container, intent_id, generation, *, idle=False, **extra):
+    """One registration of the mailbox E as the hook of a profile writes and posts it."""
+    binding = {"bound_endpoint_id": E, "bound_scope_generation": generation, "session_namespace": NS}
+    path = registry._intent_path("claude-code", SID, container, NS)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"runtime": "claude-code", "session_ref": SID, "container_ref": container, **CRED,
+                                "idle": idle, "intent_id": intent_id, **binding, **extra}), encoding="utf-8")
+    return registry.register(runtime="claude-code", session_ref=SID, container_ref=container, **CRED, idle=idle,
+                             intent_id=intent_id, verify_binding=lambda **_: True, **binding, **extra)
+
+
+class _Tagged:
+    accepts_frame_id = True
+
+    def __init__(self):
+        self.frames = []
+
+    def __call__(self, _socket, _token, *, frame_id=None):
+        self.frames.append(frame_id)
+        return True
+
+
+def _wake(registry, container, generation, transport):
+    return registry.attempt(runtime="claude-code", session_ref=SID, container_ref=container, transport=transport,
+                            delivery_id="d-1", recipient_endpoint_id=E, recipient_scope_generation=generation).reason
+
+
+def test_a_wake_still_on_its_way_follows_the_mailbox_to_its_new_project(tmp_path: Path, monkeypatch) -> None:
+    """No second wake is sent beside it, and its own arrival still settles it."""
+    monkeypatch.setattr("core.claude_wake._WRITE_FRAME_TAGS", True)
+    registry, transport = ClaudeWakeRegistry(state_dir=tmp_path), _Tagged()
+    assert _publish(registry, A, "i1", 0, idle=True) is True
+    assert _wake(registry, A, 0, transport) == "transport_accepted"
+    assert _publish(registry, B, "i2", 1) is True
+    assert _publish(registry, B, "i3", 1, idle=True) is True
+    for current in (registry, ClaudeWakeRegistry(state_dir=tmp_path)):
+        assert [(row.container_ref, row.state) for row in current._registrations.values()] == [(B, "wake_inflight")]
+        assert _wake(current, B, 1, transport) != "transport_accepted" and len(transport.frames) == 1
+    assert _publish(registry, B, "i4", 1, frame_id=transport.frames[0]) is True
+    assert _state(registry) == "busy"
+    assert _publish(registry, B, "i5", 1, idle=True) is True
+    assert _wake(registry, B, 1, transport) == "transport_accepted" and len(transport.frames) == 2
+
+
+def test_an_enrolled_window_stays_enrolled_when_its_mailbox_moves(tmp_path: Path) -> None:
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert _publish(registry, A, "i1", 0, consumer_key="c" * 64) is True
+    assert registry.consumer_enrolled(SID, A, E)
+    signals = set((tmp_path / "signals").rglob("wake"))
+    assert len(signals) == 1
+    assert _publish(registry, B, "i2", 1) is True
+    assert registry.consumer_enrolled(SID, B, E)
+    assert ClaudeWakeRegistry(state_dir=tmp_path).consumer_enrolled(SID, B, E)
+    assert set((tmp_path / "signals").rglob("wake")) == signals
+
+
+@pytest.mark.parametrize("start, generation", [(B, 3), (A, 4)], ids=["profile recorded", "and moved"])
+def test_a_failed_second_write_leaves_wake_records_that_still_load(tmp_path: Path, start, generation) -> None:
+    """The row from before profiles is unbound, with a wake on its way."""
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    _intent(registry, start, "i1", True)
+    assert _register(registry, start, "i1", True) is True
+    assert _wake(registry, start, 3, lambda *_: True) == "transport_accepted"
+    write, writes = registry._write_canonical_locked, []
+
+    def fail_second(*args):
+        writes.append(1)
+        return write(*args) if len(writes) == 1 else False
+
+    registry._write_canonical_locked = fail_second
+    assert _publish(registry, B, "i2", generation) is False and len(writes) == 2
+    after = ClaudeWakeRegistry(state_dir=tmp_path)
+    assert after._rehydration_refused is False
+    after.recover_intents(verify_binding=lambda **_: True)
+    assert [(row.container_ref, row.state, row.session_namespace) for row in after._registrations.values()] == [
+        (B, "wake_inflight", NS)]
+
+
 # --- real hooks, real registration POST, real SQLite ----------------------
 
 @pytest.fixture

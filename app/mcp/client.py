@@ -662,6 +662,8 @@ class PalliumMcpClient:
         }
         if "session_namespace" in payload:
             payload["register_session"] = False  # Its hooks open the mailbox; a tool only reads it.
+            if runtime == "claude-code":
+                payload["claude_turn_admission"] = "none"  # Its hooks also say when a turn starts and ends.
         return await self._post_or_error("/relay/turn", payload)
 
     async def relay_mcp_ack(self, delivery_id: str, receipt: str) -> dict[str, Any]:

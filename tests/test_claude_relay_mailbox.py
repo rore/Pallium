@@ -213,6 +213,19 @@ def test_a_tool_never_revives_an_unreachable_mailbox_but_its_own_window_does(har
     assert h.acks == ([(delivery, 200)] if waiting else [])
 
 
+def test_a_tool_that_reads_mail_leaves_a_waiting_window_wakeable(harness, monkeypatch):
+    """A background task may read mail after the turn ended. No Stop follows to make the window idle again."""
+    h = harness
+    h.run_stop()
+    _tools(h, monkeypatch)
+    assert '"deliveries":[]' in _call("receive", container_ref=B).replace(" ", "")
+    assert _row(h.registry).state == "idle"
+    h.send()
+    assert h.woke.wait(5)
+    drain_claude_relay_wakes(h.registry)
+    assert h.natural_prompt().count("D-payload") == 1 and len(h.transport) == 1
+
+
 def test_a_session_whose_state_cannot_be_saved_still_wakes(harness, monkeypatch):
     h = harness
     for name in ("stop", "prompt"):  # Nothing on disk, and every save fails, as with a path that is too long.

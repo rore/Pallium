@@ -926,7 +926,7 @@ class RelayTurnRequest(RelayCaller):
     previous_scope_generation: int | None = Field(default=None, ge=0)
     claude_turn_admission: Literal["none"] | None = Field(
         default=None,
-        description="Claude Stop hooks with a confirmed idle registration opt out of the post-turn busy stamp.",
+        description="Claude Stop hooks with a confirmed idle registration, and tools, opt out of the post-turn busy stamp.",
     )
 
     @model_validator(mode="before")

@@ -224,6 +224,11 @@ draft only and run again on this design. The tools' reading of hook state is dro
   session that works on wakes alone would look inactive after a day. It revives neither a
   closed nor an unreachable mailbox. For an unreachable one, only the registration of the
   window itself, or a new host turn, shows that it can be reached again.
+- The review of the pull request found gaps that are closed too. The wake record moves with
+  its mailbox as one valid row. It keeps a wake that is still on its way and the enrollment
+  of the window. A tool that reads mail no longer marks a waiting window as busy: without a
+  later Stop, that window would get no more wakes. The Codex setup accepts a Relay profile
+  that lists its own environment names.
 - Tests that needed a second confirmation while a move was waiting are gone with that
   mechanism. On main without a waiting move, 26 of those 65 cases already behave
   differently, so they did not describe a general rule.
@@ -246,6 +251,10 @@ draft only and run again on this design. The tools' reading of hook state is dro
 | A late wake leaves a closed mailbox closed, a typed prompt reopens it | `test_a_wake_that_arrives_after_the_close_leaves_the_mailbox_closed`, `test_a_real_wake_that_arrives_after_the_close_leaves_the_mailbox_closed`, `test_a_codex_wake_that_arrives_after_the_close_leaves_the_mailbox_closed` |
 | Tools send and name only as their own session, Claude and Codex | `test_a_managed_tool_sends_and_names_only_as_its_own_session` |
 | Reading mail keeps an active mailbox recent and revives no other | `test_a_turn_that_only_reads_keeps_an_active_mailbox_recent_and_revives_no_other`, `test_a_tool_never_revives_an_unreachable_mailbox_but_its_own_window_does` |
+| A move keeps a wake on its way and the enrollment | `test_a_wake_still_on_its_way_follows_the_mailbox_to_its_new_project`, `test_an_enrolled_window_stays_enrolled_when_its_mailbox_moves` |
+| A failed second write leaves records that load | `test_a_failed_second_write_leaves_wake_records_that_still_load` |
+| Reading mail through a tool leaves a waiting window wakeable | `test_a_tool_that_reads_mail_leaves_a_waiting_window_wakeable` |
+| Codex Relay profile with its own environment names | `test_codex_relay_profile_with_its_own_environment_names_gets_the_needed_ones` |
 | Wakes when no state can be saved | `test_a_session_whose_state_cannot_be_saved_still_wakes` |
 | Table rebuild, failure in the middle, one index row per lookup | tests/test_relay_session_identity.py |
 

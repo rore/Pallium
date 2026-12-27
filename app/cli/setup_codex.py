@@ -320,6 +320,9 @@ def _mcp_tools_toml(existing: dict, *, managed: tuple[str, ...] = (
     return "{ " + ", ".join(tools) + " }"
 
 
+_MCP_ENV_VARS = ("CODEX_APP_TOOLS_PIPE_PATH", "CODEX_HOME")
+
+
 def _mcp_settings_toml(existing: dict, defaults: dict) -> str:
     """Preserve supported local settings; refuse forms setup cannot round-trip."""
     strings = {"cwd", "startup_readiness", "default_tools_approval_mode"}
@@ -358,7 +361,7 @@ def _mcp_settings_toml(existing: dict, defaults: dict) -> str:
             raise ValueError("Unsupported custom Pallium MCP setting value")
     if "env_vars" in values:
         values["env_vars"] = [*values["env_vars"], *(
-            name for name in defaults["env_vars"] if name not in values["env_vars"])]
+            name for name in _MCP_ENV_VARS if name not in values["env_vars"])]
     return "".join(f"{key} = {json.dumps(value, ensure_ascii=False, allow_nan=False)}\n" for key, value in values.items()).replace("\x7f", "\\u007f")
 
 
@@ -485,7 +488,7 @@ def _ensure_mcp_server(content: str, port: int = 19836) -> str:
     if existing_env.get("PALLIUM_MCP_TRANSPORT", "stdio") != "stdio":
         raise ValueError("Unsupported custom Pallium MCP transport")
     settings = _mcp_settings_toml(existing_server, {
-        "env_vars": ["CODEX_APP_TOOLS_PIPE_PATH", "CODEX_HOME"],
+        "env_vars": list(_MCP_ENV_VARS),
         "cwd": _codex_config_path().parent.resolve().as_posix(),
         "required": True,
         "startup_timeout_sec": 10,

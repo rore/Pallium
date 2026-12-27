@@ -2529,6 +2529,14 @@ def test_codex_setup_rejects_invalid_generated_profile_before_base_write(monkeyp
     assert not (tmp_path / ".codex" / "pallium-relay.config.toml").exists()
 
 
+@pytest.mark.parametrize("names", [[], ["CUSTOM"], ["CODEX_HOME", "CUSTOM"]])
+def test_codex_relay_profile_with_its_own_environment_names_gets_the_needed_ones(names):
+    content = setup_codex._relay_profile_content(f"[mcp_servers.pallium]\nenv_vars = {json.dumps(names)}\n", {})
+    result = setup_codex._pallium_server_from_toml(content)["env_vars"]
+    assert result[:len(names)] == names
+    assert sorted(result) == sorted({*names, "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_HOME"})
+
+
 @pytest.mark.parametrize("settings", [
     'enabled_tools = ["pallium_query"]\n',
     'command = "python"\nargs = ["-P", "-m", "app.run", "mcp"]\n',
