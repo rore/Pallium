@@ -1425,3 +1425,22 @@ def test_state_that_cannot_be_inspected_stops_no_hook_and_imports_nothing(monkey
 
     monkeypatch.setattr(Path, "stat", inspect)
     assert common._read_session_state("s") == ({"container_ref": "git:example/old"} if imported else None)
+
+
+@pytest.mark.parametrize("common", [cc_common, codex_common], ids=["claude", "codex"])
+@pytest.mark.parametrize("truth", [1, 0], ids=["late-answer", "restored-service"])
+def test_two_answers_that_disagree_leave_no_saved_mailbox_until_the_next_turn(monkeypatch, tmp_path, common, truth):
+    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "sessions" / "profile")
+    monkeypatch.setattr(common, "_unsaved_mailboxes", {})
+    homes = [("git:a", "relay-session-e1", 0), ("git:b", "relay-session-e1", 1)]
+
+    def turn(generation):
+        session = dict(zip(("container_ref", "endpoint_id", "scope_generation"), homes[generation]))
+        common.relay_turn("codex", "late", "git:a", request=lambda *_args, **_options: {"session": session})
+        here = common.session_mailbox("late")
+        common._unsaved_mailboxes.clear()  # The next hook is a process of its own.
+        return here, common.session_mailbox("late")
+
+    assert turn(1) == (homes[1], homes[1])
+    assert turn(0) == (homes[1], None)
+    assert turn(truth) == (homes[truth], homes[truth])

@@ -490,6 +490,23 @@ def test_a_wake_sent_before_a_move_settles_and_the_next_message_wakes(live, fail
     assert len(h.frames) == 2 and h.turn(h.frames[-1]).count("mail-2") == 1
 
 
+def test_a_late_answer_from_before_a_move_does_not_cost_the_next_wake(live, fail) -> None:
+    h = live
+    common = h.stop.relay_turn.__globals__
+    late = {"session": dict(zip(("container_ref", "endpoint_id", "scope_generation"), (A, h.home, 0)))}
+    _commit(h)
+    h.turn()
+    assert _home(h) == (C, h.home, 1)
+    common["relay_turn"]("claude-code", SID, A, request=lambda *_args, **_options: late)
+    common["_unsaved_mailboxes"].clear()  # The next hook is a process of its own.
+    fail()
+    assert _state(h.registry, C) == "idle"
+    _post(h, h.home, C, "mail-1")
+    h.sweep()
+    assert len(h.frames) == 1 and h.turn(h.frames[-1]).count("mail-1") == 1
+    assert _home(h) == (C, h.home, 1)
+
+
 @pytest.mark.parametrize("case", ["slot-locked", "canonical-unreadable",
                                   "generation", "frame", "recipient"])
 def test_nothing_is_sent_when_the_confirmation_cannot_be_checked(live, fail, monkeypatch, case) -> None:

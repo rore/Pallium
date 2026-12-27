@@ -2909,15 +2909,22 @@ def relay_turn(
             elif isinstance(moved, dict) and moved.get("refused") is True:
                 unsettled = False  # Another address holds that project. The mailbox stays here.
 
+    newer = None
+
     def confirm(state: dict[str, Any]) -> dict[str, Any]:
-        for key, value in zip(("container_ref", "endpoint_id", "scope_generation"), mailbox):
-            state[f"last_confirmed_{key}"] = value
+        nonlocal newer
+        keys = [f"last_confirmed_{key}" for key in ("container_ref", "endpoint_id", "scope_generation")]
+        saved = tuple(state.get(key) for key in keys)
+        newer = saved if _is_mailbox(*saved) and saved[1] == mailbox[1] and saved[2] > mailbox[2] else None
+        for key, value in zip(keys, mailbox):
+            # Older than the saved one: a late answer, or the service was restored. Save neither; the next hook asks.
+            state[key] = None if newer else value
         state.setdefault("container_ref", container_ref)
         if not unsettled:
             state.pop("relay_turn_intent", None)
         return state
 
     _unsaved_mailboxes.pop(sid, None)
-    if not _update_session_state(sid, confirm):
-        _unsaved_mailboxes[sid] = mailbox  # A failed save must not cost this session its wakes.
+    if not _update_session_state(sid, confirm) or newer:
+        _unsaved_mailboxes[sid] = newer or mailbox  # A failed save must not cost this session its wakes.
     return response
