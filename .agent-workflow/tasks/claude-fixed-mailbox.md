@@ -293,9 +293,9 @@ desktop connection.
 
 ## Result review
 
-Agent technical review: Independent architect, RW-043 result review of the candidate and two corrected revisions on 2026-12-27.
-Reviewed revision: dcb6af937ef7c38f79978310d3ff0d900eabe33f
-Verification adequacy: The first review found four gaps, the second found one more. All are corrected. The architect's 15 independent checks pass on the reviewed revision, with the real hook code over isolated FastMCP, HTTP routes and SQLite. The native Claude run is reported by the developer and was not matched independently. Linux and the full suite remain for hosted CI. No installation was changed.
+Agent technical review: Independent architect, RW-043 result review of the candidate and its corrected revisions on 2026-12-27, with a targeted review of the changes made after the pull request opened.
+Reviewed revision: 5c86d88a557120f07ffae45b75e279a5dd73d5cc
+Verification adequacy: The first review found four gaps and the second one more. The pull request's automated review found nine, and the targeted review one more: a wake on its way when the mailbox moved away and back. All are corrected. The architect's 15 independent checks passed before the pull request and 11 of 11 pass on the reviewed revision, with the real hook code. The native Claude run is reported by the developer. Linux and the full suite remain for hosted CI. No installation was changed.
 
 ## Handoff
 
