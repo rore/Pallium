@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
@@ -71,12 +73,79 @@ def _canonicalize_container_ref(value: str | None) -> str | None:
     return canonicalize_container_ref(value)
 
 
+def _ancestor_pids() -> list[int]:
+    """This process's parents. A launcher may sit between Claude and this server. Raises if unknown."""
+    if sys.platform == "win32":
+        from app.codex_bridge_pipe import _parent_pids
+
+        parent_of = _parent_pids().get
+    elif Path("/proc/self/stat").exists():
+        def parent_of(pid: int) -> int:
+            return int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
+    else:
+        return [os.getppid()]
+    pids: list[int] = []
+    pid: int | None = os.getppid()
+    while pid and pid not in pids:
+        pids.append(pid)
+        pid = parent_of(pid)
+    return pids
+
+
+def _claude_file_session(path: Path, pid: int, socket: str) -> str | None:
+    """The session a Claude process says it has open; None if it has no file or is another Claude."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(record, dict):
+        raise ValueError("unreadable Claude session file")
+    if record.get("messagingSocketPath") != socket:
+        return None
+    session_id = record.get("sessionId")
+    if (
+        record.get("pid") != pid
+        or not isinstance(session_id, str)
+        or session_id != session_id.strip()
+        or not 0 < len(session_id) <= 255
+    ):
+        raise ValueError("conflicting Claude session file")
+    return session_id
+
+
+_claude_host_pid: dict[str, int] = {}
+
+
+def _host_claude_session(socket: str) -> str | None:
+    """The open session of the Claude process that owns this server, or None when that is not certain.
+
+    The session ID inherited at launch goes stale: /clear and /resume change it in a running process.
+    So the process is remembered, never its session.
+    """
+    sessions = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.02)  # Claude may be replacing the file right now.
+        try:
+            pids = [_claude_host_pid[socket]] if socket in _claude_host_pid else _ancestor_pids()
+            found = [(pid, session) for pid in pids
+                     if (session := _claude_file_session(sessions / f"{pid}.json", pid, socket))]
+        except Exception:
+            continue
+        if len(found) == 1:
+            _claude_host_pid[socket], session = found[0]
+            return session
+    return None
+
+
 def _runtime_thread_ref(agent_ref: str | None) -> str | None:
     """Resolve a session ID supplied by the owning runtime, never by the model."""
     if agent_ref == "codex":
         return None
     if agent_ref != "claude-code":
         return None
+    if socket := os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"):
+        return _host_claude_session(socket)
     inherited = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if inherited:
         return inherited
