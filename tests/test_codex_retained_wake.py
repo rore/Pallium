@@ -4049,6 +4049,7 @@ def test_native_state_read_contract_failure_releases_without_transport(
     http_wake, monkeypatch, fault, force_release_refusal, client,
 ):
     import traceback
+    from tests.codex_wake_setup import relay_prerequisite_clock
 
     http, relay, registry, service, desktop, send, _ = http_wake
     pallium_service = client.app.state.pallium_service
@@ -4118,8 +4119,15 @@ def test_native_state_read_contract_failure_releases_without_transport(
     original_transition = relay.codex_wake_transition
     original_release = registry.release_generation
     refusal_injected = [False]
+    reserved = False
 
     def transition(operation, **kwargs):
+        nonlocal reserved
+        if operation == "reserve":
+            assert not reserved and kwargs["values"]["session_ref"] == TARGET
+            reserved = True
+            with relay_prerequisite_clock(monkeypatch):
+                return original_transition(operation, **kwargs)
         if operation == "release" and force_release_refusal and not refusal_injected[0]:
             refusal_injected[0] = True
             error = ImmediateTransactionBusyError(
@@ -4144,6 +4152,7 @@ def test_native_state_read_contract_failure_releases_without_transport(
     monkeypatch.setattr(relay, "codex_wake_transition", transition)
     monkeypatch.setattr(registry, "release_generation", release)
     delivery = send()
+    assert reserved
     assert not force_release_refusal or refusal_injected[0]
     assert service.retained_registration is None
     if (
