@@ -50,7 +50,7 @@ See Verification below.
 Agent technical review: architect, conditional GO for isolated work on revisions 267e0368 (2026-12-27T16:46:10Z) and ac33341c (2026-12-27T16:47:27Z), and acceptance of the list rule in 79048c97 (2026-12-27T16:52:03Z). This revision records those corrections and the manager's.
 
 **Approvals:**
-The owner directed that Relay session identity must not depend on the working project, and stated on 2026-12-26: "i already approved all that is needed for fixing problems!!!" The Behavior changes name the exact owner words. No approval covers a weaker requirement, a release or a live change. The owner then approved the shared approach, relayed by the manager on 2026-12-27T16:51:43Z: "i approve going to a generic approacg". Still pending: the treatment of sessions from before the switch.
+The owner directed that Relay session identity must not depend on the working project, and stated on 2026-12-26: "i already approved all that is needed for fixing problems!!!" The Behavior changes name the exact owner words. No approval covers a weaker requirement, a release or a live change. The owner then approved the shared approach, relayed by the manager on 2026-12-27T16:51:43Z: "i approve going to a generic approacg". Still pending with the owner: refusing sessions from before the switch until they are on the list.
 
 **Exceptions:** —
 
@@ -100,7 +100,7 @@ works. The service owns it. Hosts supply the identity and their native wake.
 A verified registering turn binds once, in its write transaction:
 
 1. A bound row exists: use it, whatever project the turn names.
-2. An unbound row of this runtime and session id exists, one or more: answer 409.
+2. An unbound row of this runtime and session id exists, one or more: answer 409 and say what to do.
 3. Otherwise create it in the project of the turn, already bound. Rows bound to other
    profiles do not matter and do not change.
 
@@ -115,7 +115,16 @@ so an endpoint in it does not prove the profile. Old rows get their profile once
 switch, from an approved list of exact endpoints and generations. An entry needs evidence
 from the host's own session store that the session belongs to that one profile. The
 service writes the profile only when endpoint, generation, runtime and session id
-still match, all entries or none. Rows not on the list stay as they are.
+still match and no other row has that identity, in one transaction, all entries or none.
+Repeating the same list changes nothing. State, name and mail stay as they are.
+
+Before the switch, active sessions and sessions with waiting mail that would be refused
+are identified. The switch waits until they are resolved. A session found later uses the
+same step with one entry. Its next turn then enrolls it, and unexpired mail is delivered.
+
+Keeping today's behavior for old sessions that are not on the list was considered and
+rejected. A session of another profile with the same id could then claim and acknowledge
+mail meant for the first.
 
 ### Which requests may do what
 
@@ -182,6 +191,7 @@ draft only and run again on this design. The tools' reading of hook state is dro
 - A new profile next to a row bound to another profile gets its own row. An old client
   without the field cannot recreate a listed mailbox. Neither changes the other row.
 - The list of old rows: exact match, one stale entry (nothing written), a repeated run.
+- A refused old session, listed later: its waiting mail and a new message each arrive once.
 - Table rebuild on a copy with many rows, a failure in the middle, and a second start.
 - The turn stays one indexed lookup, checked on a large table.
 - One isolated native Claude run, and a Codex run where the host allows it.
