@@ -723,6 +723,7 @@ def fetch_confirmed_work_refs(
         {
             "runtime": runtime,
             "session_ref": session_ref,
+            "session_namespace": SESSION_NAMESPACE,
             "container_ref": container_ref,
         },
         timeout=0.5,
@@ -872,7 +873,16 @@ def _sanitize_path_label(name: str) -> str:
 # same session use the same container regardless of mid-session cwd changes.
 # Sticky on resume/clear, atomic write, opportunistic 30-day sweep.
 
-SESSIONS_DIR = STATE_DIR / "sessions"
+def host_namespace(variable: str, default: str) -> str:
+    """Hash of the profile folder this host runs in: it owns the session. app/mcp/context.py makes the same one."""
+    folder = os.environ.get(variable) or os.path.join(Path.home(), default)
+    if os.path.isabs(folder):  # A relative one stays as written: the working folder must not decide.
+        folder = os.path.realpath(folder)
+    return hashlib.sha256(os.path.normcase(folder).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+SESSION_NAMESPACE = host_namespace("CODEX_HOME", ".codex")
+SESSIONS_DIR = STATE_DIR / "sessions" / SESSION_NAMESPACE[:16]  # Short: Windows limits the whole path.
 SESSION_PIN_TTL_SECONDS = 30 * 24 * 3600
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _RESUME_SOURCES = frozenset({"resume", "clear"})
@@ -889,10 +899,8 @@ def _safe_session_id(session_id: str | None) -> str | None:
 def _sweep_old_session_pins() -> None:
     """Best-effort cleanup of pin files older than SESSION_PIN_TTL_SECONDS."""
     try:
-        if not SESSIONS_DIR.exists():
-            return
         cutoff = time.time() - SESSION_PIN_TTL_SECONDS
-        for entry in SESSIONS_DIR.glob("*.json"):
+        for entry in (*SESSIONS_DIR.glob("*.json"), *SESSIONS_DIR.parent.glob("*.json")):
             try:
                 if entry.is_file() and entry.stat().st_mtime < cutoff:
                     entry.unlink()
@@ -990,14 +998,24 @@ def _replace_atomic_state_file(source: Path, destination: Path) -> None:
             raise failure
 
 
-def _read_session_state(session_id: str) -> dict[str, Any] | None:
+def _read_state_file(path: Path) -> dict[str, Any] | None:
     try:
-        with _open_atomic_state_file(SESSIONS_DIR / f"{session_id}.json") as stream:
-            text = stream.read()
-        data = json.loads(text)
-    except (json.JSONDecodeError, OSError, ValueError):
+        with _open_atomic_state_file(path) as stream:
+            data = json.loads(stream.read())
+    except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _read_session_state(session_id: str) -> dict[str, Any] | None:
+    path = SESSIONS_DIR / f"{session_id}.json"
+    state = _read_state_file(path)
+    if state is not None or path.exists():
+        return state
+    # All profiles used to share one file. It proves no mailbox, but it still names the project
+    # the session works in and a move that no answer has settled yet.
+    shared = _read_state_file(SESSIONS_DIR.parent / f"{session_id}.json") or {}
+    return {key: shared[key] for key in ("container_ref", "relay_turn_intent") if key in shared} or None
 
 
 def _report_session_state_failure(phase: str, error: BaseException | None = None) -> None:
@@ -1213,24 +1231,8 @@ def _cache_identity_context(
             }
         else:
             state.pop("identity_container_ref", None)
-        state.pop("provisional_identity_context", None)
         if actor_ref:
             state["actor_ref"] = actor_ref
-        return state
-
-    return _update_session_state(sid, update)
-
-
-def _cache_provisional_identity_context(
-    session_id: str | None,
-    context: dict[str, str] | None,
-) -> bool:
-    sid = _safe_session_id(session_id)
-    if sid is None or context is None:
-        return False
-
-    def update(state: dict[str, Any]) -> dict[str, Any]:
-        state["provisional_identity_context"] = dict(context)
         return state
 
     return _update_session_state(sid, update)
@@ -1240,56 +1242,19 @@ def pin_container(
     session_id: str | None,
     container_ref: str,
     source: str | None = None,
-    pending_relay_closes: list[str] | None = None,
 ) -> bool:
-    """Merge a session container pin without losing concurrent hook state."""
+    """Save the project the session works in, without losing concurrent hook state."""
     sid = _safe_session_id(session_id)
     if sid is None or not container_ref or not isinstance(container_ref, str):
         return False
 
-    pending = list(dict.fromkeys(
-        ref for ref in (pending_relay_closes or [])
-        if isinstance(ref, str) and ref and ref != container_ref
-    ))
-
     def update(state: dict[str, Any]) -> dict[str, Any] | None:
-        if (
-            source in _RESUME_SOURCES
-            and isinstance(state.get("container_ref"), str)
-            and state["container_ref"]
-        ):
-            state["ts"] = time.time()
-            return state
-        previous_container = state.get("container_ref")
-        container_changed = previous_container != container_ref
-        existing = state.get("pending_relay_closes")
-        if container_changed:
-            candidates = [
-                *(existing if isinstance(existing, list) else []),
-                *pending,
-                previous_container,
-            ]
-        elif pending_relay_closes is not None:
-            candidates = pending
-        else:
-            candidates = existing if isinstance(existing, list) else []
-        merged_pending = list(dict.fromkeys(
-            ref for ref in candidates
-            if isinstance(ref, str) and ref and ref != container_ref
-        ))
-        if container_changed:
-            generation = state.get("container_generation", 0)
-            state["container_generation"] = (
-                generation + 1 if isinstance(generation, int) else 1
-            )
-        state["container_ref"] = container_ref
+        previous = state.get("container_ref")
         state["ts"] = time.time()
-        if container_changed or pending_relay_closes is not None:
-            if merged_pending:
-                state["pending_relay_closes"] = merged_pending
-            else:
-                state.pop("pending_relay_closes", None)
-        if container_changed or (
+        if source in _RESUME_SOURCES and isinstance(previous, str) and previous:
+            return state
+        state["container_ref"] = container_ref
+        if previous != container_ref or (
             source is not None and source not in _RESUME_SOURCES
         ):
             state.pop("identity_cwd", None)
@@ -1313,76 +1278,10 @@ def get_pinned_container(session_id: str | None) -> str | None:
     return ref if isinstance(ref, str) and ref else None
 
 
-def get_pending_relay_closes(session_id: str | None) -> list[str]:
-    """Return project registrations that still need best-effort closure."""
-    sid = _safe_session_id(session_id)
-    if sid is None:
-        return []
-    data = _read_session_state(sid)
-    refs = data.get("pending_relay_closes") if data is not None else None
-    if not isinstance(refs, list):
-        return []
-    return list(dict.fromkeys(ref for ref in refs if isinstance(ref, str) and ref))
-
-
-def get_pending_relay_close_batch(
-    session_id: str | None,
-) -> tuple[list[str], int]:
-    """Read pending closes and their project-transition generation together."""
-    sid = _safe_session_id(session_id)
-    if sid is None:
-        return [], 0
-    state = _read_session_state(sid)
-    if state is None:
-        return [], 0
-    refs = state.get("pending_relay_closes")
-    pending = (
-        list(dict.fromkeys(ref for ref in refs if isinstance(ref, str) and ref))
-        if isinstance(refs, list)
-        else []
-    )
-    generation = state.get("container_generation", 0)
-    return pending, generation if isinstance(generation, int) else 0
-
-
-def complete_relay_closes(
-    session_id: str | None,
-    completed_refs: list[str],
-    expected_generation: int,
-) -> bool:
-    """Remove completed closes only if no newer project switch occurred."""
-    sid = _safe_session_id(session_id)
-    completed = {
-        ref for ref in completed_refs if isinstance(ref, str) and ref
-    }
-    if sid is None or not completed:
-        return False
-
-    def update(state: dict[str, Any]) -> dict[str, Any] | None:
-        generation = state.get("container_generation", 0)
-        if not isinstance(generation, int) or generation != expected_generation:
-            return None
-        refs = state.get("pending_relay_closes")
-        if not isinstance(refs, list):
-            return None
-        remaining = [
-            ref for ref in refs
-            if not (isinstance(ref, str) and ref in completed)
-        ]
-        if remaining:
-            state["pending_relay_closes"] = remaining
-        else:
-            state.pop("pending_relay_closes", None)
-        return state
-
-    return _update_session_state(sid, update)
-
-
 def resolve_container_ref(
     cwd: str,
     session_id: str | None,
     allow_project_switch: bool = False,
-    persist_switch: bool = True,
 ) -> str:
     """Keep transient cwd drift pinned; optionally follow a recognized Git project."""
     pinned = get_pinned_container(session_id)
@@ -1412,12 +1311,8 @@ def resolve_container_ref(
 
     current = derive_container_ref(cwd)
     if current.startswith(("git:", "repo:")) and current != pinned:
-        if not persist_switch:
-            _cache_provisional_identity_context(session_id, context)
+        if not pin_container(session_id, current):
             return current
-        updated = pin_container(session_id, current)
-        if not updated:
-            return pinned or current
         pinned = current
     _cache_identity_context(session_id, context, expected_container_ref=pinned or current)
     return pinned or current
@@ -1433,15 +1328,6 @@ def derive_actor_ref(
     sid = _safe_session_id(session_id)
     state = _read_session_state(sid) if sid is not None else None
     binding = state.get("identity_container_ref") if state is not None else None
-    # A non-persisting project switch is provisional until Relay confirms it.
-    # Do not cache its identity context, or the next failed turn will make the
-    # old pin look current and bounce the provisional scope back.
-    provisional_context = state.get("provisional_identity_context") if state is not None else None
-    transient_scope = (
-        isinstance(provisional_context, dict)
-        and context is not None
-        and _identity_context_matches(provisional_context, context)
-    )
     if state is not None:
         cached = state.get("actor_ref")
         if (
@@ -1462,17 +1348,15 @@ def derive_actor_ref(
 
     actor_ref = os.environ.get("PALLIUM_HOOK_ACTOR_REF", "").strip()
     if actor_ref:
-        if not transient_scope:
-            _cache_identity_context(session_id, context, actor_ref=actor_ref,
-                                    expected_container_ref=expected_container_ref)
+        _cache_identity_context(session_id, context, actor_ref=actor_ref,
+                                expected_container_ref=expected_container_ref)
         return actor_ref
 
     actor_ref = "local"
     timeout = _bounded_timeout(SUBPROCESS_TIMEOUT)
     if timeout <= 0:
-        if not transient_scope:
-            _cache_identity_context(session_id, context, actor_ref=actor_ref,
-                                    expected_container_ref=expected_container_ref)
+        _cache_identity_context(session_id, context, actor_ref=actor_ref,
+                                expected_container_ref=expected_container_ref)
         return actor_ref
     try:
         result = subprocess.run(
@@ -1486,9 +1370,8 @@ def derive_actor_ref(
             actor_ref = result.stdout.strip()
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         pass
-    if not transient_scope:
-        _cache_identity_context(session_id, context, actor_ref=actor_ref,
-                                expected_container_ref=expected_container_ref)
+    _cache_identity_context(session_id, context, actor_ref=actor_ref,
+                            expected_container_ref=expected_container_ref)
     return actor_ref
 
 
@@ -1641,6 +1524,8 @@ def relay_request(
             f"after {int((time.monotonic() - started) * 1000)}ms: {type(exc).__name__}",
             file=sys.stderr,
         )
+        if path == "/relay/turn" and "previous_endpoint_id" in payload and getattr(exc, "code", None) in (404, 409):
+            return {"refused": True}  # Only a saved move asks this, and must know it can never succeed.
         return None
 
 
@@ -2618,36 +2503,6 @@ def build_work_trace_metadata(turn_data: TurnData) -> dict | None:
         result["patch_bodies"] = patch_bodies
     return result
 
-def _write_session_state_locked(session_id: str, state: dict[str, Any]) -> bool:
-    """Atomically persist state while the caller owns the session lock."""
-    temporary: Path | None = None
-    phase = "temporary_write"
-    try:
-        temporary = SESSIONS_DIR / f".{session_id}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        phase = "atomic_replace"
-        _replace_atomic_state_file(temporary, SESSIONS_DIR / f"{session_id}.json")
-        return True
-    except (OSError, TypeError, ValueError) as exc:
-        try:
-            errno = exc.errno if type(getattr(exc, "errno", None)) is int else None
-            winerror = exc.winerror if type(getattr(exc, "winerror", None)) is int else None
-            print(
-                f"pallium hook: session_state_write_failed phase={phase} "
-                f"error={type(exc).__name__} errno={errno} winerror={winerror}",
-                file=sys.stderr,
-            )
-        except Exception:
-            pass
-        return False
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
 def relay_name_snapshot(response: object) -> tuple[str, str | None]:
     """Read only the validated active name returned by the current Relay turn."""
     if not isinstance(response, dict):
@@ -2676,6 +2531,48 @@ def source_turn_key(value: object) -> str | None:
     return value
 
 
+_unsaved_mailboxes: dict[str, tuple[str, str, int]] = {}  # Answered to this process, but not saved.
+
+
+def session_mailbox(session_ref: object) -> tuple[str, str, int] | None:
+    """Project, address and generation of this session's one mailbox, as its last answered turn gave them."""
+    sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
+    if sid in _unsaved_mailboxes:
+        return _unsaved_mailboxes[sid]
+    state = (_read_session_state(sid) or {}) if sid is not None else {}
+    mailbox = tuple(state.get(f"last_confirmed_{key}") for key in ("container_ref", "endpoint_id", "scope_generation"))
+    return mailbox if _is_mailbox(*mailbox) else None
+
+
+def _is_mailbox(container_ref: object, endpoint_id: object, generation: object) -> bool:
+    return (
+        isinstance(container_ref, str) and bool(container_ref)
+        and isinstance(endpoint_id, str) and bool(endpoint_id)
+        and type(generation) is int and generation >= 0
+    )
+
+
+def _answered_mailbox(response: object) -> tuple[str, str, int] | None:
+    session = response.get("session") if isinstance(response, dict) and "error" not in response else None
+    if not isinstance(session, dict):
+        return None
+    mailbox = session.get("container_ref"), session.get("endpoint_id"), session.get("scope_generation")
+    return mailbox if _is_mailbox(*mailbox) else None
+
+
+def _saved_move(state: dict[str, Any], runtime: str) -> tuple[tuple[str, str, int], str] | None:
+    """The mailbox and destination of a project move an earlier version saved before asking for it."""
+    move = state.get("relay_turn_intent")
+    if not isinstance(move, dict) or move.get("runtime") != runtime:
+        return None
+    source = move.get("source_container_ref"), move.get("endpoint_id"), move.get("scope_generation")
+    destination = move.get("destination_container_ref")
+    if not _is_mailbox(*source) or not isinstance(destination, str) or not destination or destination == source[0]:
+        return None
+    return source, destination
+
+
+
 def relay_turn(
     runtime: str,
     session_ref: object,
@@ -2691,7 +2588,11 @@ def relay_turn(
     deadline: HookDeadline | None = None,
     request: Callable[..., dict[str, Any] | list[Any] | None] | None = None,
 ) -> dict[str, Any] | None:
-    """Serialize a turn, recover durable intent, and confirm its exact scope."""
+    """One turn on this session's mailbox, saved as confirmed once answered.
+
+    ``container_ref`` is where the session works now. The service opens a new mailbox there, and
+    finds an existing one in whatever project it is.
+    """
     sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
     if sid is None or not isinstance(runtime, str) or not runtime:
         return None
@@ -2705,232 +2606,74 @@ def relay_turn(
         return None
     pass_deadline = deadline is not None or request is None
     clock = (deadline or _HOOK_DEADLINE).clock if (deadline or _HOOK_DEADLINE) else time.monotonic
-    # Waiting and all scope-recovery requests share the caller's existing budget.
+    # Everything here shares the caller's existing budget.
     deadline = HookDeadline(clock() + min(
         max(0.0, timeout), remaining_safe_time(), remaining_safe_time(deadline),
     ), clock=clock)
-    lock_file = _acquire_session_lock(sid, timeout=deadline.remaining(), deadline=deadline)
-    if lock_file is None:
+
+    def send(body: dict[str, Any]) -> Any:
+        # Read UTC before the remaining-budget check; never extend the caller deadline.
+        claim_now_ms = int(time.time() * 1000)
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            return None
+        if "wake_delivery_id" in body:
+            body["claim_expires_at_ms"] = claim_now_ms + int(remaining * 1000)
+        options = {"timeout": remaining, "deadline": deadline} if pass_deadline else {"timeout": remaining}
+        return (request or relay_request)("POST", "/relay/turn", body, **options)
+
+    turn: dict[str, Any] = {
+        "runtime": runtime,
+        "session_ref": sid,
+        "session_namespace": SESSION_NAMESPACE,
+        "container_ref": container_ref,
+    }
+    payload = {**turn, "max_chars": max_chars}
+    if title is not None:
+        payload["title"] = title
+    if structural_work_refs is not None:
+        payload["structural_work_refs"] = structural_work_refs
+    if register_session is not True:
+        payload["register_session"] = register_session
+    if max_messages is not None:
+        payload["max_messages"] = max_messages
+    if wake_delivery_id is not None:
+        payload["wake_delivery_id"] = wake_delivery_id
+    response = send(payload)
+    if not isinstance(response, dict):
         return None
-    try:
-        state_path = SESSIONS_DIR / f"{sid}.json"
-        state = _read_session_state(sid)
-        if state_path.exists() and state is None:
-            return None
-        state = dict(state or {})
-        for key in ("container_ref", "last_confirmed_container_ref", "last_confirmed_endpoint_id"):
-            if key in state and state[key] is not None and (
-                not isinstance(state[key], str) or not state[key]
-            ):
-                return None
-        confirmed_generation = state.get("last_confirmed_scope_generation", 0)
-        if type(confirmed_generation) is not int or confirmed_generation < 0:
-            return None
+    mailbox = _answered_mailbox(response)
+    if mailbox is None:
+        nothing_yet = register_session is not True and "error" not in response and response.get("session", 0) is None
+        return response if nothing_yet else {"error": "invalid relay turn response"}
 
-        intent = state.get("relay_turn_intent")
-        if intent is not None:
-            if not isinstance(intent, dict):
-                return None
-            required = (
-                "runtime", "source_container_ref", "destination_container_ref",
-                "endpoint_id", "scope_generation",
-            )
-            if any(key not in intent for key in required):
-                return None
-            if intent["runtime"] != runtime or not isinstance(
-                intent["destination_container_ref"], str
-            ):
-                return None
-            if intent["source_container_ref"] is not None and not isinstance(
-                intent["source_container_ref"], str
-            ):
-                return None
-            if intent["endpoint_id"] is not None and not isinstance(
-                intent["endpoint_id"], str
-            ):
-                return None
-            if type(intent["scope_generation"]) is not int or intent["scope_generation"] < 0:
-                return None
+    move = _saved_move(_read_session_state(sid) or {}, runtime)
+    unsettled = False
+    if move is not None and mailbox == move[0]:
+        # The service never carried out this saved move. Ask for exactly it, reading no mail.
+        # Any other mailbox in the answer means it did, or that the move is out of date.
+        unsettled = True
+        if register_session is True:
+            (source, endpoint_id, generation), destination = move
+            moved = send({
+                **turn, "container_ref": destination, "max_chars": 1, "max_messages": 1,
+                "previous_container_ref": source, "previous_endpoint_id": endpoint_id,
+                "previous_scope_generation": generation,
+            })
+            if _answered_mailbox(moved) == (destination, endpoint_id, generation + 1):
+                mailbox, unsettled = (destination, endpoint_id, generation + 1), False
+            elif isinstance(moved, dict) and moved.get("refused") is True:
+                unsettled = False  # Another address holds that project. The mailbox stays here.
 
-        # Older hook state persisted only the pin. Read the live old endpoint
-        # without claiming messages so a later atomic move keeps its alias and
-        # queued deliveries attached to the same endpoint row.
-        source_candidate = (
-            intent.get("source_container_ref")
-            if isinstance(intent, dict)
-            else state.get("last_confirmed_container_ref")
-        ) or state.get("container_ref")
-        endpoint_candidate = (
-            intent.get("endpoint_id")
-            if isinstance(intent, dict)
-            else state.get("last_confirmed_endpoint_id")
-        ) or state.get("last_confirmed_endpoint_id")
-        if (
-            isinstance(source_candidate, str)
-            and source_candidate != container_ref
-            and endpoint_candidate is None
-        ):
-            bootstrap_payload: dict[str, Any] = {
-                "runtime": runtime,
-                "session_ref": sid,
-                "container_ref": source_candidate,
-            }
-            remaining = deadline.remaining()
-            if remaining <= 0:
-                return None
-            request_options = {"timeout": remaining}
-            if pass_deadline:
-                request_options["deadline"] = deadline
-            bootstrap = (request or relay_request)(
-                "GET", "/relay/sessions", bootstrap_payload, **request_options
-            )
-            if not isinstance(bootstrap, list) or len(bootstrap) != 1:
-                return None
-            bootstrap_session = bootstrap[0]
-            if not isinstance(bootstrap_session, dict):
-                return None
-            bootstrap_endpoint = bootstrap_session.get("endpoint_id")
-            bootstrap_container = bootstrap_session.get("container_ref")
-            bootstrap_generation = bootstrap_session.get("scope_generation")
-            if not (
-                isinstance(bootstrap_endpoint, str)
-                and bootstrap_endpoint
-                and bootstrap_session.get("runtime") == runtime
-                and bootstrap_session.get("session_ref") == sid
-                and bootstrap_container == source_candidate
-                and type(bootstrap_generation) is int
-                and bootstrap_generation >= 0
-            ):
-                return None
-            source_candidate = bootstrap_container
-            endpoint_candidate = bootstrap_endpoint
-            confirmed_generation = bootstrap_generation
-            state["last_confirmed_container_ref"] = source_candidate
-            state["last_confirmed_endpoint_id"] = endpoint_candidate
-            state["last_confirmed_scope_generation"] = confirmed_generation
-            state["container_ref"] = source_candidate
-            if isinstance(intent, dict):
-                intent = dict(intent)
-                intent.update(
-                    source_container_ref=source_candidate,
-                    endpoint_id=endpoint_candidate,
-                    scope_generation=confirmed_generation,
-                )
-                state["relay_turn_intent"] = intent
-            if not _write_session_state_locked(sid, state):
-                return None
-
-        turn_intent = intent if intent is not None else {
-            "runtime": runtime,
-            "source_container_ref": state.get("last_confirmed_container_ref"),
-            "destination_container_ref": container_ref,
-            "endpoint_id": state.get("last_confirmed_endpoint_id"),
-            "scope_generation": state.get("last_confirmed_scope_generation", confirmed_generation),
-        }
-        for _ in range(2):
-            destination = turn_intent["destination_container_ref"]
-            if not isinstance(destination, str) or _safe_scope_value(destination) is None:
-                return None
-            if state.get("relay_turn_intent") != turn_intent:
-                state["relay_turn_intent"] = dict(turn_intent)
-                if not _write_session_state_locked(sid, state):
-                    return None
-            intermediate = destination != container_ref
-            payload: dict[str, Any] = {
-                "runtime": runtime,
-                "session_ref": sid,
-                "container_ref": destination,
-                "max_chars": 1 if intermediate else max_chars,
-            }
-            if intermediate:
-                # Replaying an old destination only advances endpoint state.
-                # A one-character HTTP budget is below the smallest rendered delivery,
-                # so the final destination owns the single claim budget.
-                payload["max_messages"] = 1
-            elif max_messages is not None:
-                payload["max_messages"] = max_messages
-            if title is not None:
-                payload["title"] = title
-            if structural_work_refs is not None and not intermediate:
-                payload["structural_work_refs"] = structural_work_refs
-            if wake_delivery_id is not None and not intermediate:
-                payload["wake_delivery_id"] = wake_delivery_id
-            if register_session is not True:
-                payload["register_session"] = register_session
-            source = turn_intent.get("source_container_ref")
-            endpoint = turn_intent.get("endpoint_id")
-            generation = turn_intent.get("scope_generation")
-            if register_session is True and (
-                source is not None or endpoint is not None or generation != 0
-            ):
-                if not (
-                    isinstance(source, str)
-                    and isinstance(endpoint, str)
-                    and type(generation) is int
-                ):
-                    return None
-                payload.update(
-                    previous_container_ref=source,
-                    previous_endpoint_id=endpoint,
-                    previous_scope_generation=generation,
-                )
-            # Read UTC before the existing remaining-budget check; never extend the caller deadline.
-            claim_now_ms = int(time.time() * 1000) if "wake_delivery_id" in payload else None
-            remaining = deadline.remaining()
-            if remaining <= 0:
-                return None
-            if claim_now_ms is not None:
-                payload["claim_expires_at_ms"] = claim_now_ms + int(remaining * 1000)
-            request_options = {"timeout": remaining}
-            if pass_deadline:
-                request_options["deadline"] = deadline
-            response = (request or relay_request)(
-                "POST", "/relay/turn", payload, **request_options
-            )
-            if not isinstance(response, dict):
-                return None
-            invalid_response = {"error": "invalid relay turn response"}
-            session = response.get("session")
-            if not isinstance(session, dict):
-                return invalid_response
-            endpoint_id = session.get("endpoint_id")
-            confirmed_container = session.get("container_ref")
-            generation_value = session.get("scope_generation")
-            if not (
-                isinstance(endpoint_id, str)
-                and endpoint_id
-                and isinstance(confirmed_container, str)
-                and confirmed_container == destination
-                and type(generation_value) is int
-                and generation_value >= 0
-            ):
-                return invalid_response
-            if endpoint is not None and endpoint_id != endpoint:
-                return invalid_response
-            if source is not None and generation_value != (
-                generation if destination == source else generation + 1
-            ):
-                return invalid_response
-
-            if isinstance(source, str) and source != confirmed_container:
-                for key in ("identity_cwd", "repo_config_fingerprint", "identity_container_ref", "actor_ref", "provisional_identity_context"):
-                    state.pop(key, None)
-            state["last_confirmed_container_ref"] = confirmed_container
-            state["last_confirmed_endpoint_id"] = endpoint_id
-            state["last_confirmed_scope_generation"] = generation_value
-            state["container_ref"] = confirmed_container
+    def confirm(state: dict[str, Any]) -> dict[str, Any]:
+        for key, value in zip(("container_ref", "endpoint_id", "scope_generation"), mailbox):
+            state[f"last_confirmed_{key}"] = value
+        state.setdefault("container_ref", container_ref)
+        if not unsettled:
             state.pop("relay_turn_intent", None)
-            if not _write_session_state_locked(sid, state):
-                return None
-            if not intermediate:
-                return response
-            turn_intent = {
-                "runtime": runtime,
-                "source_container_ref": confirmed_container,
-                "destination_container_ref": container_ref,
-                "endpoint_id": endpoint_id,
-                "scope_generation": generation_value,
-            }
-        return None
-    finally:
-        _release_session_lock(lock_file)
+        return state
+
+    _unsaved_mailboxes.pop(sid, None)
+    if not _update_session_state(sid, confirm):
+        _unsaved_mailboxes[sid] = mailbox  # A failed save must not cost this session its wakes.
+    return response

@@ -34,21 +34,19 @@ from common import (
     relay_turn,
     resolve_container_ref,
     claude_consumer_key,
-    claude_mailbox,
     emit_utf8,
     format_injection,
     pallium_request,
-    pin_container,
     read_hook_input,
     redact_sensitive,
     register_claude_consumer,
     register_claude_wake,
     remaining_safe_time,
+    session_mailbox,
     start_hook_deadline,
     relay_request,
     format_relay,
     acknowledge_relay,
-    turn_mailbox,
 )
 
 # Fallback when no structural signal is available. Kept for graceful
@@ -183,15 +181,14 @@ def main() -> None:
         cwd = payload.get("cwd", ".")
         session_id = payload.get("session_id")
         source = payload.get("source", "")
-        container_ref = resolve_container_ref(cwd, session_id, True, False)
+        container_ref = resolve_container_ref(cwd, session_id, True)
         actor_ref = derive_actor_ref(cwd, session_id)
-        mailbox = claude_mailbox(session_id, container_ref)
         # Idle compaction has no later Stop to restore idle; keep the existing
         # registration and its state instead of re-registering busy.
         modded = source in ("startup", "clear", "resume") and claude_consumer_key() is not None
         consumer_key = claude_consumer_key(starting=session_id) if modded else None
         if source != "compact" and consumer_key is None:
-            register_claude_wake(session_id, mailbox, idle=False)
+            register_claude_wake(session_id, idle=False)
 
         relay_scope = format_injection(
             [], container_ref, budget_chars=RELAY_OUTPUT_BUDGET,
@@ -216,18 +213,18 @@ def main() -> None:
         signal_path = None
         relay_response = {}
         if relay_scope and source != "compact":
+            mailbox = session_mailbox(session_id)
             metadata_only = source in ("startup", "clear") or modded
             relay_response = turn(1 if metadata_only else RELAY_TURN_BUDGET)
-            mailbox = turn_mailbox(relay_response, mailbox)
             if consumer_key is not None:
                 confirmed = isinstance(relay_response.get("session"), dict)
                 may_claim = confirmed and relay_response.get("claude_wake_binding") != 1
                 if confirmed and not may_claim:  # A binding cached from an earlier turn proves nothing now.
-                    may_claim, signal_path = register_claude_consumer(session_id, mailbox, consumer_key)
-                if signal_path is None:
-                    register_claude_wake(session_id, mailbox, idle=False)
+                    may_claim, signal_path = register_claude_consumer(session_id, consumer_key)
                 if may_claim and source == "resume":
                     relay_response = turn(RELAY_TURN_BUDGET)
+            if signal_path is None and (consumer_key is not None or session_mailbox(session_id) != mailbox):
+                register_claude_wake(session_id, idle=False)  # This turn first named the mailbox.
         relay_output, rendered = format_relay(
             relay_response.get("deliveries") or [],
             budget_chars=RELAY_OUTPUT_BUDGET,
@@ -239,7 +236,7 @@ def main() -> None:
         if rendered:
             if not _emit("\n\n".join((relay_output, relay_scope)), signal_path):
                 return
-            acknowledge_relay(rendered, container_ref=mailbox)
+            acknowledge_relay(rendered, container_ref=container_ref)
             sys.exit(0)
 
         query_text = _derive_orientation_query(cwd)

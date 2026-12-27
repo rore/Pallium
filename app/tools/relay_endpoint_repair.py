@@ -233,7 +233,10 @@ def _valid_claude_registration(row: object) -> bool:
         "generation", "expires_at", "idle", "state", "delivery_id", "attempted_at",
     }
     bound = {"bound_endpoint_id", "bound_scope_generation"}
-    if not isinstance(row, dict) or set(row) not in (
+    if not isinstance(row, dict) or (
+        "session_namespace" in row and not (bound <= set(row) and isinstance(row["session_namespace"], str)
+                                            and re.fullmatch(r"[0-9a-f]{64}", row["session_namespace"]))
+    ) or set(row) - {"session_namespace"} not in (
         required, required | {"recipient_endpoint_id"}, required | bound, required | {"recipient_endpoint_id"} | bound,
     ):
         return False
@@ -275,13 +278,13 @@ def _claude_store(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]] | No
     raw = _load_json(path)
     if not isinstance(raw, dict) or set(raw) - {"version", "registrations", "frame_ids"} or raw.get("version") != 1 or not isinstance(raw.get("registrations"), list) or len(raw["registrations"]) > 256:
         raise ValueError("unsupported or invalid Claude capability store")
-    keys: set[tuple[str, str, str]] = set()
+    keys: set[tuple[str | None, ...]] = set()
     inflight_deliveries: dict[str, str | None] = {}
     inflight_endpoints: set[str] = set()
     for row in raw["registrations"]:
         if not _valid_claude_registration(row):
             raise ValueError("unsupported or invalid Claude capability store")
-        key = (row["runtime"], row["session_ref"], row["container_ref"])
+        key = (row["runtime"], row["session_ref"], row["container_ref"], row.get("session_namespace"))
         endpoint_id = row.get("recipient_endpoint_id")
         if key in keys or (row["state"] == "wake_inflight" and (row["delivery_id"] in inflight_deliveries or endpoint_id is not None and endpoint_id in inflight_endpoints)):
             raise ValueError("unsupported or invalid Claude capability store")
@@ -361,6 +364,12 @@ def _claude_intents(path: Path) -> tuple[dict[str, Any], set[tuple[str, str, str
         if not isinstance(raw, dict):
             raise ValueError("Claude intent store contains an invalid intent")
         keys = set(raw)
+        profile = ()
+        if "session_namespace" in keys:
+            keys.remove("session_namespace")
+            profile = (raw["session_namespace"],)
+            if not isinstance(profile[0], str) or not re.fullmatch(r"[0-9a-f]{64}", profile[0]):
+                raise ValueError("Claude intent store contains an invalid intent")
         if "frame_id" in keys:
             keys.remove("frame_id")
             if keys not in (register_keys, bound_keys) or not _valid_claude_frame_id(raw["frame_id"]):
@@ -380,7 +389,7 @@ def _claude_intents(path: Path) -> tuple[dict[str, Any], set[tuple[str, str, str
             raise ValueError("Claude intent store contains an invalid intent")
         if keys == close_keys and raw["closed"] is not True:
             raise ValueError("Claude intent store contains an invalid intent")
-        if item.name != _digest(list(identity)) + ".json" or identity in identities:
+        if item.name != _digest([*identity, *profile]) + ".json" or item.name in {seen["name"] for seen in fingerprints}:
             raise ValueError("Claude intent store contains a misplaced or duplicate intent")
         identities.add(identity)
         fingerprints.append({"name": item.name, "sha256": _digest(raw)})

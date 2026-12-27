@@ -1207,7 +1207,6 @@ def test_codex_relay_delivery_bypasses_identical_prompt_dedup(
     )
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "local")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr(
         hook,
         "relay_request",
@@ -1250,7 +1249,6 @@ def test_codex_no_relay_still_dedups_before_ingestion(
     )
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "local")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr(
         hook,
         "relay_request",
@@ -2078,7 +2076,6 @@ def test_codex_user_prompt_marker_failure_does_not_block_relay_delivery(
     )
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: "git:example/repo")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "local")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr(
         hook,
         "relay_request",
@@ -2375,7 +2372,7 @@ def test_codex_setup_forwards_desktop_capability_by_default(monkeypatch):
     monkeypatch.setenv("CODEX_APP_TOOLS_PIPE_PATH", "private-pipe-value-sentinel")
     content = setup_codex._ensure_mcp_server("", port=19837)
     server = tomllib.loads(content)["mcp_servers"]["pallium"]
-    assert server["env_vars"] == ["CODEX_APP_TOOLS_PIPE_PATH"]
+    assert server["env_vars"] == ["CODEX_APP_TOOLS_PIPE_PATH", "CODEX_HOME"]
     assert "CODEX_APP_TOOLS_PIPE_PATH" not in server["env"]
     assert "PALLIUM_CODEX_AUTOMATIC_WAKE" not in server["env"]
     assert "private-pipe-value-sentinel" not in content
@@ -2465,7 +2462,7 @@ def test_codex_setup_preserves_explicit_local_mcp_settings(monkeypatch, tmp_path
             assert server[key] == before[key]
     assert server["env"]["CREDENTIAL_SENTINEL"] == "retained-value"
     assert server["env"][unicode_key] == unicode_value
-    assert server["env_vars"] == ["CREDENTIAL_SENTINEL", "CODEX_APP_TOOLS_PIPE_PATH"]
+    assert server["env_vars"] == ["CREDENTIAL_SENTINEL", "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_HOME"]
     assert ("startup_timeout_sec" in server) == (timeout_key == "startup_timeout_sec")
     assert parsed["mcp_servers"]["other"] == {"command": "keep"}
     profile_path = tmp_path / ".codex" / "pallium-relay.config.toml"

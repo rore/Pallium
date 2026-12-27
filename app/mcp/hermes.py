@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import re
 from collections.abc import Mapping
 from functools import wraps
 from typing import Any, Callable
@@ -193,7 +194,7 @@ def make_tool_adapter(context: PalliumContext, *, memory_enabled: bool = False) 
 
 def create_hermes_server(
     *, base_url: str, container_ref: str, actor_ref: str, visibility: str = "private",
-    memory_enabled: bool = False,
+    session_namespace: str, memory_enabled: bool = False,
 ):
     """Create a stdio server with Relay/History tools and fixed profile scope."""
     if not isinstance(base_url, str) or not base_url.strip() or base_url != base_url.strip():
@@ -216,6 +217,8 @@ def create_hermes_server(
         raise ValueError("--actor-ref must be printable, exact-trimmed, and at most 255 characters")
     if visibility != "private":
         raise ValueError("--visibility must be private")
+    if not isinstance(session_namespace, str) or not re.fullmatch(r"[0-9a-f]{64}", session_namespace):
+        raise ValueError("--session-namespace must be the hash of the Hermes profile")
     if type(memory_enabled) is not bool:
         raise ValueError("--memory-enabled must be a boolean")
     fixed_container = validate_explicit_container_ref(container_ref)
@@ -225,6 +228,7 @@ def create_hermes_server(
         actor_ref=actor_ref,
         agent_ref="hermes",
         visibility=visibility,
+        session_namespace=session_namespace,
     )
     return create_server(tool_adapter=make_tool_adapter(context, memory_enabled=memory_enabled))
 
@@ -234,6 +238,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--container-ref", required=True)
     parser.add_argument("--actor-ref", required=True)
+    parser.add_argument("--session-namespace", required=True)
     parser.add_argument("--visibility", choices=("private",), default="private")
     parser.add_argument("--memory-enabled", action="store_true", help="Expose the opt-in memory catalog")
     args = parser.parse_args(argv)
@@ -242,6 +247,7 @@ def main(argv: list[str] | None = None) -> None:
         container_ref=args.container_ref,
         actor_ref=args.actor_ref,
         visibility=args.visibility,
+        session_namespace=args.session_namespace,
         memory_enabled=args.memory_enabled,
     )
     server.run(transport="stdio")

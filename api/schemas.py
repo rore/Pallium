@@ -886,7 +886,21 @@ class RelayPendingCandidateResponse(BaseModel):
     recipient_endpoint_id: str
 
 
-class RelayTurnRequest(BaseModel):
+class RelayCaller(BaseModel):
+    session_namespace: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        description="Hash of the host profile the session runs in, set by the integration. The session is then found by identity, whatever project it works in.",
+    )
+
+    @model_serializer(mode="wrap")
+    def serialize_caller(self, serialize):
+        data = serialize(self)
+        if self.session_namespace is None:
+            data.pop("session_namespace", None)
+        return data
+
+
+class RelayTurnRequest(RelayCaller):
     runtime: RelayRuntime
     session_ref: str = Field(min_length=1, max_length=255)
     container_ref: str = Field(min_length=1, max_length=512)
@@ -949,28 +963,7 @@ class RelayTurnRequest(BaseModel):
         return self
 
 
-class RelayExpectedEndpoint(BaseModel):
-    """Optional: refuse the write with 409 unless this session still has exactly this active endpoint."""
-
-    expected_endpoint_id: str | None = Field(default=None, pattern=r"^relay-session-[0-9a-f]{32}$")
-    expected_scope_generation: int | None = Field(default=None, ge=0, le=2**63 - 1, strict=True)
-
-    @model_validator(mode="after")
-    def validate_expected_endpoint(self):
-        if (self.expected_endpoint_id is None) != (self.expected_scope_generation is None):
-            raise ValueError("expected_endpoint_id and expected_scope_generation are required together")
-        return self
-
-    @model_serializer(mode="wrap")
-    def serialize_expected_endpoint(self, serialize):
-        data = serialize(self)
-        if self.expected_endpoint_id is None:
-            data.pop("expected_endpoint_id", None)
-            data.pop("expected_scope_generation", None)
-        return data
-
-
-class RelaySessionMutationRequest(RelayExpectedEndpoint):
+class RelaySessionMutationRequest(RelayCaller):
     runtime: RelayRuntime
     session_ref: str = Field(min_length=1, max_length=255)
     container_ref: str = Field(min_length=1, max_length=512)
@@ -1040,7 +1033,7 @@ class RelaySessionNameRequest(RelaySessionMutationRequest):
     replace_existing: bool = False
 
 
-class RelaySendRequest(RelayExpectedEndpoint):
+class RelaySendRequest(RelayCaller):
     sender_runtime: RelayRuntime
     sender_session_ref: str = Field(min_length=1, max_length=255)
     recipient: str = Field(min_length=1, max_length=320)

@@ -22,7 +22,7 @@ From an occupied or free second project, exact mail to the mailbox and a reply t
 {"source":"roadmap/features/add-wake-first-relay-delivery.md#RW-043","outcome":"A running Claude session keeps its Relay mailbox, wakes and sender address when its working project changes.","scope":"Claude hooks, Claude MCP context and client, one shared endpoint check in Relay storage with its optional API fields, focused tests, docs/agent-relay.md and this Work Record.","constraints":"Keep History in the working project. Keep existing endpoints, mail, explicit close, saved-move recovery, hookless and configured scope, and other runtimes unchanged. No endpoint merge, swap, session-wide delivery, unreachable revival by a tool, or installed change.","completion_criteria":"From an occupied or free second project, exact mail to the mailbox and a reply to the session's own send each wake it once and are acknowledged. The other endpoint and its mail do not change. An uncertain or stale tool call refuses before any write. Until hooks, tools and service all support the behavior, today's behavior stays."}
 
 **Behavior changes:**
-[{"target": "task-context.outcome", "classification": "requirement-change", "before": "A running Claude session keeps its Relay mailbox, wakes and sender address when its working project changes.", "after": "A session of any integration keeps its Relay mailbox, wakes and sender address when its working project changes.", "reason": "The same split was reproduced with Codex, and the owner asked for general Relay behavior.", "impact": "All integrations use one rule in the service.", "alternatives": "Keep the rule Claude-only, which the owner rejected.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Task owner's answer to the manager on the presented plan, relayed 2026-12-27T16:53:57Z. The owner also approved the shared approach (\"i approve going to a generic approacg\", relayed 2026-12-27T16:51:43Z).", "verbatim": "i approve, let's make sure we don't screw up any relay or wake reliability"}}, {"target": "task-context.scope", "classification": "requirement-change", "before": "Claude hooks, Claude MCP context and client, one shared endpoint check in Relay storage with its optional API fields, focused tests, docs/agent-relay.md and this Work Record.", "after": "Relay storage and service, one shared host-supplied session identity, the Claude and Codex hooks, wake callbacks and MCP tools, the Hermes profile identity, focused tests, docs/agent-relay.md and this Work Record.", "reason": "The rule moves from the Claude hooks into the shared service.", "impact": "Relay storage, the Codex hooks and the Hermes profile identity change too.", "alternatives": "Repeat the rule in each integration, which the owner rejected.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Task owner's answer to the manager on the presented plan, relayed 2026-12-27T16:53:57Z. The owner also approved the shared approach (\"i approve going to a generic approacg\", relayed 2026-12-27T16:51:43Z).", "verbatim": "i approve, let's make sure we don't screw up any relay or wake reliability"}}, {"target": "task-context.constraints", "classification": "requirement-change", "before": "Keep History in the working project. Keep existing endpoints, mail, explicit close, saved-move recovery, hookless and configured scope, and other runtimes unchanged. No endpoint merge, swap, session-wide delivery, unreachable revival by a tool, or installed change.", "after": "Keep History in the working project. Keep existing endpoints, mail, exact sends and replies, explicit close, the move request, saved-move recovery, hookless and configured scope unchanged. Two profiles with the same session id keep separate mailboxes and wakes. No endpoint merge, swap, session-wide delivery, unreachable revival by a tool, or installed change.", "reason": "Other runtimes can no longer stay unchanged. Equal ids in two profiles must stay apart.", "impact": "Adds profile separation and drops only the promise that other runtimes stay unchanged.", "alternatives": "Refuse the second profile, which leaves a real session without a mailbox.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Task owner's answer to the manager on the presented plan, relayed 2026-12-27T16:53:57Z. The owner also approved the shared approach (\"i approve going to a generic approacg\", relayed 2026-12-27T16:51:43Z).", "verbatim": "i approve, let's make sure we don't screw up any relay or wake reliability"}}, {"target": "task-context.completion_criteria", "classification": "requirement-change", "before": "From an occupied or free second project, exact mail to the mailbox and a reply to the session's own send each wake it once and are acknowledged. The other endpoint and its mail do not change. An uncertain or stale tool call refuses before any write. Until hooks, tools and service all support the behavior, today's behavior stays.", "after": "From an occupied or free second project, exact mail to the mailbox and a reply to the session's own send each wake a Claude and a Codex session once and are acknowledged. The other endpoint and its mail do not change. An uncertain or stale call refuses before any write. Until hooks, tools and service all support the behavior, today's behavior stays.", "reason": "The same result must hold for Codex.", "impact": "Adds Codex to the acceptance and covers every uncertain call, not only tools.", "alternatives": "Accept with Claude evidence only.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Task owner's answer to the manager on the presented plan, relayed 2026-12-27T16:53:57Z. The owner also approved the shared approach (\"i approve going to a generic approacg\", relayed 2026-12-27T16:51:43Z).", "verbatim": "i approve, let's make sure we don't screw up any relay or wake reliability"}}]
+[{"target": "task-context.outcome", "classification": "requirement-change", "before": "A running Claude session keeps its Relay mailbox, wakes and sender address when its working project changes.", "after": "A session of any integration keeps its Relay mailbox, wakes and sender address when its working project changes.", "reason": "The same split was reproduced with Codex, and the owner asked for general Relay behavior.", "impact": "All integrations use one rule in the service.", "alternatives": "Keep the rule Claude-only, which the owner rejected.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Task owner's answer to the manager on the presented plan, relayed 2026-12-27T16:53:57Z. The owner also approved the shared approach (\"i approve going to a generic approacg\", relayed 2026-12-27T16:51:43Z).", "verbatim": "i approve, let's make sure we don't screw up any relay or wake reliability"}}, {"target": "task-context.scope", "classification": "requirement-change", "before": "Claude hooks, Claude MCP context and client, one shared endpoint check in Relay storage with its optional API fields, focused tests, docs/agent-relay.md and this Work Record.", "after": "Relay storage and service, one shared host-supplied session identity, the Claude and Codex hooks, wake callbacks and MCP tools, the Hermes profile identity, focused tests, docs/agent-relay.md and this Work Record.", "reason": "The rule moves from the Claude hooks into the shared service.", "impact": "Relay storage, the Codex hooks and the Hermes profile identity change too.", "alternatives": "Repeat the rule in each integration, which the owner rejected.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Task owner's answer to the manager on the presented plan, relayed 2026-12-27T16:53:57Z. The owner also approved the shared approach (\"i approve going to a generic approacg\", relayed 2026-12-27T16:51:43Z).", "verbatim": "i approve, let's make sure we don't screw up any relay or wake reliability"}}, {"target": "task-context.constraints", "classification": "requirement-change", "before": "Keep History in the working project. Keep existing endpoints, mail, explicit close, saved-move recovery, hookless and configured scope, and other runtimes unchanged. No endpoint merge, swap, session-wide delivery, unreachable revival by a tool, or installed change.", "after": "Keep History in the working project. Keep existing endpoints, mail, exact sends and replies, explicit close, the move request, saved-move recovery, hookless and configured scope unchanged. Two profiles with the same session id keep separate mailboxes and wakes. No endpoint merge, swap, session-wide delivery, unreachable revival by a tool, or installed change.", "reason": "Other runtimes can no longer stay unchanged. Equal ids in two profiles must stay apart.", "impact": "Adds profile separation and drops only the promise that other runtimes stay unchanged.", "alternatives": "Refuse the second profile, which leaves a real session without a mailbox.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Task owner's answer to the manager on the presented plan, relayed 2026-12-27T16:53:57Z. The owner also approved the shared approach (\"i approve going to a generic approacg\", relayed 2026-12-27T16:51:43Z).", "verbatim": "i approve, let's make sure we don't screw up any relay or wake reliability"}}, {"target": "task-context.completion_criteria", "classification": "requirement-change", "before": "From an occupied or free second project, exact mail to the mailbox and a reply to the session's own send each wake it once and are acknowledged. The other endpoint and its mail do not change. An uncertain or stale tool call refuses before any write. Until hooks, tools and service all support the behavior, today's behavior stays.", "after": "From an occupied or free second project, exact mail to the mailbox and a reply to the session's own send each wake a Claude and a Codex session once and are acknowledged. The other endpoint and its mail do not change. An uncertain or stale call refuses before any write. Until hooks, tools and service all support the behavior, today's behavior stays.", "reason": "The same result must hold for Codex.", "impact": "Adds Codex to the acceptance and covers every uncertain call, not only tools.", "alternatives": "Accept with Claude evidence only.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Task owner's answer to the manager on the presented plan, relayed 2026-12-27T16:53:57Z. The owner also approved the shared approach (\"i approve going to a generic approacg\", relayed 2026-12-27T16:51:43Z).", "verbatim": "i approve, let's make sure we don't screw up any relay or wake reliability"}}, {"target": "repository-contract", "path": "tests/behavior_contracts/test_codex_busy_wake.py", "classification": "equivalent", "before": "The session under test is registered by a request that names no host profile, while its hook runs the real turn.", "after": "The session under test is registered with the profile that the real hook names, so the same hook finds the same address.", "reason": "Hooks now name their profile, and an address without one is refused until it is listed. Only the setup changes. Every wake assertion, the timing and the real hook stay as they are. The refused case is tested outside this file."}]
 
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:add-wake-first-relay-delivery"}],"pull_requests":[]}
@@ -44,10 +44,10 @@ The host supplies the runtime and session id of the caller. This is a single ins
 See Exact plan below.
 
 **Verification plan:**
-See Verification below.
+One mailbox with its wakes and mail in every project → the tests listed under Evidence, one native Claude run, and pull request job `test`. Details are in Verification below.
 
 **Plan review:**
-Agent technical review: architect, conditional GO for isolated work on revisions 267e0368 (2026-12-27T16:46:10Z) and ac33341c (2026-12-27T16:47:27Z), and acceptance of the list rule in 79048c97 (2026-12-27T16:52:03Z). This revision records those corrections and the manager's.
+Agent technical review: architect, conditional GO for isolated work on revisions 267e0368 (2026-12-27T16:46:10Z) and ac33341c (2026-12-27T16:47:27Z), and acceptance of the list rule in 79048c97 (2026-12-27T16:52:03Z). This revision records those corrections and the manager's. The architect accepted the exact setup edit in tests/behavior_contracts/test_codex_busy_wake.py as an equivalent repository-contract change (2026-12-27).
 
 **Approvals:**
 Approved by user 2026-12-27T16:53:57Z: "i approve, let's make sure we don't screw up any relay or wake reliability" and "the point is simplification and reliability". The manager relayed this answer to the plan, including the refusal of unlisted sessions from before the switch. It covers isolated work only, no release or live change.
@@ -195,4 +195,71 @@ draft only and run again on this design. The tools' reading of hook state is dro
 - Table rebuild on a copy with many rows, a failure in the middle, and a second start.
 - The turn stays one indexed lookup, checked on a large table.
 - One isolated native Claude run, and a Codex run where the host allows it.
-- Hosted Linux and full non-slow tests.
+- Hosted Linux and full non-slow tests: pull request job `test`. It also runs the unchanged
+  assertions of tests/behavior_contracts/test_codex_busy_wake.py.
+
+## Implementation
+
+- Hooks send one plain turn request and save the mailbox that the answer names. The
+  move, replay and pending-close code in both hook files is gone.
+- The profile's own state folder is used. From the state file of earlier versions, only
+  the working project and a saved move are read.
+- Saved move: after the turn is answered, the saved move is compared with the committed
+  mailbox. Still at the source: that exact move is asked for once. Already at the
+  destination: only the new state is saved. Any other mailbox: the saved move is dropped.
+  A refusal drops it and the mailbox stays. An unclear answer keeps it for the next turn.
+- An address book lookup by session id without a profile lists every matching address in
+  that project. It is read only and lets another session find the right address.
+- When the working project cannot be saved, the turn still uses the current project.
+- When the mailbox cannot be saved, the running hook uses the one it was just given. The
+  native run showed that a failed save would otherwise cost the session its wakes. The
+  folder of a profile has a short name, because Windows limits the length of a path.
+- The Codex fault observer script follows the renamed state writer.
+- Tests that needed a second confirmation while a move was waiting are gone with that
+  mechanism. On main without a waiting move, 26 of those 65 cases already behave
+  differently, so they did not describe a general rule.
+- The dashboard still groups addresses by runtime and session id. Two profiles with one
+  id appear there as one group. It is a read-only list.
+
+## Evidence
+
+| Criterion | Test |
+|---|---|
+| One mailbox from a free or occupied second project, all runtimes | tests/test_relay_session_identity.py, tests/test_claude_relay_mailbox.py |
+| Real hooks and real tools, Claude and Codex, stale tool call included | `test_the_real_hook_and_tools_share_the_mailbox_from_another_project` |
+| Native Codex wakes while working elsewhere, idle and not loaded, two messages | `test_each_native_wake_reaches_a_session_that_works_in_another_project` |
+| Unlisted old session: 409, mail pending with 0 attempts, then listed: pickup and wake | `test_a_session_left_off_the_list_keeps_its_mail_and_works_once_it_is_added` |
+| A wake already sent before the list was applied | `test_a_wake_sent_before_the_binding_is_settled_after_it` |
+| Two profiles with one session id | `test_two_profiles_with_one_session_id_stay_apart`, `test_two_profiles_with_one_session_id_wake_apart` |
+| List: all or nothing, repeated, stale, conflicting | `test_a_list_is_written_whole_or_not_at_all` |
+| Saved move, both interruption points, stale and occupied | tests/test_claude_wake_saved_move.py |
+| Wakes when no state can be saved | `test_a_session_whose_state_cannot_be_saved_still_wakes` |
+| Table rebuild, failure in the middle, one index row per lookup | tests/test_relay_session_identity.py |
+
+Native Claude 2.1.358 with the real hooks, mod and tools on an isolated service and a
+fixture model, passed: an old session with two addresses was refused with its mail
+untouched; after the list was applied it read the waiting message once. Working in the
+other project, it was then woken by an exact message, by a reply to its own message, and
+by a message after a restart. Each took one wake and one delivery attempt. The other
+address and its mail did not change, and History has both projects.
+
+Known failure on unchanged main too, on the Windows development machine only:
+`test_capacity_limiter_reserves_released_token_for_waiting_borrower`.
+
+Load-sensitive on main too: the `prompt-two-second-delay` case of
+`test_codex_hook_subprocess_preserves_scope_across_startup_delay` can pass its 8 second
+limit when many test processes run at once. Under equal load it did so in 2 of 12 runs on
+main and 1 of 12 here, with the same hook times.
+
+Not run on the development machine: `tests/test_hermes_terminal_screen.py`, which this
+change does not touch and which needs a package that is not installed there.
+
+Not run: a native Codex client. Its wakes are tested with the real hook and a fixture
+desktop connection.
+
+## Handoff
+
+Technical result review, hosted tests and the switch of an installation are open. The
+switch needs its own approval, the checked list, a backup, and no unresolved active
+session or waiting message. See the
+[operations guide](../../docs/context/operations.md#record-the-profile-of-older-relay-addresses).

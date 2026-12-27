@@ -31,7 +31,6 @@ RELAY_CONTEXT_MAX_BYTES = 10000
 SOURCE_TYPE = _common.SOURCE_TYPE
 acknowledge_relay = _common.acknowledge_relay
 check_dedup = _common.check_dedup
-complete_relay_closes = _common.complete_relay_closes
 relay_name_snapshot = _common.relay_name_snapshot
 source_turn_key = _common.source_turn_key
 
@@ -40,8 +39,8 @@ emit_context = _common.emit_context
 emit_utf8 = _common.emit_utf8
 format_injection = _common.format_injection
 format_relay = _common.format_relay
-get_pending_relay_close_batch = _common.get_pending_relay_close_batch
 
+get_pending_relay_close_batch = None  # Unused. A protected contract test still replaces this name.
 pallium_request = _common.pallium_request
 read_hook_input = _common.read_hook_input
 relay_request = _common.relay_request
@@ -176,7 +175,7 @@ def main() -> None:
                 stage="hook_started",
             )
         has_session = isinstance(session_id, str) and bool(session_id)
-        container_ref = resolve_container_ref(cwd, session_id if has_session else None, True, False)
+        container_ref = resolve_container_ref(cwd, session_id if has_session else None, True)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
         content = _strip_ide_context(prompt)
         if not content:
@@ -209,7 +208,7 @@ def main() -> None:
                     if (method == "POST" and path == "/relay/turn"
                             and body.get("runtime") == "codex"
                             and body.get("session_ref") == session_id
-                            and body.get("container_ref") == container_ref):
+                            and "previous_endpoint_id" not in body):  # Finishing a saved move reads no mail.
                         body = {**body, "max_messages": RELAY_BATCH_MAX_MESSAGES}
                     request_options = {"timeout": timeout}
                     if deadline is not None:

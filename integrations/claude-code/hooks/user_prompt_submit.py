@@ -14,15 +14,11 @@ from common import (
     RELAY_TURN_BUDGET,
     acknowledge_relay,
     check_dedup,
-    claude_mailbox,
-    close_claude_wake,
-    complete_relay_closes,
     derive_actor_ref,
     resolve_container_ref,
     emit_utf8,
     format_injection,
     format_relay,
-    get_pending_relay_close_batch,
     pallium_request,
     read_hook_input,
     relay_request,
@@ -36,9 +32,9 @@ from common import (
     work_ref_warning,
     register_claude_wake,
     relay_name_snapshot,
+    session_mailbox,
     start_hook_deadline,
     source_turn_key,
-    turn_mailbox,
 )
 
 _IDE_TAG_RE = re.compile(
@@ -61,21 +57,13 @@ def main() -> None:
         cwd = payload.get("cwd", ".")
         prompt = payload.get("prompt", "")
         has_session = isinstance(session_id, str) and bool(session_id)
-        container_ref = resolve_container_ref(cwd, session_id if has_session else None, True, False)
+        container_ref = resolve_container_ref(cwd, session_id if has_session else None, True)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
-        mailbox = claude_mailbox(session_id, container_ref)
+        mailbox = session_mailbox(session_id)
+        wake_frame = _WAKE_NOTICE_RE.fullmatch(prompt) if isinstance(prompt, str) else None
+        admission = {"frame_id": wake_frame.group(1), "prompt_id": payload.get("prompt_id")} if wake_frame else {}
         if has_session:
-            wake_frame = _WAKE_NOTICE_RE.fullmatch(prompt) if isinstance(prompt, str) else None
-            if wake_frame:
-                register_claude_wake(
-                    session_id, mailbox, idle=False, frame_id=wake_frame.group(1),
-                    prompt_id=payload.get("prompt_id"),
-                )
-            else:
-                register_claude_wake(session_id, mailbox, idle=False)
-        pending_closes, close_generation = get_pending_relay_close_batch(
-            session_id if has_session else None
-        )
+            register_claude_wake(session_id, idle=False, **admission)
 
         if not isinstance(prompt, str) or not prompt or prompt.startswith("/"):
             return
@@ -85,15 +73,6 @@ def main() -> None:
             prompt, session_id
         ):
             return
-        if pending_closes:
-            completed = []
-            for previous_container in pending_closes:
-                if previous_container == mailbox:
-                    continue
-                wake_closed = close_claude_wake(session_id, previous_container)
-                if wake_closed:
-                    completed.append(previous_container)
-            complete_relay_closes(session_id, completed, close_generation)
         content = _strip_ide_context(prompt)
         if not content:
             return
@@ -116,7 +95,8 @@ def main() -> None:
             # No person waits on a marked wake turn; a late answer there would commit the claim and drop the payload.
             relay_response = relay_turn("claude-code", session_id, container_ref, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=3 if internal_wake else 0.75, request=relay_request)
             relay_response = relay_response or {}
-            mailbox = turn_mailbox(relay_response, mailbox)
+            if session_mailbox(session_id) != mailbox:
+                register_claude_wake(session_id, idle=False, **admission)  # This turn first named the mailbox.
             confirmed_refs = confirmed_registry_work_refs(relay_response)
             candidate_status = relay_response.get("structural_work_refs_status")
             if candidate_status in {"complete", "unavailable"}:
@@ -158,7 +138,7 @@ def main() -> None:
         if rendered_deliveries:
             if not emit_utf8("\n\n".join((relay_output, relay_scope))):
                 return
-            acknowledge_relay(rendered_deliveries, container_ref=mailbox)
+            acknowledge_relay(rendered_deliveries, container_ref=container_ref)
             sys.exit(0)
         if internal_wake:
             return
@@ -229,7 +209,7 @@ def main() -> None:
         if output and emit_utf8(output):
             if relay_output:
                 acknowledge_relay(
-                    rendered_deliveries, container_ref=mailbox
+                    rendered_deliveries, container_ref=container_ref
                 )
     except Exception as exc:
         print(f"pallium user_prompt_submit hook error: {exc}", file=sys.stderr)

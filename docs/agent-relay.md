@@ -418,9 +418,15 @@ its existing `409 recipient session is unreachable` result.
 
 ## Project scope transitions
 
-A Claude Code session has one Relay mailbox: the project, endpoint and scope generation its hooks last confirmed. It keeps that mailbox whatever project it works in, also after a restart and when the other project already holds another address of the same session. Wakes, injected messages, acknowledgements and the session's own Relay tools use the mailbox. Session History, memory and the injected scope use the working project. If the saved mailbox is damaged or incomplete, the hooks and tools use no project instead of guessing one.
+A session managed by hooks has one Relay mailbox. The service finds it by runtime, host profile and session id, not by project. The profile is a hash of the host's configuration folder (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or `~/.codex`, or the Hermes profile), so the folder itself is never sent. Two profiles with the same session id therefore have separate mailboxes.
 
-Codex keeps the same Relay endpoint when a session deliberately moves to another Git project. Claude Code sessions no longer move; their hooks only finish a move that an earlier version saved. The hooks persist and retry an exact source/destination intent, while the server accepts the move only for the supplied endpoint and scope generation. A confirmed move preserves the alias, manual work references, and pending or claimed deliveries. Historical delivery records keep their original container snapshots; follow-up wake routing resolves the endpoint's current container.
+The first turn opens the mailbox in the project where the session works. The session keeps that mailbox in every other project, also after a restart, and other sessions keep reaching it at the same address. Wakes, injected messages, acknowledgements and the session's own Relay tools use the mailbox. Session History, memory and the injected scope use the working project. Only a host turn opens or reopens a mailbox. Tools, Stop hooks and wakes never do.
+
+An address from before profiles were recorded is left as it is. When its session asks for a turn, the service answers `409` and changes nothing: the address, its name and its waiting messages stay. Add the address to the approved list with [`relay_session_bind`](context/operations.md#record-the-profile-of-older-relay-addresses). The next turn then finds it and reads its waiting messages.
+
+Requests without a profile keep finding addresses by project. This covers OpenCode, direct API callers, and MCP servers with a configured project or session id. They cannot act for an address that records a profile.
+
+Hooks no longer move a session when it changes project. They only finish a move that an earlier version saved: exactly once, when the service still shows the mailbox at the source of that move. The service accepts a move only for the supplied endpoint and scope generation. A confirmed move preserves the alias, manual work references, and pending or claimed deliveries. Historical delivery records keep their original container snapshots; follow-up wake routing resolves the endpoint's current container.
 
 A stale, missing, closed, unreachable, or occupied transition fails without moving either endpoint. Pallium never searches globally for a source session or takes over a destination. OpenCode remains pinned to one project for the life of its current session.
 

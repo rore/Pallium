@@ -1,10 +1,7 @@
-"""A Claude session has one Relay mailbox, whatever project it works in."""
+"""A session has one Relay mailbox per host profile, whatever project it works in: real hooks, tools and wakes."""
 import asyncio
 import json
-import os
-import threading
-import time
-from pathlib import Path
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -15,31 +12,20 @@ from app.mcp import context
 from app.mcp.server import create_server
 from storage.sqlite_schema import RelaySessionRecord
 from tests.test_claude_code_integration import _load_claude_hook
-from tests.test_claude_wake_scope_move import A, B, CRED, SID, _saved_move, _state, harness  # noqa: F401
+from tests.test_claude_wake_scope_move import _KEY, A, B, CRED, SID, _older_address, _row, harness  # noqa: F401
 from tests.test_relay_mcp_tools import _SCOPE, asgi_get, asgi_post, relay_app  # noqa: F401
 
 
-def _tools(h, monkeypatch) -> list:
-    """Real tools of this verified session over the harness routes. Returns the requests they make."""
+def _tools(h, monkeypatch) -> None:
+    """The real tools of this session, over the harness routes."""
     monkeypatch.setenv("PALLIUM_AGENT_REF", "claude-code")
     monkeypatch.setenv("PALLIUM_BASE_URL", "http://127.0.0.1:1")
     monkeypatch.delenv("PALLIUM_CONTAINER_REF", raising=False)
     monkeypatch.delenv("PALLIUM_THREAD_REF", raising=False)
     monkeypatch.setattr(context, "_host_claude_session", lambda _: SID)
-    monkeypatch.setattr(context, "_hook_state_dir", lambda: Path(h.common["SESSIONS_DIR"]).parent)
-    async_client, requests = httpx.AsyncClient, []
-
-    class Recorded(httpx.ASGITransport):
-        async def handle_async_request(self, request):
-            requests.append((request.method, request.url.path))
-            return await super().handle_async_request(request)
-
-    def bind_client(**kwargs):
-        kwargs.setdefault("transport", Recorded(app=h.http.app))
-        return async_client(**kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", bind_client)
-    return requests
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
+        **{"transport": httpx.ASGITransport(app=h.http.app), **kwargs}))
 
 
 def _call(tool, **arguments) -> str:
@@ -51,10 +37,6 @@ def _call(tool, **arguments) -> str:
         return asyncio.run(call())
     except ToolError as refused:
         return str(refused)
-
-
-def _state_file(h) -> Path:
-    return Path(h.common["SESSIONS_DIR"]) / f"{SID}.json"
 
 
 def _addresses(h) -> list:
@@ -90,9 +72,9 @@ def test_exact_send_and_reply_wake_the_same_mailbox_from_another_project(harness
     peer = post("/relay/turn", runtime="codex", session_ref="sender", container_ref=A)["session"]
     secondary = None
     if occupied:
-        other = post("/relay/turn", runtime="claude-code", session_ref=SID, container_ref=B)["session"]
+        other = _older_address(h)
         secondary = post("/relay/messages", sender_runtime="codex", sender_session_ref="sender",
-                         container_ref=A, recipient=other["endpoint_id"], payload="second mailbox only")
+                         container_ref=A, recipient=other, payload="second mailbox only")
     before = sessions(B)
 
     h.cwd[0] = B
@@ -153,69 +135,6 @@ def test_every_own_session_tool_uses_the_mailbox_from_another_project(harness, m
     assert _addresses(h) == [(endpoint, A, "active")]
 
 
-@pytest.mark.parametrize("damage", ["not-json", "list", "no-endpoint", "no-generation", "boolean-generation"])
-def test_damaged_state_uses_no_project_at_all(harness, monkeypatch, damage):
-    h = harness
-    state = json.loads(_state_file(h).read_text(encoding="utf-8"))
-    if damage == "no-endpoint":
-        state.pop("last_confirmed_endpoint_id")
-    elif damage == "no-generation":
-        state.pop("last_confirmed_scope_generation")
-    elif damage == "boolean-generation":
-        state["last_confirmed_scope_generation"] = True
-    _state_file(h).write_text({"not-json": "{", "list": "[]"}.get(damage) or json.dumps(state), encoding="utf-8")
-    before = _addresses(h)
-    requests = _tools(h, monkeypatch)
-    for tool, arguments in (("receive", {}), ("send", {
-        "message": "x", "recipient": before[0][0], "sender_runtime": "claude-code", "sender_session_ref": SID,
-    })):
-        assert "not confirmed" in _call(tool, container_ref=B, **arguments)
-    assert requests == []
-    h.cwd[0] = B
-    h.common["resolve_container_ref"](str(Path(__file__).parent), SID, True, False)  # a later save keeps it damaged
-    h.natural_prompt()
-    h.run_stop()
-    assert h.turns == [] and _addresses(h) == before
-
-
-@pytest.mark.parametrize("reached", [True, False])
-def test_first_project_asked_for_keeps_the_mailbox_when_its_answer_is_lost(harness, reached):
-    h = harness
-    turn, sid = h.common["relay_turn"], "first-answer-lost"
-    asked = []
-
-    def request(method, path, body, **_):
-        asked.append((method, body["container_ref"]))
-        if len(asked) == 1 and not reached:
-            return None
-        response = h.http.request(method, path, **({"params": body} if method == "GET" else {"json": body}))
-        return response.json() if len(asked) > 1 else None
-
-    assert turn("claude-code", sid, A, request=request) is None
-    assert turn("claude-code", sid, B, request=request)["session"]["container_ref"] == A
-    assert asked == [("POST", A), ("GET", A), ("POST", A)]
-
-
-def test_concurrent_first_prompts_create_one_address(harness):
-    h = harness
-    sid, asked, gate = "two-first-prompts", [], threading.Barrier(2)
-
-    def request(method, path, body, **_):
-        asked.append(body["container_ref"])
-        return h.http.request(method, path, **({"params": body} if method == "GET" else {"json": body})).json()
-
-    def first(project):
-        gate.wait(5)
-        h.common["relay_turn"]("claude-code", sid, project, request=request)
-
-    threads = [threading.Thread(target=first, args=(project,)) for project in (A, B)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(20)
-    assert asked and len(set(asked)) == 1
-
-
 @pytest.mark.parametrize("same_socket", [True, False])
 def test_a_replaced_window_ending_leaves_the_new_window_wakeable(harness, monkeypatch, same_socket):
     h = harness
@@ -232,10 +151,10 @@ def test_a_replaced_window_ending_leaves_the_new_window_wakeable(harness, monkey
     h.cwd[0] = B
     h.run_stop()                                   # the new window is idle, working in B
     window(old)
-    h.common["close_claude_wake"](SID, A, ending=True)
+    h.common["close_claude_wake"](SID, credential_loss=False, ending=True)
     window(new)
     recover_claude_relay_wakes(h.registry, h.relay)
-    assert _state(h.registry, A) == "idle"
+    assert _row(h.registry).state == "idle"
     h.send()
     assert h.woke.wait(5)
     drain_claude_relay_wakes(h.registry)
@@ -245,190 +164,168 @@ def test_a_replaced_window_ending_leaves_the_new_window_wakeable(harness, monkey
 
 def test_the_window_that_ends_still_closes_its_own_enrollment(harness):
     h = harness
-    h.common["close_claude_wake"](SID, A, ending=True)
-    assert _state(h.registry, A) is None
+    h.common["close_claude_wake"](SID, credential_loss=False, ending=True)
+    assert _row(h.registry) is None
 
 
-def test_old_state_that_names_a_mailbox_is_never_swept(harness):
+def test_a_session_whose_state_cannot_be_saved_still_wakes(harness, monkeypatch):
     h = harness
-    old = time.time() - 400 * 86400
-    plain = _state_file(h).with_name("no-mailbox.json")
-    plain.write_text(json.dumps({"container_ref": A}), encoding="utf-8")
-    broken = _state_file(h).with_name("broken.json")
-    broken.write_text("{", encoding="utf-8")
-    for path in (_state_file(h), plain, broken):
-        os.utime(path, (old, old))
-    h.common["_sweep_old_session_pins"]()
-    assert _state_file(h).exists() and broken.exists() and not plain.exists()
+    for name in ("stop", "prompt"):  # Nothing on disk, and every save fails, as with a path that is too long.
+        common = getattr(h, name).relay_turn.__globals__
+        monkeypatch.setitem(common, "SESSIONS_DIR", common["SESSIONS_DIR"] / "missing" / ("x" * 250) / "x")
+    h.registry._registrations.clear()
+    h.natural_prompt()
+    h.run_stop()
+    for number in (1, 2):
+        delivery = h.send()
+        assert h.woke.wait(5), number
+        h.woke.clear()
+        drain_claude_relay_wakes(h.registry)
+        assert h.natural_prompt().count("D-payload") == 1 and h.acks[-1] == (delivery, 200)
+        h.run_stop()
+    assert len(h.transport) == 2 and h.deliveries() == [("delivered", 1, A)] * 2
 
 
-# --- the service refuses a write to anything but the named endpoint ----------
+# --- an address from before profiles were recorded ---------------------------
 
-WRITES = {
-    "/relay/sessions/name": {"alias": "guarded"},
-    "/relay/sessions/work-refs/attach": {"scope_ref": "git:example.test/x/y", "local_ref": "branch:one"},
-    "/relay/sessions/work-refs/detach": {"scope_ref": "git:example.test/x/y", "local_ref": "branch:one"},
-    "/relay/sessions/close": {},
-    "/relay/messages": {"payload": "guarded"},
-}
-
-
-def _write(h, route, **expected):
-    own = {"runtime": "claude-code", "session_ref": SID}
-    if route == "/relay/messages":
-        own = {"sender_runtime": "claude-code", "sender_session_ref": SID, "recipient": _addresses(h)[0][0]}
-    return h.http.post(route, json={**own, "container_ref": A, **WRITES[route], **expected}).status_code
-
-
-@pytest.mark.parametrize("route", WRITES)
-def test_a_write_names_its_exact_endpoint(harness, route):
-    h = harness
-    (endpoint, _, _), = _addresses(h)
-    exact = {"expected_endpoint_id": endpoint, "expected_scope_generation": 0}
-
-    def saved():
-        with h.relay._store._relay_session_factory() as db:
-            return "\n".join(line for line in db.connection().connection.driver_connection.iterdump()
-                             if "INSERT" in line)
-
-    before = saved()
-    assert _write(h, route, **{**exact, "expected_endpoint_id": "relay-session-" + "0" * 32}) == 409
-    assert _write(h, route, **{**exact, "expected_scope_generation": 1}) == 409
-    for key in exact:
-        assert _write(h, route, **{key: exact[key]}) == 422
-    assert saved() == before
-    with h.relay._store._relay_session_factory.begin() as db:
-        db.get(RelaySessionRecord, endpoint).state = "unreachable"
-    assert _write(h, route, **exact) == 409 and _addresses(h) == [(endpoint, A, "unreachable")]
-    with h.relay._store._relay_session_factory.begin() as db:
-        db.get(RelaySessionRecord, endpoint).state = "active"
-    assert _write(h, route, **exact) == 200
-
-
-@pytest.mark.parametrize("state,project,status", [
-    ("active", A, 200), ("unreachable", A, 409), ("closed", A, 409), ("active", B, 409),
-])
-def test_a_reading_turn_never_moves_or_revives_an_address(harness, state, project, status):
-    h = harness
+def _before_profiles(h) -> str:
+    """Make this session's address and wake row the ones an earlier version left."""
     (endpoint, _, _), = _addresses(h)
     with h.relay._store._relay_session_factory.begin() as db:
-        db.get(RelaySessionRecord, endpoint).state = state
-    response = h.http.post("/relay/turn", json={
-        "runtime": "claude-code", "session_ref": SID, "container_ref": project, "register_session": False,
-        "previous_container_ref": A, "previous_endpoint_id": endpoint, "previous_scope_generation": 0,
-    })
-    assert response.status_code == status, response.text
-    assert _addresses(h) == [(endpoint, A, state)]
+        db.get(RelaySessionRecord, endpoint).session_namespace = None
+    (h.common["SESSIONS_DIR"] / f"{SID}.json").unlink()
+    row = h.registry._registrations.pop(_KEY(h))
+    h.registry._registrations[_KEY(h)[:3]] = replace(row, session_namespace=None)
+    return endpoint
+
+
+def _bind(h, endpoint) -> int:
+    return h.relay._store.relay_bind_sessions([{
+        "endpoint_id": endpoint, "runtime": "claude-code", "session_ref": SID, "scope_generation": 0,
+        "session_namespace": h.common["SESSION_NAMESPACE"]}])
+
+
+@pytest.mark.parametrize("project", [A, B])
+def test_a_session_left_off_the_list_keeps_its_mail_and_works_once_it_is_added(harness, project):
+    h = harness
+    endpoint = _before_profiles(h)
+    delivery = h.send(recipient=endpoint)
+    h.cwd[0] = project
+    for _ in range(2):
+        assert "D-payload" not in h.natural_prompt()
+        h.run_stop()
+    assert 409 in h.turn_statuses and 200 not in h.turn_statuses[:1]
+    assert h.deliveries() == [("pending", 0, A)] and h.acks == [] and _addresses(h) == [(endpoint, A, "active")]
+
+    assert _bind(h, endpoint) == 1
+    assert h.natural_prompt().count("D-payload") == 1
+    assert h.deliveries() == [("delivered", 1, A)] and h.acks == [(delivery, 200)]
+    h.run_stop()
+    assert list(h.registry._registrations) == [_KEY(h)] and h.registry._registrations[_KEY(h)].idle
+    h.transport.clear()
+    h.woke.clear()
+    h.send(recipient=endpoint)
+    assert h.woke.wait(5)
+    drain_claude_relay_wakes(h.registry)
+    assert h.natural_prompt().count("D-payload") == 1
+    assert len(h.transport) == 1 and h.deliveries() == [("delivered", 1, A)] * 2
+    assert _addresses(h) == [(endpoint, A, "active")]
+
+
+def test_a_wake_sent_before_the_binding_is_settled_after_it(harness):
+    h = harness
+    h.run_stop()
+    h.send()
+    assert h.woke.wait(5)
+    drain_claude_relay_wakes(h.registry)
+    assert _row(h.registry).state == "wake_inflight"
+    endpoint = _before_profiles(h)
+    assert _bind(h, endpoint) == 1
+    assert h.natural_prompt().count("D-payload") == 1
+    assert list(h.registry._registrations) == [_KEY(h)] and h.registry._registrations[_KEY(h)].state == "busy"
+    recover_claude_relay_wakes(h.registry, h.relay)
+    assert len(h.transport) == 1 and h.deliveries() == [("delivered", 1, A)]
+
+
+def test_two_profiles_with_one_session_id_wake_apart(harness, monkeypatch, tmp_path):
+    h = harness
+    h.run_stop()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "second-profile"))
+    second = _load_claude_hook("stop", monkeypatch).relay_turn.__globals__
+    assert second["SESSION_NAMESPACE"] != h.common["SESSION_NAMESPACE"]
+    monkeypatch.setitem(second, "SESSIONS_DIR", h.common["SESSIONS_DIR"] / second["SESSION_NAMESPACE"][:16])
+    for name in ("_build_opener", "relay_request"):
+        monkeypatch.setitem(second, name, h.common[name])
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "second-socket")
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "second-token")
+    second["start_hook_deadline"](15, host_reserve=1)
+    theirs = second["relay_turn"]("claude-code", SID, A, request=h.common["relay_request"])["session"]["endpoint_id"]
+    assert second["register_claude_wake"](SID, idle=True) is True
+    mine = h.common["session_mailbox"](SID)[1]
+    assert mine != theirs and len(h.registry._registrations) == 2
+    assert all(row.idle for row in h.registry._registrations.values())
+    for recipient, socket in ((theirs, "second-socket"), (mine, CRED["socket_path"])):
+        h.transport.clear()
+        h.woke.clear()
+        h.send(recipient=recipient)
+        assert h.woke.wait(5)
+        drain_claude_relay_wakes(h.registry)
+        assert [args[0] for args in h.transport] == [socket]
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", CRED["socket_path"])
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", CRED["token"])
+    assert h.natural_prompt().count("D-payload") == 1
+    assert sorted(h.deliveries()) == [("delivered", 1, A), ("pending", 0, A)]
 
 
 # --- a session is only ever itself -------------------------------------------
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["send", "name"])
-async def test_managed_tools_refuse_an_identity_mismatch_before_writing(
-    operation, monkeypatch, tmp_path, relay_app, asgi_post,
-):
-    scope = _SCOPE["container_ref"]
-    other = await asgi_post("/relay/turn", {
-        **_SCOPE, "runtime": "claude-code", "session_ref": "other-session",
-    })
-    endpoint = other["session"]["endpoint_id"]
-    monkeypatch.setenv("PALLIUM_AGENT_REF", "claude-code")
-    monkeypatch.setenv("PALLIUM_BASE_URL", "http://127.0.0.1:1")
-    monkeypatch.delenv("PALLIUM_CONTAINER_REF", raising=False)
-    monkeypatch.delenv("PALLIUM_THREAD_REF", raising=False)
-    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "fixture-socket")
-    monkeypatch.setattr(context, "_host_claude_session", lambda _: "current-session")
-    monkeypatch.setattr(context, "_hook_state_dir", lambda: tmp_path)
-    sessions = tmp_path / "sessions"
-    sessions.mkdir()
-    (sessions / "other-session.json").write_text(json.dumps({
-        "last_confirmed_container_ref": scope,
-        "last_confirmed_endpoint_id": endpoint,
-        "last_confirmed_scope_generation": 0,
-    }), encoding="utf-8")
+@pytest.mark.parametrize("owner", ["another profile", "an unlisted address"])
+def test_a_managed_tool_cannot_act_for_an_address_outside_its_profile(harness, monkeypatch, owner):
+    h = harness
+    profile = {} if owner == "an unlisted address" else {"session_namespace": "b" * 64}
+    other = h.relay.turn(runtime="claude-code", session_ref="other", container_ref=A, max_chars=1, **profile)["session"]
 
-    writes = []
+    def saved():
+        with h.relay._store._relay_session_factory() as db:
+            return sorted((row.id, row.alias, row.state) for row in db.query(RelaySessionRecord))
 
-    class RecordWrites(httpx.ASGITransport):
-        async def handle_async_request(self, request):
-            if request.method == "POST":
-                writes.append(request.url.path)
-            return await super().handle_async_request(request)
-
-    async_client = httpx.AsyncClient
-
-    def bind_client(**kwargs):
-        kwargs.setdefault("transport", RecordWrites(app=relay_app))
-        return async_client(**kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", bind_client)
-    server = create_server()
-    if operation == "send":
-        args = {"sender_runtime": "claude-code", "sender_session_ref": "other-session",
-                "recipient": endpoint, "message": "fixture"}
-    else:
-        args = {"current_runtime": "claude-code", "current_session_ref": "other-session", "name": "fixture"}
-    try:
-        await server.call_tool(f"pallium_relay_{operation}", {**_SCOPE, **args})
-    except ToolError:
-        if writes:
-            raise
-    assert writes == []
+    before = saved()
+    _tools(h, monkeypatch)
+    for tool, arguments in (
+        ("send", {"sender_runtime": "claude-code", "sender_session_ref": "other", "recipient": other["endpoint_id"], "message": "x"}),
+        ("name", {"current_runtime": "claude-code", "current_session_ref": "other", "name": "taken-over"}),
+    ):
+        assert '"status_code":404' in _call(tool, container_ref=A, **arguments)
+    assert saved() == before
+    assert h.relay.pending_candidate(runtime="claude-code", session_ref="other", container_ref=A, **profile) is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["managed", "hookless", "configured-hookless"])
-async def test_mcp_first_receive_uses_the_right_registration_path(
-    mode, monkeypatch, relay_app, asgi_get, asgi_post,
-):
-    session_ref = "new-session"
-    first_project = "git:example.test/first"
-    second_project = "git:example.test/second"
-    hook = _load_claude_hook("session_start", monkeypatch)
-    common = hook.resolve_container_ref.__globals__
-    if mode == "managed":
-        assert common["_cache_provisional_identity_context"](session_ref, {
-            "cwd": "fixture-cwd", "repo_config_fingerprint": "fixture-fingerprint",
-        })
-        assert "last_confirmed_endpoint_id" not in common["_read_session_state"](session_ref)
-    else:
-        assert common["_read_session_state"](session_ref) is None
-    monkeypatch.setattr(context, "_hook_state_dir", lambda: common["SESSIONS_DIR"].parent)
-    monkeypatch.setattr(context, "_host_claude_session", lambda _: session_ref)
+@pytest.mark.parametrize("mode", ["managed", "configured project", "configured session"])
+async def test_only_a_hookless_receive_opens_a_mailbox(mode, monkeypatch, relay_app, asgi_get, asgi_post):
+    """A project or session id written into the tool's settings marks a setup without hooks."""
+    session, project = "new-session", "git:example.test/second"
+    monkeypatch.setattr(context, "_host_claude_session", lambda _: session)
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "fixture-socket")
     monkeypatch.setenv("PALLIUM_AGENT_REF", "claude-code")
     monkeypatch.setenv("PALLIUM_BASE_URL", "http://127.0.0.1:1")
     monkeypatch.delenv("PALLIUM_CONTAINER_REF", raising=False)
     monkeypatch.delenv("PALLIUM_THREAD_REF", raising=False)
-    if mode == "configured-hookless":
-        monkeypatch.setenv("PALLIUM_CONTAINER_REF", second_project)
-        monkeypatch.setenv("PALLIUM_THREAD_REF", session_ref)
-
+    if mode == "configured project":
+        monkeypatch.setenv("PALLIUM_CONTAINER_REF", project)
+    elif mode == "configured session":
+        monkeypatch.setenv("PALLIUM_THREAD_REF", session)
     async_client = httpx.AsyncClient
-
-    def bind_client(**kwargs):
-        kwargs.setdefault("transport", httpx.ASGITransport(app=relay_app))
-        return async_client(**kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", bind_client)
-    identity = {"runtime": "claude-code", "session_ref": session_ref}
-    second_scope = {**identity, "container_ref": second_project}
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(
+        **{"transport": httpx.ASGITransport(app=relay_app), **kwargs}))
+    own = {"runtime": "claude-code", "session_ref": session, "container_ref": project}
     server = create_server()
+    await server.call_tool("pallium_relay_receive", {"container_ref": project})
+    found = await asgi_get("/relay/sessions", own)
     if mode == "managed":
-        with pytest.raises(ToolError, match="not confirmed"):
-            await server.call_tool("pallium_relay_receive", {"container_ref": second_project})
-        first_scope = {**identity, "container_ref": first_project}
-        await asgi_post("/relay/turn", first_scope)
-        assert len(await asgi_get("/relay/sessions", first_scope)) == 1
-        assert await asgi_get("/relay/sessions", second_scope) == []
-    else:
-        await server.call_tool("pallium_relay_receive", {"container_ref": second_project})
-        created, = await asgi_get("/relay/sessions", second_scope)
-        await asgi_post("/relay/sessions/close", second_scope)
-        closed, = await asgi_get("/relay/sessions", second_scope)
-        assert closed["closed_at"] is not None
-        await server.call_tool("pallium_relay_receive", {"container_ref": second_project})
-        reopened, = await asgi_get("/relay/sessions", second_scope)
-        assert reopened["endpoint_id"] == created["endpoint_id"]
-        assert reopened["closed_at"] is None
+        assert found == []
+        return
+    await asgi_post("/relay/sessions/close", own)
+    await server.call_tool("pallium_relay_receive", {"container_ref": project})
+    reopened, = await asgi_get("/relay/sessions", own)
+    assert reopened["endpoint_id"] == found[0]["endpoint_id"] and reopened["closed_at"] is None

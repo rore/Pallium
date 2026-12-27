@@ -413,6 +413,34 @@ backed up and rollback available. Verify the actual installed task's lifetime an
 failure status before claiming Task Scheduler recovery; private script-host tests
 and successful service health checks do not establish that result.
 
+### Record the profile of older Relay addresses
+
+Relay finds a Claude Code, Codex or Hermes session by its host profile. Addresses made before profiles were recorded have none, so their sessions get `409` on every turn until they are listed. Nothing is guessed: one list names every address to keep, with its exact current state.
+
+```json
+[
+  {"endpoint_id": "relay-session-...", "runtime": "claude-code", "session_ref": "...",
+   "scope_generation": 0, "session_namespace": "<64 lowercase hex digits>"}
+]
+```
+
+Take `session_namespace` from evidence in the host's own profile that the session belongs to it. A session with several older addresses keeps one of them. Messages waiting at the others stay there and are not moved, so read them or decide about them first.
+
+1. Defer the upgrade if a session that is still in use, or an address with waiting messages, is not settled in the list.
+2. Stop the service with `scripts/restart-service.ps1 -StopOnly` and back up the Relay database with its `-wal` and `-shm` files. Start the upgraded service once so it adds the column, then stop it again.
+3. Check the list. This writes nothing and prints how many addresses would change:
+
+   ```powershell
+   python -m app.tools.relay_session_bind .\relay-sessions.json `
+     --db-url "sqlite:///$env:USERPROFILE/.pallium/data/pallium-relay.db"
+   ```
+
+4. Run the same command with `--apply`, then start the service.
+
+The list is applied in one transaction. One unknown, changed or conflicting entry refuses all of it, and repeating an applied list changes nothing. A session found later is added the same way, with a list of its own. Older versions are not tested with the upgraded database. To go back, restore the backup together with the older code.
+
+### Repair Relay endpoints offline
+
 For offline Relay endpoint repair, first start the upgraded service once so it creates the repair ledger, then run `scripts/restart-service.ps1 -StopOnly`. The wrapper stops the installed task without starting it again and fails if the task, listener, or managed process tree cannot be conclusively drained.
 
 Create a disposition file that classifies every live repairable delivery on the source endpoints: pending deliveries plus claimed deliveries whose finite lease has expired. An expired claim may only be `suppress`; `adopt`, active claims, missing claim tokens, and missing or malformed leases fail closed.

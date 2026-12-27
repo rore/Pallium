@@ -416,7 +416,7 @@ def test_hermes_bound_stdio_identity_keeps_precedence(client, relay_http):
     endpoint = _register(client, "hermes-session", runtime="hermes")["endpoint_id"]
     params = StdioServerParameters(command=os.sys.executable, args=["-m", "app.mcp.hermes",
         "--base-url", base, "--container-ref", CONTAINER, "--actor-ref", "fixture-actor",
-        "--visibility", "private"], env=_environment(base, PALLIUM_AGENT_REF="opencode",
+        "--visibility", "private", "--session-namespace", "a" * 64], env=_environment(base, PALLIUM_AGENT_REF="opencode",
         PALLIUM_THREAD_REF="stale-thread"))
 
     async def exercise():

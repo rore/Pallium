@@ -448,12 +448,12 @@ class PalliumMcpClient:
                 return _relay_transport_error("GET", exc)
             return {"error": str(exc)}
 
-    def _relay_own_scope(self) -> dict[str, Any]:
-        """Scope of a write made as the calling session, with its exact endpoint when hooks confirmed one."""
-        scope = self._relay_scope_params()
-        if self._ctx.relay_endpoint is not None:
-            scope["expected_endpoint_id"], scope["expected_scope_generation"] = self._ctx.relay_endpoint
-        return scope
+    def _relay_caller_params(self) -> dict[str, Any]:
+        """Scope for an operation on the session that calls it: found by its host profile, if it has one."""
+        params = self._relay_scope_params()
+        if self._ctx.session_namespace is not None:
+            params["session_namespace"] = self._ctx.session_namespace
+        return params
 
     async def relay_recipients(
         self,
@@ -461,8 +461,9 @@ class PalliumMcpClient:
         runtime: str | None = None,
         session_ref: str | None = None,
         include_inactive: bool = False,
+        current_session: bool = False,
     ) -> Any:
-        params = self._relay_scope_params()
+        params = self._relay_caller_params() if current_session else self._relay_scope_params()
         if runtime is not None:
             params["runtime"] = runtime
         if session_ref is not None:
@@ -494,7 +495,7 @@ class PalliumMcpClient:
         payload: dict[str, Any] = {
             "runtime": current_runtime,
             "session_ref": current_session_ref,
-            **self._relay_own_scope(),
+            **self._relay_caller_params(),
         }
         if alias is not None:
             payload["alias"] = alias
@@ -510,7 +511,7 @@ class PalliumMcpClient:
             {
                 "runtime": current_runtime,
                 "session_ref": current_session_ref,
-                **self._relay_scope_params(),
+                **self._relay_caller_params(),
             },
         )
 
@@ -529,7 +530,7 @@ class PalliumMcpClient:
                 "session_ref": current_session_ref,
                 "scope_ref": scope_ref,
                 "local_ref": local_ref,
-                **self._relay_own_scope(),
+                **self._relay_caller_params(),
             },
         )
 
@@ -548,7 +549,7 @@ class PalliumMcpClient:
                 "session_ref": current_session_ref,
                 "scope_ref": scope_ref,
                 "local_ref": local_ref,
-                **self._relay_own_scope(),
+                **self._relay_caller_params(),
             },
         )
 
@@ -587,7 +588,7 @@ class PalliumMcpClient:
             "sender_runtime": sender_runtime,
             "sender_session_ref": sender_session_ref,
             "message_id": message_id or f"relay-msg-{uuid.uuid4().hex}",
-            **self._relay_own_scope(),
+            **self._relay_caller_params(),
         }
         for key, value in (
             ("in_reply_to", in_reply_to),
@@ -657,15 +658,10 @@ class PalliumMcpClient:
             "max_chars": 0,
             "max_response_chars": max_response_chars,
             "max_messages": 1,
-            **self._relay_scope_params(),
+            **self._relay_caller_params(),
         }
-        if self._ctx.relay_endpoint is not None:
-            # Read the confirmed mailbox only: never create, move or revive an address from here.
-            endpoint_id, generation = self._ctx.relay_endpoint
-            payload.update(
-                register_session=False, previous_container_ref=payload["container_ref"],
-                previous_endpoint_id=endpoint_id, previous_scope_generation=generation,
-            )
+        if "session_namespace" in payload:
+            payload["register_session"] = False  # Its hooks open the mailbox; a tool only reads it.
         return await self._post_or_error("/relay/turn", payload)
 
     async def relay_mcp_ack(self, delivery_id: str, receipt: str) -> dict[str, Any]:

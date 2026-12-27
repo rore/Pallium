@@ -1,4 +1,4 @@
-"""A Claude session that moves containers stays wakeable through its moved endpoint."""
+"""A Claude session stays wakeable at its one mailbox, whatever project it works in."""
 
 from __future__ import annotations
 
@@ -32,8 +32,15 @@ def _intent(registry: ClaudeWakeRegistry, container: str, intent_id: str, idle: 
 
 
 def _state(registry, container=B):
-    row = registry._registrations.get(("claude-code", SID, container))
+    row = _row(registry, container)
     return row.state if row else None
+
+
+def _row(registry, container=A):
+    """This session's row, whether or not it records a profile."""
+    rows = [row for row in registry._registrations.values() if (row.session_ref, row.container_ref) == (SID, container)]
+    assert len(rows) <= 1
+    return rows[0] if rows else None
 
 
 def _register(registry, container, intent_id, idle, bound=None, verify=lambda **_: True):
@@ -134,7 +141,7 @@ def harness(
     relay = RelayService(storage)
     h = type("H", (), {})()
     h.stop, h.prompt, h.common, h.registry, h.http, h.relay = stop, prompt, commons[0], registry, http, relay
-    h.cwd, h.capability, h.transport, h.turns = [A], [True], [], []
+    h.cwd, h.transport, h.turns = [A], [], []
     h.turn_statuses = []
     h.registrations = []
     h.acks = []
@@ -160,10 +167,7 @@ def harness(
             h.acks.append((body["delivery_id"], response.status_code))
         if response.status_code != 200:
             return None
-        data = response.json() if response.content else None
-        if path == "/relay/turn" and isinstance(data, dict) and not h.capability[0]:
-            data.pop("claude_wake_binding", None)  # an old listener
-        return data
+        return response.json() if response.content else None
 
     class Opener:
         def open(self, request, timeout):
@@ -232,7 +236,7 @@ def harness(
             enrolled = commons[0]["relay_turn"]("claude-code", SID, A, request=relay_request)
             assert h.turn_statuses == [200]
             assert enrolled and enrolled["session"]["scope_generation"] == 0
-        assert commons[0]["register_claude_wake"](SID, A, idle=False) is True
+        assert commons[0]["register_claude_wake"](SID, idle=False) is True
         h.turns.clear()
         h.turn_statuses.clear()
         h.registrations.clear()
@@ -245,16 +249,22 @@ def harness(
             http.close()
 
 
-def _saved_move(h, destination=B) -> None:
-    """The A -> destination move that earlier hooks saved before asking for it."""
-    path = Path(h.common["SESSIONS_DIR"]) / f"{SID}.json"
-    state = json.loads(path.read_text(encoding="utf-8"))
-    state["relay_turn_intent"] = {
-        "runtime": "claude-code", "source_container_ref": A, "destination_container_ref": destination,
-        "endpoint_id": state["last_confirmed_endpoint_id"],
-        "scope_generation": state["last_confirmed_scope_generation"],
-    }
-    path.write_text(json.dumps(state), encoding="utf-8")
+def _KEY(h) -> tuple:
+    return "claude-code", SID, A, h.common["SESSION_NAMESPACE"]
+
+
+def _older_address(h, container=B) -> str:
+    """Another address of this same session, from before a session had one mailbox."""
+    from storage.sqlite_schema import RelaySessionRecord
+
+    _, home, generation = h.common["session_mailbox"](SID)
+    with h.relay._store._relay_session_factory.begin() as db:
+        db.get(RelaySessionRecord, home).session_namespace = None
+    other = h.relay.turn(runtime="claude-code", session_ref=SID, container_ref=container, max_chars=1)
+    h.relay._store.relay_bind_sessions([{
+        "endpoint_id": home, "runtime": "claude-code", "session_ref": SID,
+        "scope_generation": generation, "session_namespace": h.common["SESSION_NAMESPACE"]}])
+    return other["session"]["endpoint_id"]
 
 
 def _wake_and_emit_once(h) -> None:
@@ -270,42 +280,35 @@ def _wake_and_emit_once(h) -> None:
     assert len(h.transport) == 1
 
 
-@pytest.mark.parametrize("lost", [None, "before", "after"])
 @pytest.mark.parametrize("ordering", ["sent_before_stop", "sent_after_stop"])
-def test_move_time_stop_arms_bound_idle_and_wake_delivers_once(harness, ordering, lost) -> None:
+def test_stop_in_another_project_uses_the_same_mailbox(harness, ordering) -> None:
     h = harness
-    if ordering == "sent_before_stop":
-        h.send()                                  # busy in A: not eligible yet
-    h.lose = [lost]
-    _saved_move(h)
     h.cwd[0] = B
-    h.run_stop()
-    assert len(h.turns) == (2 if lost else 1), "one frozen request plus at most one exact retry"
-    assert all(t["max_chars"] == 1 and "max_messages" not in t for t in h.turns)
-    assert all(t == h.turns[0] for t in h.turns)
-    assert _state(h.registry) == "idle"
     if ordering == "sent_before_stop":
-        assert h.deliveries() == [("pending", 0, A)], "metadata-only move must not claim D"
-        _wake_and_emit_once(h)
+        h.send()
+        with pytest.raises(SystemExit) as emitted:
+            h.stop.main()                         # the first Stop delivers it
+        assert emitted.value.code == 2 and h.deliveries() == [("delivered", 1, A)]
+        assert _state(h.registry, A) == "busy" and h.transport == []
         return
-    h.send(B)
-    assert h.woke.wait(timeout=5)
-    assert len(h.transport) == 1 and h.deliveries() == [("pending", 0, B)]
-    assert h.natural_prompt().count("D-payload") == 1
-    assert h.deliveries() == [("delivered", 1, B)]
+    h.run_stop()
+    (turn,) = h.turns
+    assert turn["register_session"] is False and turn["container_ref"] == B
+    assert not [name for name in turn if name.startswith("previous_")]
+    assert _state(h.registry, A) == "idle" and _state(h.registry, B) is None
+    h.send()
+    _wake_and_emit_once(h)
 
 
-def test_both_move_responses_lost_arms_nothing_and_natural_turn_delivers(harness) -> None:
+def test_an_unanswered_stop_arms_nothing_and_the_next_turn_delivers(harness) -> None:
     from app.claude_wake import recover_claude_relay_wakes
 
     h = harness
     h.send()
-    h.lose = ["after", "after"]
-    _saved_move(h)
+    h.lose = ["before"]
     h.cwd[0] = B
     h.run_stop()
-    assert len(h.turns) == 2 and h.turns[0] == h.turns[1]
-    assert _state(h.registry) is None and _state(h.registry, A) == "busy"
+    assert len(h.turns) == 1 and _state(h.registry, A) == "busy"
     recover_claude_relay_wakes(h.registry, h.relay)
     assert h.transport == [] and h.deliveries() == [("pending", 0, A)]
     assert h.natural_prompt().count("D-payload") == 1
@@ -331,112 +334,46 @@ def test_late_claim_on_a_typed_prompt_keeps_the_short_budget(harness, monkeypatc
     assert h.deliveries()[0][:2] == ("claimed", 1), "late answer: committed claim, payload not emitted"
 
 
-def test_slow_move_answer_still_arms_bound_idle(harness) -> None:
-    """A moving Stop whose metadata-only move answers after 0.75 s still arms bound idle."""
+def test_refused_binding_arms_nothing(harness, monkeypatch) -> None:
     h = harness
-    h.send()
-    h.lose = ["slow"]
-    _saved_move(h)
-    h.cwd[0] = B
-    h.run_stop()
-    assert len(h.turns) == 1 and _state(h.registry) == "idle"
-    _wake_and_emit_once(h)
-
-
-def test_stop_finishes_a_saved_move_to_a_third_project(harness) -> None:
-    h = harness
-    h.send()
-    _saved_move(h, C)
-    h.cwd[0] = B
-    h.run_stop()
-    assert [t["container_ref"] for t in h.turns] == [C], "one exact leg, whatever project the session works in"
-    assert _state(h.registry) is None and h.registry._registrations[("claude-code", SID, C)].state == "idle"
-    _wake_and_emit_once(h)
-
-
-def test_working_where_another_address_lives_still_wakes_the_mailbox(harness) -> None:
-    h = harness
-    home, = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=A)
-    h.relay.turn(runtime="claude-code", session_ref=SID, container_ref=B)  # F already holds B
-    h.cwd[0] = B
-    h.run_stop()
-    assert [t["container_ref"] for t in h.turns] == [A]
-    assert _state(h.registry, A) == "idle" and _state(h.registry) is None
-    h.send(recipient=home["endpoint_id"])
-    _wake_and_emit_once(h)
-
-
-def test_refused_binding_arms_nothing_and_claims_nothing(harness, monkeypatch) -> None:
-    h = harness
-    h.send()
     monkeypatch.setattr(type(h.relay), "session_view_by_endpoint", lambda *_: None)
-    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
-    assert len(h.turns) == 1 and h.deliveries() == [("pending", 0, A)] and h.transport == []
-    assert _state(h.registry) is None
-    assert [status for _, _, status in h.registrations] == [409]
+    assert _state(h.registry, A) == "busy" and h.transport == []
+    assert {status for _, _, status in h.registrations} == {409}
 
 
 @pytest.mark.parametrize("failures", [1, 2])
-def test_bound_stop_retries_transient_lookup_once_without_replaying_idle(harness, monkeypatch, failures):
+def test_stop_retries_a_failed_lookup_once(harness, monkeypatch, failures):
     from app.claude_wake import recover_claude_registration_intents
 
     h = harness
-    delivery = h.send()
     original = type(h.relay).session_view_by_endpoint
-    observations = []
-    intent = h.registry._intent_path("claude-code", SID, B)
+    failures_left = [failures]
 
     def lookup(relay, endpoint):
-        if len(h.registrations) == 1 and not observations:
-            observations.append((
-                json.loads(intent.read_bytes()), _state(h.registry), h.acks[:], h.transport[:],
-                relay.pending_candidate(runtime="claude-code", session_ref=SID, container_ref=B),
-            ))
-        if failures_left[0]:
+        if failures_left[0] and json.loads(h.registry._intent_path(*_KEY(h)).read_bytes())["idle"]:
             failures_left[0] -= 1
             raise TimeoutError("test lookup unavailable")
         return original(relay, endpoint)
 
-    failures_left = [failures]
     monkeypatch.setattr(type(h.relay), "session_view_by_endpoint", lookup)
-    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
 
-    first, second = h.registrations
+    _busy, first, second = h.registrations
     assert first[0] == second[0]
     assert 0 < second[1] <= first[1] <= 1
     assert (first[2], second[2]) == (503, 204 if failures == 1 else 503)
-    retained, state, acks, wakes, pending = observations[0]
-    assert (retained, state, acks, wakes) == (json.loads(first[0]), None, [], [])
-    assert (pending["delivery_id"], pending["state"]) == (delivery, "pending")
+    intent = h.registry._intent_path(*_KEY(h))
     if failures == 1:
         assert not intent.exists()
+        h.send()
         _wake_and_emit_once(h)
-        assert h.acks == [(delivery, 200)]
     else:
         assert json.loads(intent.read_bytes()) == json.loads(first[0])
-        assert _state(h.registry) is None
         recover_claude_registration_intents(h.registry, h.relay)
-        assert _state(h.registry) == "busy"
-        assert h.deliveries() == [("pending", 0, A)] and h.transport == []
-
-
-def test_old_listener_runs_the_whole_legacy_stop_path(harness) -> None:
-    h = harness
-    h.capability[0] = False
-    h.send()
-    _saved_move(h)
-    h.cwd[0] = B
-    with pytest.raises(SystemExit) as emitted:
-        h.stop.main()
-    assert emitted.value.code == 2
-    # Base behavior: legacy idle, claiming pickup, busy before emit, one ACK.
-    assert h.deliveries() == [("delivered", 1, A)] and h.transport == []
-    assert h.registry._registrations[("claude-code", SID, B)].bound_endpoint_id is None
-    assert _state(h.registry) == "busy"
+        assert _state(h.registry, A) == "busy" and h.transport == []
 
 
 @pytest.mark.parametrize("path", ["immediate", "periodic"])
@@ -444,7 +381,7 @@ def test_old_listener_runs_the_whole_legacy_stop_path(harness) -> None:
 def test_generation_change_between_scope_read_and_final_pending_read_never_wakes(
     harness, path, relay_admission_clock, monkeypatch,
 ) -> None:
-    """E moves B -> C -> B (generation g+2) after the worker read g, before the final pending read."""
+    """E moves A -> C -> A (generation g+2) after the worker read g, before the final pending read."""
     import app.claude_wake as wake
     from app.claude_wake import recover_claude_relay_wakes, schedule_claude_relay_wake
     from storage import sqlite_queue
@@ -454,20 +391,18 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
     native_time = sqlite_queue.time
     native_writer = storage._begin_relay_immediate
 
-    _saved_move(h)
-    h.cwd[0] = B
-    # The metadata-only move and registration's mark_active are separate writes.
-    with relay_admission_clock(storage, expected_admissions=2):
+    # Busy, the read and idle are separate writes.
+    with relay_admission_clock(storage, expected_admissions=3):
         h.run_stop()
         register_statuses = [status for _, _, status in h.registrations]
-        assert (h.turn_statuses, register_statuses) == ([200], [204])
-        assert _state(h.registry) == "idle"
+        assert (h.turn_statuses, register_statuses) == ([200], [204, 204])
+        assert _state(h.registry, A) == "idle"
     assert sqlite_queue.time is native_time
     assert storage._begin_relay_immediate == native_writer
     wake.stop_claude_relay_wake_admission(h.registry)   # keep the send from scheduling its own wake
-    h.send(B)
+    h.send()
     wake._closing_registries.discard(h.registry)
-    endpoint = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=B,
+    endpoint = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=A,
                                      include_inactive=True)[0]["endpoint_id"]
     move_statuses, pending_reads = [], []
     pending_candidate = storage.relay_pending_candidate
@@ -488,11 +423,12 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
         def session_view_by_endpoint(self, endpoint_id):
             view = self._inner.session_view_by_endpoint(endpoint_id)
             g = view["scope_generation"]
-            for src, dst, gen in ((B, C, g), (C, B, g + 1)):
+            for src, dst, gen in ((A, C, g), (C, A, g + 1)):
                 assert sqlite_queue.time is native_time
                 assert storage._begin_relay_immediate == native_writer
                 moved = self._inner.turn(
-                    runtime="claude-code", session_ref=SID, container_ref=dst, max_chars=1,
+                    runtime="claude-code", session_ref=SID, session_namespace=h.common["SESSION_NAMESPACE"],
+                    container_ref=dst, max_chars=1,
                     previous_container_ref=src, previous_endpoint_id=endpoint,
                     previous_scope_generation=gen,
                 )
@@ -501,14 +437,15 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
 
     relay = MovesBetweenReads(h.relay)
     if path == "immediate":
-        candidate = h.relay.pending_candidate(runtime="claude-code", session_ref=SID, container_ref=B)
+        candidate = h.relay.pending_candidate(runtime="claude-code", session_ref=SID, container_ref=A,
+                                              session_namespace=h.common["SESSION_NAMESPACE"])
         pending_reads.clear()
         worker = schedule_claude_relay_wake({
             "recipient": "claude-code:" + SID,
             "deliveries": [{"delivery_id": candidate["delivery_id"], "state": "pending",
                             "recipient_endpoint_id": endpoint, "recipient_runtime": "claude-code",
-                            "recipient_session_ref": SID, "recipient_container_ref": B}],
-        }, {"container_ref": B}, registry=h.registry, relay_service=relay)
+                            "recipient_session_ref": SID, "recipient_container_ref": A}],
+        }, {"container_ref": A}, registry=h.registry, relay_service=relay)
         assert worker is not None
         worker.join(timeout=5)
     else:
@@ -524,11 +461,10 @@ def test_generation_change_between_scope_read_and_final_pending_read_never_wakes
 
 def test_bound_readiness_tracks_scope_generation_in_api_and_dashboard(harness, client, monkeypatch):
     h = harness
-    _saved_move(h)
     h.cwd[0] = B
     h.run_stop()
     monkeypatch.setattr(client.app.state, "claude_wake_registry", h.registry)
-    scope = {"runtime": "claude-code", "session_ref": SID, "container_ref": B}
+    scope = {"runtime": "claude-code", "session_ref": SID, "container_ref": A}
     endpoint, = h.relay.list_sessions(**scope)
     eid, generation = endpoint["endpoint_id"], endpoint["scope_generation"]
 
@@ -541,83 +477,65 @@ def test_bound_readiness_tracks_scope_generation_in_api_and_dashboard(harness, c
         )]
 
     assert readiness() == ["ready", "ready"]
-    for source, target, expected in ((B, C, generation), (C, B, generation + 1)):
-        h.relay.turn(**{**scope, "container_ref": target}, max_chars=1,
+    for source, target, expected in ((A, C, generation), (C, A, generation + 1)):
+        h.relay.turn(**{**scope, "container_ref": target}, session_namespace=h.common["SESSION_NAMESPACE"], max_chars=1,
                      previous_container_ref=source, previous_endpoint_id=eid,
                      previous_scope_generation=expected)
     assert readiness() == ["unknown", "unknown"]
 
 
-def test_retargeted_unreachable_wake_leaves_old_scope_endpoint_active(harness, monkeypatch):
+def test_an_unreachable_wake_leaves_another_address_active(harness, monkeypatch):
     from app.claude_wake import drain_claude_relay_wakes
     from app.dependencies import dispatch_relay_wake
 
     h = harness
-    h.send()
-    _saved_move(h)
-    h.cwd[0] = B
     h.run_stop()
-    endpoint = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=B)[0]["endpoint_id"]
-    h.relay.turn(runtime="claude-code", session_ref=SID, container_ref=A, max_chars=1)
-    candidate = h.relay.pending_candidate(runtime="claude-code", session_ref=SID, container_ref=B)
+    other = _older_address(h)
     monkeypatch.setattr("app.claude_wake.claude_wake_transport", lambda *args: h.transport.append(args) or "unreachable")
-    dispatch_relay_wake(
-        {"deliveries": [{**candidate, "recipient_endpoint_id": endpoint, "recipient_runtime": "claude-code",
-                         "recipient_session_ref": SID, "recipient_container_ref": A}]},
-        {"container_ref": A}, relay_service=h.relay, registry=h.registry, codex_registry=None,
-    )
+    h.send(recipient=h.common["session_mailbox"](SID)[1])
     drain_claude_relay_wakes(h.registry)
-    old_scope, = h.relay.list_sessions(runtime="claude-code", session_ref=SID, container_ref=A)
-    assert old_scope["endpoint_id"] != endpoint and old_scope["destination_health"] == "active"
-    assert len(h.transport) == 1 and _state(h.registry) == "unreachable"
+    states = {row["endpoint_id"]: row["destination_health"] for project in (A, B) for row in h.relay.list_sessions(
+        runtime="claude-code", session_ref=SID, container_ref=project, include_inactive=True)}
+    assert states[other] == "active" and len(states) == 2
+    assert len(h.transport) == 1 and _state(h.registry, A) == "unreachable"
 
 
-def test_legacy_pin_is_the_mailbox(harness) -> None:
+def test_older_hook_state_without_a_mailbox_learns_it_on_the_next_prompt(harness) -> None:
     h = harness
     path = Path(h.common["SESSIONS_DIR"]) / f"{SID}.json"
-    state = json.loads(path.read_text(encoding="utf-8"))
-    for key in ("last_confirmed_container_ref", "last_confirmed_endpoint_id", "last_confirmed_scope_generation"):
-        state.pop(key, None)
-    state["container_ref"] = A                   # older hook state: pin only
-    path.write_text(json.dumps(state), encoding="utf-8")
+    path.write_text(json.dumps({"container_ref": A}), encoding="utf-8")
     h.cwd[0] = B
+    h.natural_prompt()
+    assert h.common["session_mailbox"](SID)[0] == A
     h.run_stop()
-    assert [t["container_ref"] for t in h.turns] == [A]
-    assert _state(h.registry, A) == "idle" and _state(h.registry) is None
+    assert _state(h.registry, A) == "idle" and _state(h.registry, B) is None
     h.send()
     _wake_and_emit_once(h)
 
 
-def test_return_trip_refreshes_binding_and_wake_delivers_once(harness) -> None:
-    """Bound at B/g, then ordinary turns work in C and B again: the address and binding stay."""
+def test_work_across_projects_keeps_one_wakeable_mailbox(harness) -> None:
     h = harness
-    _saved_move(h)
-    h.cwd[0] = B
-    h.run_stop()                                   # move-time Stop binds E at B/g
-    g = h.registry._registrations[("claude-code", SID, B)].bound_scope_generation
-    for container in (C, B):                       # the mailbox stays in B
+    mailbox = h.common["session_mailbox"](SID)
+    for container in (B, C, A, C):
         h.cwd[0] = container
         h.natural_prompt()
         h.run_stop()
-    row = h.registry._registrations[("claude-code", SID, B)]
-    assert (row.state, row.bound_scope_generation) == ("idle", g)
-    h.send(B)
-    assert h.woke.wait(timeout=5)
-    assert len(h.transport) == 1
-    assert h.natural_prompt().count("D-payload") == 1
-    assert h.deliveries() == [("delivered", 1, B)]
+        assert h.common["session_mailbox"](SID) == mailbox
+    row = _row(h.registry)
+    assert (row.state, row.container_ref, row.bound_endpoint_id, row.bound_scope_generation) == ("idle", *mailbox)
+    h.send()
+    _wake_and_emit_once(h)
 
 
 def test_credential_loss_close_removes_a_valid_bound_row(harness) -> None:
     h = harness
-    _saved_move(h)
     h.cwd[0] = B
-    h.run_stop()                                   # bound idle row at B
-    assert h.registry._registrations[("claude-code", SID, B)].bound_endpoint_id is not None
-    admitted, _ = h.common["_captured_wake_admission"](SID, B)
+    h.run_stop()
+    assert _row(h.registry).bound_endpoint_id is not None
+    admitted, _ = h.common["_captured_wake_admission"](SID, A)
     assert admitted is True
-    assert h.common["close_claude_wake"](SID, B, credential_loss=True) is True
-    assert ("claude-code", SID, B) not in h.registry._registrations
+    assert h.common["close_claude_wake"](SID, credential_loss=True) is True
+    assert _row(h.registry) is None
 
 
 @pytest.mark.parametrize("bound", [
@@ -633,7 +551,7 @@ def test_hook_admission_reader_rejects_malformed_bound_rows(tmp_path, monkeypatc
     common = _load_claude_hook("common", monkeypatch)
     monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", tmp_path)
     row = {"runtime": "claude-code", "session_ref": SID, "container_ref": B, **CRED, "generation": 1,
-           "expires_at": 1e18, "idle": True, "state": "idle", "delivery_id": None, "attempted_at": None}
+           "session_namespace": common.SESSION_NAMESPACE, "expires_at": 1e18, "idle": True, "state": "idle", "delivery_id": None, "attempted_at": None}
     path = tmp_path / "capabilities.json"
     path.write_text(json.dumps({"version": 1, "registrations": [{**row, **bound}]}), encoding="utf-8")
     assert common._captured_wake_admission(SID, B) == (False, None)

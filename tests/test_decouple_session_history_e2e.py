@@ -393,8 +393,6 @@ def test_gate_a_raw_history_has_no_semantic_activation(
         }
         hook.resolve_container_ref = lambda *_args: CONTAINER
         hook.derive_actor_ref = lambda *_: "hook-actor"
-        hook.get_pending_relay_close_batch = lambda *_args: ([], 0)
-        hook.complete_relay_closes = lambda *_args, **_kwargs: True
         hook.discover_work_refs = lambda *_args: hook._common.WorkRefDiscovery(
             ("feature:hook-gate",)
         )

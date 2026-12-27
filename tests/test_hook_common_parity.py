@@ -31,9 +31,9 @@ def test_atomic_state_reader_keeps_coherent_snapshot_during_replacement(module, 
     monkeypatch.setattr(module, "SESSIONS_DIR", tmp_path)
     before = {"container_ref": "git:例/old", "relay_turn_intent": {"runtime": "codex"}}
     after = {"container_ref": "git:例/new"}
-    assert module._write_session_state_locked("session", before)
+    assert module._update_session_state("session", lambda _: before)
     with module._open_atomic_state_file(tmp_path / "session.json") as reader:
-        assert module._write_session_state_locked("session", after)
+        assert module._update_session_state("session", lambda _: after)
         assert json.loads(reader.read()) == before
         assert module._read_session_state("session") == after
     assert reader.closed
@@ -300,9 +300,8 @@ def test_atomic_state_native_failure_closes_only_owned_resource(module, failure_
 @pytest.mark.parametrize("module", (cc_common, codex_common))
 @pytest.mark.parametrize("phase", ("temporary_write", "atomic_replace"))
 @pytest.mark.parametrize("mode", ("native_codes", "noninteger_codes", "stderr_failure"))
-@pytest.mark.parametrize("writer", ("locked", "update"))
 def test_session_state_write_failure_is_sanitized_and_preserves_state(
-    module, phase, mode, writer, tmp_path, monkeypatch, capsys,
+    module, phase, mode, tmp_path, monkeypatch, capsys,
 ):
     from types import SimpleNamespace
 
@@ -331,10 +330,7 @@ def test_session_state_write_failure_is_sanitized_and_preserves_state(
     if mode == "stderr_failure":
         monkeypatch.setattr(module, "sys", SimpleNamespace(**dict(vars(module.sys), stderr=BrokenStderr())))
 
-    if writer == "update":
-        assert module.pin_container("private-session", "git:example.test/repo") is False
-    else:
-        assert module._write_session_state_locked("private-session", {"new": "private-marker"}) is False
+    assert module.pin_container("private-session", "git:example.test/repo") is False
     assert canonical.read_text(encoding="utf-8") == '{"old":true}'
     assert list(tmp_path.glob("*.tmp")) == []
     output = capsys.readouterr()
@@ -814,7 +810,7 @@ def test_old_writer_context_overwrite_cannot_reuse_cache_association(
             "https://example.test/other.git\n" if command[1] == "remote" else "fresh actor\n"})()
 
     monkeypatch.setattr(module.subprocess, "run", run)
-    resolved = module.resolve_container_ref(str(tmp_path), session, True, False)
+    resolved = module.resolve_container_ref(str(tmp_path), session, True)
     assert resolved == "git:example.test/other"
     assert calls == ["remote"]
     assert module.derive_actor_ref(str(tmp_path), session, resolved) == "fresh actor"
@@ -851,18 +847,18 @@ def test_refused_cache_association_stays_untrusted_until_locked_publication(
     lock = module._acquire_session_lock(session)
     assert lock is not None
     try:
-        assert module.resolve_container_ref(str(tmp_path), session, True, False) == scope
+        assert module.resolve_container_ref(str(tmp_path), session, True) == scope
         assert module.derive_actor_ref(str(tmp_path), session, scope) == "fresh actor"
         assert module._read_session_state(session) == before
     finally:
         module._release_session_lock(lock)
     assert calls == ["remote", "config"]
-    assert module.resolve_container_ref(str(tmp_path), session, True, False) == scope
+    assert module.resolve_container_ref(str(tmp_path), session, True) == scope
     assert calls == ["remote", "config", "remote"]
     assert module._read_session_state(session)["identity_container_ref"] == {
         "container_ref": scope, **context,
     }
-    assert module.resolve_container_ref(str(tmp_path), session, True, False) == scope
+    assert module.resolve_container_ref(str(tmp_path), session, True) == scope
     assert calls == ["remote", "config", "remote"]
 
 

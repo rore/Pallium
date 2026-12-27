@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-import re
 import sys
 import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
@@ -27,8 +27,8 @@ class PalliumContext:
     actor_ref: str | None = None
     agent_ref: str | None = None
     visibility: str | None = None
-    # The calling session's own endpoint and generation, when a Relay write must check them.
-    relay_endpoint: tuple[str, int] | None = None
+    # The host profile this server runs in; None for an intentional hookless setup.
+    session_namespace: str | None = None
 
     @property
     def is_configured(self) -> bool:
@@ -74,6 +74,20 @@ def _canonicalize_container_ref(value: str | None) -> str | None:
     # server and this MCP boundary share one definition. Kept for existing
     # imports/tests that reference this name.
     return canonicalize_container_ref(value)
+
+
+_PROFILE_FOLDERS = {"claude-code": ("CLAUDE_CONFIG_DIR", ".claude"), "codex": ("CODEX_HOME", ".codex")}
+
+
+def host_namespace(runtime: str | None) -> str | None:
+    """Hash of the profile folder of the host that started this process. The hooks make the same one."""
+    if runtime not in _PROFILE_FOLDERS:
+        return None
+    variable, default = _PROFILE_FOLDERS[runtime]
+    folder = os.environ.get(variable) or os.path.join(Path.home(), default)
+    if os.path.isabs(folder):  # A relative one stays as written: the working folder must not decide.
+        folder = os.path.realpath(folder)
+    return hashlib.sha256(os.path.normcase(folder).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _ancestor_pids() -> list[int]:
@@ -139,66 +153,6 @@ def _host_claude_session(socket: str) -> str | None:
             _claude_host_pid[socket], session = found[0]
             return session
     return None
-
-
-def _hook_state_dir() -> Path:
-    return Path.home() / ".pallium" / "hooks" / "state"
-
-
-def _follows_mailbox(agent_ref: str | None) -> bool:
-    """Whether hooks, not a configured scope or session, say where this Claude session is addressed."""
-    return agent_ref == "claude-code" and not any(
-        os.environ.get(name) is not None for name in ("PALLIUM_CONTAINER_REF", "PALLIUM_THREAD_REF")
-    )
-
-
-def claude_mailbox_context(
-    ctx: PalliumContext, runtime: str | None, session_ref: str | None,
-) -> tuple[PalliumContext, str | None]:
-    """The scope of this Claude session's one mailbox, with the exact endpoint every write must still find.
-
-    Hooks save it when a turn is confirmed. The project the session works in does not matter.
-    """
-    if not _follows_mailbox(ctx.agent_ref) or not (ctx.thread_ref or os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")):
-        return ctx, None
-    if runtime != "claude-code" or not session_ref or session_ref != ctx.thread_ref:
-        return ctx, (
-            "Error: the runtime and session must be this session's own. Copy agent_ref and thread_ref "
-            "from the injected Pallium scope. Nothing was sent or changed."
-        )
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", session_ref):
-        return ctx, None  # Hooks keep no state for it.
-    from core.claude_wake import _open_atomic_state_file
-
-    state = None
-    for attempt in range(3):
-        if attempt:
-            time.sleep(0.02)
-        try:
-            with _open_atomic_state_file(_hook_state_dir() / "sessions" / f"{session_ref}.json") as stream:
-                state = json.loads(stream.read())
-            break
-        except FileNotFoundError:
-            return ctx, None  # No hooks: this call may be what creates the address.
-        except (OSError, ValueError):
-            continue
-    unsure = (
-        "Error: this session's Relay mailbox is not confirmed. Nothing was sent or claimed. "
-        "Retry after the next prompt."
-    )
-    if not isinstance(state, dict) or state.get("mailbox_lost"):
-        return ctx, unsure
-    container_ref = state.get("last_confirmed_container_ref")
-    endpoint_id = state.get("last_confirmed_endpoint_id")
-    generation = state.get("last_confirmed_scope_generation")
-    # Where hooks run, only their first answered turn creates the address.
-    if not (
-        isinstance(container_ref, str) and container_ref and isinstance(endpoint_id, str)
-        and re.fullmatch(r"relay-session-[0-9a-f]{32}", endpoint_id)
-        and type(generation) is int and generation >= 0
-    ):
-        return ctx, unsure
-    return replace(ctx, container_ref=container_ref, relay_endpoint=(endpoint_id, generation)), None
 
 
 def _runtime_thread_ref(agent_ref: str | None) -> str | None:
@@ -307,6 +261,7 @@ def resolve_context(
             actor_ref=hermes_request.context.actor_ref,
             agent_ref="hermes",
             visibility=hermes_request.context.visibility,
+            session_namespace=hermes_request.context.session_namespace,
         )
 
     resolved_agent = agent_ref if agent_ref is not None else os.environ.get("PALLIUM_AGENT_REF")
@@ -318,6 +273,10 @@ def resolve_context(
         actor_ref=actor_ref if actor_ref is not None else os.environ.get("PALLIUM_ACTOR_REF"),
         agent_ref=resolved_agent,
         visibility=visibility if visibility is not None else os.environ.get("PALLIUM_VISIBILITY"),
+        # Setup writes neither variable. They mark a hookless setup, which keeps finding its session by project.
+        session_namespace=None if os.environ.get("PALLIUM_CONTAINER_REF") is not None or (
+            resolved_agent != "codex" and os.environ.get("PALLIUM_THREAD_REF") is not None
+        ) else host_namespace(resolved_agent),
     )
 
 _RELAY_CONTAINER_REF_MAX_CHARS = 512

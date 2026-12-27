@@ -47,6 +47,7 @@ def _name(client, data, alias, session="role-session", replace=False):
         "runtime": "hermes", "session_ref": session,
         "container_ref": data["scope"]["container_ref"],
         "alias": alias, "replace_existing": replace,
+        "session_namespace": hashlib.sha256(data["ctx"].profile_name.encode()).hexdigest(),
     })
     assert response.status_code == 200, response.text
 

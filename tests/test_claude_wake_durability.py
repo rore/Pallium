@@ -36,9 +36,10 @@ def _intent_path(
     root: Path,
     session_ref: str,
     container_ref: str = PAYLOAD["container_ref"],
+    session_namespace: str | None = None,
 ) -> Path:
     identity = json.dumps(
-        ["claude-code", session_ref, container_ref],
+        ["claude-code", session_ref, container_ref] + ([session_namespace] if session_namespace else []),
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -48,14 +49,22 @@ def _intent_path(
 
 
 def _write_intent(root: Path, payload: dict, intent_id: str) -> None:
-    path = _intent_path(root, payload["session_ref"], payload["container_ref"])
+    path = _intent_path(root, payload["session_ref"], payload["container_ref"], payload.get("session_namespace"))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({**payload, "intent_id": intent_id}), encoding="utf-8")
 
 
 def _register(registry: ClaudeWakeRegistry, root: Path, payload: dict, intent_id: str) -> bool:
     _write_intent(root, payload, intent_id)
-    return registry.register(**payload, intent_id=intent_id)
+    return registry.register(**payload, intent_id=intent_id, verify_binding=lambda **_: True)
+
+
+def _own(common, payload: dict = PAYLOAD) -> dict:
+    """The payload as this hook sends it for its own session, whose mailbox it knows."""
+    known = payload["session_ref"], (payload["container_ref"], ENDPOINT_ID, 0)
+    common.session_mailbox = lambda session_ref: known[1] if session_ref == known[0] else None
+    return {**payload, "session_namespace": common.SESSION_NAMESPACE,
+            "bound_endpoint_id": ENDPOINT_ID, "bound_scope_generation": 0}
 
 
 @pytest.mark.parametrize("phase", ["mkdir", "temporary_write", "atomic_replace"])
@@ -182,10 +191,10 @@ def test_open_canonical_reader_preserves_snapshot_through_http_wake_and_ack(
     assert snapshots == [previous]
 
 
-def _modern_admission_fixture(root: Path) -> ClaudeWakeRegistry:
+def _modern_admission_fixture(root: Path, payload: dict = PAYLOAD) -> ClaudeWakeRegistry:
     """Persist the modern row shape; hosted tests do not require Git history."""
     registry = ClaudeWakeRegistry(state_dir=root)
-    assert _register(registry, root, PAYLOAD, "A")
+    assert _register(registry, root, payload, "A")
     path = root / "capabilities.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw["registrations"][0]["admission_id"] = "A"
@@ -240,26 +249,31 @@ def test_compatibility_writer_keeps_legacy_rows_and_disables_deferred_publicatio
     registry = ClaudeWakeRegistry(state_dir=tmp_path)
     assert _register(registry, tmp_path, PAYLOAD, "legacy")
     assert "admission_id" not in json.loads((tmp_path / "capabilities.json").read_text())["registrations"][0]
-    registry = _modern_admission_fixture(tmp_path)
+    (tmp_path / "capabilities.json").unlink()
     common = _load_claude_hook("common", monkeypatch)
+    registry = _modern_admission_fixture(tmp_path, _own(common))
     monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", tmp_path)
     monkeypatch.setattr(common, "CLAUDE_WAKE_INTENTS_DIR", tmp_path / "intents")
     monkeypatch.setattr(common, "_wake_binding_matches_service", lambda: True)
     written = []
     monkeypatch.setattr(common, "_write_wake_intent", lambda payload: written.append(payload) or False)
-    assert common.close_claude_wake(PAYLOAD["session_ref"], PAYLOAD["container_ref"], credential_loss=True) is False
+    assert common.close_claude_wake(PAYLOAD["session_ref"], credential_loss=True) is False
     assert len(written) == 1 and written[0]["expected_admission_id"] == "A"
     assert not list((tmp_path / "intents").glob("revoke-*.json"))
-    assert registry.probe(**{key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")}, transport=lambda *_: True)
+    assert registry.attempt(**{key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")},
+                            recipient_endpoint_id=ENDPOINT_ID, recipient_scope_generation=0,
+                            transport=lambda *_: True).outcome == "accepted"
 
 
 def test_compatibility_qualified_close_preserves_replacement_and_pending_intent(tmp_path, monkeypatch):
     from tests.test_claude_code_integration import _load_claude_hook
     import core.claude_wake as wake
 
+    common = _load_claude_hook("common", monkeypatch)
+    own = _own(common)
     canonical = tmp_path / "capabilities.json"
     temporary = tmp_path / "capabilities.json.tmp"
-    intent_path = _intent_path(tmp_path, PAYLOAD["session_ref"])
+    intent_path = _intent_path(tmp_path, PAYLOAD["session_ref"], session_namespace=common.SESSION_NAMESPACE)
     phases = []
     original_write, original_replace = Path.write_text, wake._replace_atomic_state_file
     original_acquire = wake._acquire_intent_lock
@@ -301,24 +315,23 @@ def test_compatibility_qualified_close_preserves_replacement_and_pending_intent(
     monkeypatch.setattr(wake, "_acquire_intent_lock", acquire)
     monkeypatch.setattr(Path, "write_text", write)
 
-    registry = _modern_admission_fixture(tmp_path)
-    common = _load_claude_hook("common", monkeypatch)
+    registry = _modern_admission_fixture(tmp_path, own)
     monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", tmp_path)
     monkeypatch.setattr(common, "CLAUDE_WAKE_INTENTS_DIR", tmp_path / "intents")
     monkeypatch.setattr(common, "_wake_binding_matches_service", lambda: True)
-    _write_intent(tmp_path, {**PAYLOAD, "token": "new-token"}, "B")
-    intent = _intent_path(tmp_path, PAYLOAD["session_ref"])
+    _write_intent(tmp_path, {**own, "token": "new-token"}, "B")
+    intent = intent_path
     pending = intent.read_bytes()
-    assert common.close_claude_wake(PAYLOAD["session_ref"], PAYLOAD["container_ref"], credential_loss=True) is False
+    assert common.close_claude_wake(PAYLOAD["session_ref"], credential_loss=True) is False
     assert intent.read_bytes() == pending
     assert not list((tmp_path / "intents").glob("revoke-*.json"))
 
-    assert registry.register(**{**PAYLOAD, "token": "new-token"}, intent_id="B")
+    assert registry.register(**{**own, "token": "new-token"}, intent_id="B", verify_binding=lambda **_: True)
+    scope = {key: own[key] for key in ("runtime", "session_ref", "container_ref", "session_namespace")}
     intent.write_text(json.dumps({
-        **{key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")},
-        "intent_id": "old-close", "closed": True, "expected_admission_id": "A",
+        **scope, "intent_id": "old-close", "closed": True, "expected_admission_id": "A",
     }), encoding="utf-8")
-    assert not registry.close(**{key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")}, intent_id="old-close")
+    assert not registry.close(**scope, intent_id="old-close")
     tokens = []
     original_attempt = registry.attempt
 
@@ -329,7 +342,11 @@ def test_compatibility_qualified_close_preserves_replacement_and_pending_intent(
 
     monkeypatch.setattr(registry, "attempt", attempt)
     try:
-        assert registry.probe(**{key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")}, transport=lambda _path, token: tokens.append(token) or True), phases
+        assert registry.attempt(
+            **{key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")},
+            recipient_endpoint_id=ENDPOINT_ID, recipient_scope_generation=0,
+            transport=lambda _path, token: tokens.append(token) or True,
+        ).outcome == "accepted", phases
     finally:
         (tmp_path / "canonical-publication-diagnostics.json").write_text(json.dumps(phases), encoding="utf-8")
     assert tokens == ["new-token"]
@@ -415,15 +432,18 @@ def test_hook_writes_intent_before_loopback_and_keeps_it_after_ambiguous_failure
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "/missing/claude.sock")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "test-token")
 
+    _own(common, {**PAYLOAD, "session_ref": "session-hook"})
+    intent = _intent_path(tmp_path, "session-hook", session_namespace=common.SESSION_NAMESPACE)
+
     def open_request(request, **_kwargs):
         body = json.loads(request.data.decode("utf-8"))
-        assert _intent_path(tmp_path, "session-hook").exists()
+        assert intent.exists()
         assert body["intent_id"]
         raise TimeoutError("ambiguous")
 
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request))
-    assert not common.register_claude_wake("session-hook", "git:example/repo", idle=True)
-    saved = json.loads(_intent_path(tmp_path, "session-hook").read_text(encoding="utf-8"))
+    assert not common.register_claude_wake("session-hook", idle=True)
+    saved = json.loads(intent.read_text(encoding="utf-8"))
     assert saved["idle"] is True and isinstance(saved["intent_id"], str)
 
 
@@ -436,15 +456,16 @@ def test_hook_replace_failure_cleans_credentials_before_loopback(tmp_path: Path,
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "/missing/claude.sock")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "test-token")
     opener_calls: list[bool] = []
+    _own(common, {**PAYLOAD, "session_ref": "replace-failure"})
     def fail_replace(source, _target):
         assert Path(source).exists()
         raise OSError("replace failed")
 
     monkeypatch.setattr(common.os, "replace", fail_replace)
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_: opener_calls.append(True) or pytest.fail("write-ahead failure must not loop back"))
-    assert not common.register_claude_wake("replace-failure", "git:example/repo", idle=True)
+    assert not common.register_claude_wake("replace-failure", idle=True)
     assert opener_calls == [] and list((tmp_path / "intents").glob("*.tmp")) == []
-    assert not _intent_path(tmp_path, "replace-failure").exists()
+    assert not _intent_path(tmp_path, "replace-failure", session_namespace=common.SESSION_NAMESPACE).exists()
     restarted = ClaudeWakeRegistry(state_dir=tmp_path)
     restarted.recover_intents()
     assert restarted.recovery_candidates() == []
@@ -642,6 +663,7 @@ def test_restricted_resume_fences_inflight_until_normal_turn_ack(
     from threading import get_ident
     from storage import sqlite_queue
     from tests.test_claude_code_integration import _load_claude_hook
+    from tests.test_claude_wake_registration import _open_mailbox
     from tests.test_codex_wake_retry_edges import _observe_relay_busy_acquisition
 
     _observe_relay_busy_acquisition(client.app.state.pallium_service._storage, monkeypatch, request, tmp_path)
@@ -663,7 +685,7 @@ def test_restricted_resume_fences_inflight_until_normal_turn_ack(
     scope = {"container_ref": "git:example/repo"}
     session_ref = "restricted-inflight"
     assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).status_code == 200
-    assert client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": session_ref, **scope}).status_code == 200
+    _open_mailbox(client, common, session_ref, scope["container_ref"])
     sent = client.post("/relay/messages", json={
         "sender_runtime": "codex", "sender_session_ref": "sender",
         "recipient": "claude-code:" + session_ref, "payload": "Pending in-flight work.", **scope,
@@ -688,28 +710,28 @@ def test_restricted_resume_fences_inflight_until_normal_turn_ack(
 
     with monkeypatch.context() as setup:
         setup.setattr(storage, "relay_mark_active", setup_mark_active)
-        assert common.register_claude_wake(session_ref, scope["container_ref"], idle=True)
+        assert common.register_claude_wake(session_ref, idle=True)
     assert storage.relay_mark_active == native_mark_active and sqlite_queue.time is native_queue_time
     assert time.monotonic is native_monotonic
     native_calls = []
     attempt = registry.attempt(
         runtime="claude-code", session_ref=session_ref, container_ref=scope["container_ref"],
         delivery_id=delivery["delivery_id"], recipient_endpoint_id=delivery["recipient_endpoint_id"],
-        transport=lambda *_: native_calls.append(True) or (native_outcome == "accepted"),
+        recipient_scope_generation=0, transport=lambda *_: native_calls.append(True) or (native_outcome == "accepted"),
     )
     assert attempt.outcome == native_outcome and native_calls == [True]
     monkeypatch.delenv("CLAUDE_CODE_MESSAGING_TOKEN")
-    assert not common.register_claude_wake(session_ref, scope["container_ref"])
+    assert not common.register_claude_wake(session_ref)
     restarted = ClaudeWakeRegistry(state_dir=wake_dir)
     restarted.recover_intents()
     assert restarted.state_for(
         recipient_endpoint_id=delivery["recipient_endpoint_id"], session_ref=session_ref,
-        container_ref=scope["container_ref"],
+        container_ref=scope["container_ref"], scope_generation=0,
     ) == "wake_inflight"
     assert restarted.attempt(
         runtime="claude-code", session_ref=session_ref, container_ref=scope["container_ref"],
         delivery_id=delivery["delivery_id"], recipient_endpoint_id=delivery["recipient_endpoint_id"],
-        transport=lambda *_: pytest.fail("second native attempt"),
+        recipient_scope_generation=0, transport=lambda *_: pytest.fail("second native attempt"),
     ).outcome == "deferred"
 
     prompt = _load_claude_hook("user_prompt_submit", monkeypatch)
@@ -729,7 +751,6 @@ def test_restricted_resume_fences_inflight_until_normal_turn_ack(
     monkeypatch.setattr(prompt, "resolve_container_ref", lambda *_: scope["container_ref"])
     monkeypatch.setattr(prompt, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(prompt, "check_dedup", lambda *_: False)
-    monkeypatch.setattr(prompt, "get_pending_relay_close_batch", lambda *_: ([], 0))
     monkeypatch.setattr(prompt, "pallium_request", lambda *_a, **_k: pytest.fail("short prompt should not query memory"))
     with pytest.raises(SystemExit) as exit_info:
         prompt.main()
@@ -740,7 +761,7 @@ def test_restricted_resume_fences_inflight_until_normal_turn_ack(
     after_ack = ClaudeWakeRegistry(state_dir=wake_dir)
     assert after_ack.state_for(
         recipient_endpoint_id=delivery["recipient_endpoint_id"], session_ref=session_ref,
-        container_ref=scope["container_ref"],
+        container_ref=scope["container_ref"], scope_generation=0,
     ) == "busy"
     assert native_calls == [True]
 
@@ -783,7 +804,7 @@ def test_close_preserves_intent_replaced_after_validation(tmp_path: Path, monkey
     original = registry._delete_intent_locked
     def replace_then_delete(runtime, session_ref, container_ref, expected_intent_id) -> bool:
         path.write_text(json.dumps({**PAYLOAD, "token": "new", "intent_id": "new"}), encoding="utf-8")
-        return original(runtime, session_ref, container_ref, expected_intent_id)
+        return original(runtime, session_ref, container_ref, expected_intent_id=expected_intent_id)
     monkeypatch.setattr(registry, "_delete_intent_locked", replace_then_delete)
     assert registry.close(**{key: closed[key] for key in ("runtime", "session_ref", "container_ref", "intent_id")})
     assert json.loads(path.read_text(encoding="utf-8"))["intent_id"] == "new"
@@ -1170,24 +1191,24 @@ def test_session_end_outage_preserves_newer_registration_intent(tmp_path: Path, 
     state_dir = tmp_path / "wake"
     monkeypatch.setenv("PALLIUM_CLAUDE_WAKE_DIR", str(state_dir))
     registry = ClaudeWakeRegistry(state_dir=state_dir)
-    assert _register(registry, state_dir, PAYLOAD, "open")
     session_end = _load_claude_hook("session_end", monkeypatch)
     common = sys.modules["common"]
+    own = _own(common)
+    assert _register(registry, state_dir, own, "open")
     monkeypatch.setattr(session_end, "read_hook_input", lambda: {"session_id": PAYLOAD["session_ref"], "cwd": str(tmp_path)})
-    monkeypatch.setattr(session_end, "resolve_container_ref", lambda *_: PAYLOAD["container_ref"])
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError())))
     session_end.main()
-    closed_path = _intent_path(state_dir, PAYLOAD["session_ref"])
+    closed_path = _intent_path(state_dir, PAYLOAD["session_ref"], session_namespace=common.SESSION_NAMESPACE)
     closed = json.loads(closed_path.read_text(encoding="utf-8"))
     assert closed["closed"] is True
 
     restarted = ClaudeWakeRegistry(state_dir=state_dir)
-    newer = {**PAYLOAD, "token": "new-token"}
+    newer = {**own, "token": "new-token"}
     original_delete = restarted._delete_intent_locked
 
-    def replace_closed_intent(runtime, session_ref, container_ref, expected_intent_id) -> bool:
+    def replace_closed_intent(*scope, expected_intent_id) -> bool:
         _write_intent(state_dir, newer, "newer")
-        return original_delete(runtime, session_ref, container_ref, expected_intent_id)
+        return original_delete(*scope, expected_intent_id=expected_intent_id)
 
     monkeypatch.setattr(restarted, "_delete_intent_locked", replace_closed_intent)
     restarted.recover_intents()
@@ -1204,13 +1225,16 @@ def test_new_publisher_waits_for_registry_compare_delete(
 ) -> None:
     state_dir = tmp_path / "wake"
     registry = ClaudeWakeRegistry(state_dir=state_dir)
-    old_intent = {**PAYLOAD, "intent_id": "older"}
-    newer = {**PAYLOAD, "token": "new-token", "intent_id": "newer", "idle": False}
+    # The child's own profile: its home, set below, has no Claude folder override.
+    namespace = hashlib.sha256(os.path.normcase(os.path.realpath(tmp_path / ".claude")).encode()).hexdigest()
+    own = {**PAYLOAD, "session_namespace": namespace, "bound_endpoint_id": ENDPOINT_ID, "bound_scope_generation": 0}
+    old_intent = {**own, "intent_id": "older"}
+    newer = {**own, "token": "new-token", "intent_id": "newer", "idle": False}
     _write_intent(state_dir, old_intent, "older")
     (state_dir / "relay-owner.json").write_text(
         json.dumps({"relay_id": "0" * 64}), encoding="utf-8"
     )
-    path = _intent_path(state_dir, PAYLOAD["session_ref"])
+    path = _intent_path(state_dir, PAYLOAD["session_ref"], session_namespace=namespace)
     before = json.loads(path.read_text(encoding="utf-8"))
     deleting = threading.Event()
     finish_delete = threading.Event()
@@ -1225,7 +1249,7 @@ def test_new_publisher_waits_for_registry_compare_delete(
 
     monkeypatch.setattr(Path, "unlink", pause_after_compare)
     worker = threading.Thread(
-        target=lambda: result.append(registry.register(**old_intent)),
+        target=lambda: result.append(registry.register(**old_intent, verify_binding=lambda **_: True)),
         name="register-old",
     )
     worker.start()
@@ -1315,7 +1339,8 @@ if exhaust_budget:
              str(tmp_path / "contended"), str(startup_delay), str(exhaust_budget)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True,
-            env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+            env={**{key: value for key, value in os.environ.items() if key != "CLAUDE_CONFIG_DIR"},
+                 "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
         )
         marker_deadline = time.monotonic() + 5
         marker = tmp_path / "contended"
@@ -1357,8 +1382,8 @@ if exhaust_budget:
 
         assert json.loads(path.read_text(encoding="utf-8"))["intent_id"] == "newer"
         restarted = ClaudeWakeRegistry(state_dir=state_dir)
-        restarted.recover_intents()
-        recovered = restarted._registrations[(PAYLOAD["runtime"], PAYLOAD["session_ref"], PAYLOAD["container_ref"])]
+        restarted.recover_intents(verify_binding=lambda **_: True)
+        recovered, = restarted._registrations.values()
         assert recovered.token == "new-token" and recovered.state == "busy"
     finally:
         finish_delete.set()
@@ -1462,9 +1487,10 @@ def test_crashed_intent_lock_owner_allows_hook_publication_and_http_recovery(
     monkeypatch.setattr(anyio.from_thread, "start_blocking_portal", start_portal_with_delay)
 
     state_dir = tmp_path / "wake"
-    old = {**PAYLOAD, "intent_id": "old"}
+    common = _load_claude_hook("common", monkeypatch)
+    old = {**_own(common), "intent_id": "old"}
     _write_intent(state_dir, old, "old")
-    path = _intent_path(state_dir, PAYLOAD["session_ref"])
+    path = _intent_path(state_dir, PAYLOAD["session_ref"], session_namespace=common.SESSION_NAMESPACE)
     registry = ClaudeWakeRegistry(state_dir=state_dir)
     monkeypatch.setattr(registry, "register", timed_sync("registry", registry.register))
     ready = tmp_path / "intent-owner-ready"
@@ -1508,13 +1534,11 @@ with path.open("a+b") as lock:
         )
         assert int(ready.read_text(encoding="utf-8")) == process.pid
         assert process.poll() is None, "intent lock owner exited before the caller journey"
-        monkeypatch.setenv("PALLIUM_CLAUDE_WAKE_DIR", str(state_dir))
-        common = _load_claude_hook("common", monkeypatch)
         common.CLAUDE_WAKE_DIR = state_dir
         common.CLAUDE_WAKE_INTENTS_DIR = state_dir / "intents"
         monkeypatch.setattr(common, "_acquire_file_lock", timed_sync("hook_lock", common._acquire_file_lock))
         monkeypatch.setattr(common, "register_claude_wake", timed_sync("hook", common.register_claude_wake))
-        with _client(registry) as http:
+        with _client(registry, verify=lambda **_: True) as http:
             monkeypatch.setattr(http, "post", timed_sync("http", http.post))
             # Qualify steady-state lock refusal separately from cold router setup.
             old_intent_before_warmup = path.read_bytes()
@@ -1564,18 +1588,14 @@ with path.open("a+b") as lock:
                     lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("lock open failed")),
                     raising=False,
                 )
-                assert not common.register_claude_wake(
-                    PAYLOAD["session_ref"], PAYLOAD["container_ref"], idle=True,
-                )
+                assert not common.register_claude_wake(PAYLOAD["session_ref"], idle=True)
             assert http_requests == []
             assert json.loads(path.read_text(encoding="utf-8"))["intent_id"] == "old"
 
             timing_samples.clear()
             started = time.monotonic()
             timing_origin = started
-            assert not common.register_claude_wake(
-                PAYLOAD["session_ref"], PAYLOAD["container_ref"], idle=True,
-            )
+            assert not common.register_claude_wake(PAYLOAD["session_ref"], idle=True)
             timing_origin = None
             assert time.monotonic() - started < 0.5, json.dumps({
                 "router_setup_probe": int(router_setup_probe), "timings": timing_samples,
@@ -1587,16 +1607,14 @@ with path.open("a+b") as lock:
 
             process.kill()
             process.wait(timeout=1)
-            registry.recover_intents()
-            assert registry._registrations[(PAYLOAD["runtime"], PAYLOAD["session_ref"], PAYLOAD["container_ref"])].token == PAYLOAD["token"]
+            registry.recover_intents(verify_binding=lambda **_: True)
+            assert [row.token for row in registry._registrations.values()] == [PAYLOAD["token"]]
 
-            assert common.register_claude_wake(
-                PAYLOAD["session_ref"], PAYLOAD["container_ref"], idle=True,
-            )
+            assert common.register_claude_wake(PAYLOAD["session_ref"], idle=True)
             assert len(http_requests) == 1
             assert not path.exists()
             recovered = ClaudeWakeRegistry(state_dir=state_dir)
-            assert recovered._registrations[(PAYLOAD["runtime"], PAYLOAD["session_ref"], PAYLOAD["container_ref"])].token == "new-token"
+            assert [row.token for row in recovered._registrations.values()] == ["new-token"]
             assert portal_starts == 1
     finally:
         if process.poll() is None:

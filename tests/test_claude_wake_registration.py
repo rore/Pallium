@@ -32,7 +32,7 @@ from core.claude_wake import (
     TTL_SECONDS,
     _safe_session_file,
 )
-from tests.test_claude_code_integration import _load_claude_hook
+from tests.test_claude_code_integration import _load_claude_hook, _save_mailbox
 
 
 PAYLOAD = {
@@ -45,10 +45,27 @@ PAYLOAD = {
 }
 
 
-def _client(registry: ClaudeWakeRegistry, peer: tuple[str, int] = ("127.0.0.1", 50000)) -> TestClient:
+def _client(
+    registry: ClaudeWakeRegistry, peer: tuple[str, int] = ("127.0.0.1", 50000), *, verify=None,
+) -> TestClient:
     app = FastAPI()
-    app.include_router(create_router(object(), claude_wake_registry=registry))
+    app.include_router(create_router(object(), claude_wake_registry=registry, claude_wake_verify_binding=verify))
     return TestClient(app, client=peer)
+
+
+def _known(**_binding) -> bool:
+    return True
+
+
+def _open_mailbox(http: TestClient, common, session_ref: str, container_ref: str) -> str:
+    """The session's own first turn: the service opens its mailbox and the hook saves it."""
+    response = http.post("/relay/turn", json={
+        "runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref,
+        "session_namespace": common.SESSION_NAMESPACE})
+    assert response.status_code == 200, response.text
+    endpoint = response.json()["session"]["endpoint_id"]
+    _save_mailbox(common, session_ref, container_ref, endpoint)
+    return endpoint
 
 
 def test_direct_router_refuses_bound_registration_without_verifier() -> None:
@@ -115,7 +132,7 @@ def test_registration_lock_budget_bounds_contention_not_setup(
     intent.parent.mkdir(parents=True)
     intent.write_text(json.dumps(opened), encoding="utf-8")
     before = intent.read_bytes()
-    http = _client(registry)
+    http = _client(registry, verify=_known)
     now, opened_locks, native_calls = [0.0], [], []
     private_time = SimpleNamespace(**vars(time))
     private_time.monotonic = lambda: now[0]
@@ -327,14 +344,13 @@ def test_session_start_and_stop_refresh_before_early_return(monkeypatch: pytest.
     monkeypatch.setattr(start, "read_hook_input", lambda: {"cwd": ".", "session_id": "session-1"})
     monkeypatch.setattr(start, "resolve_container_ref", lambda *_args: "git:example/repo")
     monkeypatch.setattr(start, "derive_actor_ref", lambda *_: "local")
-    monkeypatch.setattr(start, "pin_container", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(start, "register_claude_wake", lambda *args, **kwargs: start_calls.append((args, kwargs)))
     monkeypatch.setattr(start, "relay_request", lambda *_args, **_kwargs: {"deliveries": []})
     monkeypatch.setattr(start, "_fetch_orientation", lambda *_args: [])
     with pytest.raises(SystemExit) as exit_info:
         start.main()
     assert exit_info.value.code == 0
-    assert start_calls == [(('session-1', 'git:example/repo'), {'idle': False})]
+    assert start_calls == [(('session-1',), {'idle': False})]
 
     stop = _load_claude_hook("stop", monkeypatch)
     stop_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
@@ -346,7 +362,7 @@ def test_session_start_and_stop_refresh_before_early_return(monkeypatch: pytest.
         "deliveries": [], "has_more": False, "remaining_count": 0,
     })
     stop.main()
-    assert stop_calls == [(('session-1', 'git:example/repo'), {'idle': idle}) for idle in (False, True)]
+    assert stop_calls == [(('session-1',), {'idle': idle}) for idle in (False, True)]
 
 
 def test_hook_registration_suppresses_credential_on_transport_failure(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -355,7 +371,8 @@ def test_hook_registration_suppresses_credential_on_transport_failure(monkeypatc
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", r"\\.\pipe\claude")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", secret)
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_args: SimpleNamespace(open=lambda *_a, **_k: (_ for _ in ()).throw(OSError(secret))))
-    assert not common.register_claude_wake("session", "git:example/repo")
+    _save_mailbox(common, "session")
+    assert not common.register_claude_wake("session")
     captured = capsys.readouterr()
     assert secret not in captured.out
     assert secret not in captured.err
@@ -368,8 +385,9 @@ def test_session_start_subprocess_registers_through_loopback_without_secret_outp
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length))
+            answer = b"{}"
             if self.path == "/internal/claude-wake/register":
-                registry.register(**payload)
+                registry.register(**payload, verify_binding=lambda **_: True)
                 received.append(payload)
                 self.send_response(204)
             else:
@@ -377,7 +395,14 @@ def test_session_start_subprocess_registers_through_loopback_without_secret_outp
                 self.send_header("Content-Type", "application/json")
             self.end_headers()
             if self.path == "/query":
-                self.wfile.write(b'{"injectable_blocks": []}')
+                answer = b'{"injectable_blocks": []}'
+            elif self.path == "/relay/turn":
+                answer = json.dumps({"deliveries": [], "session": {
+                    "endpoint_id": "relay-session-" + "1" * 32, "container_ref": payload["container_ref"],
+                    "scope_generation": 0,
+                }}).encode()
+            if self.path != "/internal/claude-wake/register":
+                self.wfile.write(answer)
 
         def log_message(self, _format: str, *_args: object) -> None:
             return
@@ -637,8 +662,8 @@ def test_hook_helpers_use_persistent_loopback_register_and_close_routes(
     common = _load_claude_hook("common", monkeypatch)
     wake_dir = tmp_path / "wake"
     registry = ClaudeWakeRegistry(state_dir=wake_dir)
-    http = _client(registry)
-    session_ref = "session-✓"
+    http = _client(registry, verify=_known)
+    session_ref = "session-own"
     scope = {"container_ref": "git:répo/π"}
     socket_path = r"\\.\pipe\claude-✓"
     token = "transport-secret-✓"
@@ -659,7 +684,8 @@ def test_hook_helpers_use_persistent_loopback_register_and_close_routes(
         return nullcontext(response)
 
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_args: SimpleNamespace(open=open_request))
-    assert common.register_claude_wake(session_ref, **scope, idle=True)
+    _save_mailbox(common, session_ref, **scope)
+    assert common.register_claude_wake(session_ref, idle=True)
     assert not common._wake_intent_path("claude-code", session_ref, scope["container_ref"]).exists()
     reloaded = ClaudeWakeRegistry(state_dir=wake_dir)
     candidate = next(iter(reloaded.recovery_candidates()))
@@ -667,7 +693,7 @@ def test_hook_helpers_use_persistent_loopback_register_and_close_routes(
         "session_ref": session_ref, **scope, "state": "idle",
     }
 
-    assert common.close_claude_wake(session_ref, **scope)
+    assert common.close_claude_wake(session_ref)
     assert not common._wake_intent_path("claude-code", session_ref, scope["container_ref"]).exists()
     assert ClaudeWakeRegistry(state_dir=wake_dir).recovery_candidates() == []
     captured = capsys.readouterr()
@@ -728,22 +754,23 @@ def test_unusable_claude_credentials_revoke_exact_wake(
         return nullcontext(response)
 
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request))
-    session_ref, container_ref = "restricted-✓", "git:example/π"
-    other_container = "git:example/other"
-    assert client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref}).status_code == 200
+    session_ref, container_ref = "restricted-own", "git:example/π"
+    other_session, other_container = "restricted-other", "git:example/other"
+    _open_mailbox(client, common, session_ref, container_ref)
+    other_endpoint = _open_mailbox(client, common, other_session, other_container)
     # This valid prerequisite prepares exact revocation; native admission has separate coverage.
     from itertools import count
     native_hook_time, native_registry_time = common.time, wake.time
     with monkeypatch.context() as registration:
         hook_time = SimpleNamespace(**vars(native_hook_time))
-        hook_time.monotonic = count(step=.001).__next__
+        hook_time.monotonic = count(native_hook_time.monotonic(), .001).__next__
         registry_time = SimpleNamespace(**vars(native_registry_time))
         registry_time.monotonic = count(step=.001).__next__
         registration.setattr(common, "time", hook_time)
         registration.setattr(wake, "time", registry_time)
-        assert common.register_claude_wake(session_ref, container_ref, idle=True), (statuses, stages)
+        assert common.register_claude_wake(session_ref, idle=True), (statuses, stages)
         assert statuses[-1][1] == 204, (statuses, stages)
-        assert common.register_claude_wake(session_ref, other_container, idle=True)
+        assert common.register_claude_wake(other_session, idle=True)
     assert common.time is native_hook_time and wake.time is native_registry_time
     assert statuses[-1][1] == 204, statuses
 
@@ -752,7 +779,7 @@ def test_unusable_claude_credentials_revoke_exact_wake(
         return next(row for row in rows if row["session_ref"] == session_ref)
 
     row = activation()
-    assert registry.state_for(recipient_endpoint_id=row["endpoint_id"], session_ref=session_ref, container_ref=container_ref) == "idle", row
+    assert registry.state_for(recipient_endpoint_id=row["endpoint_id"], session_ref=session_ref, container_ref=container_ref, scope_generation=0) == "idle", row
     assert row["activation"]["availability"] == "ready", row
     if unusable == "missing_socket":
         monkeypatch.delenv("CLAUDE_CODE_MESSAGING_SOCKET")
@@ -777,16 +804,16 @@ def test_unusable_claude_credentials_revoke_exact_wake(
         native_hook_time, native_registry_time = common.time, wake.time
         with monkeypatch.context() as revocation:
             hook_time = SimpleNamespace(**vars(native_hook_time))
-            hook_time.monotonic = count(step=.001).__next__
+            hook_time.monotonic = count(native_hook_time.monotonic(), .001).__next__
             registry_time = SimpleNamespace(**vars(native_registry_time))
             registry_time.monotonic = count(step=.001).__next__
             revocation.setattr(common, "time", hook_time)
             revocation.setattr(wake, "time", registry_time)
-            assert not common.register_claude_wake(session_ref, container_ref, idle=False), (statuses, stages)
+            assert not common.register_claude_wake(session_ref, idle=False), (statuses, stages)
         assert common.time is native_hook_time and wake.time is native_registry_time
         final = activation()
         assert final["activation"]["availability"] == "unknown", (final, statuses, stages)
-        assert registry.state_for(recipient_endpoint_id="relay-session-" + "a" * 32, session_ref=session_ref, container_ref=other_container) == "idle"
+        assert registry.state_for(recipient_endpoint_id=other_endpoint, session_ref=other_session, container_ref=other_container, scope_generation=0) == "idle"
         assert not registry.probe(runtime="claude-code", session_ref=session_ref, container_ref=container_ref, transport=lambda *_: pytest.fail("stale native wake"))
     finally:
         (tmp_path / "credential-revocation-stages.json").write_text(
@@ -806,7 +833,8 @@ def test_unusable_identity_never_publishes_wake_close(
     common = _load_claude_hook("common", monkeypatch)
     monkeypatch.delenv("CLAUDE_CODE_MESSAGING_TOKEN", raising=False)
     monkeypatch.setattr(common, "close_claude_wake", lambda *_: pytest.fail("invalid identity must not close"))
-    assert not common.register_claude_wake(session_ref, container_ref)
+    monkeypatch.setattr(common, "session_mailbox", lambda _: (container_ref, "relay-session-" + "1" * 32, 0))
+    assert not common.register_claude_wake(session_ref)
 
 
 def test_missing_credentials_leave_exact_close_intent_for_recovery_after_http_failure(
@@ -815,7 +843,7 @@ def test_missing_credentials_leave_exact_close_intent_for_recovery_after_http_fa
     common = _load_claude_hook("common", monkeypatch)
     wake_dir = tmp_path / "wake"
     registry = ClaudeWakeRegistry(state_dir=wake_dir)
-    http = _client(registry)
+    http = _client(registry, verify=_known)
     monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", wake_dir)
     monkeypatch.setattr(common, "CLAUDE_WAKE_INTENTS_DIR", wake_dir / "intents")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "socket")
@@ -827,24 +855,27 @@ def test_missing_credentials_leave_exact_close_intent_for_recovery_after_http_fa
         return nullcontext(response)
 
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request))
-    session_ref, container_ref, other_container = "session-✓", "git:example/π", "git:example/other"
-    assert common.register_claude_wake(session_ref, container_ref, idle=True)
-    assert common.register_claude_wake(session_ref, other_container, idle=True)
+    session_ref, container_ref, other_session = "session-own", "git:example/π", "other-session"
+    mine, others = "relay-session-" + "a" * 32, "relay-session-" + "b" * 32
+    _save_mailbox(common, session_ref, container_ref, mine)
+    _save_mailbox(common, other_session, container_ref, others)
+    assert common.register_claude_wake(session_ref, idle=True)
+    assert common.register_claude_wake(other_session, idle=True)
     monkeypatch.delenv("CLAUDE_CODE_MESSAGING_TOKEN")
 
     def unavailable_open(*_args, **_kwargs):
         raise OSError("offline")
 
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=unavailable_open))
-    assert not common.register_claude_wake(session_ref, container_ref)
+    assert not common.register_claude_wake(session_ref)
     intent = common._wake_intent_path("claude-code", session_ref, container_ref)
     assert json.loads(intent.read_text(encoding="utf-8"))["closed"] is True
-    assert registry.state_for(recipient_endpoint_id="relay-session-" + "a" * 32, session_ref=session_ref, container_ref=container_ref) == "idle"
+    assert registry.state_for(recipient_endpoint_id=mine, session_ref=session_ref, container_ref=container_ref, scope_generation=0) == "idle"
 
     registry.recover_intents()
     assert not intent.exists()
-    assert registry.state_for(recipient_endpoint_id="relay-session-" + "a" * 32, session_ref=session_ref, container_ref=container_ref) is None
-    assert registry.state_for(recipient_endpoint_id="relay-session-" + "a" * 32, session_ref=session_ref, container_ref=other_container) == "idle"
+    assert registry.state_for(recipient_endpoint_id=mine, session_ref=session_ref, container_ref=container_ref) is None
+    assert registry.state_for(recipient_endpoint_id=others, session_ref=other_session, container_ref=container_ref, scope_generation=0) == "idle"
 
 
 def test_missing_credentials_retry_close_after_intent_publication_failure(
@@ -871,10 +902,11 @@ def test_missing_credentials_retry_close_after_intent_publication_failure(
         return nullcontext(response)
 
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request))
-    session_ref, container_ref, other_container = "session", "git:example/repo", "git:example/other"
-    assert client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref}).status_code == 200
-    assert common.register_claude_wake(session_ref, container_ref, idle=True)
-    assert common.register_claude_wake(session_ref, other_container, idle=True)
+    session_ref, container_ref, other_session = "session", "git:example/repo", "other-session"
+    _open_mailbox(client, common, session_ref, container_ref)
+    others = _open_mailbox(client, common, other_session, container_ref)
+    assert common.register_claude_wake(session_ref, idle=True)
+    assert common.register_claude_wake(other_session, idle=True)
     monkeypatch.delenv("CLAUDE_CODE_MESSAGING_TOKEN")
 
     def availability() -> str:
@@ -885,14 +917,14 @@ def test_missing_credentials_retry_close_after_intent_publication_failure(
     before = len(requests)
     with monkeypatch.context() as failure:
         failure.setattr(common, "_write_wake_intent", lambda *_: False)
-        assert not common.register_claude_wake(session_ref, container_ref)
+        assert not common.register_claude_wake(session_ref)
     assert len(requests) == before
     assert availability() == "ready"
 
-    assert not common.register_claude_wake(session_ref, container_ref)
+    assert not common.register_claude_wake(session_ref)
     assert requests[-1] == "/internal/claude-wake/close"
     assert availability() == "unknown"
-    assert registry.state_for(recipient_endpoint_id="relay-session-" + "a" * 32, session_ref=session_ref, container_ref=other_container) == "idle"
+    assert registry.state_for(recipient_endpoint_id=others, session_ref=other_session, container_ref=container_ref, scope_generation=0) == "idle"
 
 
 def test_restricted_claude_prompt_still_delivers_and_acks_pending_relay(
@@ -963,12 +995,12 @@ def test_restricted_claude_prompt_still_delivers_and_acks_pending_relay(
     scope = {"container_ref": "git:example/repo"}
     session_ref = "restricted-target"
     assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).status_code == 200
-    assert client.post("/relay/turn", json={"runtime": "claude-code", "session_ref": session_ref, **scope}).status_code == 200
+    _open_mailbox(client, common, session_ref, scope["container_ref"])
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "socket")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "token")
-    assert common.register_claude_wake(session_ref, scope["container_ref"], idle=True)
+    assert common.register_claude_wake(session_ref, idle=True)
     monkeypatch.delenv("CLAUDE_CODE_MESSAGING_SOCKET")
-    assert not common.register_claude_wake(session_ref, scope["container_ref"])
+    assert not common.register_claude_wake(session_ref)
     sent = client.post("/relay/messages", json={
         "sender_runtime": "codex", "sender_session_ref": "sender",
         "recipient": "claude-code:" + session_ref, "payload": "A pending peer task.", **scope,
@@ -1066,7 +1098,6 @@ def test_restricted_claude_prompt_still_delivers_and_acks_pending_relay(
     monkeypatch.setattr(prompt, "resolve_container_ref", lambda *_: scope["container_ref"])
     monkeypatch.setattr(prompt, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(prompt, "check_dedup", lambda *_: False)
-    monkeypatch.setattr(prompt, "get_pending_relay_close_batch", lambda *_: ([], 0))
     monkeypatch.setattr(prompt, "pallium_request", lambda *_a, **_k: pytest.fail("short prompt should not query memory"))
     with claude_setup_session_lock(prompt, session_ref), pytest.raises(SystemExit) as exit_info:
         prompt.main()
@@ -1087,7 +1118,10 @@ def test_hook_enforces_encoded_body_limit_before_open(tmp_path: Path, monkeypatc
     monkeypatch.setattr(common, "CLAUDE_WAKE_INTENTS_DIR", wake_dir / "intents")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "socket")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "é" * MAX_TOKEN_CHARS)
-    opened = {**PAYLOAD, "session_ref": "session", "socket_path": "socket", "intent_id": "before-overflow"}
+    _save_mailbox(common, "session")
+    opened = {**PAYLOAD, "session_ref": "session", "socket_path": "socket", "intent_id": "before-overflow",
+              "session_namespace": common.SESSION_NAMESPACE, "bound_endpoint_id": "relay-session-" + "1" * 32,
+              "bound_scope_generation": 0}
     intent = common._wake_intent_path("claude-code", opened["session_ref"], opened["container_ref"])
     intent.parent.mkdir(parents=True)
     intent.write_text(json.dumps(opened), encoding="utf-8")
@@ -1097,7 +1131,7 @@ def test_hook_enforces_encoded_body_limit_before_open(tmp_path: Path, monkeypatc
         setup_time = SimpleNamespace(**vars(native_time))
         setup_time.monotonic = count(step=.001).__next__
         setup.setattr(wake, "time", setup_time)
-        with closing(_client(registry)) as admitted:
+        with closing(_client(registry, verify=_known)) as admitted:
             assert admitted.post("/internal/claude-wake/register", json=opened).status_code == 204
     assert wake.time is native_time
     requested_paths: list[str] = []
@@ -1111,14 +1145,14 @@ def test_hook_enforces_encoded_body_limit_before_open(tmp_path: Path, monkeypatc
         "build_opener",
         lambda *_args: SimpleNamespace(open=unavailable_open),
     )
-    assert not common.register_claude_wake("session", "git:example/repo")
+    assert not common.register_claude_wake("session")
     assert requested_paths == ["/internal/claude-wake/close"]
     close_intent = common._wake_intent_path("claude-code", "session", "git:example/repo")
     assert json.loads(close_intent.read_text(encoding="utf-8"))["closed"] is True
     assert json.loads(close_intent.read_text(encoding="utf-8"))["expected_admission_id"] is None
     assert list((wake_dir / "intents").glob("*.tmp")) == []
     restarted = ClaudeWakeRegistry(state_dir=wake_dir)
-    restarted.recover_intents()
+    restarted.recover_intents(verify_binding=_known)
     assert restarted.recovery_candidates() == []
 
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "socket-✓")
@@ -1126,12 +1160,13 @@ def test_hook_enforces_encoded_body_limit_before_open(tmp_path: Path, monkeypatc
 
     def open_request(request, **_kwargs):
         body = json.loads(request.data.decode("utf-8"))
-        assert common._wake_intent_path("claude-code", "session-✓", "git:é/repo").exists()
-        assert body["session_ref"] == "session-✓" and body["container_ref"] == "git:é/repo"
+        assert common._wake_intent_path("claude-code", "session-own", "git:é/repo").exists()
+        assert body["session_ref"] == "session-own" and body["container_ref"] == "git:é/repo"
         return nullcontext()
 
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_args: SimpleNamespace(open=open_request))
-    assert common.register_claude_wake("session-✓", "git:é/repo")
+    _save_mailbox(common, "session-own", "git:é/repo")
+    assert common.register_claude_wake("session-own")
 
 def test_hook_disables_proxies_and_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
     common = _load_claude_hook("common", monkeypatch)
@@ -1144,7 +1179,8 @@ def test_hook_disables_proxies_and_redirects(monkeypatch: pytest.MonkeyPatch) ->
         return SimpleNamespace(open=lambda *_args, **_kwargs: nullcontext())
 
     monkeypatch.setattr(common.urllib.request, "build_opener", build_opener)
-    assert common.register_claude_wake("session", "git:example/repo")
+    _save_mailbox(common, "session")
+    assert common.register_claude_wake("session")
     assert any(isinstance(handler, common.urllib.request.ProxyHandler) and handler.proxies == {} for handler in handlers)
     redirect_handler = next(handler for handler in handlers if isinstance(handler, common._RejectCredentialRedirects))
     assert redirect_handler.redirect_request(None, None, 307, None, {}, "https://example.invalid") is None
@@ -1169,7 +1205,7 @@ def test_stop_refreshes_before_every_early_return(case: str, monkeypatch: pytest
     elif case == "oversized":
         monkeypatch.setattr(stop, "read_turn", lambda _path: SimpleNamespace(assistant_text="x" * 20_001, tool_calls=[]))
     stop.main()
-    assert calls == [(('session-1', 'git:example/repo'), {'idle': idle}) for idle in (False, True)]
+    assert calls == [(('session-1',), {'idle': idle}) for idle in (False, True)]
 
 
 
@@ -1195,73 +1231,11 @@ def test_hook_timeout_or_http_failure_is_silent(failure: Exception, monkeypatch:
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", r"\\.\pipe\claude")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "transport-secret")
     monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_args: SimpleNamespace(open=lambda *_a, **_k: (_ for _ in ()).throw(failure)))
-    assert not common.register_claude_wake("session", "git:example/repo")
+    _save_mailbox(common, "session")
+    assert not common.register_claude_wake("session")
     captured = capsys.readouterr()
     assert "transport-secret" not in captured.out + captured.err
     assert not caplog.records
-
-def test_prompt_cleanup_retries_real_wake_and_relay_transition(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
-    hook = _load_claude_hook("user_prompt_submit", monkeypatch)
-    common = sys.modules[hook.close_claude_wake.__module__]
-    session_id = "session-transition"
-    old_container, new_container = "git:old/repo", "git:new/repo"
-    wake_dir = tmp_path / "wake"
-    monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", wake_dir)
-    monkeypatch.setattr(common, "CLAUDE_WAKE_INTENTS_DIR", wake_dir / "intents")
-    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "sessions")
-    monkeypatch.setattr(common, "PALLIUM_BASE_URL", "http://testserver")
-    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", r"\\.\pipe\claude")
-    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "token")
-    registry = ClaudeWakeRegistry(state_dir=wake_dir)
-    wake_http = _client(registry)
-    http = client
-    monkeypatch.setattr(common.urllib.request, "build_opener", lambda *_: SimpleNamespace(
-        open=lambda request, **_: nullcontext(wake_http.request(request.get_method(), urlsplit(request.full_url).path, content=request.data)),
-    ))
-    assert common.register_claude_wake(session_id, old_container, idle=True)
-    assert common.register_claude_wake(session_id, new_container, idle=False)
-    common.pin_container(session_id, old_container)
-    assert http.post("/relay/turn", json={
-        "runtime": "claude-code", "session_ref": session_id, "container_ref": old_container,
-    }).status_code == 200
-    common.pin_container(session_id, new_container)
-    assert common.get_pending_relay_closes(session_id) == [old_container]
-
-    def relay(method, path, body, **_):
-        response = http.request(method, path, json=body)
-        return response.json() if response.status_code < 400 and response.content else None
-    monkeypatch.setattr(hook, "relay_request", relay)
-    monkeypatch.setattr(hook, "read_hook_input", lambda: {
-        "session_id": session_id, "cwd": str(tmp_path), "prompt": "normal prompt",
-    })
-    monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: new_container)
-    monkeypatch.setattr(hook, "register_claude_wake", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(hook, "check_dedup", lambda *_: False)
-    monkeypatch.setattr(hook, "pallium_request", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(hook, "emit_utf8", lambda *_args, **_kwargs: True)
-    close_attempts = [0]
-    actual_close = hook.close_claude_wake
-    def fail_first_wake_close(*args):
-        close_attempts[0] += 1
-        return close_attempts[0] > 1 and actual_close(*args)
-    monkeypatch.setattr(hook, "close_claude_wake", fail_first_wake_close)
-    assert {row.container_ref for row in registry._registrations.values()} == {old_container, new_container}
-
-    with pytest.raises(SystemExit):
-        hook.main()
-    assert http.get("/relay/sessions", params={"container_ref": old_container, "include_inactive": "true"}).json()[0]["state"] == "recent"
-    assert any(row.container_ref == old_container for row in registry._registrations.values())
-    assert any(row.container_ref == new_container for row in registry._registrations.values())
-    assert common.get_pending_relay_closes(session_id) == [old_container]
-
-    with pytest.raises(SystemExit):
-        hook.main()
-    assert not any(row.container_ref == old_container for row in registry._registrations.values())
-    assert any(row.container_ref == new_container for row in registry._registrations.values())
-    assert common.get_pending_relay_closes(session_id) == []
-    assert http.get("/relay/sessions", params={"container_ref": new_container, "include_inactive": "true"}).json()[0]["state"] == "recent"
 
 def test_claude_hook_lifecycle_surfaces_registration_turn_and_stop(
     monkeypatch, tmp_path,
@@ -1358,7 +1332,6 @@ def test_session_start_resume_delivers_and_acks_relay_before_orientation(
     )
     monkeypatch.setattr(start, "resolve_container_ref", lambda *_args: "git:example/repo")
     monkeypatch.setattr(start, "derive_actor_ref", lambda *_: "local")
-    monkeypatch.setattr(start, "pin_container", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(start, "register_claude_wake", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         start, "relay_request",
@@ -1390,6 +1363,7 @@ def test_session_start_resume_delivers_and_acks_relay_before_orientation(
     }
     assert relay_calls == [("POST", "/relay/turn", {
         "runtime": "claude-code", "session_ref": "session-1",
+        "session_namespace": start.relay_turn.__globals__["SESSION_NAMESPACE"],
         "container_ref": "git:example/repo",
         "max_chars": 2360,
     })]
@@ -1531,7 +1505,7 @@ def test_session_end_closes_old_cached_actor_capability_over_new_configuration(
         "container_ref": container_ref,
         "intent_id": "stable-end-register",
     })
-    http = _client(registry)
+    http = _client(registry, verify=_known)
 
     def open_request(request, **_kwargs):
         response = http.request(

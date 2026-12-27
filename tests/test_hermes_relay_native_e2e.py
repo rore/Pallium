@@ -1117,6 +1117,7 @@ def test_released_hermes_idle_relay_roundtrip(client, tmp_path):
         assert closed_candidate_waiting.wait(10), "Hermes did not poll the exact registered endpoint"
         close_response = http("POST", "/relay/sessions/close", {
             "runtime": "hermes", "session_ref": stored_session_id, **SCOPE,
+            "session_namespace": registration["session_namespace"],
         })
         assert close_response["state"] == "closed"
         release_closed_candidate.set()
