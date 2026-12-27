@@ -300,9 +300,9 @@ desktop connection.
 
 ## Result review
 
-Agent technical review: Independent architect, RW-043 result review of the candidate and its corrected revisions on 2026-12-27, with a targeted review of the changes made after the pull request opened.
-Reviewed revision: 5c86d88a557120f07ffae45b75e279a5dd73d5cc
-Verification adequacy: The first review found four gaps and the second one more. The pull request's automated review found nine, and the targeted review one more: a wake on its way when the mailbox moved away and back. All are corrected. The architect's 15 independent checks passed before the pull request and 11 of 11 pass on the reviewed revision, with the real hook code. The native Claude run is reported by the developer. Linux and the full suite remain for hosted CI. No installation was changed.
+Agent technical review: Independent architect, RW-043 result review of the candidate and its corrected revisions on 2026-12-27, with targeted reviews of the changes made after the pull request opened.
+Reviewed revision: b01f1146623bb20838895d758175017040377959
+Verification adequacy: The first review found four gaps and the second one more. The pull request's automated reviews found ten, and the targeted reviews two more: a wake on its way when the mailbox moved away and back, and a second late answer. All are corrected. One further finding needs no change: its cost is one empty wake, reproduced by the architect. The architect's 15 independent checks passed before the pull request and 13 of 13 pass on the reviewed revision, with the real hook code. The native Claude run is reported by the developer. Linux and the full suite remain for hosted CI. No installation was changed.
 
 ## Handoff
 
