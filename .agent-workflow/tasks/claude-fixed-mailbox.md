@@ -47,7 +47,7 @@ See Exact plan below.
 See Verification below.
 
 **Plan review:**
-Agent technical review: architect, conditional GO for isolated work on revisions 267e0368 (2026-12-27T16:46:10Z) and ac33341c (2026-12-27T16:47:27Z). This revision records those corrections and the manager's.
+Agent technical review: architect, conditional GO for isolated work on revisions 267e0368 (2026-12-27T16:46:10Z) and ac33341c (2026-12-27T16:47:27Z), and acceptance of the list rule in 79048c97 (2026-12-27T16:52:03Z). This revision records those corrections and the manager's.
 
 **Approvals:**
 The owner directed that Relay session identity must not depend on the working project, and stated on 2026-12-26: "i already approved all that is needed for fixing problems!!!" The Behavior changes name the exact owner words. No approval covers a weaker requirement, a release or a live change. The owner then approved the shared approach, relayed by the manager on 2026-12-27T16:51:43Z: "i approve going to a generic approacg". Still pending: the treatment of sessions from before the switch.
@@ -100,8 +100,12 @@ works. The service owns it. Hosts supply the identity and their native wake.
 A verified registering turn binds once, in its write transaction:
 
 1. A bound row exists: use it, whatever project the turn names.
-2. No row of this runtime and session id: create it in the project of the turn, already bound.
-3. Only unbound rows exist, one or more: answer 409.
+2. An unbound row of this runtime and session id exists, one or more: answer 409.
+3. Otherwise create it in the project of the turn, already bound. Rows bound to other
+   profiles do not matter and do not change.
+
+A request without the field never creates a row for a session id that has a bound row,
+so an old client cannot recreate a listed mailbox.
 
 A 409 changes nothing and claims nothing. The unique index makes concurrent first
 turns converge.
@@ -134,10 +138,16 @@ still match, all entries or none. Rows not on the list stay as they are.
 
 ### OpenCode
 
-OpenCode pins one project for a session and never moves it, so it does not have this
-defect. It does not send the field yet, and its host code does not change. The service
-rule is ready for it. Sending it now would need about 400 recent sessions on the present
-installation to be on the list first.
+OpenCode stays on its current path in this first slice, to protect existing sessions.
+Sending the field now would need about 400 recent sessions on the present installation
+to be on the list first. OpenCode saves the working project of a session, which mostly
+hides the defect. The saved value can expire or be missing. The session can then take
+another project and get another address.
+
+Before it sends the field, plugin and tools switch together, with the same service rule
+and the same list. A lost saved project and a restart in another project are tested
+first. The native location is no proof of a profile. The outcome for all integrations
+is complete only after that step.
 
 ### Moves, sends and close
 
@@ -169,6 +179,8 @@ draft only and run again on this design. The tools' reading of hook state is dro
 - Exact send and reply to an additional address, a move saved before the switch, and a
   move request on a bound mailbox.
 - Hookless use, configured scope and the existing OpenCode tests: unchanged.
+- A new profile next to a row bound to another profile gets its own row. An old client
+  without the field cannot recreate a listed mailbox. Neither changes the other row.
 - The list of old rows: exact match, one stale entry (nothing written), a repeated run.
 - Table rebuild on a copy with many rows, a failure in the middle, and a second start.
 - The turn stays one indexed lookup, checked on a large table.
