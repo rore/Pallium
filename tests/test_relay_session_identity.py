@@ -185,16 +185,24 @@ def test_only_a_host_turn_opens_a_mailbox(client, runtime):
     assert (back["endpoint_id"], back["container_ref"], back["state"], back["alias"]) == (mailbox, A, "recent", None)
 
 
+@pytest.mark.parametrize("state", ["active", "unreachable", "closed"])
 @pytest.mark.parametrize("runtime", ["claude-code", "codex", "hermes"])
-def test_a_turn_that_only_reads_keeps_a_live_mailbox_active(client, runtime):
-    """A session may work for days on wakes alone. That is a sign of life, but it reopens nothing."""
+def test_a_turn_that_only_reads_keeps_an_active_mailbox_recent_and_revives_no_other(client, runtime, state):
+    """A session may work for days on wakes alone. But reading does not show that a wake can reach it."""
     mailbox = endpoint(turn(client, A, runtime))
     delivery = send(client, mailbox, project=C)
+    long_ago = "2020-01-01 00:00:00.000000"
     with sqlite3.connect(db_path(client)) as db:
-        db.execute("UPDATE relay_sessions SET state = 'unreachable', last_seen_at = '2020-01-01 00:00:00' WHERE id = ?", (mailbox,))
+        db.execute("UPDATE relay_sessions SET state = ?, last_seen_at = ? WHERE id = ?", (state, long_ago, mailbox))
     answer = turn(client, B, runtime, register_session=False, max_chars=4000)
-    assert [item["delivery_id"] for item in answer["deliveries"]] == [delivery]
-    assert answer["session"]["state"] == "recent" and answer["session"]["destination_health"] == "active"
+    with sqlite3.connect(db_path(client)) as db:
+        after, seen = db.execute("SELECT state, last_seen_at FROM relay_sessions WHERE id = ?", (mailbox,)).fetchone()
+        mail = db.execute("SELECT state, attempts FROM relay_deliveries WHERE id = ?", (delivery,)).fetchone()
+    assert after == state and (seen != long_ago) is (state == "active")
+    assert [item["delivery_id"] for item in answer["deliveries"]] == ([delivery] if state == "active" else [])
+    assert mail == (("claimed", 1) if state == "active" else ("pending", 0))
+    if state == "active":
+        assert answer["session"]["state"] == "recent"
 
 
 @pytest.mark.parametrize("destination, taken", [(A, False), (B, False), (B, True)],

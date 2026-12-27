@@ -1991,10 +1991,6 @@ class SQLiteRelayMixin:
                 db.add(registered)
                 db.flush()
             else:
-                if not register_session and session_namespace is not None and registered.state != "closed":
-                    # Its own hook or tool is asking, so it is alive. Only a closed mailbox stays as it is.
-                    registered.state = "active"
-                    registered.last_seen_at = current
                 if not register_session and registered.state != "active":
                     return finalize({
                         "session": self._relay_session_view(db, registered, current, 24 * 60 * 60),
@@ -2002,6 +1998,8 @@ class SQLiteRelayMixin:
                         "has_more": False,
                         "remaining_count": 0,
                     })
+                if not register_session and session_namespace is not None:
+                    registered.last_seen_at = current  # A session that works on wakes alone stays recent.
                 if register_session:
                     registered.state = "active"
                     registered.closed_at = None

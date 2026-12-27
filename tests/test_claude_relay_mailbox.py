@@ -189,6 +189,30 @@ def test_a_wake_that_arrives_after_the_close_leaves_the_mailbox_closed(harness):
     assert _addresses(h) == [(endpoint, A, "active")] and h.acks == [(delivery, 200)]
 
 
+def _make_unreachable(h) -> None:
+    with h.relay._store._relay_session_factory.begin() as db:
+        db.query(RelaySessionRecord).filter(RelaySessionRecord.session_ref == SID).update({"state": "unreachable"})
+
+
+@pytest.mark.parametrize("waiting", [False, True], ids=["empty", "mail waiting"])
+def test_a_tool_never_revives_an_unreachable_mailbox_but_its_own_window_does(harness, monkeypatch, waiting):
+    """Only the registration of the window itself shows that a wake can reach it again."""
+    h = harness
+    endpoint = _addresses(h)[0][0]
+    delivery = h.send() if waiting else None
+    _make_unreachable(h)
+    h.cwd[0] = B
+    _tools(h, monkeypatch)
+    assert '"deliveries":[]' in _call("receive", container_ref=B).replace(" ", "")
+    assert _addresses(h) == [(endpoint, A, "unreachable")]
+    assert h.deliveries() == ([("pending", 0, A)] if waiting else [])
+
+    output = h.natural_prompt()  # A wake notice: its hook registers the window before it reads mail.
+    assert output.count("D-payload") == int(waiting)
+    assert _addresses(h) == [(endpoint, A, "active")]
+    assert h.acks == ([(delivery, 200)] if waiting else [])
+
+
 def test_a_session_whose_state_cannot_be_saved_still_wakes(harness, monkeypatch):
     h = harness
     for name in ("stop", "prompt"):  # Nothing on disk, and every save fails, as with a path that is too long.

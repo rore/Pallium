@@ -220,8 +220,10 @@ draft only and run again on this design. The tools' reading of hook state is dro
   same project; a wake notice that arrives after a close no longer reopens the mailbox;
   send and name are refused unless they come from the calling session itself; and an
   entry that is already in place is checked for its generation like any other.
-- A turn that only reads mail still counts as a sign of life for a mailbox that is not
-  closed. Otherwise a session that works on wakes alone would look inactive after a day.
+- A turn that only reads mail updates the last-seen time of an active mailbox. Otherwise a
+  session that works on wakes alone would look inactive after a day. It revives neither a
+  closed nor an unreachable mailbox. For an unreachable one, only the registration of the
+  window itself, or a new host turn, shows that it can be reached again.
 - Tests that needed a second confirmation while a move was waiting are gone with that
   mechanism. On main without a waiting move, 26 of those 65 cases already behave
   differently, so they did not describe a general rule.
@@ -243,7 +245,7 @@ draft only and run again on this design. The tools' reading of hook state is dro
 | Only the mailbox of the profile moves, same project included | `test_an_unlisted_address_is_never_moved_or_read_by_a_profile` |
 | A late wake leaves a closed mailbox closed, a typed prompt reopens it | `test_a_wake_that_arrives_after_the_close_leaves_the_mailbox_closed`, `test_a_real_wake_that_arrives_after_the_close_leaves_the_mailbox_closed`, `test_a_codex_wake_that_arrives_after_the_close_leaves_the_mailbox_closed` |
 | Tools send and name only as their own session, Claude and Codex | `test_a_managed_tool_sends_and_names_only_as_its_own_session` |
-| Reading mail keeps a live mailbox active | `test_a_turn_that_only_reads_keeps_a_live_mailbox_active` |
+| Reading mail keeps an active mailbox recent and revives no other | `test_a_turn_that_only_reads_keeps_an_active_mailbox_recent_and_revives_no_other`, `test_a_tool_never_revives_an_unreachable_mailbox_but_its_own_window_does` |
 | Wakes when no state can be saved | `test_a_session_whose_state_cannot_be_saved_still_wakes` |
 | Table rebuild, failure in the middle, one index row per lookup | tests/test_relay_session_identity.py |
 
