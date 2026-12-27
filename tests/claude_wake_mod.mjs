@@ -31,7 +31,12 @@ const $ = {
   http: { fetch: (url, init) => new Promise((resolve, reject) => { answers.push({ resolve, reject }); say({ fetch: url, init }) }) },
   prompt: { submit: async prompt => { say({ submit: prompt }); return prompt } },
 }
-const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+// The mod's digests run outside this loop and are the only calls here that take real time, so a
+// step is over only when none is under way, however busy the machine is.
+let digests = 0
+const digest = crypto.subtle.digest.bind(crypto.subtle)
+crypto.subtle.digest = async (...args) => { digests++; try { return await digest(...args) } finally { digests-- } }
+const settle = async () => { do await new Promise(resolve => setTimeout(resolve, 20)); while (digests) }
 
 for (;;) {
   const { value, done } = await lines.next()
