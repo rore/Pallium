@@ -823,11 +823,45 @@ class ClaudeWakeRegistry:
             return consumer.session_ref, consumer.key, containers
 
     def leave_consumer(self, name: str, mac: str) -> bool:
-        """Return exactly this enrollment to the peer path; an outstanding frame keeps its fence."""
+        """Return exactly this enrollment to the peer path; an outstanding frame keeps its fence.
+
+        Its registration can still wait on disk, before the service saw it or after it was applied.
+        That copy loses its key first, so recovery or a late request enrolls nothing. The rest of
+        it stays, and a step that fails leaves the enrollment as it is for the same leave to finish.
+        """
+        def signed(intent: object) -> bool:
+            key = intent.get("consumer_key") if isinstance(intent, dict) else None
+            return isinstance(key, str) and _CONSUMER_ID_RE.fullmatch(key) is not None and consumer_id(key) == name \
+                and hmac.compare_digest(consumer_mac(key, "leave", "").encode(), mac.encode("utf-8"))
+
         with self._lock:
-            if self.authenticate_consumer("leave", name, "", mac) is None:
-                return False
-            return self._write_canonical_locked(
+            owner = self.authenticate_consumer("leave", name, "", mac)
+            if owner is not None:
+                scopes = [(RUNTIME, owner[0], container_ref) for container_ref in owner[2]]
+            else:
+                scopes = []  # Only a refused leave lists the saved requests, and locks none but its own.
+                try:
+                    for path in self._intents.glob("*.json") if self._intents else ():
+                        if signed(intent := self._read_json(path)):
+                            scope = tuple(intent.get(part) for part in ("runtime", "session_ref", "container_ref"))
+                            if all(isinstance(part, str) for part in scope) and path == self._intent_path(*scope):
+                                scopes.append(scope)
+                except OSError:
+                    return False
+            left = owner is not None
+            for scope in scopes:
+                with self._scoped_intent_lock(*scope) as acquired:
+                    if not acquired:
+                        return False
+                    path = self._intent_path(*scope)
+                    intent = self._read_intent_locked(*scope)
+                    if intent is None and path is not None and path.exists():
+                        return False  # Unreadable is not absent.
+                    if signed(intent):
+                        if not self._atomic_write(path, {**intent, "consumer_key": None}):
+                            return False
+                        left = True
+            return left if owner is None else self._write_canonical_locked(
                 self._registrations, {other: item for other, item in self._consumers.items() if other != name})
 
     def release_delivery(self, delivery_id: str) -> bool:

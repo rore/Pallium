@@ -684,6 +684,119 @@ def test_leave_returns_to_the_peer_path_and_keeps_an_outstanding_frame(h):
     assert h.take(OTHER).status_code == 409 and h.registry._consumers == {}
 
 
+@pytest.mark.parametrize("reopened", [False, True])
+def test_a_leave_ends_a_registration_the_service_never_saw(h, reopened):
+    h.fault[:] = ["before"]
+    h.session_start()
+    intent = h.registry._intent_path(*ROW)
+    saved = json.loads(intent.read_bytes())
+    assert saved["consumer_key"] == KEY and h.registry._consumers == {}
+    assert h.leave(NEWER).status_code == 409
+    assert h.http.post(ROUTE, json={"op": "leave", "consumer_id": consumer_id(KEY), "mac": "0" * 64}).status_code == 409
+    assert json.loads(intent.read_bytes()) == saved, "a wrong key or signature changes nothing"
+    assert h.leave().status_code == 200
+    assert json.loads(intent.read_bytes()) == {**saved, "consumer_key": None}
+    h.http.post(REGISTER, content=h.delayed[0], headers={"Content-Type": "application/json"})
+    registry = ClaudeWakeRegistry(state_dir=h.registry._state_dir) if reopened else h.registry
+    recover_claude_relay_wakes(registry, h.relay)
+    assert registry._consumers == {} and registry._registrations[ROW].state == "busy" and not h.signal().exists()
+    assert h.leave().status_code == 409
+
+
+def test_a_late_leave_keeps_a_newer_registration_that_still_waits(h):
+    h.fault[:] = ["before", "before"]
+    h.session_start()
+    h.session_start(key=NEWER)
+    assert h.leave().status_code == 409
+    recover_claude_relay_wakes(h.registry, h.relay)
+    assert list(h.registry._consumers) == [consumer_id(NEWER)]
+
+
+def _applied_but_still_saved(h, monkeypatch, step):
+    """Enroll, but fail the step that follows, so the enrollment is live and its request stays saved."""
+    with monkeypatch.context() as failing:
+        if step == "unlink":
+            failing.setattr(h.registry, "_delete_intent_locked", lambda *_, **__: False)
+        else:
+            register = h.registry.register
+            failing.setattr(h.registry, "register", lambda **k: register(**{**k, "complete_registration": lambda **_: False}))
+        h.session_start()
+    intent = h.registry._intent_path(*ROW)
+    assert list(h.registry._consumers) == [consumer_id(KEY)] and json.loads(intent.read_bytes())["consumer_key"] == KEY
+    return intent
+
+
+@pytest.mark.parametrize("reopened", ["never", "before the leave", "after the leave"])
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("step", ["completion", "unlink"])
+def test_a_leave_also_ends_the_saved_copy_of_a_live_enrollment(h, monkeypatch, step, held, reopened):
+    intent = _applied_but_still_saved(h, monkeypatch, step)
+    saved = json.loads(intent.read_bytes())
+    if held:
+        h.send()
+        assert h.taken()
+    frame = h.row().frame_id
+    registry = h.registry
+    if reopened == "before the leave":
+        registry = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
+    assert registry.leave_consumer(consumer_id(KEY), sign(KEY, "leave", ""))
+    assert registry._consumers == {} and json.loads(intent.read_bytes()) == {**saved, "consumer_key": None}
+    if reopened == "after the leave":
+        registry = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
+    for _ in range(2):
+        recover_claude_relay_wakes(registry, h.relay)
+    row = registry._registrations[ROW]
+    assert registry._consumers == {} and not h.signal().exists()
+    assert not row.idle and row.frame_id == frame and row.state == ("wake_inflight" if held else "busy")
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("fault", ["lock", "write", "unreadable"])
+def test_a_leave_that_cannot_finish_changes_nothing_and_can_be_repeated(h, monkeypatch, live, fault):
+    from contextlib import nullcontext
+
+    if live:
+        intent = _applied_but_still_saved(h, monkeypatch, "unlink")
+    else:
+        h.fault[:] = ["before"]
+        h.session_start()
+        intent = h.registry._intent_path(*ROW)
+    before = intent.read_bytes(), dict(h.registry._consumers), h.registry._canonical.read_bytes() if live else None
+    with monkeypatch.context() as failing:
+        if fault == "lock":
+            failing.setattr(h.registry, "_scoped_intent_lock", lambda *_: nullcontext(False))
+        elif fault == "write":
+            write = h.registry._atomic_write
+            failing.setattr(h.registry, "_atomic_write", lambda path, data: path != intent and write(path, data))
+        else:
+            failing.setattr(h.registry, "_read_intent_locked", lambda *_: None)
+        assert h.leave().status_code == 409
+    assert (intent.read_bytes(), h.registry._consumers, h.registry._canonical.read_bytes() if live else None) == before
+    assert h.leave().status_code == 200
+    recover_claude_relay_wakes(h.registry, h.relay)
+    assert h.registry._consumers == {}
+
+
+def test_a_refused_leave_locks_only_its_own_saved_request_and_a_normal_one_lists_none(h, monkeypatch):
+    h.fault[:] = ["before"]
+    h.session_start()
+    own = h.registry._intent_path(*ROW)
+    for n in range(20):
+        other = h.registry._intent_path("claude-code", f"other-{n}", A)
+        other.write_text(json.dumps({**json.loads(own.read_bytes()), "session_ref": f"other-{n}", "consumer_key": f"{n:064x}"}))
+    kept = {path: path.read_bytes() for path in own.parent.glob("*.json") if path != own}
+    locked, reads = [], []
+    lock, read = h.registry._scoped_intent_lock, h.registry._read_json
+    monkeypatch.setattr(h.registry, "_scoped_intent_lock", lambda *scope: locked.append(scope) or lock(*scope))
+    monkeypatch.setattr(h.registry, "_read_json", lambda path: reads.append(path) or read(path))
+    assert h.leave(NEWER).status_code == 409 and locked == []
+    assert h.leave().status_code == 200 and locked == [ROW]
+    assert {path: path.read_bytes() for path in kept} == kept
+    h.session_start()
+    reads.clear()
+    assert h.leave().status_code == 200 and set(reads) <= {own}
+
+
 def test_repeated_enroll_and_leave_return_to_the_baseline(h):
     h.session_start()
     h.leave()
