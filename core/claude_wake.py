@@ -836,20 +836,18 @@ class ClaudeWakeRegistry:
 
         with self._lock:
             owner = self.authenticate_consumer("leave", name, "", mac)
-            if owner is not None:
-                scopes = [(RUNTIME, owner[0], container_ref) for container_ref in owner[2]]
-            else:
-                scopes = []  # Only a refused leave lists the saved requests, and locks none but its own.
-                try:
-                    for path in self._intents.glob("*.json") if self._intents else ():
-                        if signed(intent := self._read_json(path)):
-                            scope = tuple(intent.get(part) for part in ("runtime", "session_ref", "container_ref"))
-                            if all(isinstance(part, str) for part in scope) and path == self._intent_path(*scope):
-                                scopes.append(scope)
-                except OSError:
-                    return False
+            scopes = set() if owner is None else {(RUNTIME, owner[0], container_ref) for container_ref in owner[2]}
+            # The same key can still wait in a project the session moved to. Locks none but its own.
+            try:
+                for path in self._intents.glob("*.json") if self._intents else ():
+                    if signed(intent := self._read_json(path)):
+                        scope = tuple(intent.get(part) for part in ("runtime", "session_ref", "container_ref"))
+                        if all(isinstance(part, str) for part in scope) and path == self._intent_path(*scope):
+                            scopes.add(scope)
+            except OSError:
+                return False
             left = owner is not None
-            for scope in scopes:
+            for scope in sorted(scopes):
                 with self._scoped_intent_lock(*scope) as acquired:
                     if not acquired:
                         return False

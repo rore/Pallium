@@ -756,12 +756,12 @@ def recover_expired_relay_wakes(
             ):
                 if candidate["recipient_endpoint_id"] in signaled:
                     continue  # One hint covers everything due for this session.
-                signaled.add(candidate["recipient_endpoint_id"])
             current = relay_service.wake_candidates(
                 delivery_id=candidate["delivery_id"]
             )
             if current != [candidate]:
                 continue
+            signaled.add(candidate["recipient_endpoint_id"])
             runtime = candidate["recipient_runtime"]
             if runtime == "codex" and candidate["delivery_id"] in reserved_delivery_ids:
                 continue

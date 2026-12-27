@@ -624,6 +624,21 @@ def test_sends_and_the_shared_sweep_signal_without_a_peer_frame(h):
     assert h.transport == [] and h.deliveries() == [("pending", 0, A)] * 2
 
 
+def test_the_sweep_signals_for_later_mail_when_the_first_is_gone_by_the_recheck(h):
+    h.session_start()
+    first, second = h.send(), h.send()
+    drain_claude_relay_wakes(h.registry)
+    candidates, rechecked = h.relay.wake_candidates, []
+
+    def changed(*, delivery_id=None, **options):
+        rechecked.append(delivery_id)
+        return [] if delivery_id == first else candidates(delivery_id=delivery_id, **options)
+
+    h.relay.wake_candidates = changed
+    assert h.signalled(lambda: recover_expired_relay_wakes(h.relay, h.registry))
+    assert rechecked == [None, first, second]
+
+
 class Consumers(dict):
     """Counts walks over every enrollment."""
     walks = 0
@@ -777,7 +792,7 @@ def test_a_leave_that_cannot_finish_changes_nothing_and_can_be_repeated(h, monke
     assert h.registry._consumers == {}
 
 
-def test_a_refused_leave_locks_only_its_own_saved_request_and_a_normal_one_lists_none(h, monkeypatch):
+def test_a_leave_locks_and_changes_only_its_own_saved_request(h, monkeypatch):
     h.fault[:] = ["before"]
     h.session_start()
     own = h.registry._intent_path(*ROW)
@@ -785,16 +800,14 @@ def test_a_refused_leave_locks_only_its_own_saved_request_and_a_normal_one_lists
         other = h.registry._intent_path("claude-code", f"other-{n}", A)
         other.write_text(json.dumps({**json.loads(own.read_bytes()), "session_ref": f"other-{n}", "consumer_key": f"{n:064x}"}))
     kept = {path: path.read_bytes() for path in own.parent.glob("*.json") if path != own}
-    locked, reads = [], []
-    lock, read = h.registry._scoped_intent_lock, h.registry._read_json
+    locked, lock = [], h.registry._scoped_intent_lock
     monkeypatch.setattr(h.registry, "_scoped_intent_lock", lambda *scope: locked.append(scope) or lock(*scope))
-    monkeypatch.setattr(h.registry, "_read_json", lambda path: reads.append(path) or read(path))
     assert h.leave(NEWER).status_code == 409 and locked == []
     assert h.leave().status_code == 200 and locked == [ROW]
-    assert {path: path.read_bytes() for path in kept} == kept
     h.session_start()
-    reads.clear()
-    assert h.leave().status_code == 200 and set(reads) <= {own}
+    locked.clear()
+    assert h.leave().status_code == 200 and locked == [ROW]
+    assert {path: path.read_bytes() for path in kept} == kept
 
 
 def test_repeated_enroll_and_leave_return_to_the_baseline(h):
@@ -1698,6 +1711,26 @@ def test_overlapping_starts_that_all_fail_leave_nothing_enrolled(h, copies, orde
     assert h.registry._consumers == {} and MARKER not in copy.env
     h.send()
     assert h.deliveries() == [("pending", 0, A)]
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_a_leave_ends_a_registration_still_waiting_in_the_project_the_session_moved_to(h, copies, reopened):
+    """Overlapping starts share a key, and the later one can run in another project."""
+    copy = overlapping(h, copies)
+    key = copy.begin("a")
+    assert copy.begin("b") == key
+    copy.finish("a")
+    h.cwd[0], h.fault[:] = B, ["before"]
+    copy.finish("b")
+    waiting = h.registry._intent_path("claude-code", SID, B)
+    assert set(h.registry._consumers) == {consumer_id(key)} and json.loads(waiting.read_bytes())["consumer_key"] == key
+    assert ("claude-code", SID, B) not in h.registry._registrations
+    copy.serve(copy.step(event="session.end", input={"reason": "unload"}))
+    if reopened:
+        reopen(h)
+    recover_claude_relay_wakes(h.registry, h.relay)
+    assert h.registry._registrations[("claude-code", SID, B)].state == "busy"
+    assert h.registry._consumers == {} and not h.registry.consumer_enrolled(SID, B)
 
 
 @pytest.mark.parametrize("order", ["ab", "ba"])
