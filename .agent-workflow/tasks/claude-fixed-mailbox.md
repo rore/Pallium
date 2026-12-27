@@ -1,25 +1,25 @@
-# RW-043: Keep one Relay mailbox for a Claude session across projects
+# RW-043: One Relay mailbox per session, whatever project it works in
 
 Source: [Relay roadmap, RW-043](../../roadmap/features/add-wake-first-relay-delivery.md).
 
 <!-- agent-workflow:start -->
 **Outcome:**
-A running Claude session keeps its Relay mailbox, wakes and sender address when its working project changes.
+Every session has one Relay mailbox, wake target and sender address, whatever project it works in.
 
 **Target:**
-Claude hook and MCP mailbox selection, and the exact Relay write boundary.
+The shared session lookup and binding in Relay storage, and the callers that move addresses today.
 
 **Scope:**
-Claude hooks, Claude MCP context and client, one shared endpoint check in Relay storage with its optional API fields, focused tests, docs/agent-relay.md and this Work Record.
+Relay storage and service, the Claude and Codex hooks, the shared MCP client and context, the Hermes profile namespace, focused tests, docs/agent-relay.md and this Work Record.
 
 **Constraints:**
-Keep History in the working project. Keep existing endpoints, mail, explicit close, saved-move recovery, hookless and configured scope, and other runtimes unchanged. No endpoint merge, swap, session-wide delivery, unreachable revival by a tool, or installed change.
+Keep History and memory in the working project. Keep existing endpoints, mail, scoped listings, explicit close and native wake ownership. No second mailbox table, endpoint merge, recipient rewrite, timer, poll, extra request per tool call, or installed change.
 
 **Completion criteria:**
-From an occupied or free second project, exact mail to the mailbox and a reply to the session's own send each wake it once and are acknowledged. The other endpoint and its mail do not change. An uncertain or stale tool call refuses before any write. Hooks, tools and service switch together in one coordinated change of the installation.
+From a free or occupied second project, exact mail and a reply each wake a Claude and a Codex session once and are acknowledged. Concurrent first turns from two projects create one mailbox. Other addresses and their mail do not change, and new mail to one is refused with the right address instead of being lost. Service, hooks and tools switch together.
 
 **Requirement baseline:**
-{"source":"roadmap/features/add-wake-first-relay-delivery.md#RW-043","outcome":"A running Claude session keeps its Relay mailbox, wakes and sender address when its working project changes.","scope":"Claude hooks, Claude MCP context and client, one shared endpoint check in Relay storage with its optional API fields, focused tests, docs/agent-relay.md and this Work Record.","constraints":"Keep History in the working project. Keep existing endpoints, mail, explicit close, saved-move recovery, hookless and configured scope, and other runtimes unchanged. No endpoint merge, swap, session-wide delivery, unreachable revival by a tool, or installed change.","completion_criteria":"From an occupied or free second project, exact mail to the mailbox and a reply to the session's own send each wake it once and are acknowledged. The other endpoint and its mail do not change. An uncertain or stale tool call refuses before any write. Hooks, tools and service switch together in one coordinated change of the installation."}
+{"source":"roadmap/features/add-wake-first-relay-delivery.md#RW-043","outcome":"Every session has one Relay mailbox, wake target and sender address, whatever project it works in.","scope":"Relay storage and service, the Claude and Codex hooks, the shared MCP client and context, the Hermes profile namespace, focused tests, docs/agent-relay.md and this Work Record.","constraints":"Keep History and memory in the working project. Keep existing endpoints, mail, scoped listings, explicit close and native wake ownership. No second mailbox table, endpoint merge, recipient rewrite, timer, poll, extra request per tool call, or installed change.","completion_criteria":"From a free or occupied second project, exact mail and a reply each wake a Claude and a Codex session once and are acknowledged. Concurrent first turns from two projects create one mailbox. Other addresses and their mail do not change, and new mail to one is refused with the right address instead of being lost. Service, hooks and tools switch together."}
 
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:add-wake-first-relay-delivery"}],"pull_requests":[]}
@@ -29,13 +29,13 @@ From an occupied or free second project, exact mail to the mailbox and a reply t
 **Complexity:** Moderate
 
 **Reason:**
-The change selects which mailbox a session reads and sends from, and adds optional fields to Relay write requests. A mistake can claim or send mail as another endpoint.
+The change decides which mailbox every session reads and sends from, and adds one column to the Relay database. A mistake can claim or send mail as another session.
 
 **Discovery:**
-On 040a10a0 a session whose second project already holds another address is refused every move. Registration there stays unbound, so it gets no wakes and no injected mail. Its tools use the second address. The hooks already save the confirmed project, endpoint and generation for each session. Storage creates an address in one place and moves one in one place.
+Storage finds a session by project, runtime and session id, so a session in a second project gets a second address or a refused move. Messages, deliveries, names and work references already use the endpoint id. The turn makes its own lookup and insert, apart from the shared lookup that all other current-session operations use. Claude and Codex hooks each carry the same move code. OpenCode and Hermes never move. Session ids of Claude, Codex and OpenCode are unique without the project. A Hermes id is unique only within its profile.
 
 **Material assumptions:**
-Hooks save each confirmed project, endpoint and generation in one file per session, and the tools of a verified session can read it. This is a single installation, so no mixed-version mode is built.
+The host supplies the runtime and session id of the caller. This is a single installation that switches in one step, so no mixed-version mode is built.
 
 **Plan:**
 See Exact plan below.
@@ -44,71 +44,91 @@ See Exact plan below.
 See Verification below.
 
 **Plan review:**
-The architect approved the isolated implementation with corrections: no automatic moves into free or occupied projects, the shared confirmed address also after a restart, an exact endpoint check inside each affected write, and a window that ends never closes the enrollment of a newer window. The manager ruled out a mixed-version mode. The architect reviewed the list of changed behavior tests. Its objection, that a closed address must stay closed, is implemented and tested.
+Pending. The owner asked for general Relay behavior instead of a Claude-only one. The Claude-only version is complete and held as a draft. The architect set the shared boundary that this plan follows.
 
 **Approvals:**
 The owner asked to fix and merge RW-043 and directed that Relay session identity must not depend on the working project.
 
 **Exceptions:** —
 
-**State:** In review
+**State:** Draft
 <!-- agent-workflow:end -->
 
 ## Exact plan
 
-A Claude session has one mailbox: the project, endpoint and generation its hooks
-last confirmed. It keeps it whatever project it works in, and after a restart.
+One rule for every integration: a session is found by who it is, not by where it
+works. The service owns it. Hosts supply the runtime, the session id and their
+native wake.
 
-### Hooks
+### Storage
 
-- One helper returns the mailbox project. The Relay turn, acknowledgement, wake
-  registration, enrollment, admission, idle and close use it. `relay_turn`
-  decides again under the session lock.
-- The injected scope, History, actor and work references use the working project,
-  which is saved on its own and is never the source of a move.
-- Hooks no longer move an address. They finish a move saved by earlier hooks in
-  one exact turn, or drop it when another address holds the destination. The
-  mailbox then stays where that turn confirmed it.
-- Before any confirmed turn, the first project asked for is the mailbox. From
-  another project, its exact address is read first, so a closed one stays closed.
-- Damaged or incomplete state uses no project. The 30-day cleanup keeps files
-  that name a mailbox.
-- The end of a window closes the registration only if that window still owns it,
-  by socket and token, checked under the intent lock.
+- `relay_sessions` gets one nullable unique column, `mailbox_key`: runtime,
+  session id and an optional namespace from the host. Existing rows stay as they
+  are until their session takes a turn.
+- One lookup replaces the project lookup for every current-session operation:
+  turn, receive, name, send as sender, work references, close, health and
+  pending mail. A bound session gets its bound row. Scoped listings keep the
+  project filter.
+- A registering turn binds once, in its existing write transaction:
+  1. A bound row exists: use it, whatever project the turn names.
+  2. The caller's saved endpoint is one of this session's rows: bind that row.
+  3. The session has exactly one row: bind it.
+  4. It has none: create it in the project of the turn, already bound.
+  5. It has several and no evidence: do not bind. The row of the named project
+     works as today. No further row is created.
+- The unique key and the write transaction make concurrent first turns converge.
+  Reads and claims never bind or create.
+- A bound session never changes its mailbox's project.
+- `runtime:session` as a recipient means the bound row. New mail to another row
+  of a bound session answers 409 and names the mailbox, so it is not lost silently.
 
-### Tools
+### Callers
 
-- For the verified current session, address, receive, name, send and work
-  references use the mailbox. Explicit identities must be this session's own.
-- State without a confirmed mailbox refuses. Without hook state, or with a
-  configured scope or session, tools behave as before.
-- A read names the exact active endpoint. It never creates, moves or revives one.
-
-### Service
-
-- Name, send, attach, detach and close accept an optional expected endpoint and
-  generation. In the write transaction, an absent, inactive or different one
-  answers 409 and changes nothing. Half a pair is a validation error.
+- Claude and Codex hooks send their working project and session id, plus the
+  saved endpoint as evidence. They save the mailbox that the answer names and use
+  its project for wake registration and acknowledgement. The saved-move, replay,
+  bootstrap and queued-close code is deleted from both.
+- MCP tools send the caller's own identity, as now. They need no local file and
+  no new request fields. An explicit identity must still be the caller's own.
 - The structural reference refresh after a turn uses the endpoint of that turn.
-  Without one, or on a conflict, it reports references unavailable.
-- There is no database change, timer or poll. The tools read one small file per call.
+- Hermes sends its profile as the namespace. OpenCode needs no change.
+- Native wake ownership, saved registrations and History scope stay as they are.
+
+### Kept from the Claude-only draft
+
+The exact endpoint check inside a write, used by the structural refresh. The rule
+that an ending window closes only its own registration. The separately saved
+working project. The refusal of a foreign explicit identity. The mailbox tests
+and the native test, which main fails and the draft passes.
+
+### Deleted from the draft
+
+The tools' reading of hook state, the public expected-endpoint fields and the
+finishing of saved moves.
+
+### Decision for the review
+
+What a turn of an explicitly closed session does. The documented rule is that a
+later turn reactivates it. Recommended: keep that rule in any project, because
+the session is plainly alive and would otherwise get no more wakes. Tools and
+wake callbacks never reactivate.
 
 ### Switch
 
-One coordinated switch to the merged revision. Affected Claude windows are then
-reopened, so that hooks, tools and service run the same revision. Unread mail in
-an additional address of a session needs an explicit decision before the switch.
+One coordinated switch, then open sessions of the affected hosts are reopened.
+Unread mail in an additional address needs an explicit decision before it.
 
 ## Verification
 
-- Real hooks, tools, HTTP routes and SQLite: exact mail and a reply each wake the
-  session once from a free and an occupied second project. The other address and
-  its mail do not change.
-- Restart in other projects, lost first answer, concurrent first prompts, saved
-  move with a free, occupied and already committed destination, closed and
-  unreachable mailbox, damaged and incomplete state, cleanup, and a replaced
-  window that ends.
-- Endpoint check: wrong endpoint, wrong generation, inactive endpoint and half a
-  pair, for every affected write.
-- One isolated native run with the real client.
+- One contract test set, run for all four runtimes: free and occupied second
+  project, concurrent first turns, one row, saved endpoint, several rows without
+  evidence, closed, unreachable, restart, stale write, and a claim that must not
+  create an address.
+- The same session id in two Hermes profiles stays two mailboxes.
+- Real Claude and Codex hooks and the real MCP tools over HTTP and SQLite: exact
+  mail and a reply each wake once from the second project.
+- A tool call before the first hook turn, and a session without hooks.
+- Upgrade of an existing database, and reading it with the previous version.
+- The turn stays one indexed lookup. The query plan is checked on a large table.
+- One isolated native Claude run, and a Codex run where the host allows it.
 - Hosted Linux and full non-slow tests.
