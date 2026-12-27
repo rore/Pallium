@@ -697,6 +697,7 @@ def create_router(
     relay_service: RelayService | None = None,
     claude_wake_registry: ClaudeWakeRegistry | None = None,
     claude_wake_verify_binding: Callable[..., bool | None] | None = None,
+    claude_wake_take: Callable[..., dict[str, str | None] | None] | None = None,
     relay_send_callback: Callable[[dict[str, Any], dict[str, str]], None] | None = None,
     relay_turn_callback: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
     relay_turn_snapshot_callback: Callable[[dict[str, Any]], CodexWakeReservation | None] | None = None,
@@ -1324,8 +1325,7 @@ def create_router(
                                       {"container_ref": request.container_ref}, "Relay MCP ACK callback")
         return result
 
-    @router.post("/internal/claude-wake/register", status_code=204)
-    async def register_claude_wake(http_request: Request) -> Response:
+    async def _claude_wake_body(http_request: Request) -> object:
         client = http_request.client
         if client is None or client.host not in {"127.0.0.1", "::1"}:
             raise HTTPException(status_code=403, detail="forbidden")
@@ -1336,15 +1336,19 @@ def create_router(
                     raise ValueError
             except ValueError:
                 raise HTTPException(status_code=400, detail="invalid registration") from None
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in http_request.stream():
+            size += len(chunk)
+            if size > _CLAUDE_WAKE_BODY_MAX_BYTES:
+                raise ValueError
+            chunks.append(chunk)
+        return json.loads(b"".join(chunks))
+
+    @router.post("/internal/claude-wake/register", status_code=204)
+    async def register_claude_wake(http_request: Request) -> Response:
         try:
-            chunks: list[bytes] = []
-            size = 0
-            async for chunk in http_request.stream():
-                size += len(chunk)
-                if size > _CLAUDE_WAKE_BODY_MAX_BYTES:
-                    raise ValueError
-                chunks.append(chunk)
-            payload = json.loads(b"".join(chunks))
+            payload = await _claude_wake_body(http_request)
             if not isinstance(payload, dict) or set(payload) not in ({
                 "runtime", "session_ref", "container_ref", "socket_path", "token",
             }, {
@@ -1359,6 +1363,9 @@ def create_router(
             }, {
                 "runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id",
                 "bound_endpoint_id", "bound_scope_generation", "frame_id",
+            }, {
+                "runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id",
+                "bound_endpoint_id", "bound_scope_generation", "consumer_key",
             }):
                 raise ValueError
             payload.setdefault("idle", False)
@@ -1386,25 +1393,8 @@ def create_router(
 
     @router.post("/internal/claude-wake/close", status_code=204)
     async def close_claude_wake(http_request: Request) -> Response:
-        client = http_request.client
-        if client is None or client.host not in {"127.0.0.1", "::1"}:
-            raise HTTPException(status_code=403, detail="forbidden")
-        content_length = http_request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if not 0 <= int(content_length) <= _CLAUDE_WAKE_BODY_MAX_BYTES:
-                    raise ValueError
-            except ValueError:
-                raise HTTPException(status_code=400, detail="invalid registration") from None
         try:
-            chunks: list[bytes] = []
-            size = 0
-            async for chunk in http_request.stream():
-                size += len(chunk)
-                if size > _CLAUDE_WAKE_BODY_MAX_BYTES:
-                    raise ValueError
-                chunks.append(chunk)
-            payload = json.loads(b"".join(chunks))
+            payload = await _claude_wake_body(http_request)
             if not isinstance(payload, dict) or set(payload) != {"runtime", "session_ref", "container_ref", "intent_id"}:
                 raise ValueError
             if not await _run_relay_operation(lambda: wake_registry.close(**payload)):
@@ -1412,6 +1402,36 @@ def create_router(
         except (TypeError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
             raise HTTPException(status_code=400, detail="invalid registration")
         return Response(status_code=204)
+
+    @router.post("/internal/claude-wake/consumer")
+    async def claude_wake_consumer(http_request: Request) -> dict[str, str | None]:
+        """Take or leave, signed with the key this process's registration enrolled."""
+        try:
+            payload = await _claude_wake_body(http_request)
+            op = payload.pop("op", None) if isinstance(payload, dict) else None
+            fields = {
+                "take": {"consumer_id", "frame_id", "mac"},
+                "leave": {"consumer_id", "mac"},
+            }.get(op if isinstance(op, str) else "")
+            if fields is None or set(payload) != fields or not all(
+                isinstance(value, str) for value in payload.values()
+            ):
+                raise ValueError
+            if op == "take":
+                if claude_wake_take is None:
+                    raise HTTPException(status_code=501, detail="relay is not supported by the configured storage")
+                answer = await _relay_call("claude_wake_take", lambda: claude_wake_take(**payload))
+                if answer is None:
+                    raise HTTPException(status_code=409, detail="consumer rejected")
+                return answer
+            if not await _run_relay_operation(
+                lambda: wake_registry.leave_consumer(payload["consumer_id"], payload["mac"])
+            ):
+                raise HTTPException(status_code=409, detail="consumer rejected")
+            return {}
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="invalid consumer") from None
+
     def _ingest_source(request: ItemCreateRequest | ItemAndQueryRequest):
         try:
             return service.ingest_item(

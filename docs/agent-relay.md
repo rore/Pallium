@@ -60,7 +60,10 @@ Claude Code SessionStart claims only for sources other than `startup`, `clear`
 and `compact`. After an interactive `startup` or `clear` SessionStart, pending deliveries stay
 pending until the first eligible UserPromptSubmit hook of that session claims,
 emits and acknowledges a bounded batch of them; a later `resume` or other
-SessionStart, or a later prompt, can also claim what remains. If no eligible
+SessionStart, or a later prompt, can also claim what remains. The exception is an
+interactive `resume` with the opt-in
+[wake mod](claude-code-integration.md#opt-in-wake-mod): it registers only, and
+the mod wakes the session to read its mail. If no eligible
 prompt follows (for example under `--init-only`), they can expire unclaimed.
 Their SessionStart still registers the session's Relay endpoint with a
 zero-claim turn (a one-character budget), so a new session id, for example after
