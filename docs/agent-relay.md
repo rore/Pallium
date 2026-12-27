@@ -39,7 +39,7 @@ using forward slashes survive in prose when their segments are not secret-shaped
 credential assignments and secret-shaped segments remain masked.
 
 Messages contain at most 16,000 Unicode code points. New messages and replies
-expire after 24 hours when expiry is omitted. Explicit `expires_in_seconds: null`
+expire after 7 days when expiry is omitted. Explicit `expires_in_seconds: null`
 requests durable delivery; finite expiry can range from 60 seconds through
 7 days. HTTP turns claim three messages by default; a positive
 `max_messages` sets an explicit cap, while `0` means unlimited. MCP receive
@@ -422,7 +422,7 @@ A stale, missing, closed, unreachable, or occupied transition fails without movi
 ## Limits and scope
 
 - message and reply text: at most 16,000 Unicode code points
-- new omitted expiry: 24 hours; explicit null: durable; finite expiry range: 60 seconds to 7 days
+- new omitted expiry: 7 days; explicit null: durable; finite expiry range: 60 seconds to 7 days
 - per-turn delivery: three messages by default; positive `max_messages` sets a
   cap and `0` means unlimited; the first oversized body may be a bounded preview
 - MCP receive: one delivery and at most 2,000 serialized characters per call;

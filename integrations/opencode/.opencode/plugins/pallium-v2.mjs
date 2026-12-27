@@ -162,6 +162,11 @@ export default {
         { operation, ...base(id, item), ...extra },
         request?.timeout ?? pallium.HTTP_TIMEOUT_MS, request?.signal ?? item.abort.signal, onHttpError,
         request?.onHeaders, undefined, request?.onTransportError);
+    const recordAdmission = async (id, item, wake, fields) => {
+      const write = item.admissionWrite = { wake, finished: false };
+      try { await wakeRequest(id, item, "admitted", fields); }
+      finally { write.finished = true; }
+    };
     const remember = (id, item, session, discovery = false) => {
       // Discovery may bootstrap a quiet chat still bound here (listed as dormant past 24 h).
       if (!live(id, item) || session?.runtime !== "opencode" || session.session_ref !== id || session.container_ref !== scope(id) ||
@@ -191,6 +196,7 @@ export default {
         item.wake = null;
         item.wakeRevision = {};
         item.confirmedWake = null;
+        item.attachedWake = null;
         item.firstWakeContext = null;
       }
       item.endpointId = session.endpoint_id;
@@ -291,6 +297,7 @@ export default {
       if (item.witness && !sameWake(item.witness.wake, wake)) item.witness = null;
       if (item.confirmedWake && !sameWakeIdentity(item.confirmedWake.wake, wake)) item.confirmedWake = null;
       if (!sameWakeIdentity(known, wake)) {
+        item.attachedWake = null;
         item.firstWakeContext = fromPoll && known !== undefined && wake && !wake.admitted && !wake.terminal
           ? { retryAvailable: true, inFlight: false }
           : null;
@@ -300,6 +307,7 @@ export default {
       else activeWakes.delete(item.wakeBinding);
       item.wakeRevision = {}; // Null releases also advance freshness; null itself can recur.
       item.wakeRegistration = item.wakeRevision;
+      item.pollRevision = fromPoll ? item.wakeRevision : null;
       for (const guard of item.contextGuards || []) guard.check();
       return true;
     };
@@ -434,17 +442,17 @@ export default {
         }
         if (recovery && !recovery.accept(request, response)) return;
         const session = response?.session;
-        // A valid enrollment and its token can remain current even if a poll already advanced wakeRevision.
-        if (typeof response?.wait_token === "string" && session?.runtime === "opencode" &&
+        const tokenCurrent = () => typeof response?.wait_token === "string" && session?.runtime === "opencode" &&
             session.session_ref === id && session.container_ref === request.binding.container_ref &&
             session.endpoint_id === request.binding.endpoint_id && session.scope_generation === request.binding.scope_generation &&
-            session.state === "recent" && session.destination_health === "active" && item.enrollSuccess === priorSuccess) {
-          publishEnrollment(item, response);
-        }
-        if (applyWakeResponse(id, item, request, response)) {
-          item.custodyDeferred = item.enrollRefused = false;
-          return response;
-        }
+            session.state === "recent" && session.destination_health === "active" && item.enrollSuccess === priorSuccess;
+        // Ordinary enrollment can supply a current token even if a poll advanced wakeRevision.
+        if (!recovery && tokenCurrent()) publishEnrollment(item, response);
+        if (!applyWakeResponse(id, item, request, response)) return;
+        if (recovery && (!available() || !recovery.current())) return;
+        item.custodyDeferred = item.enrollRefused = false;
+        if (recovery && tokenCurrent()) publishEnrollment(item, response);
+        return response;
       } catch (error) { if (current()) log(`V2 enrollment deferred: ${String(error)}`); }
       finally {
         if (recovery) flights.guarded--;
@@ -455,23 +463,19 @@ export default {
         }
       }
     };
-    const terminalAfter = (messages, inputId) => {
-      const index = messages.findIndex((m) => m?.type === "user" && m.id === inputId);
-      if (index < 0) return null;
-      const nextUser = messages.findIndex((m, n) => n > index && m?.type === "user");
-      const end = nextUser < 0 ? messages.length : nextUser;
-      const idle = messages.slice(index + 1, end).find((m) => m?.type === "idle" && validInput(m.id));
-      return idle?.id || null;
-    };
-    const coalescedTerminalAfter = (messages, wake) => {
+    const exactNativeSession = (session, id, directory) =>
+      session?.id === id && session.revert == null && sameLocation(session.location?.directory, directory);
+    const wakeTerminalAfter = (messages, wake, allowCoalesced = true) => {
+      if (messages.filter((m) => m?.id === wake.native_input_id).length !== 1) return null;
       const index = messages.findIndex((m) => m?.type === "user" && m.id === wake.native_input_id &&
         m.text === WAKE_TEXT && m.metadata?.pallium_relay_wake === true &&
         m.metadata.generation === wake.generation && m.metadata.delivery_id === wake.delivery_id);
       if (index < 0) return null;
-      // Native idle covers the entire busy period, including steered inputs.
-      const idle = messages.slice(index + 1).find((m) => m?.type === "idle");
-      return validInput(idle?.id) && idle.id !== wake.native_input_id &&
-        ["succeeded", "failed", "interrupted"].includes(idle.outcome) ? idle.id : null;
+      // Visible wake settlement may include steered inputs. Strict history
+      // proof must corroborate the same input-to-first-idle interval.
+      const next = messages.slice(index + 1).find((m) => m?.type === "idle" || !allowCoalesced && m?.type === "user");
+      return next?.type === "idle" && validInput(next.id) && next.id !== wake.native_input_id &&
+        ["succeeded", "failed", "interrupted"].includes(next.outcome) ? next.id : null;
     };
     // Successor handoff proof, stricter than the owner's own settlement: this endpoint's exact last
     // wake marker, unique in history, then its first idle (recognized outcome) with no user input
@@ -710,9 +714,11 @@ export default {
     // Stock hosts whose history contract was measured: the in-page proof needs a newest-first
     // contiguous page; the outside-page proof also needs an exact read that returns only
     // delivered history (404 for queued, missing or reverted-away messages).
-    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6", "2.5.1"]), OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6"]);
+    const IN_PAGE_HOSTS = new Set(["2.4.3", "2.4.4", "2.4.6", "2.5.1", "2.6.7"]), OUTSIDE_PAGE_HOSTS = new Set(["2.4.4", "2.4.6"]);
     const settleStockHistory = async (id, item, wake, current, fields, successor = null) => {
-      if ((!successor && (!wake.admitted || wake.terminal)) || !/^ses_[A-Za-z0-9_-]{1,508}$/.test(id)) return;
+      if ((!successor && wake.terminal) || !/^ses_[A-Za-z0-9_-]{1,508}$/.test(id)) return;
+      const repairAdmission = !successor && !wake.admitted;
+      if (repairAdmission && wake.unissued === true) return;
       const binding = { ...base(id, item) }, pin = pallium.getPinnedContainer(id);
       const valid = () => current() && pallium.getPinnedContainer(id) === pin &&
         Object.entries(binding).every(([key, value]) => base(id, item)[key] === value);
@@ -726,8 +732,8 @@ export default {
           if (typeof service?.url !== "string") throw new Error();
           const url = new URL(service.url);
           const supported = successor
-            ? service.version === "2.5.1" || (service.version === "2.6.6" && !!successor.heldInput)
-            : IN_PAGE_HOSTS.has(service.version);
+            ? service.version === "2.5.1" || (["2.6.6", "2.6.7"].includes(service.version) && !!successor.heldInput)
+            : repairAdmission ? service.version === "2.6.7" : IN_PAGE_HOSTS.has(service.version);
           if (service.pid !== process.pid || !supported ||
               typeof service.id !== "string" || !service.id || service.id.length > 512 ||
               typeof service.password !== "string" || !service.password || service.password.length > 4096 ||
@@ -741,19 +747,20 @@ export default {
         const native = async () => {
           if (!valid()) throw new Error();
           const session = await ctx.session.get({ sessionID: id });
-          if (!valid() || session?.id !== id || !sameLocation(session.location?.directory, binding.native_location) ||
-              session.revert != null) throw new Error();
+          if (!valid() || !exactNativeSession(session, id, binding.native_location)) throw new Error();
         };
         await native();
+        const repairOwner = repairAdmission ? await registration() : null;
         if (!successor) {
           await ctx.session.wait({ sessionID: id });
           await native();
         }
-        const owner = await registration();
+        const owner = repairOwner || await registration();
         const outside266 = !!successor && owner.service.version === "2.6.6";
         const sameOwner = async () => {
           if ((await registration()).key !== owner.key) throw new Error();
         };
+        if (repairOwner) await sameOwner();
         const get = async (route) => {
           if (!valid()) throw new Error();
           const signal = successor?.signal ?? item.abort.signal, controller = new AbortController();
@@ -812,6 +819,8 @@ export default {
           let messages = outside ? null : await readPage();
           if (successor && messages) {
             const candidate = outside266 ? null : settledWakeProof(messages, binding.endpoint_id);
+            // 2.6.7 is measured in-page only: the page must hold the exact input the writer still holds.
+            if (owner.service.version === "2.6.7" && candidate?.native_input_id !== successor.heldInput) throw new Error();
             if (candidate) {
               if (!Number.isSafeInteger(candidate.generation) || candidate.generation < 1 ||
                   successor.history.some((m) => m.id === candidate.native_input_id)) throw new Error();
@@ -898,6 +907,8 @@ export default {
           const matches = Array.isArray(messages) && messages.filter((m) => m?.id === selected.id);
           if (!valid() || !matches || matches.length !== 1 || matches[0].type !== "idle" ||
               matches[0].outcome !== selected.outcome) throw new Error();
+          if (!successor && messages.some((m) => m?.id === fields.native_input_id) &&
+              wakeTerminalAfter(messages, wake, selected.outside === true) !== selected.id) throw new Error();
           if (successor && (!usableStockContext(messages) ||
               messages.some((m) => m.id === selected.fields.native_input_id))) throw new Error();
           return selected;
@@ -923,6 +934,7 @@ export default {
         if (!outside266) {
           await native();
           await corroborate(selected);
+          if (!successor && !selected.outside) await native();
         }
         await sameOwner();
         if (!valid()) return;
@@ -934,15 +946,19 @@ export default {
             await sameOwner();
             return valid();
           });
+        } else if (repairAdmission) {
+          await recordAdmission(id, item, wake, fields);
         } else {
           await wakeRequest(id, item, "terminal", { ...fields, terminal_message_id: selected.id });
         }
       } catch { log(successor ? "V2 stock successor proof unavailable; custody held" :
-        "V2 stock history proof unavailable; admitted wake held"); }
+        "V2 stock history proof unavailable; custody held"); }
     };
     const runWake = async (id, item, wake) => {
       const signal = item?.abort.signal;
       if (!live(id, item, signal) || item.wakeBusy || !validInput(wake?.native_input_id) || !validDelivery(wake?.delivery_id) || !Number.isInteger(wake?.generation)) return;
+      if (item.admissionWrite && !item.admissionWrite.finished && sameWakeIdentity(wake, item.admissionWrite.wake))
+        return; // A rejected poll can clear wakeBusy before this exact write finishes.
       const fields = { generation: wake.generation, delivery_id: wake.delivery_id, native_input_id: wake.native_input_id };
       const endpointId = item.endpointId, scopeGeneration = item.scopeGeneration, container = scope(id), nativeLocation = wake.native_location;
       const flight = {};
@@ -952,14 +968,21 @@ export default {
       item.wakeBusy = flight;
       const witness = item.witness;
       const discardWitness = () => { if (item.witness === witness) item.witness = null; };
+      const readbackOwner = async () => {
+        if (!current()) return false;
+        const session = await ctx.session.get({ sessionID: id });
+        return current() && exactNativeSession(session, id, nativeLocation);
+      };
       try {
         if (!await owned(id, item, signal) || !current()) { discardWitness(); return; }
         const history = rows(await ctx.session.context({ sessionID: id }));
         if (!await owned(id, item, signal) || !current()) { discardWitness(); return; }
-        const observed = (messages) => messages.some((m) => m?.type === "user" && m.id === fields.native_input_id &&
+        const observed = (messages) => messages.filter((m) => m?.id === fields.native_input_id).length === 1 &&
+          messages.some((m) => m?.type === "user" && m.id === fields.native_input_id &&
           m.text === WAKE_TEXT && m.metadata?.pallium_relay_wake === true &&
           m.metadata.generation === fields.generation && m.metadata.delivery_id === fields.delivery_id);
         if (!observed(history)) {
+          if (history.some((m) => m?.id === fields.native_input_id)) return;
           if (wake.admitted) {
             if (item.witness) await settleFreshWitness(id, item);
             else await settleStockHistory(id, item, wake, current, fields);
@@ -968,33 +991,37 @@ export default {
           // Relay orders an ordinary ACK against this grant: "skipped" means the delivery was
           // already ACKed and nothing was ever issued. A lost grant retries on the next poll.
           // Plugin and service ship together: without a grant, nothing is submitted.
-          // Lost-grant proof (live item only): seeded solely by an authoritative `unissued`
-          // snapshot of this exact generation; `attempted` is sticky; one exclusive fence covers
-          // issue through prompt invocation (wakeBusy can be reset by a rejected poll response).
-          // A marked issue never authorizes. While one may still commit (openMarks, owner lifetime),
-          // no unmarked issue or prompt for that exact binding; marked retries stay safe.
+          // Only this live item can know it never invoked the prompt after a grant.
+          // A mark fences issue requests, but cannot supply that proof after item recreation.
           if (item.issueFence) return;
           let proof = item.issueProof;
-          if (!proof || fields.generation > proof.generation)
-            proof = item.issueProof = { ...fields, unissued: false, issueStarted: false, attempted: false, lost: false };
-          const exact = proof.generation === fields.generation && proof.delivery_id === fields.delivery_id &&
-            proof.native_input_id === fields.native_input_id;
-          if (exact && wake.unissued === true) proof.unissued = true;
+          const binding = base(id, item);
+          if (proof && (!sameWakeIdentity(proof.wake, wake) || proof.binding.container_ref !== binding.container_ref ||
+              proof.binding.endpoint_id !== binding.endpoint_id)) proof = item.issueProof = null;
           // A newer scope or generation of this endpoint proves an older binding can never match.
           for (const [key, mark] of openMarks) if (mark.endpointId === endpointId && (mark.scopeGeneration < scopeGeneration ||
               mark.scopeGeneration === scopeGeneration && mark.generation < fields.generation)) openMarks.delete(key);
           const markKey = [endpointId, scopeGeneration, fields.generation, fields.delivery_id, fields.native_input_id].join("|");
+          if (!proof && wake.unissued === true && !openMarks.has(markKey))
+            proof = item.issueProof = { wake, binding, started: false, attempted: false, recoverable: false };
+          if (!proof || proof.attempted || (proof.started && !proof.recoverable)) {
+            await settleStockHistory(id, item, wake, current, fields);
+            return;
+          }
           const fence = item.issueFence = {};
           let authorized = false;
           try {
-            if (exact && !proof.attempted && (proof.lost && proof.unissued || openMarks.has(markKey))) {
+            if (proof.recoverable) {
               const mark = openMarks.get(markKey) ??
                 { endpointId, scopeGeneration, generation: fields.generation, open: 0 };
               openMarks.set(markKey, mark);
               mark.open++;
-              proof.issueStarted = true;
               const retired = await wakeRequest(id, item, "issue", { ...fields, unsubmitted: true });
-              if (retired?.issue === "skipped") { openMarks.delete(markKey); return; } // Exact release.
+              if (retired?.issue === "skipped") {
+                openMarks.delete(markKey);
+                proof.recoverable = false;
+                return;
+              }
               const authorizing = retired?.issue === "granted" || retired?.issue === "legacy";
               if (!authorizing && retired?.issue !== "unreleased") return; // Unknown outcome: stays open.
               if (--mark.open === 0 && openMarks.get(markKey) === mark) openMarks.delete(markKey);
@@ -1004,16 +1031,17 @@ export default {
               if (authorizing && !authorized) return;
             }
             if (!authorized) {
-              if (!exact || openMarks.has(markKey)) return;
-              const firstIssue = wake.unissued === true && !proof.issueStarted && !proof.attempted;
+              if (!current() || item.issueProof !== proof || openMarks.has(markKey)) return;
+              const firstIssue = !proof.started;
               if (firstIssue) {
+                if (item.wake.unissued !== true) return;
                 // Let already-running work finish before authorizing a fresh
                 // prompt. The Relay writer still decides whether an ACK won.
                 await ctx.session.wait({ sessionID: id });
                 if (!current() || item.issueFence !== fence || !await owned(id, item, signal) ||
                     !current() || item.issueFence !== fence || item.wake.unissued !== true) return;
               }
-              proof.issueStarted = true;
+              proof.started = true;
               let registrationRefused = false;
               const grant = await wakeRequest(id, item, "issue", fields, firstIssue ? (status, error) => {
                 registrationRefused = status === 409 && error?.detail === "OpenCode registration is missing or stale";
@@ -1022,13 +1050,15 @@ export default {
               // Unknown outcomes still use the lost-grant proof below.
               if (registrationRefused) {
                 if (live(id, item, signal) && item.issueProof === proof && item.issueFence === fence)
-                  proof.issueStarted = false;
+                  proof.started = false;
                 return;
               }
-              if (!grant) proof.lost = true;
+              proof.recoverable = !grant || grant.issue === "granted" || grant.issue === "legacy" && !firstIssue;
+              if (firstIssue && grant?.issue === "legacy") return;
               if (grant?.issue !== "granted" && grant?.issue !== "legacy") return;
             }
-            if (!await owned(id, item, signal) || !current() || openMarks.has(markKey)) return;
+            if (!await owned(id, item, signal) || !current() ||
+                item.issueProof !== proof || item.issueFence !== fence || openMarks.has(markKey)) return;
             proof.attempted = true; // Synchronously before the native call; never cleared.
             await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
               metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
@@ -1036,16 +1066,20 @@ export default {
         }
         if (!await owned(id, item, signal) || !current()) return;
         if (!observed(rows(await ctx.session.context({ sessionID: id })))) return;
-        if (!await owned(id, item, signal) || !current()) return;
-        if (wake.admitted !== true) await wakeRequest(id, item, "admitted", fields);
+        if (!wake.admitted) {
+          if (!await readbackOwner() || !current()) return;
+          await recordAdmission(id, item, wake, fields);
+          return;
+        }
         if (!await owned(id, item, signal) || !current()) return;
         await ctx.session.wait({ sessionID: id });
         if (!await owned(id, item, signal) || !current()) return;
         const after = rows(await ctx.session.context({ sessionID: id }));
-        if (!await owned(id, item, signal) || !current()) return;
-        const terminalId = terminalAfter(after, fields.native_input_id) || coalescedTerminalAfter(after, fields);
+        if (!await readbackOwner() || !current()) return;
+        const terminalId = wakeTerminalAfter(after, fields);
         if (terminalId) await wakeRequest(id, item, "terminal", { ...fields, terminal_message_id: terminalId });
-        else await settleStockHistory(id, item, wake, current, fields);
+        else if (!after.some((message) => message?.id === fields.native_input_id))
+          await settleStockHistory(id, item, wake, current, fields);
       } catch (error) { discardWitness(); log(`V2 wake deferred: ${String(error)}`); }
       finally { if (live(id, item, signal) && item.wakeBusy === flight) item.wakeBusy = false; }
     };
@@ -1097,6 +1131,9 @@ export default {
           return;
         }
         const request = wakeResponseContext(id, item);
+        // A response may outlive a concurrent admission write. Only a poll
+        // started after that write finished can unlock terminal handling.
+        const priorAdmission = item.admissionWrite?.finished ? item.admissionWrite : null;
         let registrationMissing = false;
         let status;
         let retryableBusy = false;
@@ -1114,7 +1151,11 @@ export default {
           return retryableBusy || stillOwned === null || status == null || status >= 200 && status < 300;
         }
         if (applied ? item.wake !== response.wake : !applyWakeResponse(id, item, request, response, true)) return;
-        if (response.wake && !response.wake.terminal && sameLocation(response.wake.native_location, cwd))
+        const admission = item.admissionWrite;
+        const overlapsAdmission = response.wake?.admitted && sameWakeIdentity(response.wake, admission?.wake) &&
+          priorAdmission !== admission;
+        if (!applied && !overlapsAdmission && response.wake && !response.wake.terminal &&
+            sameLocation(response.wake.native_location, cwd))
           void runWake(id, item, response.wake);
         // Enrollment repairs authority; it does not look for the mail named by the hint.
         if (applied && response.wake === null) return "reenrolled";
@@ -1511,14 +1552,22 @@ export default {
           session.endpoint_id === binding.endpoint_id && Number.isInteger(session.scope_generation) &&
           session.state === "recent" && session.destination_health === "active";
         const confirmed = item.confirmedWake;
-        const matchingConfirmation = () => guard.valid && bound() && confirmed && confirmed.signal === signal &&
-           Object.entries(confirmed.binding).every(([key, value]) => base(id, item)[key] === value) &&
-           sameWakeIdentity(confirmed.wake, item.wake) &&
+        const matches = (record) => guard.valid && bound() && record && record.signal === signal &&
+           Object.entries(record.binding).every(([key, value]) => binding[key] === value) &&
+           sameWakeIdentity(record.wake, item.wake) &&
            currentUser(event.messages) === user && internal(user);
+        const matchingConfirmation = () => matches(confirmed);
         // An exact poll can confirm admission after the context hook confirmed the ACK.
         const continuationProof = () => matchingConfirmation() && (confirmed.wake.admitted === true ||
           confirmed.fromAck === true && confirmed.wake.admitted === false && item.wake.admitted === true);
         const pendingAck = () => matchingConfirmation() && confirmed.fromAck === true && confirmed.wake.admitted === false;
+        // A tool result proves progress, not ACK success. Only Relay can restore the delivered attempt.
+        const attached = item.attachedWake;
+        const afterTool = () => event.messages.slice(event.messages.lastIndexOf(user) + 1).some(m =>
+          m?.role === "tool" && Array.isArray(m.content) && m.content.some(part => part?.type === "tool-result"));
+        const toolRestore = attached && afterTool() && !continuationProof();
+        const canRestore = toolRestore ? () => item.attachedWake === attached && matches(attached) && afterTool() &&
+          (!item.confirmedWake || item.confirmedWake.attempt === attached.attempt) : pendingAck;
         const unavailable = (seen) => !seen.headers ||
           seen.status === 503 && (!seen.errorSeen || seen.error?.detail?.retryable === true);
         const observe = () => {
@@ -1547,18 +1596,26 @@ export default {
           }
         }
         for (;;) {
-          if (pendingRestore && !pendingAck()) throw new Error("Pallium internal wake continuation recovery refused");
+          if ((toolRestore || pendingRestore) && !canRestore()) throw new Error("Pallium internal wake continuation recovery refused");
           const pendingAtSend = !outage && !recovery && pendingAck() && item.wake.admitted === false;
           const seen = observe();
           response = await wait(wakeRequest(id, item, "context", fields, seen.onHttpError, seen.request));
-          if (pendingRestore || pendingAtSend && seen.transportFailed) {
-            // A pre-admission ACK can authorize another context read, never reenrollment.
-            pendingRestore ??= () => pendingAck() && (restoredWakeContext(id, item, user, response, confirmed.attempt) ||
-              item.wake.admitted === false && restoredWakeContext(id, item, user, response, confirmed.attempt, false));
+          const starting = seen.status === 503 && seen.error?.error === "service not initialized" &&
+            Object.keys(seen.error).length === 1;
+          const registrationMissing = seen.status === 409 && seen.error?.detail === "OpenCode registration is missing or stale";
+          // A direct 409 retains the existing single guarded enrollment. A retry never starts one.
+          if (pendingRestore || toolRestore && !registrationMissing || pendingAtSend && seen.transportFailed) {
+            const attempt = toolRestore ? attached.attempt : confirmed.attempt;
+            pendingRestore ??= () => canRestore() && (restoredWakeContext(id, item, user, response, attempt) ||
+              pendingAck() && item.wake.admitted === false && restoredWakeContext(id, item, user, response, attempt, false));
             if (response && pendingRestore()) break;
-            if (!seen.transportFailed || !pendingAck()) throw new Error("Pallium internal wake continuation recovery refused");
-            await guard.pause();
-            if (!pendingAck() || !await wait(owned(id, item, signal, undefined, guard)) || !pendingAck())
+            const busy = seen.status === 503 && seen.error?.detail?.code === "relay_busy" && seen.error.detail.retryable === true;
+            const retry = toolRestore ? !seen.headers || busy || starting : seen.transportFailed;
+            const due = busy ? relayAckNotBefore(seen.retryAfter, seen.receivedAt, null) : 0;
+            if (response || !retry || !canRestore() || due === null || due >= deadline)
+              throw new Error("Pallium internal wake continuation recovery refused");
+            await guard.pause(Math.max(POLL_MS, Math.ceil(due - performance.now())));
+            if (!canRestore() || !await wait(owned(id, item, signal, undefined, guard)) || !canRestore())
               throw new Error("Pallium internal wake continuation recovery refused");
             continue;
           }
@@ -1600,30 +1657,43 @@ export default {
             break;
           }
           canRetryFirst = false;
-          const registrationMissing = seen.status === 409 && seen.error?.detail === "OpenCode registration is missing or stale";
           if (registrationMissing && !enrollmentUsed && (outage ? continuationProof() : proof())) {
             enrollmentUsed = true;
             const enrollment = observe();
-            let equivalent = false;
+            const directContinuation = !outage && continuationProof();
+            let equivalent = false, directFallback = false;
+            const overlappingPoll = (request) => directContinuation &&
+              request.revision !== item.wakeRevision && item.pollRevision === item.wakeRevision &&
+              continuationProof();
             recovery = { guard, request: enrollment.request, onHttpError: enrollment.onHttpError,
-              current: () => guard.valid && (outage ? continuationProof() : proof()),
+              current: () => guard.valid && (outage ? continuationProof() : proof() &&
+                (!directFallback || continuationProof())),
               accept: (request, result) => {
                 enrollment.valueSeen = result != null;
-                if (!guard.valid || !bound() || request.signal !== signal || !sessionMatches(result?.session)) return false;
+                if (!guard.valid || !bound() || request.signal !== signal) return false;
+                if (!enrollment.valueSeen) {
+                  // Capture the overlap before enrollment resolves, not when the hook resumes.
+                  directFallback = enrollment.status === 503 && enrollment.errorSeen &&
+                    enrollment.error?.detail?.code === "relay_busy" && enrollment.error.detail.retryable === true &&
+                    overlappingPoll(request);
+                  return false;
+                }
+                if (!sessionMatches(result?.session)) return false;
                 // Preserve lifetime retirement ahead of opaque revision checks.
                 if (result.session.scope_generation > binding.scope_generation) return true;
                 const matches = result.session.scope_generation === binding.scope_generation &&
                   (outage ? sameWakeIdentity(confirmed.wake, result.wake) && result.wake.admitted === true : sameWake(known, result.wake));
                 if (!matches || !recovery.current() || item.witness && !sameWake(item.witness.wake, item.wake)) return false;
                 if (request.revision !== item.wakeRevision) {
-                  equivalent = outage && item.wakeRegistration === item.wakeRevision;
+                  directFallback = overlappingPoll(request);
+                  equivalent = directFallback || outage && item.wakeRegistration === item.wakeRevision;
                   return false; // Never adopt an obsolete enrollment response.
                 }
                 return true;
               } };
             const restored = await wait(enroll(id, item, recovery));
             if (!restored && !equivalent) {
-              if (!outage || !continuationProof() || enrollment.valueSeen || !unavailable(enrollment))
+              if (!directFallback && (!outage || !continuationProof() || enrollment.valueSeen || !unavailable(enrollment)))
                 throw new Error("Pallium internal wake registration recovery refused");
               await guard.pause();
             }
@@ -1631,8 +1701,6 @@ export default {
               throw new Error("Pallium internal wake registration recovery refused");
             continue;
           }
-          const starting = seen.status === 503 && seen.error?.error === "service not initialized" &&
-            Object.keys(seen.error).length === 1;
           if ((!unavailable(seen) && !starting) || !continuationProof())
             throw new Error(`Pallium wake context lookup did not return a usable result (delivery_id=${fields.delivery_id})`);
           outage = true;
@@ -1704,6 +1772,13 @@ export default {
       };
       if (wake && response.restored === true && deliveries[0]?.state === "delivered") confirm(deliveries[0]);
       if (!continuation && rendered.deliveries.length) {
+        const anchor = rendered.deliveries[0];
+        if (wake && response.restored === false && anchor === deliveries[0] && anchor.state === "claimed" &&
+            typeof anchor.claim_token === "string" && anchor.claim_token.trim() && !item.attachedWake &&
+            (wakeContextMatches(id, item, user, response) ||
+             item.wake.admitted === false && wakeContextMatches(id, item, user, response, false))) {
+          item.attachedWake = { signal, binding: base(id, item), wake: response.wake, attempt: anchor.attempts };
+        }
         const results = wake ? await pallium.acknowledgeRelay(rendered.deliveries, container, signal) :
           await acknowledgeOrdinary(id, item, user.id, claim, rendered.deliveries, identity);
         if (!current()) return;
@@ -1945,19 +2020,21 @@ export default {
         if (disposed) return;
         if (unauthorized) {
           if (waitToken === token) waitToken = null;
-          // A newer token can authorize a wait while siblings still need to rejoin.
-          requestEnrollmentPass();
-          continue;
+        } else if (!Array.isArray(result?.endpoint_ids)) {
+          await rest(backoff);
+          backoff = Math.min(backoff * 2, 30000);
+        } else {
+          backoff = POLL_MS;
+          for (const endpointId of result.endpoint_ids) {
+            const binding = wakeBindings.get(endpointId);
+            if (!binding) continue;
+            binding.hinted = true;
+            queuePoll(binding);
+          }
+          drainPolls();
         }
-        if (!Array.isArray(result?.endpoint_ids)) { await rest(backoff); backoff = Math.min(backoff * 2, 30000); continue; }
-        backoff = POLL_MS;
-        for (const endpointId of result.endpoint_ids) {
-          const binding = wakeBindings.get(endpointId);
-          if (!binding) continue;
-          binding.hinted = true;
-          queuePoll(binding);
-        }
-        drainPolls();
+        // A sibling can learn the new hub token while other bindings still need to rejoin.
+        if (!disposed && (unauthorized || (waitToken && waitToken !== token))) requestEnrollmentPass();
       }
     };
     void waitForMail();

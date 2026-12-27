@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -56,13 +58,13 @@ def test_hub_refuses_a_second_wait_bounds_hints_and_purges_idle_owners(monkeypat
     from core.opencode_wake_hub import WaitConflict
 
     hub = OpenCodeWakeHub()
-    token = hub.enrolled("owner-a", "relay-session-a")
+    token_a = hub.enrolled("owner-a", "relay-session-a")
 
     async def duplicate():
-        held = asyncio.create_task(hub.wait("owner-a", token, 2))
+        held = asyncio.create_task(hub.wait("owner-a", token_a, 2))
         await asyncio.sleep(0.05)
         with pytest.raises(WaitConflict):
-            await hub.wait("owner-a", token, 1)
+            await hub.wait("owner-a", token_a, 1)
         hub.notify(["relay-session-a"])
         assert await held == ["relay-session-a"]  # the held wait is kept, not replaced
 
@@ -77,7 +79,7 @@ def test_hub_refuses_a_second_wait_bounds_hints_and_purges_idle_owners(monkeypat
     monkeypatch.setattr(opencode_wake_hub, "PURGE_AFTER_SECONDS", -1.0)
     hub._next_purge = 0.0
     hub.enrolled("owner-c", "relay-session-c")  # triggers a purge of every idle owner but this one's past
-    assert not hub.authorized("owner-a", hub._token("owner-a")) and not hub.authorized("owner-b", token)
+    assert not hub.authorized("owner-a", token_a) and not hub.authorized("owner-b", token)
     assert set(hub._owner_of) == {"relay-session-c"} and hub._hints == 0
 
 
@@ -87,6 +89,166 @@ def _wait(client, owner_id, token, timeout=5):
         "/relay/opencode/wake/wait", json={"owner_id": owner_id, "wait_token": token, "timeout_seconds": timeout})))
     thread.start()
     return thread, out
+
+
+def test_owner_token_lifetime_follows_purge_not_detach_or_held_wait(monkeypatch):
+    from core import opencode_wake_hub
+
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(opencode_wake_hub, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    hub = OpenCodeWakeHub()
+    token = hub.enrolled("owner", "a")
+    assert hub.enrolled("owner", "b") == token
+    hub.released("owner", "a")
+    hub.released("owner", "b")
+    assert not hub.authorized("owner", token)
+    clock.now = opencode_wake_hub.PURGE_AFTER_SECONDS
+    assert hub.enrolled("owner", "a") == token
+
+    async def complete_held_wait():
+        held = asyncio.create_task(hub.wait("owner", token, 1))
+        await asyncio.sleep(0)
+        assert hub.live("owner")
+        clock.now += opencode_wake_hub.PURGE_AFTER_SECONDS + 1
+        hub.notify(["a"])
+        assert hub.authorized("owner", token)
+        assert await held == ["a"]
+
+    asyncio.run(complete_held_wait())
+    clock.now += opencode_wake_hub.PURGE_AFTER_SECONDS + 1
+    hub.notify([])
+    assert not hub.authorized("owner", token)
+    assert not hub._owner_nonce and not hub._seen and not hub._wait_ended
+    assert not hub._owner_of and not hub._endpoints and not hub._pending and not hub._waiting
+    assert hub.enrolled("owner", "a") != token
+
+
+def test_failed_owner_nonce_allocation_keeps_existing_binding_and_hint(monkeypatch):
+    from core import opencode_wake_hub
+
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(opencode_wake_hub, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    hub = OpenCodeWakeHub()
+    token = hub.enrolled("owner", "a")
+    hub.notify(["a"])
+
+    def refuse(_size):
+        raise OSError("nonce unavailable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(opencode_wake_hub, "secrets", SimpleNamespace(token_bytes=refuse))
+        assert hub.enrolled("owner", "a") == token  # resident owner needs no allocation
+        with pytest.raises(OSError, match="nonce unavailable"):
+            hub.enrolled("new-owner", "a")
+    assert set(hub._owner_nonce) == set(hub._seen) == set(hub._endpoints) == {"owner"}
+    assert asyncio.run(hub.wait("owner", token, 0)) == ["a"]
+    clock.now += opencode_wake_hub.PURGE_AFTER_SECONDS + 1
+    with monkeypatch.context() as fault:
+        fault.setattr(opencode_wake_hub, "secrets", SimpleNamespace(token_bytes=refuse))
+        with pytest.raises(OSError, match="nonce unavailable"):
+            hub.enrolled("owner", "a")
+    assert not hub._owner_nonce and not hub._seen and not hub._endpoints and not hub._owner_of
+    assert hub.enrolled("owner", "a") != token
+
+
+def test_purge_rejects_the_old_http_wait_without_spending_new_hints(
+    one_loop_client, monkeypatch, relay_admission_clock, tmp_path,
+):
+    from core import opencode_wake_hub
+    from core.relay import RelayService
+
+    client = one_loop_client
+    assert client.base_url.host == "testserver"
+    store = client.app.state.pallium_service._storage
+    main_db, relay_db = (Path(engine.url.database).resolve() for engine in (store._engine, store._relay_engine))
+    assert main_db != relay_db and all(path.is_relative_to(tmp_path) for path in (main_db, relay_db))
+
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(opencode_wake_hub, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    services = []
+    sweep_started = threading.Event()
+    due_sweep = RelayService.opencode_sweep_due
+
+    def capture_sweep(service):
+        services.append(service)
+        sweep_started.set()
+
+    monkeypatch.setattr(RelayService, "opencode_sweep_due", capture_sweep)
+    passed_preflight, resume_wait = threading.Event(), threading.Event()
+    wait = OpenCodeWakeHub.wait
+
+    async def pause_first_wait(hub, owner, token, timeout):
+        assert not passed_preflight.is_set()
+        passed_preflight.set()
+        assert await asyncio.to_thread(resume_wait.wait, 5)
+        return await wait(hub, owner, token, timeout)
+
+    def checked(response):
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def wake(chat, operation, **snapshot):
+        with relay_admission_clock(store, expected_admissions=1):
+            return checked(_wake(client, chat, operation, **snapshot))
+
+    def status(message):
+        row, = checked(client.get(f"/relay/messages/{message['message_id']}", params=SCOPE))["deliveries"]
+        return row["delivery_id"], row["state"], row["attempts"]
+
+    def pickup(chat, message, payload):
+        delivery_id = message["deliveries"][0]["delivery_id"]
+        offered = wake(chat, "poll")["wake"]
+        assert offered["delivery_id"] == delivery_id
+        snapshot = {key: offered[key] for key in ("generation", "delivery_id", "native_input_id")}
+        assert wake(chat, "issue", **snapshot)["issue"] == "granted"
+        claim, = wake(chat, "context", **snapshot)["deliveries"]
+        assert (claim["delivery_id"], claim["attempts"], claim["payload"]) == (delivery_id, 1, payload)
+        with relay_admission_clock(store, expected_admissions=1):
+            checked(client.post("/relay/deliveries/ack", json={
+                **SCOPE, "delivery_id": delivery_id, "claim_token": claim["claim_token"],
+            }))
+        assert wake(chat, "context", **snapshot)["restored"] is True
+        assert status(message) == (delivery_id, "delivered", 1)
+
+    quiet = _setup(client, "quiet", relay_admission_clock=relay_admission_clock, enroll=False)
+    sibling = _setup(client, "sibling", relay_admission_clock=relay_admission_clock, enroll=False)
+    owner = quiet["owner_id"]
+    assert sibling["owner_id"] == owner
+    old_token = wake(quiet, "enroll")["wait_token"]
+    assert wake(sibling, "enroll")["wait_token"] == old_token
+    original = checked(_send(client, quiet, "original", relay_admission_clock=relay_admission_clock))
+    assert status(original)[1:] == ("pending", 0)
+
+    def post_wait(token):
+        return client.post("/relay/opencode/wake/wait", json={
+            "owner_id": owner, "wait_token": token, "timeout_seconds": 1,
+        })
+
+    with monkeypatch.context() as gate:
+        gate.setattr(OpenCodeWakeHub, "wait", pause_first_wait)
+        thread, result = _wait(client, owner, old_token, timeout=1)
+        try:
+            assert passed_preflight.wait(5)
+            assert sweep_started.wait(5), "the authorized wait did not dispatch its sweep"
+            clock.now += opencode_wake_hub.PURGE_AFTER_SECONDS + 1
+            fresh_token = wake(sibling, "enroll")["wait_token"]
+            assert fresh_token != old_token
+            sibling_mail = checked(_send(client, sibling, "sibling mail", relay_admission_clock=relay_admission_clock))
+            assert post_wait(old_token).status_code == 401  # refused before entering the gated wait
+        finally:
+            resume_wait.set()
+            thread.join(6)
+    assert not thread.is_alive()
+    assert result["response"].status_code == 401  # passed preflight, refused at parking
+    assert checked(post_wait(fresh_token)) == {"endpoint_ids": [sibling["endpoint_id"]]}
+    pickup(sibling, sibling_mail, "sibling mail")
+    assert status(original)[1:] == ("pending", 0)
+    assert wake(quiet, "enroll")["wait_token"] == fresh_token
+    service, = services
+    assert service._store is store
+    assert due_sweep(service) == 1
+    assert checked(post_wait(fresh_token)) == {"endpoint_ids": [quiet["endpoint_id"]]}
+    pickup(quiet, original, "original")
 
 
 def test_send_wakes_the_owners_wait_and_a_quiet_owner_reacquires_on_addressed_work(client, monkeypatch, relay_admission_clock):

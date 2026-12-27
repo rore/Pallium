@@ -37,8 +37,8 @@ def test_legacy_retry_after_lost_grant(client, tmp_path):
 
 
 def test_lost_grant_after_prompt_keeps_custody(client, tmp_path):
-    """Control: issue #1 is delivered intact (the wake prompt is invoked); a later retry must carry no `unsubmitted`
-    marker and Relay must never answer `skipped` for that generation."""
+    """Control: issue #1 is delivered intact and the wake prompt is invoked.
+    Later polls must not send another issue for that generation."""
     _scenario(client, tmp_path, legacy=False, control=True)
 
 
@@ -1044,10 +1044,18 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
                 time.sleep(.05)
             note("non-forwarding check before release: leaks=%s polls=%d" % (seen["leaks"], seen["polls"]))
         else:
-            # Control: wait for a retried issue as well (the plugin retries on later polls) before releasing.
+            # In the control, observe a later poll while the granted input is still held.
             deadline = time.monotonic() + (15 if not control else 12)
-            while time.monotonic() < deadline and len(issues) < (2 if control else 1):
+            def polled_after_grant():
+                first_issue = next((op for op in ops if op["op"] == "issue"), None)
+                return first_issue and any(
+                    op["op"] == "poll" and op["at"] > first_issue["at"] for op in ops
+                )
+
+            while time.monotonic() < deadline and not (polled_after_grant() if control else issues):
                 time.sleep(.1)
+            if control:
+                assert polled_after_grant(), "control did not observe a poll after the grant"
             if reload:
                 assert issues and issues[0]["issue"] == "granted", issues
                 first_owner = next(o["owner"] for o in reversed(ops) if o["op"] == "issue")
@@ -1108,11 +1116,8 @@ def _scenario(client, tmp_path, legacy, control=False, reload=False, probe=False
             assert issues and issues[0]["issue"] == "granted", issues
             nid = issues[0]["nid"]
             assert nid and nid.startswith("msg_pallium_") and nid in seen["msg"], (nid, sorted(seen["msg"]))
-            retries = [i for i in issues[1:] if i["gen"] == issues[0]["gen"] and not i["unsubmitted"] and i["issue"] == "legacy"]
-            assert retries, "control vacuous: no same-generation unmarked legacy retry observed: %s" % issues
-            assert all(i["issue"] != "skipped" for i in issues), issues
-            assert all(not i["unsubmitted"] for i in issues[1:]), "a retry after the prompt carried the marker: %s" % issues
-            print("control: %d issue request(s); retries marked: 0; skipped answers: 0" % len(issues))
+            assert not [i for i in issues[1:] if i["gen"] == issues[0]["gen"]], issues
+            print("control: one issue for the original generation, no retry after the prompt")
         if legacy:
             f1, f2 = fault["first"] or {}, fault["second"] or {}
             nid = f1.get("nid")
