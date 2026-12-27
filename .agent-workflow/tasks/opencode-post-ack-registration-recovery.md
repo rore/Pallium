@@ -24,7 +24,7 @@
 - Destination and release → pin the actual plugin, helper, backend and fixture inputs before qualification. Baseline evidence is not destination evidence if inputs affecting the journey change. Follow the selector, run the full caller and non-slow suites off-machine, and require independent result review and exact-head CI.
 **Plan review:** Agent technical review: independent §9.4 GO on Work Record SHA-256 `98728917995d2a98046d82550826ecbbc102b37e00f96a6fcfc73310792c21a2` over `77b547a9`, reported via Pallium Relay on December 26, 2026 at 12:29:38 UTC. Elevated/Moderate confirmed. The review clears the earlier HOLD on `19d5b8b7` for the actual overlapping applied equivalent poll and matching stale or typed retryable enrollment cases only.
 **Approvals:** Not required at this risk level; no authorization for publication or installed changes is recorded here.
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Evidence
@@ -85,4 +85,12 @@ Reported SHA-256 receipts: adapted harness `b32fcaf8d5dfe9a9119fdded1d173508f24c
 
 ### Draft publication scope
 
-The draft candidate carries the reviewed plugin and caller tests plus this Work Record. The adapted native witness and wrapper are qualification artifacts outside the draft diff. The stock pass applies to those pinned witness inputs; it does not add the direct-409 native case to routine CI. If that fixture is added to the repository, review its diff and verify the checked-in version and its CI path separately. The complete caller file, full non-slow suite and required exact-head CI remain open. Publication is with the release owner.
+The draft candidate carries the reviewed plugin and caller tests plus this Work Record. The adapted native witness and wrapper are qualification artifacts outside the draft diff. The stock pass applies to those pinned witness inputs; it does not add the direct-409 native case to routine CI. If that fixture is added to the repository, review its diff and verify the checked-in version and its CI path separately.
+
+### Release evidence
+
+The [full Linux matrix and Windows smoke](https://github.com/rore/Pallium/actions/runs/51957819205) and [workflow checks](https://github.com/rore/Pallium/actions/runs/51957819386) passed at `5c13de3d`. Only this record differs from the reviewed destination tree. Check the final PR revision before merge.
+
+The [supplemental full caller run](https://github.com/rore/Pallium/actions/runs/51967401940) failed two fresh-supersession assertions. All 17 direct registration checks passed. The wait count was three instead of two; the newer-scope proof count was zero instead of one. Both outcomes reproduced on `dd1c6480` and `5c13de3d` with Node 24.14.1 and network access blocked. The paired run used the unchanged wait test and the isolated old-scope subcase because the larger lifecycle test did not finish. Neither path invokes guarded post-ACK enrollment. The only added state outside that path records a poll revision read exclusively by that guard. Track both existing failures separately in the [OpenCode reliability item](../../roadmap/features/fix-opencode-plugin-reliability.md#dec-26-registration-recovery-refusal-after-ack); trace wait and poll ordering before changing either assertion.
+
+An isolated stock 2.6.7 run also passed with the reviewed `d5e3633c` plugin over a copy of the deployment runtime. The same native fixture observed the direct 409, overlapping poll, restored tool result, first successful idle and terminal, then a distinct unattended successor. Both deliveries finished on attempt one. This checks compatibility with that composition only. Live rollout and the separate #495 composition remain with the release owners.
