@@ -227,7 +227,7 @@ draft only and run again on this design. The tools' reading of hook state is dro
 |---|---|
 | One mailbox from a free or occupied second project, all runtimes | tests/test_relay_session_identity.py, tests/test_claude_relay_mailbox.py |
 | Real hooks and real tools, Claude and Codex, stale tool call included | `test_the_real_hook_and_tools_share_the_mailbox_from_another_project` |
-| Native Codex wakes while working elsewhere, idle and not loaded, two messages | `test_each_native_wake_reaches_a_session_that_works_in_another_project` |
+| Codex wakes while working elsewhere, idle and not loaded, two messages (real hook, simulated desktop connection) | `test_each_native_wake_reaches_a_session_that_works_in_another_project` |
 | Unlisted old session: 409, mail pending with 0 attempts, then listed: pickup and wake | `test_a_session_left_off_the_list_keeps_its_mail_and_works_once_it_is_added` |
 | A wake already sent before the list was applied | `test_a_wake_sent_before_the_binding_is_settled_after_it` |
 | Two profiles with one session id | `test_two_profiles_with_one_session_id_stay_apart`, `test_two_profiles_with_one_session_id_wake_apart` |
