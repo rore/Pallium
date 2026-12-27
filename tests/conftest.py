@@ -10,6 +10,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from fastapi.dependencies import models as fastapi_models
 from fastapi.testclient import TestClient
 
 from app.config import AppConfig, SemanticPackageConfig
@@ -61,6 +62,16 @@ def client(test_db_url: str, monkeypatch: pytest.MonkeyPatch, request: pytest.Fi
         storages.append(service._storage)
     http = TestClient(app)
     with ExitStack() as cleanup:
+        # FastAPI's classifier caches can retain route closures and their apps.
+        # Register first so the caches are cleared after the app closes.
+        for name in (
+            "_is_gen_callable_cached",
+            "_is_async_gen_callable_cached",
+            "_is_coroutine_callable_cached",
+        ):
+            cache_clear = getattr(getattr(fastapi_models, name, None), "cache_clear", None)
+            if callable(cache_clear):
+                cleanup.callback(cache_clear)
         for storage in reversed(storages):
             cleanup.callback(storage.close)
         cleanup.callback(service.close)
