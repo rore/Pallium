@@ -238,7 +238,7 @@ async def test_registered_expiry_presence_reaches_http_and_public_status(
     else:
         created = datetime.fromisoformat(status["created_at"])
         expires = datetime.fromisoformat(status["expires_at"])
-        assert (expires - created).total_seconds() == (86400 if expiry == "omitted" else expiry)
+        assert (expires - created).total_seconds() == (604800 if expiry == "omitted" else expiry)
     assert status["payload"] == arguments["message"]
 
 
@@ -248,7 +248,7 @@ _SCOPE = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expiry", [None, 600])
+@pytest.mark.parametrize("expiry", [None, 600, 86400])  # 86400: the default before it became 7 days
 async def test_registered_omitted_existing_reply_preserves_ttl_and_explicit_changes_conflict(
     monkeypatch, asgi_post, asgi_get, expiry,
 ):
