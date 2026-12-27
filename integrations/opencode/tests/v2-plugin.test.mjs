@@ -1575,7 +1575,7 @@ async function contextOutageFixture(t, options = {}) {
       if (route !== "/relay/opencode/wake") return;
       if (body.operation === "context") {
         if (!armed) return outageResponse(options.confirm === "restored" ? restored() :
-          { session: relaySession, wake: known, deliveries: [delivery], restored: false });
+          { session: relaySession, wake: known, deliveries: [options.claim ?? delivery], restored: false });
         attempts++;
         return await options.reply?.(attempts, body, init, restored) ?? outageResponse(restored());
       }
@@ -2174,6 +2174,79 @@ for (const fault of ["retryable503", "unreadable503", "transport", "per-request-
       assert.equal(f.native.prompt.length, 0);
       assert.equal(f.calls.filter((c) => c.path === "/relay/turn").length, 0);
     } finally { await f.close(); await result; }
+  });
+}
+
+for (const fault of ["timeout", "reset", "busy", "startup", "repeated", "pending", "confirmed", "no claim",
+  "old tool", "tool removed", "changed input", "retired", "deadline", "immediate claimed", "claimed", "retry after", "late retry",
+  "immediate mismatch", "wrong attempt", "wrong binding", "unadmitted", "terminal", "direct 409", "direct 409 mismatch",
+  "direct 409 claimed", "second 409", "stale after retry", "permanent", "malformed"]) {
+  test(`tool continuation restores only its delivered attempt: ${fault}`, async (t) => {
+    const success = ["timeout", "reset", "busy", "startup", "repeated", "pending", "confirmed", "retry after", "direct 409"].includes(fault);
+    const direct = fault.startsWith("direct 409") || fault === "second 409";
+    const immediate = fault.startsWith("immediate");
+    const claim = { ...delivery, state: "claimed" };
+    const f = await contextOutageFixture(t, {
+      claim, admitted: !["pending", "unadmitted"].includes(fault),
+      confirm: fault === "no claim" ? "admitted" : ["pending", "confirmed"].includes(fault) ? "ack" : "ack-body-lost",
+      reply: async (attempt, _body, init, restored) => {
+        if (direct && attempt === 1 || fault === "second 409" || fault === "stale after retry" && attempt === 2)
+          return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+        if (!immediate && (attempt === 1 || fault === "repeated" && attempt === 2)) {
+          if (fault === "timeout") return new Promise((_, reject) =>
+            init.signal.addEventListener("abort", () => reject(Error("timeout")), { once: true }));
+          if (fault === "startup") return outageResponse({ error: "service not initialized" }, 503);
+          if (fault === "permanent") return outageResponse({ detail: "refused" }, 422);
+          if (fault === "malformed") return outageResponse({ detail: { retryable: true } }, 503);
+          if (fault === "retry after" || fault === "late retry") return new Response(
+            JSON.stringify({ detail: { code: "relay_busy", retryable: true } }),
+            { status: 503, headers: { "Retry-After": fault === "late retry" ? "120" : "4" } });
+          if (fault === "reset") throw Error("connection reset");
+          return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+        }
+        const value = restored();
+        if (fault.endsWith("claimed")) Object.assign(value, { restored: false, deliveries: [claim] });
+        if (fault === "wrong attempt" || fault.endsWith("mismatch")) value.deliveries[0].attempts++;
+        if (fault === "wrong binding") value.session = { ...relaySession, scope_generation: 1 };
+        if (fault === "terminal") value.wake = { ...f.known, terminal: true };
+        return outageResponse(value);
+      },
+    });
+    const user = projectedWake(), tool = { role: "tool", content: [{ type: "tool-result", id: "call", result: "résultat" }] };
+    const messages = fault === "old tool" ? [tool, user] : [user, tool];
+    const outcome = f.hooks.context({ sessionID, messages }).then(() => null, (error) => error);
+    try {
+      // Direct enrollment can complete both reads in the same turn.
+      await outageUntil(() => f.attempts() === (direct ? 2 : 1));
+      if (fault === "timeout") await f.advance(6000);
+      if (fault === "tool removed") messages.pop();
+      if (fault === "changed input") user.metadata.generation++;
+      if (fault === "retired") await f.dispose();
+      await f.advance(fault === "deadline" ? 120000 : 2500);
+      if (fault === "retry after") {
+        assert.equal(f.attempts(), 1);
+        await f.advance(1500);
+      }
+      if (fault === "repeated") await f.advance(2500);
+      const error = await outcome;
+      if (success) assert.ifError(error);
+      else assert.ok(error);
+      const retries = ["no claim", "old tool", "tool removed", "changed input", "retired", "deadline",
+        "permanent", "malformed", "late retry"].includes(fault) || immediate ? 0 : fault === "repeated" ? 2 : 1;
+      assert.equal(f.attempts(), 1 + retries);
+      const contexts = f.calls.filter(c => c.body.operation === "context");
+      for (const request of contexts) assert.deepEqual(request.body, contexts[0].body);
+      assert.equal(user.content.length, success ? 2 : 1);
+      if (success) {
+        assert.equal(user.content[1].text.split(delivery.payload).length, 2);
+        assert.doesNotMatch(user.content[1].text, /claim-token/);
+        assert.equal(messages[1].content[0].result, "résultat");
+      }
+      assert.equal(f.acks(), fault === "no claim" ? 0 : 1);
+      assert.equal(f.enrollments(), direct ? 1 : 0);
+      assert.equal(f.native.prompt.length, 0);
+      assert.equal(f.calls.some(c => c.body.operation === "issue" || c.path === "/relay/turn"), false);
+    } finally { await f.close(); await outcome; }
   });
 }
 

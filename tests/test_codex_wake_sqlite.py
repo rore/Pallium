@@ -1100,7 +1100,7 @@ def test_http_response_projection_uses_fresh_authority_and_distinct_health(
 ):
     from app import dependencies
     from core.relay import RelayNotFoundError
-    from tests.codex_wake_setup import initialize_empty_wake_registry
+    from tests.codex_wake_setup import initialize_empty_wake_registry, relay_prerequisite_clock
 
     relay, storage, database = relay_store
     legacy = tmp_path / "legacy"
@@ -1119,6 +1119,12 @@ def test_http_response_projection_uses_fresh_authority_and_distinct_health(
     original_router = dependencies.create_router
     changed = []
     monkeypatch.setattr("app.dependencies.current_platform", lambda: "windows")
+    native_turn = storage.relay_turn
+
+    def qualified_claim(*args, **kwargs):
+        assert kwargs["exact_delivery_id"] == reservation.delivery_id
+        with relay_prerequisite_clock(monkeypatch):
+            return native_turn(*args, **kwargs)
 
     def observe_router(service, **kwargs):
         admission = kwargs["relay_turn_admission_callback"]
@@ -1155,6 +1161,7 @@ def test_http_response_projection_uses_fresh_authority_and_distinct_health(
     app = FastAPI()
     app.include_router(build_router(SimpleNamespace(), relay_storage=storage, codex_wake_registry=registry))
     with TestClient(app) as http:
+        monkeypatch.setattr(storage, "relay_turn", qualified_claim)
         response = http.post("/relay/turn", json={
             "runtime": "codex", "session_ref": "target",
             "wake_delivery_id": reservation.delivery_id, **SCOPE,

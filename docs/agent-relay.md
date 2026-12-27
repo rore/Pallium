@@ -39,7 +39,7 @@ using forward slashes survive in prose when their segments are not secret-shaped
 credential assignments and secret-shaped segments remain masked.
 
 Messages contain at most 16,000 Unicode code points. New messages and replies
-expire after 24 hours when expiry is omitted. Explicit `expires_in_seconds: null`
+expire after 7 days when expiry is omitted. Explicit `expires_in_seconds: null`
 requests durable delivery; finite expiry can range from 60 seconds through
 7 days. HTTP turns claim three messages by default; a positive
 `max_messages` sets an explicit cap, while `0` means unlimited. MCP receive
@@ -60,7 +60,10 @@ Claude Code SessionStart claims only for sources other than `startup`, `clear`
 and `compact`. After an interactive `startup` or `clear` SessionStart, pending deliveries stay
 pending until the first eligible UserPromptSubmit hook of that session claims,
 emits and acknowledges a bounded batch of them; a later `resume` or other
-SessionStart, or a later prompt, can also claim what remains. If no eligible
+SessionStart, or a later prompt, can also claim what remains. The exception is an
+interactive `resume` with the opt-in
+[wake mod](claude-code-integration.md#opt-in-wake-mod): it registers only, and
+the mod wakes the session to read its mail. If no eligible
 prompt follows (for example under `--init-only`), they can expire unclaimed.
 Their SessionStart still registers the session's Relay endpoint with a
 zero-claim turn (a one-character budget), so a new session id, for example after
@@ -422,7 +425,7 @@ A stale, missing, closed, unreachable, or occupied transition fails without movi
 ## Limits and scope
 
 - message and reply text: at most 16,000 Unicode code points
-- new omitted expiry: 24 hours; explicit null: durable; finite expiry range: 60 seconds to 7 days
+- new omitted expiry: 7 days; explicit null: durable; finite expiry range: 60 seconds to 7 days
 - per-turn delivery: three messages by default; positive `max_messages` sets a
   cap and `0` means unlimited; the first oversized body may be a bounded preview
 - MCP receive: one delivery and at most 2,000 serialized characters per call;

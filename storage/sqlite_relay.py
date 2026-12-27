@@ -2935,24 +2935,24 @@ class SQLiteRelayMixin:
         """Read exact-scope Relay state without claiming, ACKing, or admitting a turn."""
         current = _now(now)
         with self._relay_session_factory() as db:
-            session = self._relay_session(
-                db,
-                container_ref=container_ref,
-                runtime=runtime,
-                session_ref=session_ref,
-            )
-            if session is None:
-                return None
             statement = (
                 select(RelayDeliveryRecord, RelayMessageRecord)
                 .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
-                .where(
-                    RelayDeliveryRecord.recipient_endpoint_id == session.id,
-                )
                 .order_by(RelayMessageRecord.created_at, RelayDeliveryRecord.id)
             )
-            if scope_generation is not None:
-                # One SELECT observes scope, endpoint, D and generation together.
+            if scope_generation is None:
+                session = self._relay_session(
+                    db,
+                    container_ref=container_ref,
+                    runtime=runtime,
+                    session_ref=session_ref,
+                )
+                if session is None:
+                    return None
+                statement = statement.where(RelayDeliveryRecord.recipient_endpoint_id == session.id)
+            else:
+                # This SELECT decides a wake. It is the only read, so it sees every close
+                # committed before it, together with scope, endpoint, D and generation.
                 statement = (
                     statement
                     .join(RelaySessionRecord, RelaySessionRecord.id == RelayDeliveryRecord.recipient_endpoint_id)
@@ -2964,6 +2964,7 @@ class SQLiteRelayMixin:
                         RelaySessionRecord.container_ref == container_ref,
                         RelaySessionRecord.runtime == runtime,
                         RelaySessionRecord.session_ref == session_ref,
+                        RelaySessionRecord.state != "closed",
                         func.coalesce(RelayEndpointGenerationRecord.generation, 0) == scope_generation,
                     )
                 )
@@ -2996,7 +2997,7 @@ class SQLiteRelayMixin:
             return {
                 "delivery_id": delivery.id,
                 "state": state,
-                "recipient_endpoint_id": session.id,
+                "recipient_endpoint_id": delivery.recipient_endpoint_id,
             }
 
     @staticmethod

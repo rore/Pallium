@@ -157,6 +157,7 @@ export default {
         item.wake = null;
         item.wakeRevision = {};
         item.confirmedWake = null;
+        item.attachedWake = null;
         item.firstWakeContext = null;
       }
       item.endpointId = session.endpoint_id;
@@ -249,6 +250,7 @@ export default {
       if (item.witness && !sameWake(item.witness.wake, wake)) item.witness = null;
       if (item.confirmedWake && !sameWakeIdentity(item.confirmedWake.wake, wake)) item.confirmedWake = null;
       if (!sameWakeIdentity(known, wake)) {
+        item.attachedWake = null;
         item.firstWakeContext = fromPoll && known !== undefined && wake && !wake.admitted && !wake.terminal
           ? { retryAvailable: true, inFlight: false }
           : null;
@@ -1271,14 +1273,22 @@ export default {
           session.endpoint_id === binding.endpoint_id && Number.isInteger(session.scope_generation) &&
           session.state === "recent" && session.destination_health === "active";
         const confirmed = item.confirmedWake;
-        const matchingConfirmation = () => guard.valid && bound() && confirmed && confirmed.signal === signal &&
-           Object.entries(confirmed.binding).every(([key, value]) => base(id, item)[key] === value) &&
-           sameWakeIdentity(confirmed.wake, item.wake) &&
+        const matches = (record) => guard.valid && bound() && record && record.signal === signal &&
+           Object.entries(record.binding).every(([key, value]) => binding[key] === value) &&
+           sameWakeIdentity(record.wake, item.wake) &&
            currentUser(event.messages) === user && internal(user);
+        const matchingConfirmation = () => matches(confirmed);
         // An exact poll can confirm admission after the context hook confirmed the ACK.
         const continuationProof = () => matchingConfirmation() && (confirmed.wake.admitted === true ||
           confirmed.fromAck === true && confirmed.wake.admitted === false && item.wake.admitted === true);
         const pendingAck = () => matchingConfirmation() && confirmed.fromAck === true && confirmed.wake.admitted === false;
+        // A tool result proves progress, not ACK success. Only Relay can restore the delivered attempt.
+        const attached = item.attachedWake;
+        const afterTool = () => event.messages.slice(event.messages.lastIndexOf(user) + 1).some(m =>
+          m?.role === "tool" && Array.isArray(m.content) && m.content.some(part => part?.type === "tool-result"));
+        const toolRestore = attached && afterTool() && !continuationProof();
+        const canRestore = toolRestore ? () => item.attachedWake === attached && matches(attached) && afterTool() &&
+          (!item.confirmedWake || item.confirmedWake.attempt === attached.attempt) : pendingAck;
         const unavailable = (seen) => !seen.headers ||
           seen.status === 503 && (!seen.errorSeen || seen.error?.detail?.retryable === true);
         const observe = () => {
@@ -1307,18 +1317,26 @@ export default {
           }
         }
         for (;;) {
-          if (pendingRestore && !pendingAck()) throw new Error("Pallium internal wake continuation recovery refused");
+          if ((toolRestore || pendingRestore) && !canRestore()) throw new Error("Pallium internal wake continuation recovery refused");
           const pendingAtSend = !outage && !recovery && pendingAck() && item.wake.admitted === false;
           const seen = observe();
           response = await wait(wakeRequest(id, item, "context", fields, seen.onHttpError, seen.request));
-          if (pendingRestore || pendingAtSend && seen.transportFailed) {
-            // A pre-admission ACK can authorize another context read, never reenrollment.
-            pendingRestore ??= () => pendingAck() && (restoredWakeContext(id, item, user, response, confirmed.attempt) ||
-              item.wake.admitted === false && restoredWakeContext(id, item, user, response, confirmed.attempt, false));
+          const starting = seen.status === 503 && seen.error?.error === "service not initialized" &&
+            Object.keys(seen.error).length === 1;
+          const registrationMissing = seen.status === 409 && seen.error?.detail === "OpenCode registration is missing or stale";
+          // A direct 409 retains the existing single guarded enrollment. A retry never starts one.
+          if (pendingRestore || toolRestore && !registrationMissing || pendingAtSend && seen.transportFailed) {
+            const attempt = toolRestore ? attached.attempt : confirmed.attempt;
+            pendingRestore ??= () => canRestore() && (restoredWakeContext(id, item, user, response, attempt) ||
+              pendingAck() && item.wake.admitted === false && restoredWakeContext(id, item, user, response, attempt, false));
             if (response && pendingRestore()) break;
-            if (!seen.transportFailed || !pendingAck()) throw new Error("Pallium internal wake continuation recovery refused");
-            await guard.pause();
-            if (!pendingAck() || !await wait(owned(id, item, signal, undefined, guard)) || !pendingAck())
+            const busy = seen.status === 503 && seen.error?.detail?.code === "relay_busy" && seen.error.detail.retryable === true;
+            const retry = toolRestore ? !seen.headers || busy || starting : seen.transportFailed;
+            const due = busy ? relayAckNotBefore(seen.retryAfter, seen.receivedAt, null) : 0;
+            if (response || !retry || !canRestore() || due === null || due >= deadline)
+              throw new Error("Pallium internal wake continuation recovery refused");
+            await guard.pause(Math.max(POLL_MS, Math.ceil(due - performance.now())));
+            if (!canRestore() || !await wait(owned(id, item, signal, undefined, guard)) || !canRestore())
               throw new Error("Pallium internal wake continuation recovery refused");
             continue;
           }
@@ -1360,7 +1378,6 @@ export default {
             break;
           }
           canRetryFirst = false;
-          const registrationMissing = seen.status === 409 && seen.error?.detail === "OpenCode registration is missing or stale";
           if (registrationMissing && !enrollmentUsed && (outage ? continuationProof() : proof())) {
             enrollmentUsed = true;
             const enrollment = observe();
@@ -1405,8 +1422,6 @@ export default {
               throw new Error("Pallium internal wake registration recovery refused");
             continue;
           }
-          const starting = seen.status === 503 && seen.error?.error === "service not initialized" &&
-            Object.keys(seen.error).length === 1;
           if ((!unavailable(seen) && !starting) || !continuationProof())
             throw new Error(`Pallium wake context lookup did not return a usable result (delivery_id=${fields.delivery_id})`);
           outage = true;
@@ -1478,6 +1493,13 @@ export default {
       };
       if (wake && response.restored === true && deliveries[0]?.state === "delivered") confirm(deliveries[0]);
       if (!continuation && rendered.deliveries.length) {
+        const anchor = rendered.deliveries[0];
+        if (wake && response.restored === false && anchor === deliveries[0] && anchor.state === "claimed" &&
+            typeof anchor.claim_token === "string" && anchor.claim_token.trim() && !item.attachedWake &&
+            (wakeContextMatches(id, item, user, response) ||
+             item.wake.admitted === false && wakeContextMatches(id, item, user, response, false))) {
+          item.attachedWake = { signal, binding: base(id, item), wake: response.wake, attempt: anchor.attempts };
+        }
         const results = wake ? await pallium.acknowledgeRelay(rendered.deliveries, container, signal) :
           await acknowledgeOrdinary(id, item, user.id, claim, rendered.deliveries, identity);
         if (!current()) return;

@@ -21,7 +21,9 @@ from app.codex_wake import (
     relay_wake_log_refs,
     schedule_codex_relay_wake,
 )
-from app.claude_wake import claude_wake_binding_verifier, schedule_claude_relay_wake
+from app.claude_wake import (
+    claude_wake_binding_verifier, schedule_claude_relay_wake, take_claude_consumer_wake,
+)
 from app.claude_wake_binding import binding_for_relay_database, claim_wake_directory
 from app.config import AppConfig, EmbeddingProviderConfig, SemanticPackageConfig
 from app.runtime_logging import startup_stage
@@ -691,7 +693,8 @@ def dispatch_relay_wake(
     target_scope = {"container_ref": container_ref}
     target_result = {**result, "recipient": f"{runtime}:{session_ref}"}
     if runtime == "claude-code":
-        registry.signal_reconcile()
+        if not registry.consumer_enrolled(session_ref, container_ref):
+            registry.signal_reconcile()  # Reads mail for every idle session: never for a direct signal.
         schedule_claude_relay_wake(
             target_result,
             target_scope,
@@ -745,8 +748,14 @@ def recover_expired_relay_wakes(
         relay_service, registry=codex_registry, reservations=reservations,
         trace_callback=trace_callback,
     )
+    signaled: set[str] = set()
     for candidate in relay_service.wake_candidates(include_coalesced=True):
         try:
+            enrolled = candidate["recipient_runtime"] == "claude-code" and registry.consumer_enrolled(
+                candidate["recipient_session_ref"], candidate["container_ref"],
+            )
+            if enrolled and candidate["recipient_endpoint_id"] in signaled:
+                continue  # One hint covers everything due for this session.
             current = relay_service.wake_candidates(
                 delivery_id=candidate["delivery_id"]
             )
@@ -791,6 +800,8 @@ def recover_expired_relay_wakes(
                 codex_registry=codex_registry,
                 trace_callback=trace_callback,
             )
+            if enrolled:
+                signaled.add(candidate["recipient_endpoint_id"])
         except Exception:
             logger.exception("Relay wake recovery failed")
 
@@ -964,6 +975,10 @@ def build_router(
         claude_wake_registry=registry,
         claude_wake_verify_binding=(
             claude_wake_binding_verifier(relay_service) if relay_service is not None else None
+        ),
+        claude_wake_take=(
+            partial(take_claude_consumer_wake, registry, relay_service, trace_callback=_relay_trace)
+            if relay_service is not None else None
         ),
         relay_send_callback=(
             _relay_wake_dispatch

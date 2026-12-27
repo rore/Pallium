@@ -19,6 +19,7 @@ or re-admit demoted types; see the injection-policy-abstention spec.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -32,12 +33,14 @@ from common import (
     derive_actor_ref,
     relay_turn,
     resolve_container_ref,
+    claude_consumer_key,
     emit_utf8,
     format_injection,
     pallium_request,
     pin_container,
     read_hook_input,
     redact_sensitive,
+    register_claude_consumer,
     register_claude_wake,
     remaining_safe_time,
     start_hook_deadline,
@@ -161,6 +164,16 @@ def _fetch_orientation(query_text: str, container_ref: str, actor_ref: str) -> l
     return response.get("injectable_blocks", []) or []
 
 
+def _emit(text: str, signal_path: str | None) -> bool:
+    """Plain context, or the same context plus the file this session watches for mail."""
+    if signal_path is None:
+        return emit_utf8(text) if text else True
+    output: dict[str, object] = {"hookEventName": "SessionStart", "watchPaths": [signal_path]}
+    if text:
+        output["additionalContext"] = text
+    return emit_utf8(json.dumps({"hookSpecificOutput": output}))
+
+
 def main() -> None:
     try:
         start_hook_deadline(8, host_reserve=1)
@@ -172,7 +185,9 @@ def main() -> None:
         actor_ref = derive_actor_ref(cwd, session_id)
         # Idle compaction has no later Stop to restore idle; keep the existing
         # registration and its state instead of re-registering busy.
-        if source != "compact":
+        modded = source in ("startup", "clear", "resume") and claude_consumer_key() is not None
+        consumer_key = claude_consumer_key(starting=session_id) if modded else None
+        if source != "compact" and consumer_key is None:
             register_claude_wake(session_id, container_ref, idle=False)
 
         relay_scope = format_injection(
@@ -185,14 +200,30 @@ def main() -> None:
         # later /clear or switch can discard their output, so they only register
         # the endpoint: one character fits no rendered delivery, leaving pending
         # work to the first eligible prompt. A tuple keeps non-string sources on
-        # today's path.
-        relay_response = (
-            relay_turn(
+        # today's path. With the Pallium mod a resume claims nothing either: the mod wakes
+        # the session with a prompt, so mail is claimed where the model reads it. Only a
+        # service that certainly has no enrollment returns to today's claim. A marker that
+        # does not invite this start enrolls nothing and claims nothing.
+        def turn(max_chars: int) -> dict:
+            return relay_turn(
                 "claude-code", session_id, container_ref,
-                max_chars=1 if source in ("startup", "clear") else RELAY_TURN_BUDGET,
-                timeout=0.75, request=relay_request,
+                max_chars=max_chars, timeout=0.75, request=relay_request,
             ) or {}
-        ) if relay_scope and source != "compact" else {}
+
+        signal_path = None
+        relay_response = {}
+        if relay_scope and source != "compact":
+            metadata_only = source in ("startup", "clear") or modded
+            relay_response = turn(1 if metadata_only else RELAY_TURN_BUDGET)
+            if consumer_key is not None:
+                confirmed = isinstance(relay_response.get("session"), dict)
+                may_claim = confirmed and relay_response.get("claude_wake_binding") != 1
+                if confirmed and not may_claim:  # A binding cached from an earlier turn proves nothing now.
+                    may_claim, signal_path = register_claude_consumer(session_id, container_ref, consumer_key)
+                if signal_path is None:
+                    register_claude_wake(session_id, container_ref, idle=False)
+                if may_claim and source == "resume":
+                    relay_response = turn(RELAY_TURN_BUDGET)
         relay_output, rendered = format_relay(
             relay_response.get("deliveries") or [],
             budget_chars=RELAY_OUTPUT_BUDGET,
@@ -202,7 +233,7 @@ def main() -> None:
             ),
         )
         if rendered:
-            if not emit_utf8("\n\n".join((relay_output, relay_scope))):
+            if not _emit("\n\n".join((relay_output, relay_scope)), signal_path):
                 return
             acknowledge_relay(rendered, container_ref=container_ref)
             sys.exit(0)
@@ -211,8 +242,7 @@ def main() -> None:
         blocks = _fetch_orientation(query_text, container_ref, actor_ref)
 
         output = format_injection(blocks, container_ref, budget_chars=1200, thread_ref=session_id, actor_ref=actor_ref, agent_ref="claude-code", visibility="private")
-        if output:
-            emit_utf8(output)
+        _emit(output, signal_path)
 
     except Exception:
         print("pallium session_start hook error", file=sys.stderr)
