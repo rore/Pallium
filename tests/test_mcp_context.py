@@ -200,8 +200,8 @@ def claude(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "launched")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "own-socket")
-    monkeypatch.setattr(context, "_ancestor_pids", lambda _parent: (40, 50, 60))
-    monkeypatch.setattr(context, "_claude_file_seen", set())
+    monkeypatch.setattr(context, "_ancestor_pids", lambda: [40, 50, 60])
+    monkeypatch.setattr(context, "_claude_host_pid", {})
     monkeypatch.setattr(context.Path, "home", lambda: tmp_path / "home")
     monkeypatch.setattr(context.time, "sleep", lambda _seconds: None)
 
@@ -239,9 +239,11 @@ def test_claude_session_skips_files_of_other_processes(claude) -> None:
     {"pid": 51}, {"pid": "50"}, {"messagingSocketPath": "other"}, {"messagingSocketPath": None},
     {"session": None}, {"session": ""}, {"session": " x"}, {"session": "x" * 256}, "[]", "{", "gone",
 ])
-def test_claude_session_is_refused_rather_than_stale(claude, change) -> None:
+@pytest.mark.parametrize("known", [True, False])
+def test_claude_session_is_refused_rather_than_stale(claude, change, known) -> None:
     claude("current")
-    assert resolve_context().thread_ref == "current"
+    if known:
+        assert resolve_context().thread_ref == "current"
     if change == "gone":
         claude.path.unlink()
     elif isinstance(change, str):
@@ -251,6 +253,25 @@ def test_claude_session_is_refused_rather_than_stale(claude, change) -> None:
     assert resolve_context().thread_ref is None, "never the ID inherited at launch"
     claude("later")
     assert resolve_context().thread_ref == "later", "each call looks again"
+
+
+@pytest.mark.parametrize("session", ["current", "different"])
+def test_two_parents_claiming_the_same_socket_name_no_session(claude, session) -> None:
+    claude("current")
+    claude(session, name=60)
+    assert resolve_context().thread_ref is None
+    (claude.path.parent / "60.json").unlink()
+    assert resolve_context().thread_ref == "current"
+
+
+def test_a_lost_claude_is_never_replaced_by_another_parent(claude) -> None:
+    claude("current")
+    assert resolve_context().thread_ref == "current"
+    claude.path.unlink()
+    claude("other", name=60)
+    assert resolve_context().thread_ref is None
+    claude("back")
+    assert resolve_context().thread_ref == "back"
 
 
 def test_claude_session_survives_a_file_being_replaced(claude, monkeypatch) -> None:
@@ -264,7 +285,7 @@ def test_claude_session_survives_a_file_being_replaced(claude, monkeypatch) -> N
 def test_claude_session_is_refused_while_its_parents_are_unknown(claude, monkeypatch) -> None:
     import app.mcp.context as context
 
-    def fail(_parent):
+    def fail():
         raise RuntimeError("no process list")
 
     with monkeypatch.context() as broken:
@@ -274,8 +295,7 @@ def test_claude_session_is_refused_while_its_parents_are_unknown(claude, monkeyp
     assert resolve_context().thread_ref == "current"
 
 
-def test_claude_without_its_own_file_keeps_the_inherited_session(claude, monkeypatch) -> None:
-    assert resolve_context().thread_ref == "launched"
+def test_claude_without_a_socket_keeps_the_inherited_session(claude, monkeypatch) -> None:
     claude("current")
     monkeypatch.delenv("CLAUDE_CODE_MESSAGING_SOCKET")
     assert resolve_context().thread_ref == "launched"
@@ -299,13 +319,22 @@ def test_ancestors_reach_past_a_launcher() -> None:
     import subprocess
     import sys
 
-    probe = "import os; from app.mcp.context import _ancestor_pids as a; print(*a(os.getppid()))"
+    probe = "import os; from app.mcp.context import _ancestor_pids as a; print(*a())"
     launcher = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {probe!r}])"
     found = subprocess.run([sys.executable, "-c", launcher], capture_output=True, text=True, timeout=30)
     pids = [int(pid) for pid in found.stdout.split()]
-    assert found.returncode == 0 and pids and len(pids) == len(set(pids)) <= 8, found.stderr
+    assert found.returncode == 0 and pids and len(pids) == len(set(pids)), found.stderr
     if sys.platform in ("win32", "linux"):
         assert os.getpid() in pids[1:]
+
+
+@pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="reads /proc")
+def test_a_partly_readable_parent_chain_is_an_error(monkeypatch) -> None:
+    import app.mcp.context as context
+
+    monkeypatch.setattr(context.os, "getppid", lambda: 2**22 + 1)  # above the largest Linux PID
+    with pytest.raises(OSError):
+        context._ancestor_pids()
 
 
 @pytest.mark.parametrize("session_id", ["ses_a", "任务-α", "ü" * 255])

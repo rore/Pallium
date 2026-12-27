@@ -64,6 +64,9 @@ def test_address_and_receive_follow_clear_through_a_launcher(tmp_path) -> None:
         params = StdioServerParameters(command=sys.executable, args=["-c", launcher], env=env)
         async with stdio_client(params) as (read, write), ClientSession(read, write) as tools:
             await tools.initialize()
+            for tool in ("pallium_relay_address", "pallium_relay_receive"):
+                assert (await tools.call_tool(tool, {})).isError, "no file yet"
+            assert asked == []
             for session in ("launched", "after-clear", "launched"):
                 open_session(session)
                 for tool in ("pallium_relay_address", "pallium_relay_receive"):
