@@ -52,27 +52,27 @@ Other callers -> a call without a generation returns the same as before for a cl
 Existing behavior -> the Claude wake test files
 
 **Plan review:**
-Agent technical review: @pallium-manager, clean-context review "Review Claude close-only plan" of a171bf17 steps 1 and 2, 2026-12-24
+Agent technical review: the manager's clean-context review of a171bf17 steps 1 and 2, 2026-12-24
 Result: conditional GO for those two steps only. Its one open decision was the order set by the final SELECT, which the task owner then approved. This record splits those steps out unchanged in meaning; the rest of a171bf17 stays blocked.
 Conditions: one final SELECT that sees every close committed before it; the original endpoint and delivery, and a valid generation including zero; a new grant is saved before it is signed, and a failed save leaves no grant or reservation, also after the state is loaded again; a repeated grant returns only its original delivery without a new save; a refused repeat keeps its reservation and frame; the native wake path with a generation gets the same check; calls without a generation stay as they are.
 
 **Approvals:**
 Approved by user 2026-12-24T09:05:21.222Z: "Approve final check (Recommended)"
-The question named steps 1 and 2 of a171bf17 only, the exact match, the one final database check under the registry lock, both close orders and the pauses in the tests. It was asked and answered in the architect's session.
+The question named steps 1 and 2 of a171bf17 only, the exact match, the one final database check under the registry lock, both close orders and the pauses in the tests. This is a summary; only the selected option above is quoted.
 
 **State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Result review
 
-Agent technical review: @pallium-manager, clean-context review "Review Claude closed-endpoint result", 2026-12-24, GO
+Agent technical review: the manager's clean-context review of the closed endpoint result, 2026-12-24, GO
 Reviewed revision: e48b61e18bf92b18367610626f965123252ce6ab against 090eaa93
 Verification adequacy: The review found the joined SELECT, the exact match, the approved order, the failed save and reload, the unchanged reservation on a repeat, and compatibility verified. It ran no tests of its own.
 
 Human result review: accepted for integration, 2026-12-24T09:31:25.557Z: "Accept closed-session result (Recommended)"
-The question named e48b61e1, asked in the architect's session. It covers closed sessions only. Recovery of a wake that is already stuck, hosted validation and deployment were named as separate. This is not the plan approval above.
+The selection was about e48b61e1. It covers closed sessions only. Recovery of a wake that is already stuck, hosted validation and deployment were named as separate. This is not the plan approval above.
 
-Persistence review: technical GO by @pallium-manager on 24258d9aced6fd0114676cbdff49ca09b2313679 against 090eaa93, 2026-12-24. No schema, record format, migration or write change. The existing evidence for save, refusal and reload is adequate.
+Persistence review: technical GO by the manager on 24258d9aced6fd0114676cbdff49ca09b2313679 against 090eaa93, 2026-12-24. No schema, record format, migration or write change. The existing evidence for save, refusal and reload is adequate.
 
 Still open: the repository's persistence checkpoint on the final pull request head, and the full hosted checks.
 
