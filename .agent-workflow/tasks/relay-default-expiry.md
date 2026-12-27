@@ -61,7 +61,7 @@ Agent technical review: Pallium architect review over Relay, 2026-12-25, before 
 **Approvals:**
 Approved by user 2026-12-25T16:01:52Z: "approved". The architect forwarded the reply at 16:02:06Z. This approval covered implementation and testing. The later result disposition below was separate.
 
-**State:** Ready for review
+**State:** Blocked
 <!-- agent-workflow:end -->
 
 ## Result review
@@ -78,3 +78,9 @@ Human result review: On December 26 the owner directed the team to complete the 
 - [Hosted CI at `282d30b2`](https://github.com/rore/Pallium/actions/runs/51936689386) passed Python 3.13, including all 17 changed-function HTTP and MCP expiry cases, and Windows smoke. Both Python 3.12 attempts passed all six changed HTTP cases and did not reach MCP. The first attempt failed in OpenCode context restore (`relay_busy`) and passed the Codex and Hermes cases that failed on retry. The retry did not reach OpenCode context restore.
 - Archived JUnit reports for [both](https://github.com/rore/Pallium/actions/runs/51599287613) [baseline runs](https://github.com/rore/Pallium/actions/runs/51795116149) at `dd1c6480` show all three individual failure cases passed on both Linux versions. Other baseline cases failed. This compares existing runs; it does not establish a controlled reproduction or clear required CI. The Codex fixture substitutes turn and ACK. Hermes exceeded the SQLite setup budget before the next send.
 - The architect installed the unchanged expiry runtime with the reviewed close-only fix after 32 focused composition checks. Paired backup, restart, source readback and health checks passed. This was a local rollout over existing overlays; #500 is still a draft and has not merged.
+- [Exact-head CI at `1572aff8`](https://github.com/rore/Pallium/actions/runs/51942122771) passed Windows smoke and all six changed HTTP expiry cases on each Linux version. Neither Linux job reached the changed MCP coverage; the earlier passing Python 3.13 run used identical runtime and tests. Linux 3.13 stopped at Codex registry initialization; Linux 3.12 stopped on two unrelated setup sends with SQLite deadline refusals. Required application CI remains failed. [Agent Workflow and Redline](https://github.com/rore/Pallium/actions/runs/51942122792) passed.
+- [Scheduled `main` at `dd1c6480`](https://github.com/rore/Pallium/actions/runs/51952176084) also recorded a setup-deadline refusal, before an OpenCode context-restore assertion. Acquisition used 2,075 ms thread CPU in 2,113 ms wall time, with no native SQLite error. #500's connection-setup refusal used 2,273 ms thread CPU in 2,310 ms. This establishes the failure class on unchanged `main`, not reproduction of all three exact failing tests or a proven cause.
+
+Release verification: the approved expiry implementation is unchanged. Refresh the branch onto current `main` at `b3feba53`, which adds the independently shipped OpenCode #502 fix. The merge preflight was conflict-free. Run normal PR checks on that release composition once; preserve the prior failures and the unaffected expiry test evidence. The first [push CI on `b3feba53`](https://github.com/rore/Pallium/actions/runs/52082535190) also recorded `setup_deadline` before a Codex assertion, without the expiry change. That corroborates the failure class, not the cause of every failed node.
+
+#504's isolated FastAPI cleanup reduced retained app graphs but its hosted Linux jobs still failed. It is not a dependency of this release. Preserve assertions, production deadlines and the full selection.
