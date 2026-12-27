@@ -1,6 +1,6 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
@@ -422,8 +422,8 @@ test("retirement fences held ownership and late ACKs without waiting or mutating
 test("receipt recovery progresses during a held native wake wait and a held poll", async () => {
   const work = deferredReceipt(), poll = deferredReceipt();
   let attempts = 0, holdPoll = false;
-  const f = await callerFixture({ wake: snapshot(),
-    wait: async () => work.promise,
+  const f = await callerFixture({ wake: snapshot({ unissued: true }),
+    wait: async (history) => { if (history.length) await work.promise; },
     fetch: async (pathname, body) => {
       if (pathname === "/relay/opencode/wake" && body.operation === "poll" && holdPoll) await poll.promise;
       if (pathname === "/relay/turn") return { ok: true, text: async () => JSON.stringify({
@@ -434,7 +434,8 @@ test("receipt recovery progresses during a held native wake wait and a held poll
   });
   try {
     await f.tick();
-    await until(() => f.native.wait === 1, "native work must be held");
+    await f.tick();
+    await until(() => f.native.wait === 2, "native work must be held");
     const user = ordinaryProjection();
     await f.hooks.context({ sessionID, messages: [user] });
     const original = JSON.stringify(user);
@@ -445,7 +446,7 @@ test("receipt recovery progresses during a held native wake wait and a held poll
     for (let n = 0; n < 3; n++) await f.tick();
     assert.equal(attempts, 2);
     assert.equal(JSON.stringify(user), original);
-    assert.equal(f.native.wait, 1);
+    assert.equal(f.native.wait, 2);
     assert.equal(f.native.prompt.length, 1, "only the original unrelated wake");
   } finally { holdPoll = false; work.resolve(); poll.resolve(); await pause(); await f.close(); }
 });
@@ -522,6 +523,10 @@ test("package keeps V1 default and exports the V2 raw plugin", () => {
 
 for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton"} wakes once, attaches, ACKs and settles`, async () => {
   const oldFetch = globalThis.fetch;
+  const oldInterval = globalThis.setInterval, oldClear = globalThis.clearInterval;
+  let maintenance;
+  globalThis.setInterval = (fn) => { maintenance = fn; return { unref() {} }; };
+  globalThis.clearInterval = () => {};
   const calls = [];
   const hooks = {};
   const messages = [];
@@ -532,7 +537,7 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
   const sibling = { ...delivery, delivery_id: "relay-delivery-" + "c".repeat(32),
     message_id: "relay-message-sibling", claim_token: "claim-sibling", payload: "fitting sibling" };
   const wake = { generation: 1, delivery_id: deliveryID, native_input_id: nativeID,
-    native_location: location, scope_generation: 0, admitted: false, terminal: false };
+    native_location: location, scope_generation: 0, unissued: true, admitted: false, terminal: false };
   globalThis.fetch = async (url, init) => {
     const u = new URL(url);
     const body = init?.body ? JSON.parse(init.body) : {};
@@ -541,6 +546,7 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
     if (u.pathname === "/relay/sessions") result = [relaySession];
     else if (u.pathname === "/relay/opencode/wake") {
       owner = body.owner_id;
+      if (body.operation === "issue") wake.unissued = false;
       if (body.operation === "admitted") wake.admitted = true;
       if (body.operation === "terminal") wake.terminal = true;
       if (body.operation === "context") {
@@ -569,6 +575,7 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
       wait: async () => {
         waitCount++;
         const user = messages.find((m) => m.id === nativeID);
+        if (!user) return;
         const projected = { id: user.id, role: "user", content: [{ type: "text", text: user.text }], metadata: user.metadata };
         modelBound = projected;
         await hooks.context({ sessionID, messages: [projected] });
@@ -586,10 +593,17 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
       signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
     }); } },
   };
+  const dispose = await v2.setup(ctx);
   try {
-    const dispose = await v2.setup(ctx);
-    await new Promise((resolve) => setTimeout(resolve, 2700));
-    assert.equal(waitCount, 1);
+    await until(() => calls.some(({ body }) => body.operation === "enroll"), "chat enrolled");
+    await outageFlush();
+    maintenance();
+    await until(() => wake.admitted, "first admission recorded");
+    await outageFlush();
+    assert.equal(wake.terminal, false);
+    maintenance();
+    await until(() => wake.terminal, "later poll authorizes settlement");
+    assert.equal(waitCount, 2);
     assert.match(owner, /^opencode-owner-[0-9a-f]{32}$/);
     assert.equal(calls.filter((c) => c.body.operation === "admitted").length, 1);
     assert.equal(calls.filter((c) => c.body.operation === "terminal")[0].body.terminal_message_id, "msg_terminal123");
@@ -599,12 +613,17 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
     await dispose();
     assert.equal(calls.filter((c) => c.body.operation === "detach").length, 1);
     const wakeCalls = calls.filter((c) => c.path === "/relay/opencode/wake");
-    assert.equal(wakeCalls.filter((c) => c.body.operation === "poll").length, 1);
+    assert.equal(wakeCalls.filter((c) => c.body.operation === "poll").length, 2);
     for (const { query, body } of wakeCalls) {
       assert.equal(query, body.operation === "poll" ? "?include_activation=false" : "");
       assert.ok(!Object.hasOwn(body, "include_activation"));
     }
-  } finally { globalThis.fetch = oldFetch; }
+  } finally {
+    await dispose();
+    globalThis.fetch = oldFetch;
+    globalThis.setInterval = oldInterval;
+    globalThis.clearInterval = oldClear;
+  }
 });
 
 test("V2 ignores another directory and treats an uncommitted marker as ordinary input", async () => {
@@ -737,6 +756,7 @@ async function callerFixture(options = {}) {
   const native = { prompt: [], wait: 0, interrupt: 0 };
   const hooks = {};
   const history = options.history || [];
+  const fixtureWake = options.wake && { ...options.wake };
   const retired = [];
   const events = [];
   let eventReady;
@@ -754,13 +774,15 @@ async function callerFixture(options = {}) {
       // Held until tick() (time passes; mail may have arrived for this chat) or close.
       waits.push(body);
       if (options.waitStatus) {
-        const status = options.waitStatus(waits.length);
+        const status = await options.waitStatus(waits.length, body);
         if (status) return { ok: false, status, text: async () => "{}", body: { cancel: async () => {} } };
       }
       const endpointIds = await new Promise((resolve) => {
         hint = resolve;
         init?.signal?.addEventListener("abort", () => resolve(null), { once: true });
       });
+      if (endpointIds instanceof Error) throw endpointIds;
+      if (endpointIds instanceof Response) return endpointIds;
       if (endpointIds === null) return { ok: false, body: { cancel: async () => {} } };
       return { ok: true, text: async () => JSON.stringify({ endpoint_ids: endpointIds }) };
     }
@@ -778,8 +800,14 @@ async function callerFixture(options = {}) {
       return { ok: true, text: async () => JSON.stringify([relaySession]) };
     }
     const result = options.response ? await options.response(path, body, calls) : undefined;
+    if (result === undefined && path === "/relay/opencode/wake" && fixtureWake &&
+        body.native_input_id === fixtureWake.native_input_id) {
+      if (body.operation === "issue") fixtureWake.unissued = false;
+      if (body.operation === "admitted") fixtureWake.admitted = true;
+      if (body.operation === "terminal") fixtureWake.terminal = true;
+    }
     let value = result === undefined ? path === "/relay/opencode/wake"
-      ? { session: relaySession, wake: options.wake ?? null, deliveries: [] }
+      ? { session: relaySession, wake: fixtureWake ? { ...fixtureWake } : null, deliveries: [] }
       : path === "/relay/turn" ? { session: relaySession, deliveries: [] } : {} : result;
     if (path === "/relay/opencode/wake" && body.operation === "enroll" && value?.session && !("wait_token" in value))
       value = { ...value, wait_token: "fixture-wait-token" };
@@ -840,17 +868,27 @@ async function callerFixture(options = {}) {
         prompt: { text: user.text || startText } });
     }
   }
+  const sendHint = async () => {
+    const resolve = hint; hint = null;
+    resolve?.([relaySession.endpoint_id]);
+    // Let the hint land without timers (some tests mock setTimeout).
+    if (resolve) await outageFlush();
+  };
   return {
     calls, trace, native, hooks, history, retired, dispose, listed: () => listed, eventRetired: () => eventRetired,
     emit: async (event) => { events.push(event); eventReady?.(); await pause(); },
     waits,
+    hint: (endpointIds) => { const resolve = hint; hint = null; resolve?.(endpointIds); },
     releaseWait: () => { const resolve = hint; hint = null; resolve?.([]); },
     timer: async () => { interval(); await pause(); }, // time passes, no hint
+    dispatchHint: async ({ legacyMaintenance = false } = {}) => {
+      // The historical qualification baseline predates authenticated waits.
+      if (legacyMaintenance && waits.length === 0) interval();
+      else await sendHint();
+      await pause();
+    },
     tick: async () => {
-      const resolve = hint; hint = null;
-      resolve?.([relaySession.endpoint_id]);
-      // Let the hint land without timers (some tests mock setTimeout).
-      if (resolve) for (let n = 0; n < 12; n++) await new Promise(setImmediate);
+      await sendHint();
       interval(); await pause();
     },
     close: async () => {
@@ -879,6 +917,1218 @@ test("idle chats cost Relay nothing until a hint; a lost wait token re-enrolls o
     for (let n = 0; n < 3; n++) await f.timer();
     assert.equal(count("enroll"), 2);
   } finally { await f.close(); }
+});
+
+for (const phase of ["discovery", "401 repair"]) {
+  test(`healthy siblings progress while the first native lookup stalls during ${phase}`, async () => {
+    const siblings = Array.from({ length: 7 }, (_, index) => ({
+      ...relaySession, session_ref: `ses_reconnect_${index}`,
+      endpoint_id: "relay-session-" + (index + 1).toString(16).repeat(32),
+    }));
+    const sessions = [relaySession, ...siblings];
+    const held = barrier();
+    const recovered = [];
+    let recovering = phase === "discovery";
+    const f = await callerFixture({
+      list: [sessions],
+      waitStatus: (n) => phase === "401 repair" && n === 2 ? 401 : 0,
+      get: async ({ sessionID: id }) => {
+        if (id === sessionID && recovering) await held.wait();
+        return { id, location: { directory: location } };
+      },
+      response: (_route, body) => {
+        const session = sessions.find((row) => row.session_ref === body.session_ref);
+        if (body.operation === "poll") return { session, wake: null };
+        if (body.operation !== "enroll") return;
+        if (recovering) recovered.push(body.session_ref);
+        return { session, wake: null, wait_token: recovering ? "reconnected-wait" : "original-wait" };
+      },
+    });
+    try {
+      if (!recovering) {
+        await until(() => f.waits.length === 1 &&
+          f.calls.filter(({ body }) => body.operation === "enroll").length === sessions.length,
+        "initial registrations and authenticated wait established");
+        recovering = true;
+        f.releaseWait();
+      }
+      await held.entered;
+      await until(() => new Set(recovered).size === siblings.length &&
+        f.waits.some(({ wait_token }) => wait_token === "reconnected-wait"),
+      `${phase}: healthy siblings register and wait while the first lookup is held`);
+      assert.deepEqual(recovered.toSorted(), siblings.map((row) => row.session_ref).toSorted());
+      f.hint([siblings[0].endpoint_id]);
+      await until(() => f.calls.some(({ body }) => body.operation === "poll" &&
+        body.session_ref === siblings[0].session_ref), "reconnected sibling handles addressed mail");
+      held.release();
+      await until(() => recovered.includes(sessionID), `${phase}: the original binding then rejoins`);
+    } finally { held.release(); await f.close(); }
+  });
+}
+
+test("a late 401 after a second service restart repairs siblings even with a fresh wait token",
+  () => checkSecondRestart(false));
+test("a fresh wait handles hints while a late 401 queues repair behind the active pass",
+  () => checkSecondRestart(true));
+
+test("ordinary late enrollment publishes its token after a poll supersedes its wake", async () => {
+  const sibling = { ...relaySession, session_ref: "ses_late_token_sibling", endpoint_id: "relay-session-" + "c".repeat(32) };
+  const held = barrier();
+  const wake = snapshot({ unissued: true });
+  let enrollments = 0;
+  const f = await callerFixture({
+    list: [[relaySession, sibling], [relaySession]],
+    response: async (_path, body) => {
+      const session = body.session_ref === sessionID ? relaySession : sibling;
+      if (body.operation === "enroll") {
+        if (session === relaySession && ++enrollments > 1) {
+          await held.wait();
+          return { session, wake: null, wait_token: "late-token" };
+        }
+        return { session, wake: null, wait_token: "first-token" };
+      }
+      if (body.operation === "poll" || body.operation === "issue")
+        return { session, wake: session === relaySession ? wake : null };
+    },
+  });
+  try {
+    await until(() => f.waits.length === 1, "the original wait starts");
+    await f.emit({ type: "session.created", data: { sessionID } });
+    await held.entered;
+    f.hint([endpointID]);
+    await until(() => f.native.prompt.length === 1 && f.waits.length === 2,
+      "the same-binding poll applies its wake before the held enrollment returns");
+    assert.equal(f.waits[1].wait_token, "first-token");
+
+    held.release();
+    await outageFlush();
+    f.releaseWait();
+    await until(() => f.waits.length === 3, "the next actual wait starts");
+    assert.equal(f.waits[2].wait_token, "late-token");
+    f.hint([sibling.endpoint_id]);
+    await until(() => f.calls.some(({ body }) => body.operation === "poll" && body.session_ref === sibling.session_ref),
+      "the independent quiet route receives its addressed poll");
+    assert.equal(f.native.prompt.length, 1);
+  } finally {
+    held.release();
+    await f.close();
+  }
+});
+
+async function checkSecondRestart(holdPreviousPass) {
+  const sibling = { ...relaySession, session_ref: "ses_restart_sibling", endpoint_id: "relay-session-" + "c".repeat(32) };
+  const slowSibling = { ...relaySession, session_ref: "ses_restart_slow", endpoint_id: "relay-session-" + "d".repeat(32) };
+  const sessions = holdPreviousPass ? [relaySession, sibling, slowSibling] : [relaySession, sibling];
+  const slowLookup = barrier();
+  const previousPassLookup = barrier();
+  const lateRefusal = barrier();
+  const enrolled = new Set();
+  const currentWaits = [];
+  let lifetime = 0;
+  const token = () => `fixture-wait-${lifetime}`;
+  const restart = () => {
+    lifetime++;
+    enrolled.clear();
+    f.releaseWait();
+  };
+  const f = await callerFixture({
+    list: [sessions],
+    waitStatus: async (_index, { wait_token }) => {
+      if (wait_token === token() && enrolled.size) {
+        currentWaits.push(wait_token);
+        return 0;
+      }
+      if (lifetime === 2 && wait_token === "fixture-wait-1") await lateRefusal.wait();
+      return 401;
+    },
+    get: async ({ sessionID: id }) => {
+      if (id === sibling.session_ref && lifetime === 1) await slowLookup.wait();
+      if (id === slowSibling.session_ref && lifetime === 1) await previousPassLookup.wait();
+      return { id, location: { directory: location } };
+    },
+    response: (_path, body) => {
+      const session = sessions.find((row) => row.session_ref === body.session_ref);
+      if (body.operation === "enroll") {
+        enrolled.add(session.endpoint_id);
+        return { session, wake: null, wait_token: token() };
+      }
+      if (body.operation === "poll") return { session, wake: null };
+    },
+  });
+  try {
+    await until(() => enrolled.size === sessions.length && currentWaits.includes(token()), "initial registrations and the first wait");
+    restart();
+    await slowLookup.entered;
+    if (holdPreviousPass) await previousPassLookup.entered;
+    await until(() => currentWaits.includes(token()), "the first recovery pass restores the wait with one lookup held");
+    assert.deepEqual([...enrolled], [relaySession.endpoint_id]);
+
+    restart();
+    await lateRefusal.entered;
+    slowLookup.release();
+    await until(() => enrolled.has(sibling.endpoint_id), "the held sibling registers with the second service");
+    assert.deepEqual([...enrolled], [sibling.endpoint_id], "the earlier registration was lost on restart");
+    await new Promise(setImmediate);
+    lateRefusal.release();
+
+    await until(() => currentWaits.includes(token()), "a fresh token restores the wait after the late 401");
+    if (holdPreviousPass) {
+      f.hint([sibling.endpoint_id]);
+      await until(() => f.calls.some(({ body }) => body.operation === "poll" && body.session_ref === sibling.session_ref),
+        "the fresh wait handles a hint before the previous pass finishes");
+      assert.deepEqual([...enrolled], [sibling.endpoint_id], "the follow-up cannot overlap the prior pass");
+      previousPassLookup.release();
+    }
+    await until(() => enrolled.has(relaySession.endpoint_id),
+      "the fresh wait must not strand the endpoint that enrolled before the second restart");
+    f.hint([relaySession.endpoint_id]);
+    await until(() => f.calls.some(({ body }) => body.operation === "poll" && body.session_ref === sessionID),
+      "the repaired endpoint receives an addressed hint without a maintenance tick");
+  } finally {
+    slowLookup.release();
+    previousPassLookup.release();
+    lateRefusal.release();
+    await f.close();
+  }
+}
+
+const reconnectCases = [
+  ["disconnect with replaced token", { response: "disconnect" }],
+  ["unreadable 401 with replaced token", { response: "unreadable" }],
+  ["disconnect with unchanged token", { response: "disconnect", restart: false }],
+  ["valid empty response with replaced token", { response: "empty" }],
+  ["valid hint with replaced token", { response: "hint" }],
+  ["decoded 401 with replaced token", { response: "unauthorized" }],
+  ["replacement during backoff", { response: "disconnect", duringBackoff: true }],
+  ["disposal during backoff", { response: "disconnect", duringBackoff: true, dispose: true }],
+];
+
+for (const [name, { response, restart = true, duringBackoff = false, dispose = false }] of reconnectCases) {
+  test(`second restart wait completion: ${name}`, async () => {
+    const sibling = { ...relaySession, session_ref: "ses_reconnect_sibling", endpoint_id: "relay-session-" + "c".repeat(32) };
+    const held = { ...relaySession, session_ref: "ses_reconnect_held", endpoint_id: "relay-session-" + "d".repeat(32) };
+    const hinted = { ...relaySession, session_ref: "ses_reconnect_hinted", endpoint_id: "relay-session-" + "e".repeat(32) };
+    const sessions = [relaySession, sibling, held];
+    const hasOldHint = response === "hint";
+    if (hasOldHint) sessions.push(hinted);
+    const slowLookup = barrier();
+    const hintedReenrollment = barrier();
+    const enrolled = new Set();
+    const currentWaits = [];
+    const enrolls = [];
+    let hintedRegistration;
+    let oldHintHandled = false;
+    let lifetime = 0;
+    let releaseBackoff;
+    const originalTimeout = globalThis.setTimeout;
+    const token = () => `fixture-reconnect-${lifetime}`;
+    const f = await callerFixture({
+      list: [sessions],
+      waitStatus: (_index, { wait_token }) => {
+        if (wait_token !== token()) return 401;
+        currentWaits.push(wait_token);
+        return 0;
+      },
+      get: async ({ sessionID: id }) => {
+        if (lifetime === 1 && id === sibling.session_ref) await slowLookup.wait();
+        return { id, location: { directory: location } };
+      },
+      fetch: async (path, body) => {
+        if (path !== "/relay/opencode/wake") return;
+      if (body.operation === "enroll") {
+        enrolls.push([lifetime, body.session_ref]);
+        if (body.session_ref === held.session_ref)
+          return new Response('{"detail":"OpenCode wake custody is unresolved"}', { status: 409 });
+        if (lifetime === 2 && body.session_ref === hinted.session_ref)
+          await hintedReenrollment.wait();
+      }
+      if (body.operation === "poll" && body.session_ref === hinted.session_ref) {
+        // Poll uses the writer's durable registration, even before a new hint route exists.
+        if (!hintedRegistration || ["owner_id", "endpoint_id", "container_ref", "scope_generation", "native_location"]
+          .some((key) => body[key] !== hintedRegistration[key])) {
+          return new Response('{"detail":"OpenCode registration is missing or stale"}', { status: 409 });
+        }
+      }
+      },
+      response: (_path, body) => {
+        const session = sessions.find((row) => row.session_ref === body.session_ref);
+        if (body.operation === "enroll") {
+          enrolled.add(session.endpoint_id);
+          if (session === hinted) hintedRegistration = body;
+          return { session, wake: null, wait_token: token() };
+        }
+        if (body.operation === "poll") {
+          if (session === hinted) oldHintHandled = true;
+          return { session, wake: null };
+        }
+      },
+    });
+    const enrollCount = (id) => enrolls.filter(([, candidate]) => candidate === id).length;
+    const pollCount = (id) => f.calls.filter(({ body }) => body.operation === "poll" && body.session_ref === id).length;
+    try {
+      await until(() => enrolled.size === sessions.length - 1 && currentWaits.includes(token()) &&
+        enrollCount(held.session_ref) === 1, "initial routes, active wait and custody refusal");
+      lifetime++;
+      enrolled.clear();
+      f.releaseWait();
+      await slowLookup.entered;
+      await until(() => currentWaits.includes(token()) && enrolled.has(relaySession.endpoint_id) &&
+        (!hasOldHint || enrolled.has(hinted.endpoint_id)), "first restart restores all but the held lookup");
+      await outageFlush();
+      assert.equal(enrolled.has(sibling.endpoint_id), false);
+
+      // Select the response from the old hub before clearing its routes, then delay delivery.
+      const oldReply = {
+        disconnect: () => new TypeError("fetch failed"),
+        unreadable: () => new Response("not-json", { status: 401 }),
+        unauthorized: () => new Response("{}", { status: 401 }),
+        empty: () => [],
+        hint: () => {
+          assert.ok(enrolled.has(hinted.endpoint_id), "the old hub could address this chat");
+          return [hinted.endpoint_id];
+        },
+      }[response]();
+      const needsBackoff = oldReply instanceof Error || response === "unreadable";
+      const waitCount = currentWaits.length;
+      if (needsBackoff) {
+        globalThis.setTimeout = (fn, ms, ...args) => {
+          if (ms !== 2500) return originalTimeout(fn, ms, ...args);
+          assert.equal(releaseBackoff, undefined);
+          releaseBackoff = () => fn(...args);
+          return { unref() {} };
+        };
+      }
+      if (restart) {
+        lifetime++;
+        enrolled.clear();
+      }
+      if (duringBackoff) {
+        f.hint(oldReply);
+        await until(() => releaseBackoff !== undefined, "old wait enters backoff before token publication");
+      }
+      slowLookup.release();
+      await until(() => enrolled.has(sibling.endpoint_id), "late sibling publishes its token");
+      await outageFlush();
+      assert.equal(enrollCount(sessionID), 2);
+      assert.equal(enrollCount(sibling.session_ref), 2);
+      assert.equal(enrolled.has(relaySession.endpoint_id), !restart);
+
+      if (!duringBackoff) f.hint(oldReply);
+      if (needsBackoff) {
+        await until(() => releaseBackoff !== undefined, "invalid response takes the existing wait backoff");
+        assert.equal(currentWaits.length, waitCount);
+      }
+      globalThis.setTimeout = originalTimeout;
+      if (dispose) {
+        const waitsBeforeDisposal = f.waits.length;
+        const enrollsBeforeDisposal = enrolls.length;
+        await f.dispose();
+        releaseBackoff();
+        await outageFlush();
+        assert.equal(f.waits.length, waitsBeforeDisposal);
+        assert.equal(enrolls.length, enrollsBeforeDisposal);
+        assert.ok(sessions.every(({ session_ref }) => pollCount(session_ref) === 0));
+        assert.deepEqual(f.native.prompt, []);
+        return;
+      }
+      releaseBackoff?.();
+      if (hasOldHint) {
+        await until(() => oldHintHandled, "the old hint polls with its durable registration");
+        assert.equal(enrolled.has(hinted.endpoint_id), false, "the old hint succeeds before re-enrollment");
+        assert.equal(pollCount(hinted.session_ref), 1);
+        hintedReenrollment.release();
+      }
+      for (let n = 0; n < 3; n++) {
+        await until(() => currentWaits.length === waitCount + n + 1, "authenticated wait resumes");
+        assert.equal(currentWaits.at(-1), token());
+        await outageFlush();
+        if (n === 0) {
+          f.hint([sibling.endpoint_id]);
+          await until(() => pollCount(sibling.session_ref) === 1, "sibling handles its current hint");
+        } else if (n === 1) {
+          f.hint(enrolled.has(relaySession.endpoint_id) ? [relaySession.endpoint_id] : []);
+        } else f.releaseWait();
+        await f.timer();
+      }
+      await until(() => currentWaits.length === waitCount + 4, "wait continues after maintenance");
+      assert.equal(f.listed(), 1, "no renewed discovery");
+      assert.equal(enrollCount(held.session_ref), 1, "unresolved custody is not re-enrolled");
+      assert.equal(pollCount(held.session_ref), 0);
+      assert.deepEqual(f.native.prompt, []);
+      assert.ok(!f.calls.some(({ body }) => ["issue", "admitted", "terminal"].includes(body.operation)));
+      if (hasOldHint) assert.equal(pollCount(hinted.session_ref), 1, "the old hint is dispatched once");
+      assert.ok(enrolled.has(relaySession.endpoint_id), "the new hub must regain the quiet route");
+      assert.equal(enrollCount(sessionID), restart ? 3 : 2, "one pass only for a replacement token");
+      assert.equal(enrollCount(sibling.session_ref), restart ? 3 : 2, "no repeat pass after successful waits");
+      assert.equal(pollCount(sessionID), 1, "only the addressed hint polls the quiet chat");
+      assert.equal(pollCount(sibling.session_ref), 1);
+      if (hasOldHint) {
+        assert.ok(enrolled.has(hinted.endpoint_id));
+        assert.equal(enrollCount(hinted.session_ref), 3);
+      }
+    } finally {
+      globalThis.setTimeout = originalTimeout;
+      slowLookup.release();
+      hintedReenrollment.release();
+      await f.dispose();
+      await f.close();
+    }
+  });
+}
+
+test("startup releases busy discovery slots at the lookup deadline and ignores retired results", async () => {
+  const rows = Array.from({ length: 4 }, (_, index) => ({
+    ...relaySession, session_ref: `ses_deadline_${index}`,
+    endpoint_id: "relay-session-" + (index + 1).toString(16).repeat(32),
+  }));
+  const held = rows.slice(0, 3).map(() => barrier());
+  const deadlines = new Map();
+  const lookups = [];
+  const timers = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms !== 6000) return timers.setTimeout(fn, ms, ...args);
+    const timer = { unref() {} };
+    deadlines.set(timer, () => fn(...args));
+    return timer;
+  };
+  globalThis.clearTimeout = (timer) => { if (!deadlines.delete(timer)) timers.clearTimeout(timer); };
+  let f;
+  try {
+    f = await callerFixture({
+      list: [rows, []],
+      get: async ({ sessionID: id }) => {
+        lookups.push(id);
+        await held[rows.findIndex((row) => row.session_ref === id)]?.wait();
+        return { id, location: { directory: location } };
+      },
+      response: (_route, body) => body.operation === "enroll"
+        ? { session: rows.find((row) => row.session_ref === body.session_ref), wake: null }
+        : undefined,
+    });
+    await Promise.all(held.map((lookup) => lookup.entered));
+    assert.deepEqual(lookups, rows.slice(0, 3).map((row) => row.session_ref), "only three workers start");
+    for (const start of [...deadlines.values()]) start();
+    await until(() => f.waits.length === 1, "the fourth binding enrolls after the lookup deadlines");
+    const enrolled = () => f.calls.filter(({ body }) => body.operation === "enroll").map(({ body }) => body.session_ref);
+    assert.deepEqual(enrolled(), [rows[3].session_ref]);
+    await f.emit({ type: "session.deleted", data: { sessionID: rows[0].session_ref }, location: { directory: location } });
+    held[0].release();
+    await f.timer();
+    assert.deepEqual(enrolled(), [rows[3].session_ref], "expired, retired lookup cannot enroll");
+    await f.close();
+    held[1].release();
+    held[2].release();
+    await pause();
+    assert.deepEqual(enrolled(), [rows[3].session_ref], "late results cannot enroll after disposal");
+    assert.ok(held.every((_, index) => lookups.filter((id) => id === rows[index].session_ref).length === 1));
+  } finally {
+    for (const lookup of held) lookup.release();
+    await f?.close();
+    Object.assign(globalThis, timers);
+  }
+});
+
+test("addressed hints dispatch without the tick, cap polls and coalesce in-flight duplicates", async () => {
+  const bindings = [relaySession, ...["b", "c", "d"].map((suffix, index) => ({
+    ...relaySession, session_ref: `ses_hint_${suffix}`, endpoint_id: "relay-session-" + String(index + 2).repeat(32),
+  }))];
+  const held = bindings.slice(0, 3).map(() => barrier());
+  const attempts = [];
+  const f = await callerFixture({
+    list: [bindings],
+    fetch: async (_route, body) => {
+      const index = bindings.findIndex((row) => row.session_ref === body.session_ref);
+      if (index < 0) return;
+      if (body.operation === "enroll")
+        return jsonResponse({ session: bindings[index], wake: null, wait_token: "hint-dispatch" });
+      if (body.operation !== "poll") return;
+      const first = !attempts.includes(index);
+      attempts.push(index);
+      if (first && held[index]) await held[index].wait();
+      return jsonResponse({ session: bindings[index], wake: null });
+    },
+  });
+  try {
+    const [first, ...rest] = bindings.map((row) => row.endpoint_id);
+    f.hint([first, ...rest]);
+    await Promise.all(held.map((gate) => gate.entered));
+    assert.deepEqual([...attempts].sort(), [0, 1, 2], "three polls hold all dispatcher slots");
+    await until(() => f.waits.length === 2, "owner wait remains independent");
+    f.hint([first, first, first]);
+    await until(() => f.waits.length === 3, "duplicates were consumed while the poll remained held");
+    held[0].release();
+    await until(() => attempts.length === 5, "queued binding and one coalesced follow-up");
+    assert.deepEqual(attempts.slice(3), [3, 0]);
+  } finally { held.forEach((gate) => gate.release()); await f.close(); }
+});
+
+test("a hinted registration repair polls again after a null enrollment without another hint", async () => {
+  let polls = 0;
+  const f = await callerFixture({
+    fetch: (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "poll") return;
+      if (++polls === 1) return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+      return jsonResponse({ session: relaySession, wake: null });
+    },
+  });
+  try {
+    f.hint([relaySession.endpoint_id]);
+    await until(() => polls === 2, "retry addressed mail selection after the enrollment-only response");
+    assert.deepEqual(f.calls.filter(({ body }) => ["enroll", "poll"].includes(body.operation))
+      .map(({ body }) => body.operation), ["enroll", "poll", "enroll", "poll"]);
+  } finally { await f.close(); }
+});
+
+test("three native waits do not occupy any dispatcher poll slot", async () => {
+  const bindings = [relaySession, ...["b", "c", "d"].map((suffix, index) => ({
+    ...relaySession, session_ref: `ses_native_wait_${suffix}`, endpoint_id: "relay-session-" + String(index + 2).repeat(32),
+  }))];
+  const held = deferredReceipt();
+  const polls = [];
+  const f = await callerFixture({
+    list: [bindings],
+    wait: () => held.promise,
+    response: (_route, body) => {
+      const index = bindings.findIndex((row) => row.session_ref === body.session_ref);
+      if (index < 0) return;
+      if (body.operation === "poll") polls.push(index);
+      const wake = index < 3 && body.operation !== "enroll"
+        ? snapshot({ native_input_id: `msg_held_native_${index}`, unissued: true }) : null;
+      return { session: bindings[index], wake, deliveries: [] };
+    },
+  });
+  try {
+    f.hint(bindings.slice(0, 3).map((row) => row.endpoint_id));
+    await until(() => f.native.wait === 3, "all three native waits are held");
+    await until(() => f.waits.length === 2, "independent owner wait");
+    f.hint([bindings[3].endpoint_id]);
+    await until(() => polls.includes(3), "the fourth chat polls while all three native waits stay held");
+    assert.equal(f.native.wait, 3);
+  } finally { held.resolve(); await f.close(); }
+});
+
+test("stalled native ownership reads cannot keep all dispatcher slots", async () => {
+  const bindings = [relaySession, ...["b", "c", "d"].map((suffix, index) => ({
+    ...relaySession, session_ref: `ses_stalled_${suffix}`, endpoint_id: "relay-session-" + String(index + 2).repeat(32),
+  }))];
+  const blocked = bindings.slice(0, 3).map(() => barrier());
+  const timers = new Map(), attempts = [];
+  const previousSet = globalThis.setTimeout, previousClear = globalThis.clearTimeout;
+  let armed = false;
+  const f = await callerFixture({
+    list: [bindings],
+    get: async ({ sessionID: id }) => {
+      const index = bindings.findIndex((row) => row.session_ref === id);
+      if (armed && blocked[index]) await blocked[index].wait();
+      return { id, location: { directory: location } };
+    },
+    response: (_route, body) => {
+      const session = bindings.find((row) => row.session_ref === body.session_ref);
+      if (body.operation === "poll") attempts.push(body.session_ref);
+      return session ? { session, wake: null } : undefined;
+    },
+  });
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 6000) return previousSet(fn, ms, ...args);
+      const key = { unref() {} };
+      timers.set(key, fn);
+      return key;
+    };
+    globalThis.clearTimeout = (key) => { if (!timers.delete(key)) previousClear(key); };
+    armed = true;
+    f.hint(bindings.map((row) => row.endpoint_id));
+    await Promise.all(blocked.map((gate) => gate.entered));
+    assert.deepEqual(attempts, []);
+    const deadlines = [...timers.values()];
+    assert.equal(deadlines.length, 3);
+    deadlines.forEach((fn) => fn());
+    await until(() => attempts.length === 1, "fourth chat progresses without the blocked lookups");
+    assert.deepEqual(attempts, [bindings[3].session_ref]);
+    blocked.forEach((gate) => gate.release());
+    await outageFlush();
+    assert.deepEqual(attempts, [bindings[3].session_ref], "late lookup results cannot dispatch");
+  } finally {
+    blocked.forEach((gate) => gate.release());
+    await f.close();
+    globalThis.setTimeout = previousSet;
+    globalThis.clearTimeout = previousClear;
+  }
+});
+
+for (const loss of ["deadline", "response body"]) test(`one hinted poll survives ${loss} without another hint`, async () => {
+  const timers = new Map();
+  const previousSet = globalThis.setTimeout, previousClear = globalThis.clearTimeout;
+  const previousPerformance = globalThis.performance;
+  let attempts = 0, clock = 0;
+  const f = await callerFixture({
+    fetch: (_route, body, init) => {
+      if (body.operation !== "poll") return;
+      if (++attempts > 1) return jsonResponse({ session: relaySession, wake: null });
+      const lost = () => new Promise((_, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("poll response lost")), { once: true });
+      });
+      if (loss === "deadline") return lost();
+      return { ok: true, status: 200, text: lost };
+    },
+  });
+  try {
+    globalThis.performance = { now: () => clock };
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 6000) return previousSet(fn, ms, ...args);
+      const key = { unref() {} };
+      timers.set(key, fn);
+      return key;
+    };
+    globalThis.clearTimeout = (key) => { if (!timers.delete(key)) previousClear(key); };
+    f.hint([relaySession.endpoint_id]);
+    await until(() => attempts === 1, "first poll starts");
+    await outageFlush();
+    const [timeout] = timers.values();
+    assert.equal(timers.size, 1, "only the unfinished HTTP deadline is active");
+    timeout();
+    await outageFlush();
+    clock = 2500;
+    await f.timer();
+    await until(() => attempts === 2, "original hint survives an incomplete response");
+  } finally {
+    await f.close();
+    globalThis.performance = previousPerformance;
+    globalThis.setTimeout = previousSet;
+    globalThis.clearTimeout = previousClear;
+  }
+});
+
+test("a busy addressed poll waits through backoff despite repeat hints", async () => {
+  let clock = 0;
+  const previousPerformance = globalThis.performance;
+  let attempts = 0;
+  const f = await callerFixture({
+    fetch: (_route, body) => {
+      if (body.operation !== "poll") return;
+      if (++attempts === 1) return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+      return jsonResponse({ session: relaySession, wake: null });
+    },
+  });
+  try {
+    globalThis.performance = { now: () => clock };
+    f.hint([relaySession.endpoint_id]);
+    await until(() => attempts === 1 && f.waits.length === 2, "first hinted poll refused");
+    await outageFlush();
+    f.hint([relaySession.endpoint_id, relaySession.endpoint_id]);
+    await until(() => f.waits.length === 3, "duplicate hints received");
+    clock = 2499;
+    await f.timer();
+    assert.equal(attempts, 1);
+    clock = 2500;
+    await f.timer();
+    await until(() => attempts === 2, "original hint retried after backoff");
+    clock = 5000;
+    await f.timer();
+    assert.equal(attempts, 2, "authoritative empty response clears the retry");
+  } finally { globalThis.performance = previousPerformance; await f.close(); }
+});
+
+test("old addressed poll completion cannot consume successor work on the same endpoint", async () => {
+  const stale = barrier(), current = barrier();
+  const successor = { ...relaySession, scope_generation: 1 };
+  let moved = false;
+  const polls = [];
+  const f = await callerFixture({
+    list: [[relaySession], [successor]],
+    fetch: async (_route, body) => {
+      if (body.operation === "enroll") {
+        return jsonResponse({ session: moved ? successor : relaySession, wake: null, wait_token: "addressed" });
+      }
+      if (body.operation !== "poll") return;
+      polls.push(body.scope_generation);
+      if (polls.length === 1) await stale.wait();
+      if (polls.length === 2) await current.wait();
+      return jsonResponse({ session: body.scope_generation === 0 ? relaySession : successor, wake: null });
+    },
+  });
+  try {
+    f.hint([relaySession.endpoint_id]);
+    await stale.entered;
+    moved = true;
+    await f.emit({ type: "session.created", data: { sessionID }, location: { directory: location } });
+    await until(() => f.calls.some(({ body }) => body.operation === "enroll" && body.scope_generation === 1),
+      "replacement enrolled with the same endpoint");
+    f.hint([relaySession.endpoint_id]);
+    await current.entered;
+    f.hint([relaySession.endpoint_id, relaySession.endpoint_id]);
+    stale.release();
+    await outageFlush();
+    assert.deepEqual(polls, [0, 1], "stale completion cannot release the successor's flight");
+    current.release();
+    await until(() => polls.length === 3, "successor keeps its coalesced follow-up");
+    assert.deepEqual(polls, [0, 1, 1]);
+  } finally { stale.release(); current.release(); await f.close(); }
+});
+
+test("a recovery tick does not iterate a large quiet session set", async () => {
+  const bindings = [relaySession, ...Array.from({ length: 100 }, (_, index) => ({
+    ...relaySession, session_ref: `ses_quiet_scan_${index}`,
+    endpoint_id: "relay-session-" + String(index + 10).padStart(32, "0"),
+  }))];
+  const f = await callerFixture({
+    list: [bindings],
+    response: (_route, body) => body.operation === "enroll" ?
+      { session: bindings.find((row) => row.session_ref === body.session_ref), wake: null } : undefined,
+  });
+  const iterate = Map.prototype[Symbol.iterator];
+  try {
+    await until(() => f.calls.filter(({ body }) => body.operation === "enroll").length === bindings.length,
+      "all quiet chats enrolled");
+    await outageFlush();
+    let visited = 0;
+    Map.prototype[Symbol.iterator] = function* () {
+      for (const pair of iterate.call(this)) {
+        if (typeof pair[0] === "string" && pair[0].startsWith("ses_quiet_scan_") && pair[1]?.abort)
+          visited++;
+        yield pair;
+      }
+    };
+    await f.timer();
+    assert.equal(visited, 0, "settled sessions are not traversed by maintenance");
+    assert.equal(f.calls.filter(({ body }) => body.operation === "poll").length, 0);
+  } finally { Map.prototype[Symbol.iterator] = iterate; await f.close(); }
+});
+
+function enrollmentClock(t, { captureLookupDeadline = false } = {}) {
+  let now = 0;
+  const timers = new Map();
+  const previous = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout,
+    performance: globalThis.performance };
+  globalThis.performance = { now: () => now };
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms < 29000 && !(captureLookupDeadline && ms === 6000)) return previous.setTimeout(fn, ms, ...args);
+    const timer = { unref() {} };
+    timers.set(timer, { fn, due: now + ms, ms });
+    return timer;
+  };
+  globalThis.clearTimeout = (timer) => { if (!timers.delete(timer)) previous.clearTimeout(timer); };
+  t.after(() => Object.assign(globalThis, previous));
+  return {
+    timers,
+    async fire(timer) {
+      const { fn, due } = timers.get(timer);
+      timers.delete(timer);
+      now = Math.max(now, due);
+      fn();
+      await outageFlush();
+    },
+  };
+}
+
+test("a tokenless binding recovers without spending another binding's scheduled enrollment", async (t) => {
+  const second = { ...relaySession, session_ref: "ses_second", endpoint_id: "relay-session-" + "c".repeat(32) };
+  let lost = false, misses = 0;
+  const attempts = [];
+  const f = await callerFixture({ list: [[relaySession, second]], waitStatus: (n) => n === 2 ? 401 : 0,
+    fetch: (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "enroll") return;
+      if (lost) {
+        attempts.push(body.session_ref);
+        if (body.session_ref === sessionID) return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+        if (++misses === 1) return outageResponse({ detail: "unavailable" }, 503);
+        if (misses === 2) throw new Error("transport unavailable");
+      }
+      return jsonResponse({ session: body.session_ref === sessionID ? relaySession : second, wake: null,
+        wait_token: lost ? "recovered-wait" : "original-wait" });
+    },
+  });
+  const clock = enrollmentClock(t);
+  try {
+    await until(() => f.calls.filter(({ body }) => body.operation === "enroll").length === 2, "both initial enrollments");
+    lost = true;
+    f.releaseWait();
+    await until(() => attempts.length === 2 && clock.timers.size === 2, "401 recovery schedules both bindings");
+    const [repair, tokenless] = clock.timers.keys();
+    await clock.fire(repair);
+    await until(() => attempts.length === 4 && [...clock.timers.values()].some(({ due }) => due === 90000),
+      "both scheduled repairs ran, and only A kept a continuing repair");
+    await clock.fire(tokenless);
+    await until(() => f.waits.some(({ wait_token }) => wait_token === "recovered-wait"), "B restores the wait while A is scheduled");
+    assert.deepEqual(attempts, [sessionID, second.session_ref, sessionID, second.session_ref, second.session_ref]);
+    const nextA = [...clock.timers].find(([, { due }]) => due === 90000);
+    assert.ok(nextA, "A kept its original 60-second second delay");
+    await clock.fire(nextA[0]);
+    assert.deepEqual(attempts.slice(4), [second.session_ref, sessionID]);
+    assert.equal(f.calls.some(({ body }) => body.operation === "poll"), false);
+  } finally { await f.close(); }
+});
+
+test("401 preserves one repair when a natural turn's enrollment lookup is in flight", async (t) => {
+  const second = { ...relaySession, session_ref: "ses_second", endpoint_id: "relay-session-" + "c".repeat(32) };
+  const held = barrier();
+  let holdLookup = false, lost = false, clock, restoredWaitTimer;
+  const f = await callerFixture({ list: [[relaySession, second]], waitStatus: (n) => {
+    if (n === 2) return 401;
+    if (n === 3) restoredWaitTimer = [...clock.timers.keys()].at(-1);
+  },
+    get: async ({ sessionID: id }) => {
+      if (id === second.session_ref && holdLookup) {
+        holdLookup = false;
+        await held.wait();
+        throw new Error("late native lookup failure");
+      }
+      return { id, location: { directory: location } };
+    },
+    response: (route, body) => {
+      if (route === "/relay/turn") {
+        holdLookup = true;
+        return { session: second, deliveries: [] };
+      }
+      if (body.operation === "enroll") return {
+        session: body.session_ref === second.session_ref ? second : relaySession, wake: null,
+        wait_token: lost ? "restored-wait" : "original-wait",
+      };
+    },
+  });
+  clock = enrollmentClock(t);
+  const attempts = () => f.calls.filter(({ body }) => body.operation === "enroll").map(({ body }) => body.session_ref);
+  try {
+    await until(() => attempts().length === 2, "both initial enrollments");
+    const turn = f.hooks.prompt({ sessionID: second.session_ref, messageID: "msg_natural_enrollment",
+      prompt: { text: "ordinary work" } });
+    await held.entered;
+    lost = true;
+    f.releaseWait();
+    await until(() => f.waits.some(({ wait_token }) => wait_token === "restored-wait"), "A restores the wait");
+    await outageFlush();
+    assert.deepEqual(attempts(), [sessionID, second.session_ref, sessionID], "B cannot enroll twice in flight");
+    held.release();
+    await turn;
+    await outageFlush();
+    const repairs = [...clock.timers].filter(([timer]) => timer !== restoredWaitTimer);
+    assert.deepEqual(repairs.map(([, { due }]) => due), [30000], "one scheduled B repair");
+    await clock.fire(repairs[0][0]);
+    assert.deepEqual(attempts(), [sessionID, second.session_ref, sessionID, second.session_ref]);
+    assert.equal([...clock.timers.values()].some(({ due }) => due > 30000), false, "no further repair");
+  } finally { held.release(); await f.close(); removeSessionPin(second.session_ref); }
+});
+
+test("a late native lookup failure cannot revive enrollment repair after guarded success", async (t) => {
+  const held = barrier();
+  let failNextLookup = false;
+  const f = await contextRecoveryFixture({ waitStatus: (n) => n === 2 ? 401 : 0,
+    get: async ({ sessionID: id }) => {
+      if (failNextLookup) {
+        failNextLookup = false;
+        await held.wait();
+        throw new Error("late native lookup failure");
+      }
+      return { id, location: { directory: location } };
+    },
+    enroll: (_body, attempt) => attempt === 1
+      ? outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503)
+      : jsonResponse({ session: relaySession, wake: snapshot({ admitted: true }), wait_token: "guarded-wait" }),
+  });
+  const clock = enrollmentClock(t);
+  try {
+    f.releaseWait();
+    await until(() => f.count.enroll === 1 && clock.timers.size === 2, "401 enrollment queued typed repair");
+    const [repair] = clock.timers.keys();
+    failNextLookup = true;
+    await clock.fire(repair);
+    await held.entered;
+    const user = projectedWake();
+    await f.run(user);
+    assert.match(user.content.at(-1).text, /שלום wake payload/);
+    assert.equal(f.count.enroll, 2);
+    held.release();
+    await outageFlush();
+    assert.equal([...clock.timers.values()].some(({ due }) => due === 90000), false, "late rejection cannot reschedule repair");
+    assert.equal(f.count.enroll, 2);
+  } finally { held.release(); await f.close(); }
+});
+
+test("an untyped guarded enrollment failure preserves the scheduled typed repair", async (t) => {
+  const f = await contextRecoveryFixture({
+    waitStatus: (n) => n === 2 ? 401 : 0,
+    enroll: (_body, attempt) => {
+      if (attempt === 1) return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+      if (attempt === 2) return outageResponse({ detail: "unavailable" }, 503);
+      return jsonResponse({ session: relaySession, wake: snapshot({ admitted: true }), wait_token: "repaired" });
+    },
+  });
+  const clock = enrollmentClock(t);
+  try {
+    f.releaseWait();
+    await until(() => f.count.enroll === 1 && clock.timers.size === 2, "typed repair queued");
+    const [repair] = clock.timers.keys();
+    assert.equal(clock.timers.get(repair).due, 30000);
+    const user = projectedWake();
+    await assert.rejects(f.run(user), /internal wake registration recovery refused/);
+    assert.equal(f.count.enroll, 2);
+    assert.equal(clock.timers.get(repair)?.due, 30000, "the guarded failure did not spend or reschedule the repair");
+    await clock.fire(repair);
+    assert.equal(f.count.enroll, 3);
+  } finally { await f.close(); }
+});
+
+test("a due enrollment repair proceeds while a sibling's native lookup is stalled", async (t) => {
+  const stalled = { ...relaySession, session_ref: "ses_stalled_repair", endpoint_id: "relay-session-" + "c".repeat(32) };
+  const sibling = { ...relaySession, session_ref: "ses_sibling_repair", endpoint_id: "relay-session-" + "d".repeat(32) };
+  const held = barrier();
+  const attempts = new Map();
+  let otherTimers;
+  let waitTimer;
+  let stall = false;
+  const clock = enrollmentClock(t);
+  const f = await callerFixture({
+    list: [[relaySession, stalled, sibling]],
+    waitStatus: () => { waitTimer = [...clock.timers.keys()].at(-1); },
+    get: async ({ sessionID: id }) => {
+      if (id === stalled.session_ref && stall) await held.wait();
+      return { id, location: { directory: location } };
+    },
+    fetch: (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "enroll") return;
+      const id = body.session_ref;
+      const attempt = (attempts.get(id) ?? 0) + 1;
+      attempts.set(id, attempt);
+      const session = [relaySession, stalled, sibling].find((row) => row.session_ref === id);
+      if (session !== relaySession && attempt === 1) {
+        otherTimers ??= new Set(clock.timers.keys());
+        return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+      }
+      return jsonResponse({ session, wake: null, wait_token: "fixture-wait-token" });
+    },
+  });
+  try {
+    await until(() => attempts.size === 3 && f.waits.length === 1, "healthy wait and both failed enrollments");
+    await outageFlush(); // Both refusal bodies can still be in flight after their fetches were recorded.
+    const repair = [...clock.timers].find(([timer, { due }]) =>
+      due === 30000 && timer !== waitTimer && !otherTimers.has(timer));
+    assert.ok(repair);
+    stall = true;
+    await clock.fire(repair[0]);
+    await held.entered;
+    assert.equal(attempts.get(sibling.session_ref), 2, "the sibling repaired without the stalled lookup");
+    assert.equal(attempts.get(stalled.session_ref), 1);
+    held.release();
+    await until(() => attempts.get(stalled.session_ref) === 2, "the stalled repair eventually completes");
+  } finally { held.release(); await f.close(); }
+});
+
+test("synchronized due repairs share three enrollment workers without blocking addressed mail", async (t) => {
+  const repairs = Array.from({ length: 100 }, (_, index) => ({
+    ...relaySession, session_ref: `ses_due_repair_${index}`,
+    endpoint_id: "relay-session-" + (index + 1).toString(16).padStart(32, "0"),
+  }));
+  const sessions = new Map([relaySession, ...repairs].map((row) => [row.session_ref, row]));
+  const heldLookup = barrier();
+  const heldWrites = barrier();
+  const attempted = new Set();
+  const repaired = new Set();
+  const clock = enrollmentClock(t);
+  let repairing = false;
+  let active = 0;
+  let peak = 0;
+  let otherTimers;
+  let waitTimer;
+  const f = await callerFixture({
+    list: [[...sessions.values()]],
+    waitStatus: () => { waitTimer = [...clock.timers.keys()].at(-1); },
+    get: async ({ sessionID: id }) => {
+      if (repairing && id === repairs[0].session_ref) await heldLookup.wait();
+      return { id, location: { directory: location } };
+    },
+    fetch: async (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "enroll") return;
+      const session = sessions.get(body.session_ref);
+      if (session !== relaySession && !repairing) {
+        otherTimers ??= new Set(clock.timers.keys());
+        attempted.add(session.session_ref);
+        return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+      }
+      if (session !== relaySession) {
+        peak = Math.max(peak, ++active);
+        await heldWrites.wait();
+        active--;
+        repaired.add(session.session_ref);
+      }
+      return jsonResponse({ session, wake: null, wait_token: "fixture-wait-token" });
+    },
+  });
+  try {
+    await until(() => attempted.size === repairs.length && f.waits.length === 1, "healthy wait and the synchronized refusals");
+    await outageFlush();
+    const repair = [...clock.timers].find(([timer, { due }]) =>
+      due === 30000 && timer !== waitTimer && !otherTimers.has(timer));
+    assert.ok(repair);
+    repairing = true;
+    await clock.fire(repair[0]);
+    await heldLookup.entered;
+    await until(() => active >= 2, "two repair writes occupy the remaining workers");
+    assert.equal(active, 2, "one held lookup and two writes fill all three repair workers");
+
+    f.hint([relaySession.endpoint_id]);
+    await until(() => f.calls.some(({ body }) => body.operation === "poll" && body.session_ref === sessionID),
+      "the healthy binding polls without waiting for repair workers");
+    heldWrites.release();
+    await until(() => repaired.size === 99, "the available workers repair every other binding");
+    assert.equal(repaired.has(repairs[0].session_ref), false);
+    heldLookup.release();
+    await until(() => repaired.size === 100, "the held binding repairs too");
+    assert.ok(peak <= 3, `expected at most three repair writes, saw ${peak}`);
+    assert.equal(f.native.prompt.length, 0);
+  } finally {
+    heldWrites.release();
+    heldLookup.release();
+    await f.close();
+  }
+});
+
+test("typed due repair survives an overlapping 401 pass and a later lookup timeout", async (t) => {
+  const sibling = { ...relaySession, session_ref: "ses_overlap_repair", endpoint_id: "relay-session-" + "c".repeat(32) };
+  const firstLookup = barrier();
+  const timedOutLookup = barrier();
+  const clock = enrollmentClock(t, { captureLookupDeadline: true });
+  let hold;
+  let waitTimer;
+  let otherTimers;
+  let healthyEnrollments = 0;
+  let siblingEnrollments = 0;
+  const busy = () => outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+  const f = await callerFixture({
+    list: [[relaySession, sibling]],
+    waitStatus: (index) => {
+      waitTimer = [...clock.timers.keys()].at(-1);
+      return index === 2 ? 401 : 0;
+    },
+    get: async ({ sessionID: id }) => {
+      if (id === sibling.session_ref && hold) await hold.wait();
+      return { id, location: { directory: location } };
+    },
+    fetch: (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "enroll") return;
+      if (body.session_ref === sessionID) {
+        healthyEnrollments++;
+        return jsonResponse({ session: relaySession, wake: null, wait_token: `healthy-${healthyEnrollments}` });
+      }
+      if (++siblingEnrollments === 1) otherTimers = new Set(clock.timers.keys());
+      if (siblingEnrollments <= 2) return busy();
+      return jsonResponse({ session: sibling, wake: null, wait_token: "repaired" });
+    },
+  });
+  const nextRepair = () => [...clock.timers].find(([timer, { due }]) =>
+    due >= 30000 && timer !== waitTimer && !otherTimers.has(timer));
+  try {
+    await until(() => siblingEnrollments === 1 && f.waits.length === 1, "initial typed refusal and healthy wait");
+    await until(nextRepair, "initial repair scheduled");
+    hold = firstLookup;
+    await clock.fire(nextRepair()[0]);
+    await firstLookup.entered;
+
+    f.releaseWait();
+    await until(() => healthyEnrollments === 2 && f.waits.some(({ wait_token }) => wait_token === "healthy-2"),
+      "the overlapping 401 pass restores the sibling wait");
+    await outageFlush();
+    hold = undefined;
+    firstLookup.release();
+    await until(() => siblingEnrollments === 2 && nextRepair(), "typed refusal schedules another repair");
+
+    hold = timedOutLookup;
+    await clock.fire(nextRepair()[0]);
+    await timedOutLookup.entered;
+    const deadline = [...clock.timers].find(([, { ms }]) => ms === 6000);
+    assert.ok(deadline, "the timed repair has a native lookup deadline");
+    await clock.fire(deadline[0]);
+    assert.equal(siblingEnrollments, 2, "the expired lookup sent no request");
+    hold = undefined;
+    timedOutLookup.release();
+    await outageFlush();
+
+    const retry = nextRepair();
+    assert.ok(retry, "a current typed refusal must survive the overlapping one-shot and its lookup timeout");
+    await clock.fire(retry[0]);
+    await until(() => siblingEnrollments === 3,
+      "the sibling enrolls without another 401, hint or native event");
+    f.releaseWait();
+    await until(() => f.waits.some(({ wait_token }) => wait_token === "repaired"), "the next wait uses the repaired token");
+    f.hint([sibling.endpoint_id]);
+    await until(() => f.calls.some(({ body }) =>
+      body.operation === "poll" && body.session_ref === sibling.session_ref), "the recovered binding polls addressed mail");
+  } finally {
+    firstLookup.release();
+    timedOutLookup.release();
+    await f.close();
+  }
+});
+
+test("a replacement binding enrolls before the previous binding's lookup returns", async () => {
+  const old = { ...relaySession, session_ref: "ses_replaced_binding", endpoint_id: "relay-session-" + "c".repeat(32) };
+  const replacement = { ...old, scope_generation: 1 };
+  const oldLookup = barrier();
+  const newEnrollment = barrier();
+  let oldChecks = null;
+  const generations = [];
+  const f = await callerFixture({
+    list: [[relaySession, old], [old], [replacement], [replacement]],
+    get: async ({ sessionID: id }) => {
+      if (id === old.session_ref && oldChecks !== null && ++oldChecks === 4) await oldLookup.wait();
+      return { id, location: { directory: location } };
+    },
+    fetch: async (route, body) => {
+      if (route !== "/relay/opencode/wake" || body.operation !== "enroll" || body.session_ref !== old.session_ref) return;
+      generations.push(body.scope_generation);
+      if (body.scope_generation === 1) await newEnrollment.wait();
+      return jsonResponse({ session: body.scope_generation === 1 ? replacement : old, wake: null, wait_token: "fixture-wait-token" });
+    },
+  });
+  const restore = () => f.emit({ type: "session.created", data: { sessionID: old.session_ref }, location: { directory: location } });
+  try {
+    await until(() => generations.length === 1 && f.waits.length === 1, "both original bindings are enrolled");
+    // restore checks ownership twice during scope resolution and once after listing.
+    oldChecks = 0;
+    await restore();
+    await oldLookup.entered;
+    await restore();
+    assert.deepEqual(generations, [0, 1], "replacement dispatches while the old lookup is held");
+    oldLookup.release();
+    await outageFlush();
+    await restore();
+    assert.deepEqual(generations, [0, 1], "old cleanup cannot clear the replacement's in-flight guard");
+  } finally { oldLookup.release(); newEnrollment.release(); await f.close(); }
+});
+
+for (const outcome of ["recovers", "stale listing", "second rejection", "observed move", "newer enrollment", "wrong final native ID"])
+test(`discovery revalidates one exact candidate after an initial native lookup rejection: ${outcome}`, async () => {
+  const second = { ...relaySession, session_ref: "ses_discovery_miss", endpoint_id: "relay-session-" + "b".repeat(32) };
+  const held = barrier();
+  let lookups = 0;
+  const f = await callerFixture({
+    list: [[second, relaySession], [outcome === "stale listing" ? { ...second, scope_generation: 1 } : second], [second]],
+    get: async ({ sessionID: id }) => {
+      if (id === second.session_ref) {
+        lookups++;
+        if (lookups === 1 || lookups === 2 && outcome === "second rejection")
+          throw new Error("temporary native lookup failure");
+        if (lookups === 2 && ["observed move", "newer enrollment"].includes(outcome)) await held.wait();
+        if (lookups === 3 && outcome === "wrong final native ID")
+          return { id: sessionID, location: { directory: location } };
+      }
+      return { id, location: { directory: location } };
+    },
+    response: (_path, body) => body.operation === "enroll" && body.session_ref === second.session_ref
+      ? { session: second, wake: null, wait_token: "fixture-wait-token" } : undefined,
+  });
+  try {
+    await until(() => f.waits.length === 1, "the healthy sibling starts its wait");
+    const enrollments = () => f.calls.filter(({ body }) => body.operation === "enroll").map(({ body }) => body.session_ref);
+    if (outcome === "observed move") {
+      await held.entered;
+      await f.emit({ type: "session.moved", data: { sessionID: second.session_ref }, location: { directory: location + "/other" } });
+      held.release(); // A dispatched lookup may return its old location after the move.
+    } else if (outcome === "newer enrollment") {
+      await held.entered;
+      await f.emit({ type: "session.created", data: { sessionID: second.session_ref }, location: { directory: location } });
+      await until(() => enrollments().includes(second.session_ref), "restore enrolls the chat independently");
+      await pause(); // Let the newer success reach the caller before releasing the older read.
+      held.release();
+    } else if (outcome === "recovers") {
+      await until(() => enrollments().includes(second.session_ref), "the rejected candidate must be revalidated before it enrolls");
+    }
+    await pause();
+    const listings = f.calls.filter(({ path }) => path === "/relay/sessions");
+    assert.equal(listings.length, outcome === "newer enrollment" ? 3 : 2);
+    const exact = new URLSearchParams(listings[1].query);
+    assert.equal(exact.get("session_ref"), second.session_ref);
+    assert.equal(exact.get("container_ref"), container);
+    assert.equal(exact.get("native_location"), location);
+    assert.deepEqual(enrollments(), ["recovers", "newer enrollment"].includes(outcome)
+      ? [sessionID, second.session_ref] : [sessionID]);
+    if (outcome === "wrong final native ID") assert.equal(lookups, 3, "checked exact ownership immediately before enrollment");
+    await f.timer();
+    assert.equal(f.listed(), listings.length, "quiet chats do not cause ongoing discovery");
+    assert.equal(f.calls.some(({ body }) => body.operation === "poll"), false);
+  } finally { held.release(); await f.close(); }
+});
+
+for (const outcome of ["success", "untyped 503", "malformed 503", "custody", "retired", "disposed", "inner lookup miss"])
+test(`a healthy wait does not hide another chat's missed enrollment: ${outcome}`, async () => {
+  const second = { ...relaySession, session_ref: "ses_second", endpoint_id: "relay-session-" + "b".repeat(32) };
+  const innerMiss = outcome === "inner lookup miss";
+  const repairs = new Map();
+  const previousTimeout = globalThis.setTimeout;
+  const previousClear = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms < 29000) return previousTimeout(fn, ms, ...args);
+    const timer = { unref() {} };
+    repairs.set(timer, { fn, ms });
+    return timer;
+  };
+  globalThis.clearTimeout = (timer) => { if (!repairs.delete(timer)) previousClear(timer); };
+  let f;
+  let attempts = 0;
+  let secondLookups = 0;
+  const unrelated = new Set();
+  const held = barrier();
+  try {
+    f = await callerFixture({ list: [[relaySession, second]], get: ({ sessionID: id }) => {
+      if (id === second.session_ref && ++secondLookups === 2 && innerMiss)
+        throw new Error("temporary native lookup failure");
+      return { id, location: { directory: location } };
+    }, waitStatus: () => {
+      unrelated.add([...repairs.keys()].at(-1)); // A's held-wait HTTP deadline.
+    }, fetch: async (_path, body) => {
+      if (body.operation !== "enroll") return;
+      if (body.session_ref === sessionID) {
+        for (const timer of repairs.keys()) unrelated.add(timer); // Startup tokenless sleep.
+        return;
+      }
+      if (body.session_ref !== second.session_ref) return;
+      attempts++;
+      if (innerMiss) return { ok: false, status: 503, text: async () => '{"detail":"unavailable"}' };
+      if (attempts === 2 && outcome !== "success") {
+        if (outcome === "untyped 503") return { ok: false, status: 503, text: async () => '{"detail":"unavailable"}' };
+        if (outcome === "malformed 503") return { ok: false, status: 503, text: async () => "{" };
+        if (outcome === "custody") return { ok: false, status: 409,
+          text: async () => '{"detail":"OpenCode wake custody is unresolved"}' };
+        await held.wait();
+      }
+      if (attempts < 8)
+        return { ok: false, status: 503, text: async () => '{"detail":{"code":"relay_busy","retryable":true}}' };
+      return jsonResponse({ session: second, wake: null, wait_token: "fixture-wait-token" });
+    } });
+    const initialAttempts = innerMiss ? 0 : 1;
+    await until(() => secondLookups === 2 && f.waits.length === 1 && attempts === initialAttempts,
+      "A waits while B's initial enrollment is missed");
+    const schedule = outcome === "success" ? [30, 60, 120, 240, 300, 300, 300] : [30];
+    for (const [index, delay] of schedule.entries()) {
+      const pending = () => [...repairs].filter(([timer, entry]) => !unrelated.has(timer) &&
+        Math.abs(entry.ms - delay * 1000) < 50);
+      await until(() => pending().length === 1, `B's retry was not scheduled after ${delay} s`);
+      const [[timer, entry]] = pending();
+      repairs.delete(timer);
+      entry.fn();
+      await until(() => attempts === initialAttempts + index + 1, "the scheduled retry attempts B once");
+    }
+    if (outcome === "retired" || outcome === "disposed") {
+      await held.entered;
+      if (outcome === "retired") {
+        await f.emit({ type: "session.deleted", data: { sessionID: second.session_ref }, location: { directory: location } });
+      } else {
+        await f.dispose();
+      }
+      held.release();
+    }
+    await f.timer();
+    assert.equal(f.waits.length, 1, "the original wait stayed held, without a 401");
+    assert.deepEqual(f.calls.filter(({ body }) => body.operation === "enroll").map(({ body }) => body.session_ref),
+      [sessionID, ...Array(initialAttempts + schedule.length).fill(second.session_ref)]);
+    assert.equal(f.calls.some(({ body }) => body.operation === "poll"), false);
+    assert.deepEqual([...repairs.keys()].filter((timer) => !unrelated.has(timer)), [],
+      "the binding leaves no repair after its terminal outcome");
+  } finally {
+    held.release();
+    await f?.close();
+    globalThis.setTimeout = previousTimeout;
+    globalThis.clearTimeout = previousClear;
+  }
 });
 
 for (const [refusal, retried] of [["OpenCode wake custody is unresolved", false], ["OpenCode endpoint already has a live native owner", true]]) {
@@ -1087,8 +2337,9 @@ test("Git discovery yields to unrelated caller work while child waits", async ()
 });
 
 for (const outcome of ["rejected", "foreign", "retired"]) {
-  test(`poll ownership lookup: ${outcome}`, async () => {
+  test(`poll ownership lookup: ${outcome}`, async (t) => {
     const lookup = barrier();
+    let clock = 0;
     let armed = false;
     const f = await callerFixture({ get: async ({ sessionID: id }) => {
       if (!armed) return { id, location: { directory: location } };
@@ -1100,17 +2351,21 @@ for (const outcome of ["rejected", "foreign", "retired"]) {
     const operations = () => f.calls.filter((c) => c.body.operation).map((c) => c.body.operation);
     try {
       await until(() => operations().includes("enroll"), "startup enrollment");
+      t.mock.method(performance, "now", () => clock);
       armed = true;
-      await f.tick();
+      await f.dispatchHint();
       await lookup.entered;
       assert.deepEqual(operations(), ["enroll"]);
       if (outcome === "retired") await f.dispose();
       lookup.release();
-      await f.tick();
+      await outageFlush();
       if (outcome === "rejected") {
-        await f.tick();
-        await until(() => operations().includes("poll") || operations().includes("detach"), "poll must recover");
-        assert.ok(operations().slice(1).every((operation) => operation === "poll"));
+        clock = 2499;
+        await f.timer();
+        assert.deepEqual(operations(), ["enroll"], "no poll before retry is due");
+        clock = 2500;
+        await f.timer();
+        assert.deepEqual(operations(), ["enroll", "poll"], "the original hint retries when due");
         const [enroll, poll] = f.calls.filter((c) => ["enroll", "poll"].includes(c.body.operation));
         assert.deepEqual(poll.body, { ...enroll.body, operation: "poll" });
       } else {
@@ -1123,8 +2378,9 @@ for (const outcome of ["rejected", "foreign", "retired"]) {
 }
 
 for (const failure of ["503", "timeout"]) {
-  test(`transient poll ${failure} does not reenroll an established owner`, { timeout: 12000 }, async () => {
+  test(`transient poll ${failure} does not reenroll an established owner`, { timeout: 12000 }, async (t) => {
     let fail = true;
+    let clock = 0;
     let timedOut;
     const timeoutObserved = new Promise((resolve) => { timedOut = resolve; });
     const f = await callerFixture({ fetch: async (route, body, init) => {
@@ -1136,12 +2392,21 @@ for (const failure of ["503", "timeout"]) {
       }, { once: true }));
     } });
     try {
+      t.mock.method(performance, "now", () => clock);
       assert.equal(f.calls.filter((c) => c.body.operation === "enroll").length, 1, "startup still enrolls");
-      await f.tick();
+      await f.dispatchHint();
       if (failure === "timeout") { await timeoutObserved; await pause(); }
       assert.equal(f.calls.filter((c) => c.body.operation === "enroll").length, 1, "a transient failure cannot require an enrollment write");
       fail = false;
-      await f.tick();
+      if (failure === "timeout") {
+        clock = 2499;
+        await f.timer();
+        assert.equal(f.calls.filter((c) => c.body.operation === "poll").length, 1, "no retry before backoff expires");
+        clock = 2500;
+        await f.timer();
+      } else {
+        await f.dispatchHint();
+      }
       assert.equal(f.calls.filter((c) => c.body.operation === "poll").length, 2, "ordinary polling resumes independently");
       assert.equal(f.calls.filter((c) => c.body.operation === "enroll").length, 1);
     } finally { await f.close(); }
@@ -1157,16 +2422,28 @@ for (const [name, status, raw, reenroll] of [
   ["unreadable registration error", 409, null, false],
 ]) {
   test(`poll recovery distinguishes ${name}`, async () => {
+    let refused = false, registrationRestored = false, emptyRechecks = 0;
     const f = await callerFixture({ fetch: async (route, body) => {
-      if (route === "/relay/opencode/wake" && body.operation === "poll") return {
+      if (route !== "/relay/opencode/wake") return;
+      if (body.operation === "enroll" && reenroll && refused) registrationRestored = true;
+      if (body.operation !== "poll") return;
+      if (registrationRestored) {
+        emptyRechecks++;
+        return jsonResponse({ session: relaySession, wake: null });
+      }
+      refused = true;
+      return {
         ok: false, status, text: async () => { if (raw === null) throw new Error("body failed"); return raw; },
         body: { cancel: async () => {} },
       };
     } });
     try {
-      await f.tick();
+      await f.dispatchHint();
       const enrollments = f.calls.filter((c) => c.body.operation === "enroll");
       assert.equal(enrollments.length, reenroll ? 2 : 1);
+      assert.deepEqual(f.calls.map(({ body }) => body.operation).filter(Boolean),
+        reenroll ? ["enroll", "poll", "enroll", "poll"] : ["enroll", "poll"]);
+      assert.equal(emptyRechecks, reenroll ? 1 : 0);
       for (const call of enrollments) {
         assert.equal(call.body.endpoint_id, endpointID);
         assert.equal(call.body.scope_generation, 0);
@@ -1212,12 +2489,16 @@ test("retirement during a registration error body forbids reenrollment", async (
   } finally { bodyRead.release(); await f.close(); }
 });
 
-test("lost native admission reply retries the same ID after durable readback", async () => {
-  const f = await callerFixture({ wake: snapshot(), prompt: async () => { throw new Error("reply lost"); },
-    wait: async (history) => { history.push({ type: "idle", id: "msg_terminal123" }); } });
+test("lost native prompt reply settles the original ID after durable admission readback", async () => {
+  const f = await callerFixture({ wake: snapshot({ unissued: true }), prompt: async () => { throw new Error("reply lost"); },
+    wait: async (history) => {
+      if (history.length) history.push({ type: "idle", id: "msg_terminal123", outcome: "succeeded" });
+    } });
   try {
-    await f.tick();
-    await f.tick();
+    await f.dispatchHint();
+    await f.dispatchHint();
+    assert.equal(f.calls.filter((c) => c.body.operation === "terminal").length, 0);
+    await f.dispatchHint();
     assert.equal(f.native.prompt.length, 1);
     assert.equal(f.native.prompt[0].id, nativeID);
     assert.equal(f.calls.filter((c) => c.body.operation === "admitted").length, 1);
@@ -1232,13 +2513,14 @@ test("known admitted wake reentry preserves admission and uncertainty", async ()
     const projected = projectedWake();
     const history = startsFalse ? [] : [{ type: "user", id: nativeID,
       text: projected.content[0].text, metadata: projected.metadata }];
-    let backend = snapshot({ admitted: !startsFalse });
+    let backend = snapshot({ admitted: !startsFalse, unissued: startsFalse });
     let admissions = 0, waits = 0, terminals = 0;
     const firstWait = barrier(), replacementWait = barrier();
     const options = {
       history,
       response: async (route, body) => {
         if (route !== "/relay/opencode/wake") return;
+        if (body.operation === "issue") backend = { ...backend, unissued: false };
         if (body.operation === "admitted") {
           admissions++;
           if (scenario === "lost-admitted-uncommitted" && admissions === 1) return null;
@@ -1256,28 +2538,30 @@ test("known admitted wake reentry preserves admission and uncertainty", async ()
         waits++;
         if (scenario === "rejected-wait" && waits === 1) throw new Error("settlement unavailable");
         if (scenario === "flag-reentry") {
-          if (waits === 1) await firstWait.wait();
-          else { await replacementWait.wait(); rows.push({ type: "idle", id: "msg_reentry_terminal", outcome: "succeeded" }); }
+          if (waits === 2) await firstWait.wait();
+          if (waits === 3) { await replacementWait.wait(); rows.push({ type: "idle", id: "msg_reentry_terminal", outcome: "succeeded" }); }
         }
       },
     };
     let f = await callerFixture(options);
+    const poll = () => f.dispatchHint({ legacyMaintenance: true });
     const writes = () => f.calls.filter((c) => c.body.operation === "admitted");
     try {
-      await f.tick();
+      await poll();
       assert.equal(writes().length, startsFalse ? 1 : 0, "known admitted wake must not rewrite admission");
       assert.equal(terminals, 0, `${scenario}: admission/wait alone is not terminal proof`);
       assert.deepEqual(f.native.prompt.map((p) => p.id), startsFalse ? [nativeID] : []);
       if (scenario === "flag-reentry") {
+        await poll();
         await firstWait.entered;
-        await f.tick(); // Authoritative false -> true readback while the old wait is pending.
-        assert.equal(f.native.wait, 1, "in-flight poll cannot overlap the old flight");
+        await poll();
+        assert.equal(f.native.wait, 2, "an admitted poll cannot overlap the old flight");
         firstWait.release(); await pause();
         assert.equal(terminals, 0, "changed admitted flag fences the old false-snapshot flight");
-        await f.tick(); await replacementWait.entered;
+        await poll(); await replacementWait.entered;
         assert.equal(writes().length, 1, "true-snapshot replacement must not repeat the first admission");
-        await f.tick();
-        assert.equal(f.native.wait, 2, "replacement flight retains its busy reservation");
+        await poll();
+        assert.equal(f.native.wait, 3, "replacement flight retains its busy reservation");
         replacementWait.release(); await pause();
         assert.equal(terminals, 1, "replacement settles only after its own terminal proof");
       } else {
@@ -1285,20 +2569,20 @@ test("known admitted wake reentry preserves admission and uncertainty", async ()
           await f.close();
           f = await callerFixture(options); // No adapter-local admission history survives setup.
         }
-        await f.tick();
+        await poll();
         const expected = scenario === "lost-admitted-uncommitted" ? 2 : startsFalse ? 1 : 0;
         assert.equal(writes().length, expected, `${scenario}: only authoritative true can suppress admission`);
         assert.equal(terminals, 0, `${scenario}: repeated polls cannot invent terminal evidence`);
-        await f.tick();
+        await poll();
         assert.equal(writes().length, expected, `${scenario}: genuine true readback prevents further writes`);
         assert.equal(terminals, 0);
         history.push({ type: "idle", id: "msg_reentry_terminal", outcome: "succeeded" });
-        await f.tick();
+        await poll();
         assert.equal(terminals, 1, `${scenario}: exact later terminal still progresses`);
         assert.equal(writes().length, expected);
       }
       const settledWaits = f.native.wait;
-      await f.tick(); await f.tick(); // Includes reconciliation of a committed-but-lost terminal reply.
+      await poll(); await poll(); // Includes reconciliation of a committed-but-lost terminal reply.
       assert.equal(terminals, 1, `${scenario}: terminal readback suppresses stale follow-up`);
       assert.equal(f.native.wait, settledWaits);
       assert.equal(admissions, scenario === "lost-admitted-uncommitted" ? 2 : startsFalse ? 1 : 0);
@@ -1309,14 +2593,14 @@ test("known admitted wake reentry preserves admission and uncertainty", async ()
           call.body.delivery_id, call.body.native_input_id], [endpointID, 0, 1, deliveryID, nativeID]);
       }
       if (scenario === "fresh") {
-        backend = snapshot({ generation: 2, native_input_id: "msg_reentry_next",
+        backend = snapshot({ generation: 2, native_input_id: "msg_reentry_next", unissued: true,
           delivery_id: "relay-delivery-" + "e".repeat(32) });
-        await f.tick();
+        await poll();
         assert.equal(admissions, 2, "a fresh false generation still requires its own admission");
         assert.equal(terminals, 1);
         assert.deepEqual(f.native.prompt.map((p) => p.id), [nativeID, "msg_reentry_next"]);
         history.push({ type: "idle", id: "msg_reentry_next_terminal", outcome: "succeeded" });
-        await f.tick();
+        await poll();
         assert.equal(admissions, 2, "new generation's true readback also suppresses redundant admission");
         assert.equal(terminals, 2);
         const last = f.calls.filter((c) => c.body.operation === "terminal").at(-1);
@@ -1334,10 +2618,12 @@ test("missing admitted input and unrelated idle cannot settle or issue a new nat
     assert.equal(compacted.native.prompt.length, 0);
     assert.equal(compacted.calls.filter((c) => ["admitted", "terminal"].includes(c.body.operation)).length, 0);
   } finally { await compacted.close(); }
-  const overtaken = await callerFixture({ wake: snapshot(), wait: async (history) => {
-    history.push({ type: "user", id: "msg_newer", text: "newer natural work" }, { type: "idle", id: "msg_newer_idle" });
+  const overtaken = await callerFixture({ wake: snapshot({ unissued: true }), wait: async (history) => {
+    if (history.length) history.push({ type: "user", id: "msg_newer", text: "newer natural work" },
+      { type: "idle", id: "msg_newer_idle" });
   } });
   try {
+    await overtaken.tick();
     await overtaken.tick();
     assert.equal(overtaken.calls.filter((c) => c.body.operation === "terminal").length, 0);
     assert.deepEqual(overtaken.native.prompt.map((p) => p.id), [nativeID]);
@@ -1346,20 +2632,23 @@ test("missing admitted input and unrelated idle cannot settle or issue a new nat
 
 for (const outcome of ["succeeded", "failed", "interrupted"]) {
   test(`coalesced native wake settles from exact outcome-bearing idle: ${outcome}`, async () => {
-    const f = await callerFixture({ wake: snapshot(), wait: async (history) => {
+    const f = await callerFixture({ wake: snapshot({ unissued: true }), wait: async (history) => {
+      if (!history.length) return;
       history.push({ type: "user", id: "msg_ordinary_unicode", text: "ordinary work שלום 😀" },
         { type: "user", id: "msg_later_ordinary", text: "more work" },
         { type: "idle", id: "msg_coalesced_terminal", outcome });
     } });
     try {
-      await f.tick();
+      await f.dispatchHint({ legacyMaintenance: true });
+      await f.dispatchHint();
       const terminal = f.calls.filter((c) => c.body.operation === "terminal");
       assert.equal(terminal.length, 1, "coalesced exact wake must settle activation without replay");
+      assert.equal(f.calls.filter((c) => c.body.operation === "poll").length, 2);
       assert.equal(terminal[0].body.terminal_message_id, "msg_coalesced_terminal");
       assert.deepEqual([terminal[0].body.generation, terminal[0].body.delivery_id, terminal[0].body.native_input_id],
         [1, deliveryID, nativeID]);
       assert.deepEqual(f.native.prompt.map((p) => p.id), [nativeID]);
-      assert.equal(f.native.wait, 1);
+      assert.equal(f.native.wait, 2);
       assert.equal(f.calls.filter((c) => c.body.operation === "admitted").length, 1);
       assert.equal(f.calls.filter((c) => c.path === "/relay/deliveries/ack").length, 0);
       assert.equal(f.native.interrupt, 0);
@@ -1371,8 +2660,9 @@ for (const fault of ["missing-id", "invalid-id", "same-id", "outcomeless", "unkn
   "before-input", "compacted", "wrong-input", "wrong-text", "wrong-marker", "wrong-generation", "wrong-delivery",
   "uncertain-first-idle"]) {
   test(`coalesced native wake rejects unproven after-wait evidence: ${fault}`, async () => {
-    const f = await callerFixture({ wake: snapshot(), wait: async (history) => {
+    const f = await callerFixture({ wake: snapshot({ unissued: true }), wait: async (history) => {
       const input = history[0];
+      if (!input) return;
       const idle = { type: "idle", id: "msg_coalesced_terminal", outcome: "succeeded" };
       history.push({ type: "user", id: "msg_newer", text: "ordinary work" });
       if (fault === "missing-id") delete idle.id;
@@ -1393,28 +2683,32 @@ for (const fault of ["missing-id", "invalid-id", "same-id", "outcomeless", "unkn
       else history.push(idle);
     } });
     try {
-      await f.tick();
+      await f.dispatchHint();
+      await f.dispatchHint();
       assert.equal(f.calls.filter((c) => c.body.operation === "admitted").length, 1);
       assert.equal(f.calls.filter((c) => c.body.operation === "terminal").length, 0);
       assert.deepEqual(f.native.prompt.map((p) => p.id), [nativeID]);
-      assert.equal(f.native.wait, 1);
+      // Losing the exact input also enters the bounded stock-history fallback.
+      assert.equal(f.native.wait, ["compacted", "wrong-input"].includes(fault) ? 3 : 2);
     } finally { await f.close(); }
   });
 }
 
 test("coalesced native wake waits for settlement and successor work", async () => {
   const gate = barrier();
-  const f = await callerFixture({ wake: snapshot(), wait: async (history) => {
+  const f = await callerFixture({ wake: snapshot({ unissued: true }), wait: async (history) => {
+    if (!history.length) return;
     history.push({ type: "user", id: "msg_successor_work", text: "ordinary work" });
     await gate.wait();
     history.push({ type: "idle", id: "msg_successor_terminal", outcome: "succeeded" });
   } });
   try {
     await f.tick();
+    await f.tick();
     await gate.entered;
     await f.tick();
     assert.equal(f.calls.filter((c) => c.body.operation === "terminal").length, 0);
-    assert.equal(f.native.wait, 1);
+    assert.equal(f.native.wait, 2);
     gate.release();
     await pause();
     assert.equal(f.calls.filter((c) => c.body.operation === "terminal").length, 1);
@@ -1426,20 +2720,23 @@ for (const change of ["dispose", "location", "endpoint", "scope", "wake-generati
   test(`coalesced native wake fences changed binding after wait: ${change}`, async () => {
     const gate = barrier();
     let moved = false;
-    let polled = false;
-    const original = snapshot();
+    let polled = false, invalidate = false;
+    const original = snapshot({ unissued: true });
     const changed = { ...original };
     const f = await callerFixture({ wake: original,
-      get: async () => ({ location: { directory: moved ? location + "/other" : location } }),
+      get: async ({ sessionID: id }) => ({ id, location: { directory: moved ? location + "/other" : location } }),
       response: async (route, body) => {
-        if (route !== "/relay/opencode/wake" || body.operation !== "poll") return;
+        if (route !== "/relay/opencode/wake") return;
+        if (body.operation === "admitted") changed.admitted = true;
+        if (body.operation !== "poll") return;
         if (!polled) { polled = true; return { session: relaySession, wake: original, deliveries: [] }; }
         const session = { ...relaySession };
-        if (change === "endpoint") session.endpoint_id = "relay-session-" + "f".repeat(32);
-        if (change === "scope") session.scope_generation++;
-        return { session, wake: ["endpoint", "scope"].includes(change) ? null : changed, deliveries: [] };
+        if (invalidate && change === "endpoint") session.endpoint_id = "relay-session-" + "f".repeat(32);
+        if (invalidate && change === "scope") session.scope_generation++;
+        return { session, wake: invalidate && ["endpoint", "scope"].includes(change) ? null : changed, deliveries: [] };
       },
       wait: async (history) => {
+        if (!history.length) return;
         history.push({ type: "user", id: "msg_coalesced_ordinary", text: "ordinary work" });
         await gate.wait();
         history.push({ type: "idle", id: "msg_coalesced_terminal", outcome: "succeeded" });
@@ -1447,10 +2744,12 @@ for (const change of ["dispose", "location", "endpoint", "scope", "wake-generati
     });
     try {
       await f.tick();
+      await f.tick();
       await gate.entered;
       if (change === "dispose") await f.dispose();
       else if (change === "location") moved = true;
       else {
+        invalidate = true;
         if (change === "wake-generation") changed.generation++;
         if (change === "wake-delivery") changed.delivery_id = "relay-delivery-" + "f".repeat(32);
         if (change === "wake-input") changed.native_input_id = "msg_other_generation";
@@ -1470,20 +2769,21 @@ for (const failure of ["wait", "context", "terminal-rejected", "terminal-reply-l
   test(`coalesced native wake keeps uncertainty without replay: ${failure}`, async () => {
     let reads = 0;
     let settled = false;
-    const wake = snapshot();
+    const wake = snapshot({ unissued: true });
     const f = await callerFixture({ wake,
       context: async (_input, history) => {
-        if (++reads === 3 && failure === "context") throw new Error("readback unavailable");
+        if (++reads === 4 && failure === "context") throw new Error("readback unavailable");
         return { data: history };
       },
       wait: async (history) => {
+        if (!history.length) return;
         history.push({ type: "user", id: "msg_coalesced_ordinary", text: "ordinary work" });
         if (failure === "wait") throw new Error("settlement unknown");
         history.push({ type: "idle", id: "msg_coalesced_terminal", outcome: "succeeded" });
       },
       response: async (route, body) => {
         if (route !== "/relay/opencode/wake") return;
-        if (body.operation === "poll" && settled) return { session: relaySession, wake: snapshot({ terminal: true }), deliveries: [] };
+        if (body.operation === "poll" && settled) return { session: relaySession, wake: snapshot({ admitted: true, terminal: true }), deliveries: [] };
         if (body.operation === "terminal") {
           if (failure === "terminal-reply-lost") settled = true;
           return null;
@@ -1491,12 +2791,13 @@ for (const failure of ["wait", "context", "terminal-rejected", "terminal-reply-l
       },
     });
     try {
-      await f.tick();
+      await f.dispatchHint();
+      await f.dispatchHint();
       assert.equal(f.calls.filter((c) => c.body.operation === "terminal").length,
         failure.startsWith("terminal") ? 1 : 0);
       assert.equal(wake.terminal, false, "uncertain response cannot rotate local wake authority");
       if (failure === "terminal-reply-lost") {
-        await f.tick();
+        await f.dispatchHint();
         assert.equal(f.calls.filter((c) => c.body.operation === "terminal").length, 1);
       }
       assert.deepEqual(f.native.prompt.map((p) => p.id), [nativeID]);
@@ -1516,7 +2817,9 @@ async function contextRecoveryFixture(options = {}) {
   } });
   const f = await callerFixture({ wake: known, history: [{ type: "user", id: nativeID,
     text: projectedWake().content[0].text, metadata: projectedWake().metadata }],
+    waitStatus: options.waitStatus,
     get: (input) => options.get?.(input, phase) ?? { id: input.sessionID, location: { directory: location } },
+    context: options.context,
     wait: options.wait,
     fetch: async (route, body, init) => {
       if (!armed || route !== "/relay/opencode/wake") return;
@@ -1556,7 +2859,8 @@ async function outageUntil(check) {
 const outageResponse = (value, status = 200) => new Response(JSON.stringify(value), { status });
 const outageBusy = () => outageResponse({ detail: { retryable: true } }, 503);
 async function contextOutageFixture(t, options = {}) {
-  const known = snapshot({ admitted: options.admitted ?? true }), originalPerformance = globalThis.performance;
+  const known = snapshot({ admitted: options.admitted ?? true, unissued: options.first === true });
+  const originalPerformance = globalThis.performance;
   let armed = false, attempts = 0, enrollments = 0, mono = 0;
   const logs = [];
   const restored = () => ({ session: relaySession, wake: known, restored: true,
@@ -1595,14 +2899,23 @@ async function contextOutageFixture(t, options = {}) {
   }
   globalThis.performance = { now: () => mono };
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  const clearMockTimeout = globalThis.clearTimeout;
+  // Startup can leave a native wait timer alive when this fixture switches clocks.
+  globalThis.clearTimeout = (timer) => {
+    if (typeof timer?.[Symbol.dispose] === "function") timer[Symbol.dispose]();
+    else clearMockTimeout(timer);
+  };
   const advance = async (ms, elapsed = ms) => { mono += elapsed; t.mock.timers.tick(ms); await outageFlush(); };
   return { ...f, known, restored, logs, attempts: () => attempts, enrollments: () => enrollments,
     acks: () => f.calls.filter((c) => c.path === "/relay/deliveries/ack").length,
     run: (user = projectedWake()) => f.hooks.context({ sessionID, messages: [user] }),
     advance,
     close: async () => {
-      t.mock.timers.reset(); globalThis.performance = originalPerformance;
-      try { await f.close(); } finally { removeSessionPin(sessionID); }
+      try { await f.close(); } finally {
+        t.mock.timers.reset();
+        globalThis.performance = originalPerformance;
+        removeSessionPin(sessionID);
+      }
     },
   };
 }
@@ -1610,6 +2923,45 @@ async function contextOutageFixture(t, options = {}) {
 const firstClaim = () => outageResponse({
   session: relaySession, wake: snapshot(), deliveries: [{ ...delivery, state: "claimed" }], restored: false,
 });
+
+for (const generation of [0, 1]) {
+  test(`guarded bootstrap publishes only an applied enrollment: generation ${generation}`, async () => {
+    const sibling = { ...relaySession, session_ref: "ses_token_sibling", endpoint_id: "relay-session-" + "c".repeat(32) };
+    const user = projectedWake();
+    const wake = snapshot({ admitted: true });
+    pinContainer(sessionID, container, undefined, "fixture-actor");
+    const f = await callerFixture({
+      list: [[sibling], [relaySession]],
+      history: [{ type: "user", id: nativeID, text: user.content[0].text, metadata: user.metadata }],
+      response: (_path, body) => {
+        if (body.operation === "enroll") return body.session_ref === sibling.session_ref
+          ? { session: sibling, wake: null, wait_token: "sibling-token" }
+          : { session: relaySession, wake: { ...wake, generation }, wait_token: "target-token" };
+        if (body.operation === "context") {
+          return { session: relaySession, wake, restored: true,
+            deliveries: [{ ...delivery, state: "delivered", claim_token: undefined }] };
+        }
+      },
+    });
+    try {
+      await until(() => f.waits.length === 1, "the sibling has the initial wait");
+      assert.equal(f.waits[0].wait_token, "sibling-token");
+      assert.ok(!f.calls.some(({ body }) => body.session_ref === sessionID), "target has no cached binding");
+
+      await f.hooks.context({ sessionID, messages: [user] });
+      f.releaseWait();
+      await until(() => f.waits.length === 2, "the next actual wait uses the published token");
+      assert.equal(f.waits[1].wait_token, generation ? "target-token" : "sibling-token");
+      assert.equal(f.calls.filter(({ body }) => body.operation === "context").length, generation);
+      assert.equal(user.content.filter(({ text }) => text?.includes("שלום wake payload")).length, generation);
+      assert.ok(!f.calls.some(({ path, body }) => path === "/relay/deliveries/ack" || body.operation === "issue"));
+      assert.deepEqual(f.native.prompt, []);
+    } finally {
+      await f.close();
+      removeSessionPin(sessionID);
+    }
+  });
+}
 
 for (const scenario of ["poll-first", "enroll-first", "busy", "busy without poll", "rejected poll", "prior poll", "fallback enroll",
   "permanent", "invalid", "replacement", "higher scope", "wrong attempt", "second 409", "cutoff",
@@ -1644,7 +2996,9 @@ for (const scenario of ["poll-first", "enroll-first", "busy", "busy without poll
         const session = scenario === "higher scope" ? { ...relaySession, scope_generation: 1 } : relaySession;
         return outageResponse({ session, wake: f.known, wait_token: "guarded-enrollment" });
       },
-      poll: async () => {
+      poll: async (body) => {
+        if (scenario === "higher scope" && body.scope_generation === 1)
+          return outageResponse({ session: { ...relaySession, scope_generation: 1 }, wake: null });
         await polling.wait();
         if (scenario === "fallback enroll") return registrationMissing();
         const wake = scenario === "replacement" ? snapshot({
@@ -1702,20 +3056,22 @@ for (const scenario of ["poll-first", "enroll-first", "busy", "busy without poll
       assert.equal(f.acks(), scenario === "unconfirmed poll-first" ? 0 : 1);
       assert.deepEqual(f.native.prompt, []);
       assert.equal(f.calls.filter(({ body }) => body.operation === "issue").length, 0);
-      // Observe the next actual wait, including the positive publication control.
-      const waitsBefore = f.waits.length;
-      f.releaseWait();
-      await outageUntil(() => f.waits.length > waitsBefore);
-      assert.equal(f.waits.at(-1).wait_token, scenario.endsWith("enroll-first")
-        ? "guarded-enrollment" : "fixture-wait-token");
-      if (scenario === "higher scope") {
-        const pollsBefore = f.calls.filter(({ body }) => body.operation === "poll").length;
-        const maintenance = f.timer();
+      if (!scenario.endsWith("enroll-first")) {
+        // End the current wait so a token published by the stale response would be used.
+        f.releaseWait();
         await outageFlush();
-        await f.advance(20);
-        await maintenance;
-        assert.equal(f.calls.filter(({ body }) => body.operation === "poll").length, pollsBefore,
-          "higher scope retires the old active wake");
+        assert.ok(f.waits.every(({ wait_token }) => wait_token !== "guarded-enrollment"));
+      }
+      if (scenario === "enroll-first" || scenario === "higher scope") {
+        const nextWait = f.waits.length;
+        f.releaseWait();
+        await outageUntil(() => f.waits.length > nextWait);
+        assert.equal(f.waits[nextWait].wait_token,
+          scenario === "enroll-first" ? "guarded-enrollment" : "fixture-wait-token");
+        if (scenario === "higher scope") {
+          f.hint([endpointID]);
+          await outageUntil(() => f.calls.some(({ body }) => body.operation === "poll" && body.scope_generation === 1));
+        }
       }
     } finally {
       enrollment.release();
@@ -1817,9 +3173,13 @@ for (const fault of ["generic", "startup", "unreadable", "headerless", "lost-200
       { status: 503, headers: retryAfter == null ? {} : { "Retry-After": retryAfter } });
     const canSendRetry = ["second-busy", "old-server", "wrong-attempt", "wrong-endpoint"].includes(fault);
     const ordinaryLookup = barrier();
-    let polled = snapshot();
+    let polled = snapshot({ unissued: fault !== "adopted" });
     const f = await contextOutageFixture(t, { first: fault !== "adopted", confirm: "admitted", admitted: false,
-      poll: () => outageResponse({ session: relaySession, wake: polled }), reply: async (attempt) => {
+      poll: () => {
+        const response = outageResponse({ session: relaySession, wake: polled });
+        polled = { ...polled, unissued: false };
+        return response;
+      }, reply: async (attempt) => {
       if (fault === "prior-ambiguous") {
         if (attempt === 1) throw new Error("response uncertain");
         if (attempt === 2) await ordinaryLookup.wait();
@@ -2580,6 +3940,55 @@ for (const [point, change] of [["retry-response", "terminal"], ["retry-response"
   });
 }
 
+for (const invalidated of [false, true])
+test(`guarded recoveries overlap a successor proof: ${invalidated ? "revert rejects stale responses" : "proof epoch preserves independent guards"}`, async () => {
+  const plain = barrier(), nativeProof = barrier();
+  const guarded = [barrier(), barrier()];
+  const signals = [];
+  const f = await contextRecoveryFixture({
+    initialCount: 2,
+    context: async () => { await nativeProof.wait(); return []; },
+    enroll: async (_body, n, init) => {
+      if (n === 1) {
+        await plain.wait();
+        return outageResponse({ detail: "OpenCode wake custody is unresolved" }, 409);
+      }
+      signals.push(init.signal);
+      await guarded[n - 2].wait();
+      return jsonResponse({ session: relaySession, wake: snapshot({ admitted: true }), wait_token: `guarded-${n}` });
+    },
+  });
+  try {
+    await f.emit({ type: "session.created", data: { sessionID }, location: { directory: location } });
+    await plain.entered;
+    const users = [projectedWake(), projectedWake()];
+    const turns = users.map((user) => f.run(user).then(() => true, () => false));
+    await Promise.all(guarded.map(({ entered }) => entered));
+    assert.notEqual(signals[0], signals[1], "each guarded request has its own signal");
+    plain.release();
+    await nativeProof.entered;
+    if (invalidated)
+      await f.emit({ type: "session.revert.staged", data: { sessionID }, location: { directory: location } });
+    guarded[0].release();
+    assert.equal(await turns[0], !invalidated);
+    guarded[1].release();
+    assert.equal(await turns[1], false, "the second response cannot adopt the revision advanced by its sibling");
+    assert.equal(users.filter((user) => user.content.length === 2).length, invalidated ? 0 : 1);
+    assert.equal(f.count.context, invalidated ? 2 : 3);
+    assert.equal(f.count.enroll, 3);
+    assert.equal(f.acks(), 0, "restored context does not reclaim or ACK");
+    const nextWait = f.waits.length;
+    f.releaseWait();
+    await until(() => f.waits.length === nextWait + 1, "observe the token used by the next wait");
+    assert.equal(f.waits.at(-1).wait_token, invalidated ? "fixture-wait-token" : "guarded-2");
+  } finally {
+    plain.release();
+    nativeProof.release();
+    for (const gate of guarded) gate.release();
+    await f.close();
+  }
+});
+
 test("overlapping context recoveries retain per-invocation bounds", async () => {
   const gates = [barrier(), barrier()];
   const f = await contextRecoveryFixture({ initialCount: 2, enroll: async (_body, count) => {
@@ -2639,7 +4048,7 @@ test("lost ACK response restores continuation without another ACK or claim", asy
 test("disposal during native submission suppresses later callbacks", async () => {
   let release;
   const pending = new Promise((resolve) => { release = resolve; });
-  const f = await callerFixture({ wake: snapshot(), prompt: async () => pending });
+  const f = await callerFixture({ wake: snapshot({ unissued: true }), prompt: async () => pending });
   try {
     await f.tick();
     assert.equal(f.native.prompt.length, 1);
@@ -2648,7 +4057,7 @@ test("disposal during native submission suppresses later callbacks", async () =>
     await pause();
     assert.equal(f.native.interrupt, 0);
     assert.equal(f.calls.filter((c) => ["admitted", "terminal"].includes(c.body.operation)).length, 0);
-  } finally { release({ id: nativeID }); }
+  } finally { release({ id: nativeID }); await f.close(); }
 });
 
 test("failed startup session discovery retries and enrolls only a returned endpoint", async () => {
@@ -2824,7 +4233,7 @@ for (const outcome of ["succeeded", "failed", "interrupted"]) {
     try {
       await observePrompt(f); // Real first observation before native preparation/promotion.
       f.history.push(freshUser());
-      await f.tick();
+      await f.dispatchHint({ legacyMaintenance: true });
       assert.equal(terminals(f).length, 1, "fresh promoted ordinary work must release the missing admitted anchor");
       assert.deepEqual([terminals(f)[0].body.generation, terminals(f)[0].body.delivery_id,
         terminals(f)[0].body.native_input_id, terminals(f)[0].body.terminal_message_id],
@@ -2839,7 +4248,7 @@ for (const outcome of ["succeeded", "failed", "interrupted"]) {
         assert.equal(query, "?include_activation=false");
         assert.ok(!Object.hasOwn(body, "include_activation"));
       }
-      await f.tick();
+      await f.dispatchHint({ legacyMaintenance: true });
       assert.equal(terminals(f).length, 1, "consumed proof cannot replay even before backend reconciliation");
     } finally { await f.close(); }
   });
@@ -2872,37 +4281,42 @@ for (const preparation of ["prompt-await", "queued"]) {
 
 test("fresh supersession requires observed producer promotion before admission", async () => {
   for (const knownBeforePrompt of [false, true]) {
-    const wake = snapshot(), readbacks = []; let promoted = false;
+    const wake = snapshot({ unissued: true }), readbacks = []; let promoted = false;
     const f = await callerFixture({ wake,
       prompt: async () => { if (!promoted) f.history.pop(); return { queued: true }; },
       response: async (route, body) => {
         if (route !== "/relay/opencode/wake") return;
+        if (body.operation === "issue") wake.unissued = false;
         if (body.operation === "admitted") wake.admitted = true; // Backend write is NOT a local cache update.
         if (body.operation === "poll") readbacks.push({ ...wake });
+        return { session: relaySession, wake: { ...wake }, deliveries: [] };
       },
       wait: async (history) => { if (!history.some((row) => row.id === nativeID)) history.push(freshIdle()); } });
     try {
-      await f.tick();
+      await f.dispatchHint();
       assert.equal(f.calls.filter((c) => c.body.operation === "admitted").length, 0, "queue acceptance is not native promotion");
       const input = f.native.prompt[0];
       promoted = true;
       f.history.push({ type: "user", id: input.id, text: input.text, metadata: input.metadata });
-      await f.tick();
+      await f.dispatchHint();
       assert.equal(wake.admitted, true, "certified native producer committed admission in backend");
       assert.equal(readbacks.at(-1).admitted, false, "preceding poll did not yet tell the adapter admission was committed");
       assert.equal(terminals(f).length, 0, "promotion alone is not terminal evidence");
       if (knownBeforePrompt) {
         const waits = f.native.wait;
-        await f.tick(); // Genuine normal-poll readback while G remains visible.
+        const polls = readbacks.length;
+        await f.dispatchHint(); // Genuine normal-poll readback while G remains visible.
+        assert.equal(readbacks.length, polls + 1);
         assert.equal(readbacks.at(-1).admitted, true, "admitted G was returned BEFORE first observation of U");
-        assert.equal(f.native.wait, waits + 1, "adapter consumed that poll and progressed its bound visible-G flight");
+        assert.equal(f.native.wait, waits + 1, "the normal wait sees no terminal for the visible input");
+        assert.equal(terminals(f).length, 0, "neither wait proves a terminal for G");
       }
       f.history.length = 0;
       await observePrompt(f);
       f.history.push(freshUser());
       if (!knownBeforePrompt) f.history.push(freshIdle()); // Even completed later U cannot retrofit eligibility.
-      await f.tick();
-      await f.tick();
+      await f.dispatchHint();
+      await f.dispatchHint();
       assert.equal(terminals(f).length, knownBeforePrompt ? 1 : 0,
         knownBeforePrompt ? "poll-established admitted G permits fresh witnessed settlement" : "later enrollment/poll must not retrofit first observation");
       assert.equal(f.native.prompt.length, 1, "fresh witness must not replay G");
@@ -3158,7 +4572,9 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
     const gate = barrier(), original = snapshot({ admitted: true });
     const newer = snapshot({ admitted: true, generation: 2, native_input_id: "msg_retry_generation" });
     let backend = original, hold = false;
-    const f = await callerFixture({ wake: original, wait: async (history) => history.push(freshIdle()),
+    const f = await callerFixture({ wake: original, wait: async (history) => {
+      if (history.some((row) => row.id === freshUser().id)) history.push(freshIdle());
+    },
       response: async (route, body) => {
         if (route !== "/relay/opencode/wake") return;
         if (hold && body.operation === writer) {
@@ -3197,10 +4613,13 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
   }
   for (const generation of [1, 2]) {
     const gate = barrier(); let backend = null, hold = false;
-    const wakeFor = (value) => snapshot({ generation: value, native_input_id: "msg_aba_" + value,
+    const wakeFor = (value) => snapshot({ generation: value, native_input_id: "msg_aba_" + value, unissued: true,
       delivery_id: "relay-delivery-" + String(value).repeat(32) });
     const f = await callerFixture({
-      wait: async (history) => history.push({ ...freshIdle(), id: "msg_aba_terminal_" + backend.generation }),
+      wait: async (history) => {
+        if (history.some((row) => row.id === backend?.native_input_id))
+          history.push({ ...freshIdle(), id: "msg_aba_terminal_" + backend.generation });
+      },
       response: async (route, body) => {
         if (route !== "/relay/opencode/wake") return;
         if (body.operation === "enroll" && hold) {
@@ -3219,7 +4638,9 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
     try {
       if (generation === 2) {
         backend = wakeFor(1);
-        await f.tick();
+        // Observe settlement before the separate maintenance poll releases the wake.
+        await f.dispatchHint();
+        await f.dispatchHint();
         assert.equal(backend.terminal, true, "warmup generation completed through normal prompt/admission/terminal");
         await f.tick();
         assert.equal(backend, null, "normal poll returned null release before the newer generation");
@@ -3230,8 +4651,9 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
       hold = true;
       await f.emit({ type: "session.created", data: { sessionID } });
       await gate.entered; // Enroll captured LOCAL null, but its backend G body is held.
-      await f.tick();
+      await f.dispatchHint();
       assert.equal(backend.admitted, true, "intervening normal poll drove genuine admission");
+      await f.dispatchHint();
       assert.equal(backend.terminal, true, "intervening normal poll drove genuine terminal");
       assert.deepEqual(counts(), [generation, generation, generation]);
       await f.tick();
@@ -3244,8 +4666,9 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
       assert.equal(f.calls.filter((c) => c.body.operation === "context").length, 0, "no stale internal context request before repair poll");
       assert.deepEqual(counts(), retiredCounts, "no new native prompt, admission or terminal from the old response");
       backend = wakeFor(generation + 1);
-      await f.tick();
+      await f.dispatchHint();
       assert.equal(f.native.prompt.at(-1).id, backend.native_input_id, "current new generation still progresses after ABA rejection");
+      await f.dispatchHint();
       assert.deepEqual(counts(), [generation + 1, generation + 1, generation + 1]);
       await f.tick();
       assert.equal(backend, null, "current null release remains accepted");
@@ -3317,7 +4740,10 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
         if (body.operation === "terminal") backendWake = { ...backendWake, terminal: true };
         if (body.operation === "poll" && backendWake?.terminal) backendWake = null;
         return { session: registration, wake: backendWake };
-      }, wait: async (history) => history.push({ type: "idle", id: "msg_scope_terminal", outcome: "succeeded" }) });
+       }, wait: async (history) => {
+         if (history.some((row) => row.id === backendWake?.native_input_id))
+           history.push({ type: "idle", id: "msg_scope_terminal", outcome: "succeeded" });
+       } });
     const oldCapture = f.hooks.compaction({ sessionID });
     let running;
     try {
@@ -3367,9 +4793,10 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
       await f.hooks.prompt({ sessionID, messageID: "msg_scope_source", prompt: { text: "question" } });
       assert.equal(f.calls.filter((c) => c.path === "/item-and-query").length, queries, "reset preserves seen first-observation identity");
       assert.equal(turns, initialTurns + 2, "reset retains immutable source/role identity without a new claim");
-      backendWake = snapshot({ scope_generation: nextScope, generation: 4, native_input_id: "msg_scope_recovered" });
+      backendWake = snapshot({ scope_generation: nextScope, generation: 4, native_input_id: "msg_scope_recovered", unissued: true });
       await f.tick();
       assert.deepEqual(f.native.prompt.map((p) => p.id), ["msg_scope_recovered"], "only a FRESH new-scope snapshot may start a new wake");
+      await f.tick();
       assert.equal(terminals(f).length, 1); assert.equal(terminals(f)[0].body.scope_generation, nextScope);
       assert.equal(f.calls.filter((c) => c.body.operation === "admitted").length, 1);
       await f.tick(); assert.equal(backendWake, null, "new-scope terminal release remains usable");
@@ -3466,9 +4893,13 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
       hold = true;
       if (writer === "poll") await f.tick(); else await f.emit({ type: "session.created", data: { sessionID } });
       await responseGate.entered;
+      const oldRequest = f.calls.findLast((c) => c.body.operation === writer);
       advance = true;
       if (writer === "poll") await f.emit({ type: "session.created", data: { sessionID } }); else await f.tick();
-      await f.tick(); // NEW-scope request, not the old higher-registration response, learns the wake.
+      assert.equal(oldRequest.signal.aborted, true, `${writer}: the other writer retired the old scope`);
+      // Learn the new wake by enrollment. Polling now would start a stock-history wait before U.
+      await f.emit({ type: "session.created", data: { sessionID } });
+      assert.equal(f.native.wait, 0, `${writer}: only the fresh witness may enter the wait gate`);
       await observePrompt(f); f.history.push(freshUser()); await f.tick(); await waitGate.entered;
       responseGate.release(); await pause(); await f.tick();
       assert.equal(f.native.wait, 1, `${writer}: old-signal/base completion cannot clear the successor flight`);
@@ -3482,7 +4913,10 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
   }
   const first = snapshot({ admitted: true, terminal: true });
   let backend = first;
-  const f = await callerFixture({ wake: first, wait: async (history) => history.push({ ...freshIdle(), id: "msg_terminal_" + backend.generation }),
+  const f = await callerFixture({ wake: first, wait: async (history) => {
+    if (history.some((row) => row.id === backend?.native_input_id))
+      history.push({ ...freshIdle(), id: "msg_terminal_" + backend.generation });
+  },
     response: async (route, body) => {
       if (route !== "/relay/opencode/wake") return;
       if (body.operation === "admitted") backend = { ...backend, admitted: true };
@@ -3491,10 +4925,11 @@ test("fresh supersession fences lifecycle and backend changes during settlement"
     } });
   try {
     for (const generation of [2, 3]) {
-      backend = snapshot({ generation, native_input_id: "msg_progress_" + generation,
+      backend = snapshot({ generation, native_input_id: "msg_progress_" + generation, unissued: true,
         delivery_id: generation === 2 ? deliveryID : "relay-delivery-" + "c".repeat(32) });
       await f.tick();
       assert.equal(f.native.prompt.at(-1).id, backend.native_input_id, "new generation is eligible even with reset admission/terminal flags");
+      await f.tick();
       assert.equal(terminals(f).at(-1).body.generation, generation);
       await f.tick(); // Learn committed terminal normally; same-generation bits only advance.
       backend = null;
@@ -5011,7 +6446,9 @@ test("retired wake history continuation cannot issue a native prompt", async () 
 
 test("retired admitted response cannot start native wait", async () => {
   const gate = barrier();
-  const f = await callerFixture({ wake: snapshot(), response: async (_route, body) => {
+  const marker = projectedWake();
+  const history = [{ type: "user", id: marker.id, text: marker.content[0].text, metadata: marker.metadata }];
+  const f = await callerFixture({ wake: snapshot(), history, response: async (_route, body) => {
     if (body.operation === "admitted") { await gate.wait(); return { session: relaySession, wake: snapshot({ admitted: true }) }; }
   } });
   try {
@@ -5045,8 +6482,11 @@ test("retired native admission history cannot initiate admitted HTTP", async () 
 
 test("retired native wait continuation cannot settle terminal state", async () => {
   const gate = barrier();
-  const f = await callerFixture({ wake: snapshot(), wait: async (history) => {
-    await gate.wait(); history.push({ type: "idle", id: "msg_terminal_retired" });
+  const marker = projectedWake();
+  const history = [{ type: "user", id: marker.id, text: marker.content[0].text, metadata: marker.metadata }];
+  const f = await callerFixture({ wake: snapshot({ admitted: true }), history, wait: async () => {
+    await gate.wait();
+    history.push({ type: "idle", id: "msg_terminal_retired", outcome: "succeeded" });
   } });
   try {
     await f.tick();
@@ -5273,9 +6713,9 @@ for (const count of [0, 1, 9]) {
 }
 
 
-for (const [answer, prompts] of [["granted", 1], ["legacy", 1], ["skipped", 0], [null, 0], [422, 0]]) {
+for (const [answer, prompts] of [["granted", 1], ["legacy", 0], ["skipped", 0], [null, 0], [422, 0]]) {
   test(`wake submits only on Relay's pre-submit grant: ${answer}`, async () => {
-    const f = await callerFixture({ wake: snapshot(), fetch: async (path, body) => {
+    const f = await callerFixture({ wake: snapshot({ unissued: true }), fetch: async (path, body) => {
       if (path === "/relay/opencode/wake" && body.operation === "issue" && answer === 422)
         return { ok: false, status: 422, text: async () => JSON.stringify({ detail: [] }), body: { cancel: async () => {} } };
     }, response: async (route, body) => {
@@ -5308,9 +6748,154 @@ const lostGrantFixture = async ({ wake, issue, detach, ...rest }) => {
     } });
   f.state = state;
   f.issues = () => f.calls.filter((c) => c.body.operation === "issue").map((c) => c.body);
+  f.tick = async () => { f.hint([relaySession.endpoint_id]); await pause(); };
   return f;
 };
 const lostResponse = () => ({ ok: false, status: 503, text: async () => "{}", body: { cancel: async () => {} } });
+
+for (const outcome of ["ordinary ACK", "still pending", "retired"]) {
+  test(`never-issued wake defers behind active work: ${outcome}`, async () => {
+    const busy = barrier();
+    let drained = false;
+    const f = await lostGrantFixture({
+      wake: snapshot({ unissued: true }),
+      wait: async () => { if (!drained) await busy.wait(); },
+      issue: () => jsonResponse({ session: relaySession, deliveries: [],
+        issue: outcome === "ordinary ACK" ? "skipped" : "granted" }),
+    });
+    try {
+      await f.tick();
+      assert.equal(f.issues().length, 0, "no issue may reach Relay while native work is active");
+      assert.equal(f.native.prompt.length, 0);
+      await busy.entered;
+      f.state.session = { ...relaySession, state: "stale" };
+      await f.tick();
+      f.state.session = relaySession;
+      await f.tick();
+      assert.equal(f.native.wait, 1, "at most one pre-submission wait per exact binding");
+      if (outcome === "retired") await f.dispose();
+      drained = true;
+      busy.release();
+      if (outcome === "retired") {
+        await outageFlush();
+        assert.equal(f.issues().length, 0);
+      } else {
+        // The rejected response retired the waiting flight. Its completion
+        // must remain inert; a fresh poll retries through the original binding.
+        await outageFlush();
+        assert.equal(f.issues().length, 0);
+        await f.tick();
+        await until(() => f.issues().length === 1, "original wake reaches the writer after drain");
+        await outageFlush();
+      }
+      assert.deepEqual(f.native.prompt.map((input) => input.id), outcome === "still pending" ? [nativeID] : []);
+    } finally {
+      busy.release();
+      await f.close();
+    }
+  });
+}
+
+test("a refused pre-issue native wait sends nothing and leaves the original wake retryable", async () => {
+  let attempts = 0;
+  const f = await lostGrantFixture({
+    wake: snapshot({ unissued: true }),
+    wait: () => { if (++attempts === 1) throw new Error("native executor unavailable"); },
+    issue: () => jsonResponse({ session: relaySession, deliveries: [], issue: "granted" }),
+  });
+  try {
+    await f.tick();
+    assert.equal(f.issues().length, 0);
+    assert.equal(f.native.prompt.length, 0);
+    await f.tick();
+    await until(() => f.native.prompt.length === 1, "next poll submits the original input");
+    assert.equal(f.issues().length, 1);
+    assert.deepEqual(f.native.prompt.map((input) => input.id), [nativeID]);
+  } finally { await f.close(); }
+});
+
+test("an old pre-issue wait cannot clear the new scope's issue fence", async () => {
+  const original = barrier(), successor = barrier();
+  let waits = 0;
+  const nextID = "msg_relaywake_successor";
+  const f = await lostGrantFixture({
+    wake: snapshot({ unissued: true }),
+    wait: async () => {
+      ++waits;
+      if (waits === 1) await original.wait();
+      if (waits === 2) await successor.wait();
+    },
+    issue: () => jsonResponse({ session: relaySession, deliveries: [], issue: "granted" }),
+  });
+  try {
+    await f.tick();
+    await original.entered;
+    f.state.session = { ...relaySession, scope_generation: relaySession.scope_generation + 1 };
+    f.state.wake = snapshot({ generation: 2, native_input_id: nextID,
+      scope_generation: f.state.session.scope_generation, unissued: true });
+    await f.tick(); // The first response retires the old scope without adopting its wake.
+    await f.tick();
+    await successor.entered;
+    original.release();
+    await outageFlush();
+    assert.equal(f.issues().length, 0);
+    await f.tick();
+    assert.equal(waits, 2);
+    successor.release();
+    await until(() => f.native.prompt.length === 1, "replacement submits its exact input");
+    assert.deepEqual(f.issues().map((body) => [body.scope_generation, body.generation, body.native_input_id]),
+      [[f.state.session.scope_generation, 2, nextID]]);
+    assert.deepEqual(f.native.prompt.map((input) => input.id), [nextID]);
+  } finally { original.release(); successor.release(); await f.close(); }
+});
+
+test("a definitively stale first issue waits again before a new grant", async () => {
+  const busy = barrier();
+  let issueCalls = 0, waits = 0;
+  const f = await lostGrantFixture({
+    wake: snapshot({ unissued: true }),
+    wait: async () => { if (++waits === 2) await busy.wait(); },
+    issue: () => {
+      if (++issueCalls === 1)
+        return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+      return jsonResponse({ session: relaySession, deliveries: [], issue: "granted" });
+    },
+  });
+  try {
+    await f.tick();
+    assert.equal(f.issues().length, 1);
+    assert.equal(f.native.prompt.length, 0);
+    await f.tick();
+    assert.equal(f.issues().length, 1, "authoritative unissued result must re-enter idle wait");
+    await busy.entered;
+    assert.equal(f.native.prompt.length, 0);
+    busy.release();
+    await until(() => f.native.prompt.length === 1, "original delivery submits after the second idle");
+    assert.deepEqual(f.issues().map((body) => [body.native_input_id, body.unsubmitted]), [
+      [nativeID, undefined], [nativeID, undefined],
+    ]);
+  } finally { busy.release(); await f.close(); }
+});
+
+test("a different first issue conflict still uses marked recovery", async () => {
+  let issueCalls = 0;
+  const f = await lostGrantFixture({
+    wake: snapshot({ unissued: true }),
+    issue: () => ++issueCalls === 1
+      ? outageResponse({ detail: "OpenCode native wake snapshot is stale" }, 409)
+      : jsonResponse({ session: relaySession, deliveries: [], issue: "skipped" }),
+  });
+  try {
+    await f.tick();
+    f.state.wake = snapshot({ unissued: false });
+    await f.tick();
+    assert.deepEqual(f.issues().map((body) => [body.native_input_id, body.unsubmitted]), [
+      [nativeID, undefined], [nativeID, true],
+    ]);
+    assert.equal(f.native.wait, 1);
+    assert.equal(f.native.prompt.length, 0);
+  } finally { await f.close(); }
+});
 
 test("lost first issue: the marked retry is answered skipped and never prompts", async () => {
   let n = 0;
@@ -5354,6 +6939,7 @@ test("a single lost grant does not lose the genuine wake: unreleased then unmark
   const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => ++n === 1 ? lostResponse() : undefined });
   try {
     await f.tick();
+    f.state.wake = snapshot({ unissued: false });
     f.state.marked = "unreleased"; // wake-claimed or NULL anchor
     f.state.legacyNext = true;
     await f.tick();
@@ -5364,18 +6950,55 @@ test("a single lost grant does not lose the genuine wake: unreleased then unmark
   } finally { await f.close(); }
 });
 
-test("a first observation that is already issued never carries unsubmitted", async () => {
-  let n = 0;
-  const f = await lostGrantFixture({ wake: snapshot({ unissued: false }), issue: () => ++n === 1 ? lostResponse() : undefined });
+test("a decoded grant interrupted before invocation needs fresh authorization on the original item", async () => {
+  const beforePrompt = barrier();
+  let blockLookup = false, attempts = 0;
+  const f = await lostGrantFixture({
+    wake: snapshot({ unissued: true }),
+    get: async ({ sessionID: id }) => {
+      if (blockLookup) {
+        blockLookup = false;
+        await beforePrompt.wait();
+      }
+      return { id, location: { directory: location } };
+    },
+    issue: () => ++attempts === 1 ? { ok: true, text: async () => {
+      blockLookup = true;
+      return JSON.stringify({ issue: "granted" });
+    } } : undefined,
+  });
   try {
     await f.tick();
+    await beforePrompt.entered;
+    f.state.session = { ...relaySession, state: "stale" };
+    await f.tick(); // Reject the overlapping poll, retiring the flight while keeping its item.
+    beforePrompt.release();
+    await outageFlush();
+    assert.deepEqual(f.native.prompt, []);
+    f.state.session = relaySession;
+    f.state.wake = snapshot({ unissued: false });
+    f.state.marked = "unreleased";
+    f.state.legacyNext = true;
     await f.tick();
-    assert.equal(f.issues().length, 2);
-    assert.ok(f.issues().every((body) => !("unsubmitted" in body)));
-  } finally { await f.close(); }
+    await until(() => f.native.prompt.length === 1, "fresh authorization reaches the original input");
+    assert.deepEqual(f.issues().map((body) => body.unsubmitted === true), [false, true, false]);
+  } finally { beforePrompt.release(); await f.close(); }
 });
 
-test("attempted is sticky: after the native prompt was invoked no later issue is marked", async () => {
+for (const flag of [undefined, false]) {
+  test(`an uncertain first observation never issues: unissued=${flag}`, async () => {
+    const f = await lostGrantFixture({ wake: snapshot({ unissued: flag }), issue: () => undefined });
+    try {
+      await f.tick();
+      await f.tick();
+      assert.ok(f.calls.some(({ body }) => body.operation === "poll"));
+      assert.deepEqual(f.issues(), []);
+      assert.deepEqual(f.native.prompt, []);
+    } finally { await f.close(); }
+  });
+}
+
+test("attempted is sticky: after the native prompt was invoked there is no later issue", async () => {
   const f = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => undefined,
     context: () => ({ data: [] }) }); // the input never appears, so the flight ends after the prompt
   try {
@@ -5384,8 +7007,8 @@ test("attempted is sticky: after the native prompt was invoked no later issue is
     f.state.wake = snapshot({ unissued: true });
     await f.tick();
     await f.tick();
-    assert.ok(f.issues().length >= 2);
-    assert.ok(f.issues().slice(1).every((body) => !("unsubmitted" in body)), "the first issue precedes the prompt");
+    assert.deepEqual(f.issues().map((body) => body.unsubmitted), [undefined]);
+    assert.equal(f.native.prompt.length, 1);
   } finally { await f.close(); }
 });
 
@@ -5397,9 +7020,9 @@ test("a stale lower generation creates no proof and sends no marked issue", asyn
     f.state.wake = snapshot({ generation: 1, unissued: true });
     await f.tick();
     await f.tick();
-    assert.ok(f.issues().length >= 1);
-    assert.ok(f.issues().every((body) => !("unsubmitted" in body)));
-    assert.ok(f.issues().every((body) => body.generation === 2), "the lower generation is never issued");
+    assert.ok(f.calls.some(({ body }) => body.operation === "poll"));
+    assert.deepEqual(f.issues(), []);
+    assert.deepEqual(f.native.prompt, []);
   } finally { await f.close(); }
 });
 
@@ -5422,14 +7045,14 @@ test("a rejected poll resetting wakeBusy cannot start a second issue while the f
   } finally { gate.release(); await f.close(); }
 });
 
-test("a restarted plugin instance seeds from the row's issued state and sends no marker", async () => {
+test("a restarted plugin instance cannot issue from the row's issued state", async () => {
   const first = await lostGrantFixture({ wake: snapshot({ unissued: true }), issue: () => lostResponse() });
   try { await first.tick(); assert.equal(first.issues().length, 1); } finally { await first.close(); }
   const second = await lostGrantFixture({ wake: snapshot({ unissued: false }), issue: () => lostResponse() });
   try {
     await second.tick();
-    assert.ok(second.issues().length >= 1);
-    assert.ok(second.issues().every((body) => !("unsubmitted" in body)));
+    assert.deepEqual(second.issues(), []);
+    assert.deepEqual(second.native.prompt, []);
   } finally { await second.close(); }
 });
 
@@ -5444,7 +7067,7 @@ for (const mode of ["detach refused 409", "detach aborted"]) {
   test(`item recreation under the same owner cannot prompt while a prior marker may commit: ${mode}`, async () => {
     let lost = 0;
     const f = await lostGrantFixture({ wake: snapshot({ unissued: true }),
-      issue: () => ++lost <= 3 ? lostResponse() : undefined, // unmarked #1, marked A, first recreated retry
+      issue: () => ++lost <= 2 ? lostResponse() : undefined, // unmarked #1 and marked A
       detach: (body, init) => mode === "detach aborted"
         ? new Promise((resolve) => init.signal.addEventListener("abort", () => resolve(null), { once: true }))
         : { ok: false, status: 409, text: async () => JSON.stringify({ detail: "OpenCode wake custody is unresolved" }), body: { cancel: async () => {} } } });
@@ -5457,14 +7080,11 @@ for (const mode of ["detach refused 409", "detach aborted"]) {
       await recreateItem(f, mode === "detach aborted" ? 700 : 0);
       assert.ok(f.calls.some((c) => c.body.operation === "detach"), "the item was retired through detach");
       const before = f.issues().length;
-      await f.tick(); // recreated item: marked retry lost again
+      await f.tick(); // recreated item has no first-invocation proof
       await pause();
-      assert.ok(f.issues().length > before, "the recreated item polled the wake");
+      assert.ok(f.calls.some(({ body }) => body.operation === "poll"));
+      assert.equal(f.issues().length, before);
       assert.equal(f.issues().filter((b) => !b.unsubmitted).length, 1, "only the first issue is ever unmarked");
-      assert.equal(f.native.prompt.length, 0);
-      assert.ok(f.issues().slice(2).every((b) => b.unsubmitted === true), "recreated item sends only marked retries");
-      await f.tick(); // marked retry answered skipped (wake already issued): the entry is cleared
-      assert.equal(f.issues().at(-1).unsubmitted, true);
       assert.equal(f.native.prompt.length, 0);
       f.state.legacyNext = false;
       f.state.wake = snapshot({ generation: 2, native_input_id: "msg_relaywake456", unissued: true });
@@ -5522,7 +7142,7 @@ test("an open entry for generation N does not block generation N+1", async () =>
 });
 
 for (const mode of ["detach refused 409", "detach aborted"]) {
-  test(`recreated item's marked retry answered unreleased cannot continue unmarked while an earlier marker is open: ${mode}`, async () => {
+  test(`a recreated item cannot issue even with unissued=true while an earlier marker is open: ${mode}`, async () => {
     let lost = 0;
     const f = await lostGrantFixture({ wake: snapshot({ unissued: true }),
       issue: () => ++lost <= 2 ? lostResponse() : undefined, // unmarked #1 and marked A lost
@@ -5538,7 +7158,7 @@ for (const mode of ["detach refused 409", "detach aborted"]) {
       const before = f.issues().length;
       await f.tick(); await f.tick();
       await pause();
-      assert.ok(f.issues().length > before, "the recreated item sent a marked retry");
+      assert.equal(f.issues().length, before, "the recreated item cannot use the earlier marker");
       assert.equal(f.issues().filter((b) => !b.unsubmitted).length, 1, "A is still open: no unmarked issue");
       assert.equal(f.native.prompt.length, 0);
     } finally { await f.close(); }
@@ -5599,3 +7219,182 @@ test("an unreleased fallback continues unmarked only with no open marker", async
     assert.equal(g.native.prompt.length, 0);
   } finally { await g.close(); }
 });
+
+for (const stage of ["admission", "terminal"]) for (const change of ["session ID", "revert"]) {
+  test(`visible wake refuses changed ${change} after the ${stage} context read`, async () => {
+    const wake = snapshot({ admitted: stage === "terminal" });
+    const marker = projectedWake();
+    const history = [{ type: "user", id: marker.id, text: marker.content[0].text, metadata: marker.metadata }];
+    let contextRead = false, guarded = false;
+    const f = await callerFixture({ wake, history,
+      context: () => {
+        if (stage === "admission" || history.some((row) => row.type === "idle")) contextRead = true;
+        return { data: history };
+      },
+      get: ({ sessionID: id }) => {
+        guarded ||= contextRead;
+        return {
+          id: guarded && change === "session ID" ? "ses_other" : id,
+          location: { directory: location },
+          revert: guarded && change === "revert" ? { messageID: marker.id } : null,
+        };
+      },
+      wait: async () => { history.push(freshIdle()); },
+    });
+    try {
+      await f.dispatchHint();
+      await until(() => guarded, "post-context lookup observed a native change");
+      assert.equal(f.calls.filter(({ body }) => ["admitted", "terminal"].includes(body.operation)).length, 0);
+      assert.deepEqual(f.native.prompt, []);
+    } finally { await f.close(); }
+  });
+}
+
+for (const variant of ["compacted", "visible", "reappearing", "first-read intervening user",
+  "final-read intervening user", "conflicting first idle", "outside page", "unverified host"]) {
+  test(`strict same-owner recovery: ${variant}`, async () => {
+    const stateHome = mkdtempSync(path.join(profile, "stock-"));
+    const oldStateHome = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = stateHome;
+    const version = variant === "unverified host" ? "2.6.8" : "2.6.7";
+    mkdirSync(path.join(stateHome, "opencode"));
+    writeFileSync(path.join(stateHome, "opencode", "service.json"), JSON.stringify({
+      url: "http://127.0.0.1:2", version, pid: process.pid, id: "fixture-host", password: "fixture-only",
+    }));
+    const laterInput = "msg_strict_successor", laterDelivery = receiptDelivery("c", { state: "claimed" });
+    const stock = [], accepted = [], acknowledgments = [];
+    const firstIdle = { type: "idle", id: "msg_strict_idle", outcome: "succeeded" };
+    const stockReads = [];
+    const admissionReply = barrier();
+    let wake = null, modelBound, f, pollRefused = false, admissionFails = true, loseAdmissionResponse = true;
+    let settled = false;
+    const calls = (operation) => f.calls.filter(({ body }) => body.operation === operation);
+    try {
+      f = await callerFixture({
+        fetch: (route, body) => {
+          if (route === "/api/info") return Response.json({ version, pid: process.pid });
+          if (route === `/api/session/${sessionID}/message`) {
+            stockReads.push(route);
+            if (stockReads.length === (variant === "first-read intervening user" ? 1 : 2) &&
+                variant.endsWith("intervening user"))
+              f.history.unshift(stock[0], { type: "user", id: "msg_strict_intervening", text: "ordinary work" });
+            return Response.json({ data: [...stock].reverse(), cursor: { previous: "before", next: "after" } });
+          }
+          if (route.startsWith("/api/")) throw new Error("unexpected stock route");
+          if (route === "/relay/deliveries/ack") {
+            assert.ok(modelBound.content.at(-1).text.includes(body.delivery_id), "attachment precedes its ACK");
+            assert.ok(!acknowledgments.includes(body.delivery_id));
+            acknowledgments.push(body.delivery_id);
+            return receiptSuccess(body);
+          }
+          if (route !== "/relay/opencode/wake" || !body.operation) return;
+          const answer = () => ({ session: relaySession, wake: wake && { ...wake }, deliveries: [] });
+          if (body.operation === "poll") {
+            if (pollRefused) return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+            if (!wake) wake = snapshot({ unissued: true });
+            else if (wake.terminal && wake.generation === 1)
+              wake = snapshot({ generation: 2, native_input_id: laterInput, delivery_id: laterDelivery.delivery_id, unissued: true });
+          }
+          if (body.operation === "enroll") return jsonResponse({ ...answer(), wait_token: "fixture-wait-token" });
+          if (body.operation === "issue") {
+            const issue = wake.unissued ? "granted" : "legacy";
+            wake.unissued = false;
+            return jsonResponse({ ...answer(), issue });
+          }
+          if (body.operation === "admitted") {
+            assert.equal(body.native_input_id, wake.native_input_id);
+            if (admissionFails) return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+            wake.admitted = true;
+            if (loseAdmissionResponse) {
+              loseAdmissionResponse = false;
+              if (variant === "reappearing") return {
+                ok: true, text: async () => {
+                  await admissionReply.wait();
+                  return JSON.stringify(answer());
+                },
+              };
+              return lostResponse();
+            }
+          }
+          if (body.operation === "terminal") {
+            assert.equal(body.native_input_id, wake.native_input_id);
+            assert.equal(body.terminal_message_id, wake.generation === 1 ? firstIdle.id : "msg_strict_later_idle");
+            wake.terminal = true;
+            if (wake.generation === 2) settled = true;
+          }
+          if (body.operation === "context")
+            return jsonResponse({ ...answer(), restored: false, deliveries: [wake.generation === 1
+              ? receiptDelivery("a", { state: "claimed" }) : laterDelivery] });
+          return jsonResponse(answer());
+        },
+        prompt: ({ id }) => { accepted.push(id); return { id }; },
+      });
+      const attach = async (id) => {
+        const input = f.history.find((row) => row.id === id);
+        modelBound = { id, role: "user", content: [{ type: "text", text: input.text }], metadata: input.metadata };
+        await f.hooks.context({ sessionID, messages: [modelBound] });
+        assert.match(modelBound.content.at(-1).text, /שלום wake payload/);
+        return input;
+      };
+      await until(() => f.waits.length === 1, "initial enrollment");
+      await f.dispatchHint();
+      await until(() => calls("admitted").length === 1, "first admission refused");
+      assert.equal(stockReads.length, 0, "a fresh issue needs no stock proof");
+      const input = await attach(nativeID);
+      const idle = variant === "conflicting first idle" ? { ...firstIdle, outcome: "unknown" } : firstIdle;
+      if (variant !== "outside page") stock.push(input);
+      stock.push({ type: "compaction", id: "msg_strict_compaction" }, idle);
+      if (variant === "conflicting first idle") stock.push({ ...firstIdle, id: "msg_strict_later_valid_idle" });
+      if (variant !== "visible") f.history.splice(0);
+      f.history.push(...stock.filter((row) => row.type !== "user"));
+      await f.hooks.compaction({ sessionID });
+      admissionFails = false;
+      await f.timer();
+      if (!["compacted", "visible", "reappearing"].includes(variant)) {
+        await until(() => calls("poll").length >= 2, "maintenance has polled the held wake");
+        if (variant.endsWith("intervening user"))
+          await until(() => stockReads.length >= (variant.startsWith("first") ? 1 : 2), "stored proof reached the conflict");
+        await pause();
+        assert.equal(calls("admitted").length, 1);
+        assert.equal(calls("terminal").length, 0);
+        assert.deepEqual(accepted, [nativeID]);
+        assert.deepEqual(acknowledgments, [deliveryID]);
+        return;
+      }
+      await until(() => calls("admitted").length === 2, "repair reaches the writer");
+      assert.equal(stockReads.length, variant === "visible" ? 0 : 2);
+      assert.equal(calls("terminal").length, 0, "no terminal request in the admission flight");
+      if (variant === "reappearing") {
+        await admissionReply.entered;
+        f.history.unshift(input);
+        const polls = calls("poll").length;
+        await f.timer();
+        await until(() => calls("poll").length > polls, "a poll observes admission before the write response");
+        await outageFlush();
+        assert.equal(calls("terminal").length, 0, "a poll during the admission flight cannot settle a reappearing input");
+        admissionReply.release();
+        await outageFlush();
+      }
+      pollRefused = true;
+      await f.timer();
+      await until(() => calls("enroll").length === 2, "fallback enrollment returns an admitted snapshot");
+      assert.equal(calls("terminal").length, 0, "enrollment cannot confirm admission for terminal proof");
+      pollRefused = false;
+      await f.timer();
+      await until(() => calls("terminal").length === 1, "actual admitted poll settles the original");
+      await f.timer();
+      await until(() => calls("admitted").length === 3, "distinct successor admitted");
+      await attach(laterInput);
+      f.history.push({ type: "idle", id: "msg_strict_later_idle", outcome: "succeeded" });
+      await f.timer();
+      await until(() => settled, "distinct successor settled");
+      assert.deepEqual(accepted, [nativeID, laterInput]);
+      assert.deepEqual(acknowledgments, [deliveryID, laterDelivery.delivery_id]);
+    } finally {
+      admissionReply.release();
+      await f?.close();
+      if (oldStateHome === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = oldStateHome;
+    }
+  });
+}

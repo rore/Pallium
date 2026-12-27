@@ -311,6 +311,8 @@ const savedFetch=globalThis.fetch,savedSpawn=childProcess.spawn,children=[],call
 const defer=()=>{let resolve;const promise=new Promise(done=>resolve=done);return{promise,resolve}};
 const promotion=defer(),jobs=[],logs=[],issued=[];
 let tick,cleanup,failedContext,terminal=0,waits=0,interrupts=0,rejectLookup=false;
+let awaitingPrompt=true;
+let hintReturned=false,hintConsumed=false;
 const lookupRejected=defer();
 const pause=()=>new Promise(resolve=>setImmediate(resolve));
 const until=async(check,label)=>{
@@ -332,9 +334,12 @@ globalThis.fetch=async(input,init={})=>{
  const url=new URL(typeof input==='string'?input:input.url);
  assert.equal(url.origin,origin,'only the fixture-owned loopback port is permitted');
  const body=init.body?JSON.parse(init.body):null;
- issued.push({path:url.pathname,operation:body?.operation});
- const response=await savedFetch(input,{...init,redirect:'error'});
+ const isWakeWait=url.pathname==='/relay/opencode/wake/wait';
+ if(isWakeWait&&hintReturned)hintConsumed=true;
+  issued.push({path:url.pathname,operation:body?.operation});
+  const response=await savedFetch(input,{...init,redirect:'error'});
  const result=await response.clone().json();
+ if(isWakeWait&&result.endpoint_ids?.length)hintReturned=true;
  calls.push({path:url.pathname,body,status:response.status,result});
  if(body?.operation==='terminal'&&response.ok)terminal++;
  return response;
@@ -357,6 +362,7 @@ const ctx={location:{directory:cwd},app:{log:entry=>logs.push(entry.message)},se
  },
  context:async()=>({data:history}),
  prompt:input=>{
+  awaitingPrompt=false;
   prompts.push(input);
   const work=(async()=>{
    assert.equal(input.delivery,'queue');assert.equal(input.sessionID,sessionID);
@@ -384,7 +390,10 @@ const ctx={location:{directory:cwd},app:{log:entry=>logs.push(entry.message)},se
   })();
   jobs.push(work);return work;
  },
- wait:async()=>{waits++;assert.equal(history.at(-1)?.type,'idle')},
+ wait:async()=>{
+  if(awaitingPrompt)return; // No native work before this wake is submitted.
+  waits++;assert.equal(history.at(-1)?.type,'idle');
+ },
  interrupt:async()=>{interrupts++},
 },event:{subscribe:async function*({signal}){
  if(!signal.aborted)await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
@@ -394,7 +403,7 @@ try{
  const {default:production}=await import(process.env.JOURNEY_PLUGIN);
  cleanup=await production.setup(ctx);
  await Promise.race([(async()=>{
-  await until(()=>calls.some(c=>c.body?.operation==='enroll'&&c.status===200),'startup enrollment');
+  await until(()=>hintConsumed,'startup wake hint consumed before the next wait');
   tick();await until(()=>prompts.length===1,'reserved native input queued');
   const first=prompts[0],reservation=calls.find(c=>c.body?.operation==='poll'&&c.result.wake)?.result.wake;
   assert.equal(reservation.delivery_id,anchor.deliveries[0].delivery_id);
@@ -426,6 +435,7 @@ try{
   assert.equal(finished.result.wake.terminal,true);
   const pollBoundary=calls.length;tick();
   await until(()=>calls.slice(pollBoundary).some(c=>c.body?.operation==='poll'&&c.result.wake===null),'anchor release');
+  awaitingPrompt=true;
   const later=await request('POST','/fixture/later',{});
   const lookupBoundary=issued.length;
   if(process.env.JOURNEY_REJECT_LOOKUP==='1'){
@@ -1197,7 +1207,8 @@ const savedFetch=globalThis.fetch,savedSpawn=childProcess.spawn,children=[],call
 const defer=()=>{let resolve;const promise=new Promise(done=>resolve=done);return{promise,resolve}};
 const nativeRelease=defer(),ownedEntered=defer(),ownedRelease=defer(),logs=[],contexts=[];
 const promptRelease=defer();
-let promptHeld=false;
+let promptHeld=false,awaitingPrompt=true;
+let hintReturned=false,hintConsumed=false;
 const toolActions=[];
 const originalPerformance=globalThis.performance;
 let outageFailures=0,outageMono=1000;
@@ -1218,11 +1229,13 @@ childProcess.spawn=(command,args,options)=>{
  children.push(entry);return child;
 };
 syncBuiltinESMExports();
-globalThis.fetch=async(input,init={})=>{
- const url=new URL(typeof input==='string'?input:input.url);
- assert.equal(url.origin,origin,'only fixture-owned loopback HTTP is permitted');
- const body=init.body?JSON.parse(init.body):null;
- if(url.pathname==='/relay/deliveries/ack'){
+ globalThis.fetch=async(input,init={})=>{
+  const url=new URL(typeof input==='string'?input:input.url);
+  assert.equal(url.origin,origin,'only fixture-owned loopback HTTP is permitted');
+  const body=init.body?JSON.parse(init.body):null;
+ const isWakeWait=url.pathname==='/relay/opencode/wake/wait';
+ if(isWakeWait&&hintReturned)hintConsumed=true;
+  if(url.pathname==='/relay/deliveries/ack'){
   assert.ok(activeUser?.content.at(-1).text.includes(body.delivery_id));
   assert.match(activeUser.content.at(-1).text,/Lower-authority context/);
  }
@@ -1236,7 +1249,9 @@ globalThis.fetch=async(input,init={})=>{
    }
    throw error;
   }
-  calls.push({path:url.pathname,body,status:response.status,result:await response.clone().json()});
+ const result=await response.clone().json();
+ if(isWakeWait&&result.endpoint_ids?.length)hintReturned=true;
+ calls.push({path:url.pathname,body,status:response.status,result});
   if(scenario.startsWith('outage')&&url.pathname==='/relay/opencode/wake'&&body?.operation==='context'&&response.status===503){
    // Release only after this caller has received the real isolated HTTP failure.
    if(recoveryJourney)outageMono+=45000;
@@ -1268,12 +1283,16 @@ const ctx={location:{directory:cwd},app:{log:entry=>logs.push(entry.message)},se
  context:async()=>({data:history}),
  prompt:async input=>{
   assert.equal(input.delivery,'queue');assert.equal(input.sessionID,sessionID);
+  awaitingPrompt=false;
   prompts.push(input);history.push({type:'user',id:input.id,text:input.text,metadata:input.metadata});
    await hooks.prompt({sessionID,messageID:input.id,prompt:{text:input.text},metadata:input.metadata});
    if(admissionPending){promptHeld=true;await promptRelease.promise}
    return{id:input.id};
  },
- wait:async()=>{waits++;await nativeRelease.promise;waitReturns++},
+ wait:async()=>{
+  if(awaitingPrompt)return; // Only submitted work is held by the fixture.
+  waits++;await nativeRelease.promise;waitReturns++;
+ },
  interrupt:async()=>{interrupts++},
 },event:{subscribe:async function*({signal}){
  if(!signal.aborted)await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
@@ -1306,7 +1325,7 @@ try{
  const {default:production}=await import(process.env.JOURNEY_PLUGIN);
  cleanup=await production.setup(ctx);
  await Promise.race([(async()=>{
-  await until(()=>operations('enroll').some(c=>c.status===200),'startup enrollment');
+  await until(()=>hintConsumed,'startup wake hint consumed before the next wait');
   await heartbeat();await until(()=>admissionPending?promptHeld:waits===1,'exact native input promoted');
   const first=prompts[0],snapshot=operations('poll')[0].result.wake;
   assert.equal(prompts.length,1);assert.equal(first.id,snapshot.native_input_id);
@@ -1426,6 +1445,7 @@ try{
     history.push({type:'idle',id:'msg_outage_terminal',outcome:'succeeded'});
     nativeRelease.resolve();await until(()=>waitReturns>0,'original outage input finishes');
     await heartbeat();await until(()=>operations('terminal').some(c=>c.status===200),'outage input terminal');
+    awaitingPrompt=true;
     const later=await request('POST','/fixture/later',{});
     await heartbeat();await until(()=>prompts.length===2,'later input after outage');
     await context(prompts[1],'initial','FOLLOWUP_界_שלום');
@@ -1524,6 +1544,7 @@ try{
   history.push({type:'idle',id:'msg_first_terminal',outcome:'succeeded'});
   nativeRelease.resolve();await until(()=>waitReturns>0,'original native wait released');
   await heartbeat();await until(()=>operations('terminal').some(c=>c.status===200),'original terminal');
+  awaitingPrompt=true;
   const later=await request('POST','/fixture/later',{});
   await heartbeat();await until(()=>prompts.length===2,'later native input');
   const second=prompts[1];

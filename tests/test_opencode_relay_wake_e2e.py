@@ -850,6 +850,30 @@ def test_owner_lease_expiry_allows_rebind_without_losing_anchor(client, monkeypa
     assert rebound["delivery_id"] == wake["delivery_id"]
 
 
+@pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
+def test_first_issue_after_owner_lease_lapse_keeps_the_anchor_unissued(client, monkeypatch, relay_admission_clock):
+    from storage import sqlite_relay
+
+    base = _setup(client, relay_admission_clock=relay_admission_clock)
+    _send(client, base, relay_admission_clock=relay_admission_clock)
+    wake = _wake(client, base, "poll").json()["wake"]
+    assert wake["unissued"] is True
+    snapshot = _snapshot(base, wake)
+    real_now = sqlite_relay._now
+    expired = datetime.now(timezone.utc) + timedelta(seconds=16)
+    monkeypatch.setattr(sqlite_relay, "_now", lambda value=None: real_now(value) if value is not None else expired)
+
+    refused = _wake(client, base, "issue", **snapshot)
+    assert refused.status_code == 409
+    assert refused.json() == {"detail": "OpenCode registration is missing or stale"}
+    reacquired = _wake(client, base, "poll")
+    assert reacquired.status_code == 200, reacquired.text
+    assert reacquired.json()["wake"] == wake
+    granted = _wake(client, base, "issue", **snapshot)
+    assert granted.status_code == 200, granted.text
+    assert granted.json()["issue"] == "granted"
+
+
 @pytest.mark.parametrize("overrides,status_code", [
     ({"session_ref": "elsewhere"}, 404),
     ({"container_ref": "git:example.test/other/repo"}, 404),

@@ -20,9 +20,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+from anyio.from_thread import start_blocking_portal
 import pytest
 
 BINARY = os.environ.get("PALLIUM_OPENCODE_STOCK_BINARY")
@@ -33,6 +34,20 @@ WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before
 
 
 def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(client, tmp_path):
+    _stock_wake_journey(client, tmp_path)
+
+
+def test_stock_recovers_mixed_enrollment(client, tmp_path):
+    # Keep the request-driven sweep alive between waits, as in the actual ASGI service.
+    with start_blocking_portal(**client.async_backend) as portal:
+        client.portal = portal
+        try:
+            _stock_wake_journey(client, tmp_path, mixed_enrollment=True)
+        finally:
+            client.portal = None
+
+
+def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -40,14 +55,24 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
     subprocess.run(["git", "-C", str(workspace), "remote", "add", "origin", "https://example.test/team/relay.git"], check=True)
     scope = {"container_ref": "git:example.test/team/relay"}
     ops, hold = [], {"issue": None}
+    listed = threading.Event()
+    allow_repair = threading.Event()
+    missed_session = None
+    refused = 0
+    provider_payloads = []
+    if mixed_enrollment:
+        store = client.app.state.pallium_service._storage
+        assert Path(store._engine.url.database).resolve() == (tmp_path / "test.db").resolve()
+        assert Path(store._relay_engine.url.database).resolve() == (tmp_path / "test-relay.db").resolve()
 
     class RelayHTTP(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
 
         def _relay(self, method):
+            nonlocal refused
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0))) if method == "POST" else None
-            body = json.loads(raw) if raw and self.path.startswith("/relay/opencode/wake") else {}
+            body = json.loads(raw) if raw and self.path.startswith(("/relay/opencode/wake", "/relay/deliveries/ack")) else {}
             waiting = None
             if self.path == "/relay/opencode/wake/wait":  # logged at start: a held wait has no status yet
                 waiting = {"op": "wait", "status": None, "owner": body.get("owner_id"), "at": time.monotonic()}
@@ -57,15 +82,28 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
                 hold["issue"] = None
                 arrived.set()
                 assert release.wait(30), "issue gate not released"
-            response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
+            if (mixed_enrollment and method == "GET" and self.path.startswith("/relay/sessions?")
+                    and (not listed.is_set() or "session_ref=" in self.path)):
+                status, data = 200, b"[]"
+            elif mixed_enrollment and body.get("operation") == "enroll" and body.get("session_ref") == missed_session and refused < 2:
+                refused += 1
+                status, data = 503, b'{"detail":{"code":"relay_busy","retryable":true}}'
+            else:
+                if mixed_enrollment and body.get("operation") == "enroll" and body.get("session_ref") == missed_session:
+                    assert allow_repair.wait(20), "the missed enrollment never reached the readback checkpoint"
+                response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
+                status, data = response.status_code, response.content
             if waiting is not None:
-                waiting["status"] = response.status_code
+                waiting["status"] = status
             elif body:
-                ops.append({"op": body["operation"], "status": response.status_code, "owner": body.get("owner_id"),
-                            "issue": response.json().get("issue") if response.is_success else None,
-                            "text": response.text if body["operation"] == "context" else None})
-            data = response.content
-            self.send_response(response.status_code)
+                op = body.get("operation", "ack")
+                ops.append({"op": op, "status": status, "owner": body.get("owner_id"),
+                            "session": body.get("session_ref"), "delivery": body.get("delivery_id"),
+                            "input": body.get("native_input_id"), "idle": body.get("terminal_message_id"),
+                            "at": time.monotonic(),
+                            "issue": json.loads(data).get("issue") if op == "issue" and status == 200 else None,
+                            "text": data.decode() if op == "context" and status == 200 else None})
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -82,7 +120,9 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
             pass
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if mixed_enrollment:
+                provider_payloads.append(json.dumps(json.loads(body), ensure_ascii=False))
             chunks = [
                 {"id": "l", "object": "chat.completion.chunk", "created": 1, "model": "mock-model",
                  "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": None}]},
@@ -99,6 +139,8 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
 
     relay = ThreadingHTTPServer(("localhost", 0), RelayHTTP)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    if mixed_enrollment:
+        assert {relay.server_port, provider.server_port}.isdisjoint({0, 19836})
     for server in (relay, provider):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     for name in ("pallium-v2.mjs", "pallium-common.mjs"):
@@ -152,6 +194,10 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
 
         service = eventually(managed, 60)
         url = service["url"].rstrip("/")
+        if mixed_enrollment:
+            address = urlsplit(url)
+            assert address.scheme == "http" and address.netloc == f"127.0.0.1:{address.port}"
+            assert address.port not in (None, 0, 19836, relay.server_port, provider.server_port)
         auth = base64.b64encode(("opencode:" + service["password"]).encode()).decode()
 
         def api(method, path, body=None):
@@ -161,11 +207,20 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
                 raw = response.read()
                 return json.loads(raw) if raw else None
 
+        if mixed_enrollment:
+            info = api("GET", "/api/info")
+            assert (info["pid"], info["version"]) == (host.pid, service["version"])
         directory = str(workspace).replace("\\", "/")
         eventually(lambda: any(row.get("id") == "pallium-v2" and row.get("state", {}).get("status") == "active"
                                for row in api("GET", "/api/plugin?" + urlencode({"location[directory]": directory}))["data"]))
         session = api("POST", "/api/session", {"location": {"directory": directory}})["data"]["id"]
+        if mixed_enrollment:
+            missed_session = api("POST", "/api/session", {"location": {"directory": directory}})["data"]["id"]
+            assert client.post("/relay/turn", json={"runtime": "opencode", "session_ref": missed_session, **scope}).is_success
+        # Discovery orders recent bindings by last seen, so A is first.
         assert client.post("/relay/turn", json={"runtime": "opencode", "session_ref": session, **scope}).is_success
+        if mixed_enrollment:
+            listed.set()
         assert client.post("/relay/turn", json={"runtime": "codex", "session_ref": "sender", **scope}).is_success
         def waiter_held(after):
             """The owner of the latest successful enrollment holds an authorized wait (open > 1 s, or 200)."""
@@ -178,20 +233,77 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         # Wake on send: the instance enrolls and holds one wait; an idle chat is not polled.
         eventually(lambda: waiter_held(0))
 
-        def send(payload):
+        def send(payload, recipient=None):
             response = client.post("/relay/messages", json={"sender_runtime": "codex", "sender_session_ref": "sender",
-                "recipient": "opencode:" + session, "payload": payload, **scope})
+                "recipient": "opencode:" + (recipient or session), "payload": payload, **scope})
             assert response.status_code == 200, response.text
             return response.json()
 
         def delivery(sent):
             return client.get("/relay/messages/" + sent["message_id"], params=scope).json()["deliveries"][0]
 
-        def history():
-            return api("GET", f"/api/session/{session}/message?limit=200&order=desc")["data"][::-1]
+        def history(chat=None):
+            return api("GET", f"/api/session/{chat or session}/message?limit=200&order=desc")["data"][::-1]
 
         def wake_inputs():
             return [m for m in history() if m.get("type") == "user" and (m.get("metadata") or {}).get("pallium_relay_wake")]
+
+        if mixed_enrollment:
+            def assert_wake(chat, sent, payload):
+                delivery_id = delivery(sent)["delivery_id"]
+                eventually(lambda: delivery(sent)["state"] == "delivered", 75)
+                terminal = eventually(lambda: next((o for o in ops if o.get("session") == chat
+                    and o["op"] == "terminal" and o["status"] == 200), None))
+                rows = history(chat)
+                wake, = [row for row in rows if row["type"] == "user"]
+                assert wake["text"] == WAKE_TEXT and wake["metadata"]["pallium_relay_wake"] is True
+                assert wake["metadata"]["delivery_id"] == delivery_id
+                idle = next(row for row in rows[rows.index(wake) + 1:] if row["type"] == "idle")
+                assert idle["outcome"] == "succeeded"
+                assert (terminal["input"], terminal["idle"], terminal["delivery"]) == (
+                    wake["id"], idle["id"], delivery_id)
+                issue, = [o for o in ops if o.get("session") == chat and o["op"] == "issue"]
+                assert (issue["issue"], issue["input"], issue["delivery"]) == ("granted", wake["id"], delivery_id)
+                ack, = [o for o in ops if o["op"] == "ack" and o["delivery"] == delivery_id]
+                assert ack["status"] == 200
+                assert (delivery(sent)["state"], delivery(sent)["attempts"]) == ("delivered", 1)
+                assert sum(payload in request for request in provider_payloads) == 1
+
+            missed_ops = lambda: [o for o in ops if o.get("session") == missed_session]
+            enrolls = lambda: [o for o in missed_ops() if o["op"] == "enroll"]
+            eventually(enrolls)
+            assert len(enrolls()) == 1
+            live_enroll, = [o for o in ops if o.get("session") == session and o["op"] == "enroll"]
+            assert live_enroll["status"] == 200
+            assert enrolls()[0]["owner"] == live_enroll["owner"]
+            payload = "MISSED_ENROLLMENT_東京"
+            sent = send(payload, missed_session)
+            assert (delivery(sent)["state"], delivery(sent)["attempts"]) == ("pending", 0)
+            sibling_payload = "HEALTHY_SIBLING_é"
+            sibling = send(sibling_payload)
+            assert_wake(session, sibling, sibling_payload)
+            assert not any(payload in request for request in provider_payloads)
+            eventually(lambda: len(enrolls()) == 2, 40)
+            first, second = enrolls()
+            assert [first["status"], second["status"]] == [503, 503]
+            assert second["at"] - first["at"] >= 29
+            assert (delivery(sent)["state"], delivery(sent)["attempts"]) == ("pending", 0)
+            assert not [o for o in missed_ops() if o["op"] != "enroll"]
+            assert not [m for m in history(missed_session) if m.get("type") == "user"]
+            allow_repair.set()
+            eventually(lambda: len(enrolls()) >= 3, 75)
+            first, second, repaired = enrolls()
+            assert repaired["status"] == 200 and repaired["at"] - second["at"] >= 59
+            assert {o["owner"] for o in enrolls()} == {live_enroll["owner"]}
+            assert all(o["status"] in (200, None) for o in ops if o["op"] == "wait")
+
+            assert_wake(missed_session, sent, payload)
+            assert any(payload in json.dumps(json.loads(o["text"]), ensure_ascii=False) for o in missed_ops() if o["text"])
+            assert sum(sibling_payload in request for request in provider_payloads) == 1
+            assert [o for o in ops if o.get("session") == session and o["op"] == "enroll"] == [live_enroll]
+            assert len([row for row in history() if row["type"] == "user"]) == 1
+            assert len(enrolls()) == 3
+            return
 
         # Phase 1: the ordinary ACK commits while the plugin's issue is in flight.
         arrived, release = threading.Event(), threading.Event()
@@ -273,6 +385,7 @@ def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(cl
         assert delivery(fourth)["attempts"] == 1
         print("restart enrollments:", [o["status"] for o in ops[mark:] if o["op"] == "enroll"])
     finally:
+        allow_repair.set()
         if host.poll() is None:
             host.kill()
             host.wait(10)
