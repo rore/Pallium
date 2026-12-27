@@ -36,16 +36,37 @@ The new workflow path is unclassified. Limit it to a single push branch, read-on
 The Linux target needs normal suite context to expose load-dependent timing. If it does not recur in one run, retain the evidence and stop. A marker after the client timeout is not evidence that the client received the ACK.
 
 **Plan:**
-Reuse the two-checkout pattern from the prior Relay GC diagnostic. Check out the immutable #506 SHA separately, assert its tree and clean state, and load `tests/diagnostics/test_ack_phase_probe.py` from the diagnostic checkout as a pytest plugin. Enable the observer only for the exact failed node. Capture body read/receipt, route entry, runner submission and response start, wall/thread CPU, bounded generation-two events, and the test's own unchanged assertion. Use the normal Linux 3.12 dependency install, worker configuration and test order. Omit only suite-wide fail-fast so another failure cannot hide the target. Export a separate JSON phase report, JUnit, dependencies, runner identity and pytest status. Trigger one diagnostic run without changing `main`, #506 or required checks.
+Reuse the two-checkout pattern from the prior Relay GC diagnostic. Check out the immutable #506 SHA separately, assert its tree and clean state, and load `tests/diagnostics/test_ack_phase_probe.py` from the diagnostic checkout as a pytest plugin. Enable the observer only for the exact failed node. Capture timing-only markers for the start and end of ASGI body receipt, route entry, runner submission and response start, with wall/thread CPU and bounded generation-two events. Never capture body bytes, parsed payloads, headers, tokens or credentials. Use the normal Linux 3.12 dependency install, worker configuration and test order. Omit only suite-wide fail-fast so another failure cannot hide the target. Export a separate JSON phase report, JUnit, dependencies, runner identity and pytest status. Trigger one diagnostic run without changing `main`, #506 or required checks.
 
 **Verification plan:**
-Validate the exact source and branch-only trigger before push. Preserve normal test entry, synthetic loopback and disposable databases; no credentials in the checkout. Confirm the observer is inactive outside the target. Use the existing isolated passing and fault-injection controls. Inspect the one hosted artifact and classify the exact test result and last phase.
+Exact source and branch scope → validate the SHA and tree guards, push filter, and read-only checkout.
+Original test and worker count → compare the hosted command and explicitly preserve four xdist workers.
+Timing-only evidence → use the isolated controls and inspect the exact target JUnit and bounded phase report.
+Stop condition → classify the one hosted result; do not substitute it for required checks.
 
 **Plan review:**
-Pending independent review.
+Agent technical review: clean-context scout reviewed `b0245053`. It found the scope, isolation, and stop condition appropriate, subject to explicitly making body markers timing-only and restricting them to the exact node. Those requirements are now in the plan.
 
 **Approvals:**
 Not required at this risk level.
 
-**State:** Blocked
+**State:** Ready to implement
 <!-- agent-workflow:end -->
+
+## Implementation
+
+The exact #506 tree stays in a separate checkout. Only `.github/workflows/pr506-ack-phase.yml` and `tests/diagnostics/test_ack_phase_probe.py` are added to the diagnostic branch.
+
+The failed runner used Python 3.12.16 on `ubuntu-latest`; the diagnostic pins that patch version. It exports just the target's JUnit outcome and suite totals. Raw pytest output and JUnit stay on the ephemeral runner because failure text can include fixture tokens.
+
+## Evidence before launch
+
+The exact #506 test passed with the hosted observer on isolated Windows Python 3.12. The report captured all eight ordered timestamps, including the client return, with 0.624 ms from HTTP entry to runner submission. The separate 650 ms body-read control established the failure signature. Workflow YAML, pinned source tree, branch-only trigger, and four-worker command passed local checks.
+
+## Result review
+
+Agent technical review: the clean-context scout confirmed timing-only collection, an immutable candidate checkout, read-only workflow scope, an explicit four-worker match, and exact module-plus-parameter JUnit selection. The final fixture checks the exact node ID before installing any hooks.
+
+Reviewed revision: `pr506-ack-phase.yml` and `test_ack_phase_probe.py` in the diagnostic branch. Hosted behavior remains unverified before launch.
+
+Verification adequacy: the local run proves the observer emits the required phases; only the single hosted run can test recurrence in the Linux suite.

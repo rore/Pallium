@@ -1,0 +1,99 @@
+name: PR 506 Linux ACK phase diagnostic
+
+on:
+  push:
+    branches: [diagnostic/pr506-ack-phase]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: candidate
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a5081e5432b26b9028755e3d7cdaab05ec1f1c34
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic
+          persist-credentials: false
+      - name: Verify source inputs
+        run: |
+          set -euo pipefail
+          source="$(git show -s --format='%H %T')"
+          test "$source" = 'a5081e5432b26b9028755e3d7cdaab05ec1f1c34 51c8c50d8f5d6b696883f13eb9ee72a9df5db8c9'
+          test -z "$(git status --porcelain)"
+          test "$(git -C ../diagnostic rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/ack-phase-results" "$RUNNER_TEMP/ack-phase-home"
+          {
+            printf 'Candidate: %s\nObserver: %s\n' "$source" "$GITHUB_SHA"
+            printf 'Runner: %s %s; CPUs: %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$(nproc)"
+            sha256sum ../diagnostic/tests/diagnostics/test_ack_phase_probe.py
+          } | tee "$RUNNER_TEMP/ack-phase-results/identity.txt"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.16'
+          cache: pip
+          cache-dependency-path: candidate/pyproject.toml
+      - name: Install and record dependencies
+        run: |
+          pip install -e ".[dev,vector,mcp]"
+          python -c "import mcp; import app.mcp.server"
+          python -c "import platform, sqlite3, sqlalchemy; print('Runtime versions:', platform.python_version(), 'SQLite', sqlite3.sqlite_version, 'SQLAlchemy', sqlalchemy.__version__)" \
+            | tee -a "$RUNNER_TEMP/ack-phase-results/identity.txt"
+          python -m pip freeze --exclude-editable > "$RUNNER_TEMP/ack-phase-results/dependencies.txt"
+      - name: Observe the unchanged Linux suite
+        run: |
+          set -uo pipefail
+          results="$RUNNER_TEMP/ack-phase-results"
+          export HOME="$RUNNER_TEMP/ack-phase-home"
+          export PYTHONPATH="$GITHUB_WORKSPACE/diagnostic/tests/diagnostics"
+          export ACK_PHASE_REPORT="$results/ack-phases.json"
+          status=0
+          # The standard Linux job gets four workers from pyproject.toml.
+          python -m pytest -p test_ack_phase_probe tests/ -n 4 -q --durations=20 \
+            --junitxml="$RUNNER_TEMP/ack-private.xml" > "$RUNNER_TEMP/ack-private.log" 2>&1 || status=$?
+          printf 'pytest_exit=%s\n' "$status" | tee "$results/exit.txt"
+          # Failure output can contain fixture claim tokens; keep only the target's outcome.
+          python - "$RUNNER_TEMP/ack-private.xml" "$results/junit.xml" <<'PY'
+          import sys
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          from test_ack_phase_probe import TARGET
+
+          source = Path(sys.argv[1])
+          if not source.exists():
+              raise SystemExit("Suite did not produce JUnit evidence")
+          xml = ET.parse(source)
+          path, name = TARGET.split("::")
+          module = path.removesuffix(".py").replace("/", ".")
+          cases = [case for case in xml.iter("testcase")
+                   if (case.get("classname"), case.get("name")) == (module, name)]
+          if len(cases) != 1:
+              raise SystemExit("Expected exactly one target result")
+          suite = ET.Element("testsuite", name="ack-phase-target")
+          case = ET.SubElement(suite, "testcase", name=cases[0].get("name"), time=cases[0].get("time", "0"))
+          for child in cases[0]:
+              if child.tag in {"failure", "error", "skipped"}:
+                  ET.SubElement(case, child.tag)
+          ET.ElementTree(suite).write(sys.argv[2], encoding="utf-8", xml_declaration=True)
+          PY
+          grep -E '^[= ]+[0-9].* (passed|failed|skipped|xfailed|errors?).* in [0-9]' \
+            "$RUNNER_TEMP/ack-private.log" | tail -1 > "$results/suite-summary.txt" || true
+          test -s "$ACK_PHASE_REPORT" || exit 2
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr506-ack-phase-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ack-phase-results
+          if-no-files-found: error
+          retention-days: 7
