@@ -80,6 +80,7 @@ def main() -> None:
                     relay_turn(
                         "claude-code", session_id, container_ref,
                         max_chars=RELAY_TURN_BUDGET, timeout=0.75, request=relay_request,
+                        legacy_stop=True,
                         claude_turn_admission="none" if busy_confirmed else None,
                     )
                 ) if relay_scope else None
