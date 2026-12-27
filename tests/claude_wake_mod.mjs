@@ -67,7 +67,10 @@ for (;;) {
       say({ marker: env.PALLIUM_CLAUDE_CONSUMER ?? null }); const output = JSON.parse((await lines.next()).value); over(); return output }
     return {}
   }).then(() => say({ finished: step.event }))
+  // Work that never ends stops this process, so the test fails instead of hanging.
+  const late = setTimeout(() => { console.error('the step never finished'); process.exit(1) }, 60000)
   await started  // The settings hooks may be slower than the pause below.
   await settle()
+  clearTimeout(late)
   say({ idle: true, env })
 }
