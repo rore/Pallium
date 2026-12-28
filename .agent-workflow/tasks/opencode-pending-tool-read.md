@@ -45,3 +45,11 @@ Stock OpenCode 2.6.7 ran in a disposable profile against isolated databases with
 The initial fixture counted all startup enrollments. Two occurred even on the baseline. The comparison checks the recovery interval starting at the post-tool response and found no enrollment there. Both test reports show one pass and zero errors or failures. The combined shell returned nonzero with connection resets from the disposable HTTP server. This reproduces a failure mode in isolation; the installed incident's exact ordering remains unverified.
 
 On `de98c156` with SQLite overlay `640aaa08`, the observer measured a local ACK abort after 503 ms. The same attempt was restored and admitted 2.84 s after the pending snapshot. The stock journey passed again. Read-only history confirmed exactly two distinct marked inputs, one completed read and two successful first idles without other inputs.
+
+## Result review
+
+Agent technical review: Independent source and evidence review of the local evaluation against `492349f5`. GO, Elevated risk. The reread cannot enter enrollment or outage recovery. Exact binding and attempt checks preserve custody. The reviewer requested final evidence references, recorded here.
+
+Reviewed revision: `51d7fc849ffd1d59310c72c816f081d06b1cfe9f`, plugin `de98c1565941db85a98d80ecd31333774307981a`, tests `6b38d73d3cfefa9f0e832f1c3b00117035c24cf9`.
+
+Verification adequacy: All 20 new `post-tool pending admission reread` cases and five adjacent controls passed on the reviewed revision. The stock host loaded the reviewed plugin and its native test report recorded one pass. The failed baseline and successful first idle, terminal and distinct successor establish the isolated result. The active roadmap item remains open for off-machine validation, publication and installed acceptance.
