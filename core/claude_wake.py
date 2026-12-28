@@ -879,8 +879,8 @@ class ClaudeWakeRegistry:
         """Return exactly this enrollment to the peer path; an outstanding frame keeps its fence.
 
         Its registration can still wait on disk, before the service saw it or after it was applied.
-        That copy loses its key first, so recovery or a late request enrolls nothing. The rest of
-        it stays, and a step that fails leaves the enrollment as it is for the same leave to finish.
+        That copy loses its key first, so recovery or a late request enrolls nothing. If it is the only
+        proof, the wake loses its owner before that. A step that fails lets the same leave finish.
         """
         def signed(intent: object) -> bool:
             key = intent.get("consumer_key") if isinstance(intent, dict) else None

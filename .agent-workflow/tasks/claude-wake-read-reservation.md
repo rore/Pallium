@@ -64,7 +64,7 @@ No High-risk approval required.
 
 Agent technical review: independent architect, PASS on 2026-12-28 for wakes granted by this version (11 of 11 cases). They include the highest possible wake number, reloads, and a newer window on the same connection.
 
-Reviewed revision: 9094af4b04e45e1793c9fd14993d5162baa0f599. After it, main was merged and review findings about the repair tool and about leaving windows were fixed. The new field stays saved until its window really leaves, so an interrupted window can still repeat its wake. The repair tool now accepts and checks this field. These changes have their own tests and are not reviewed yet.
+Reviewed revision: f097cb3f1598fc75bc9756c78b054a1affff9298. PASS on 2026-12-28 (13 of 13 cases). It also covers the review findings about the repair tool, interrupted windows and leaving windows. The new field stays saved until its window leaves. The repair tool accepts and checks this field. Only a code comment and this record changed after that.
 
 Verification adequacy: the tests drive the real wake code of the service and of Claude, with service restarts and damaged state files.
 
@@ -79,6 +79,7 @@ Verification adequacy: the tests drive the real wake code of the service and of 
 - The four new cases fail on main and pass with the change. The other-window test fails when the window check is removed.
 - The six reload cases fail on the first version of this change and pass now.
 - The newer-window cases fail on the second version and pass now.
+- A window that leaves cannot repeat its wake, and an interrupted window still can. Both are tested with and without a service restart, and with failed saves.
 - The consumer and mailbox move tests pass (480 passed).
 
 ## Rollout
@@ -87,5 +88,6 @@ Update only when no wake is reserved. A wake reserved by an earlier version has 
 
 ## Not covered
 
+- A window that was replaced by another one on the same connection cannot prove its leave. It can still repeat exactly its own wake until that wake is settled.
 - If no hook confirms the wake and its mail is still unread, the reservation still blocks until a person types.
 - If the prompt of the earlier wake is still queued in Claude, there is one turn without mail. When it runs before the newer prompt, it reads the newer mail and the newer prompt runs empty.
