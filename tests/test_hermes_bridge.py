@@ -176,7 +176,7 @@ bridge = RelayMcpBridge(
     python=config["pallium_python"], repo=config["repo"],
     base_url=config["base_url"], container_ref=config["container_ref"],
     actor_ref="bridge-test-actor", visibility="private",
-    memory_enabled=config.get("memory_enabled", False),
+    session_namespace="a" * 64, memory_enabled=config.get("memory_enabled", False),
 )
 try:
     names = sorted(tool["name"] for tool in bridge.catalog)

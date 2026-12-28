@@ -226,7 +226,7 @@ def _wrap_observer(module: Any, manifest_file: Path,
         started = time.monotonic()
         try:
             old_request = common.relay_request
-            old_writer = common._write_session_state_locked
+            old_writer = common._update_session_state
             old_format = module.format_relay
             old_emit_context = module.emit_context
             old_ack = module.acknowledge_relay
@@ -251,14 +251,14 @@ def _wrap_observer(module: Any, manifest_file: Path,
                     return response
                 return request
 
-            def state_writer(session: str, state: dict[str, Any]) -> bool:
+            def state_writer(session: str, update: Callable[..., Any]) -> bool:
                 if session != session_id:
-                    return old_writer(session, state)
+                    return old_writer(session, update)
                 obs.event("state_write_before", "called", target=obs.target_seen,
                           delivery_id=obs.delivery_id)
                 began = time.monotonic()
                 try:
-                    result = old_writer(session, state)
+                    result = old_writer(session, update)
                 except BaseException:
                     obs.event("state_write_after", "exception", target=obs.target_seen,
                               delivery_id=obs.delivery_id,
@@ -354,7 +354,7 @@ def _wrap_observer(module: Any, manifest_file: Path,
             request_override = observe_request(explicit_request) if callable(explicit_request) else None
             if request_override is None:
                 obs.patch(common, "relay_request", observe_request(old_request))
-            obs.patch(common, "_write_session_state_locked", state_writer)
+            obs.patch(common, "_update_session_state", state_writer)
             obs.patch(common, "emit_utf8", wrap_utf8(old_common_emit))
             obs.patch(module, "format_relay", format_relay)
             obs.patch(module, "emit_context", emit_context)

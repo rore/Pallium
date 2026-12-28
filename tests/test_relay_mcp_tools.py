@@ -1722,6 +1722,7 @@ async def test_relay_address_rejects_missing_ambiguous_or_malformed_endpoint(
         runtime=_RUNTIME,
         session_ref=_SESSION,
         include_inactive=True,
+        current_session=True,
     )
 
 

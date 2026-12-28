@@ -1,6 +1,7 @@
 """Caller-visible Relay contracts for the experimental Hermes integration."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from contextlib import contextmanager, nullcontext
@@ -22,6 +23,7 @@ from core.relay import RelayService
 
 
 SCOPE = {"container_ref": "git:example.test/team/relay"}
+WHO = {"session_namespace": hashlib.sha256(b"disposable-profile").hexdigest()}
 HOST_EXECUTION = {
     "provider": "anthropic", "model": "ordinary-model", "api_mode": "anthropic_messages",
     "base_url": "https://api.example.test/v1",
@@ -1932,7 +1934,7 @@ def test_cached_session_refreshes_after_a_day_without_claiming_mail(
     assert refreshed["scope_generation"] == before["scope_generation"]
     assert refreshed["last_seen_at"] > before["last_seen_at"]
     assert requests == [{
-        "runtime": "hermes", "session_ref": "ses_שלום", **SCOPE,
+        "runtime": "hermes", "session_ref": "ses_שלום", **SCOPE, **WHO,
         "max_chars": 1, "max_response_chars": 1, "max_messages": 1,
         "previous_container_ref": SCOPE["container_ref"],
         "previous_endpoint_id": before["endpoint_id"],
@@ -1952,7 +1954,7 @@ def test_cached_session_refreshes_after_a_day_without_claiming_mail(
 @pytest.mark.parametrize("changed", [
     {"state": "closed"}, {"destination_health": "unreachable"},
     {"endpoint_id": "relay-session-" + "f" * 32}, {"runtime": "codex"},
-    {"session_ref": "other"}, {"container_ref": "other"},
+    {"session_ref": "other"}, {"container_ref": ""},
     {"scope_generation": True}, {"scope_generation": -1}, {"scope_generation": 1.5},
     None, "missing", "duplicate", "missing_generation",
 ])
@@ -1983,7 +1985,7 @@ def test_cached_refresh_refuses_changed_or_malformed_session(client, plugin_cont
 
     monkeypatch.setattr(module, "_json_request", changed_session)
     assert ctx.hooks["pre_llm_call"](session_id="ses_שלום", turn_id="later", user_message="hello") is None
-    assert reads == [{"runtime": "hermes", "session_ref": "ses_שלום", **SCOPE, "include_inactive": "true"}]
+    assert reads == [{"runtime": "hermes", "session_ref": "ses_שלום", **SCOPE, **WHO, "include_inactive": "true"}]
     assert posts == []
 
 
@@ -2124,7 +2126,7 @@ def test_rejected_send_leaves_plugin_session_ready_for_valid_delivery(client, pl
         "recipient": endpoint, "payload": payload, **SCOPE,
     })
     assert refused.status_code == 422, refused.text
-    assert pending(client).json() is None
+    assert pending(client, **WHO).json() is None
     message = send(client, endpoint, "valid after rejection")
     _await(lambda: ctx.injections)
     _admit_plugin_wake(ctx, ctx.injections[0][0], "valid")
@@ -2168,7 +2170,7 @@ def test_invalid_full_claim_stays_fenced_after_lease_expiry_and_reload(client, p
     monkeypatch.setattr(sqlite_relay, "_now", lambda value=None: later if value is None else original_now(value))
     reloaded = create(ctx.state)
     reloaded.hooks["pre_llm_call"](session_id="ses_שלום", turn_id="resumed", user_message="hello again")
-    assert pending(client).json()["state"] == "pending"
+    assert pending(client, **WHO).json()["state"] == "pending"
     reloaded.hooks["pre_llm_call"](session_id="ses_שלום", turn_id="wake-again", user_message=marker)
     assert reloaded.injections == []
     delivery = status(client, message)["deliveries"][0]
@@ -2246,7 +2248,7 @@ def test_idle_session_wake_refreshes_before_claim_without_an_ordinary_turn(
     _admit_plugin_wake(ctx, ctx.injections[0][0], "idle-wake")
     assert len(registrations) == 1
     assert registrations[0] == {
-        "runtime": "hermes", "session_ref": "ses_שלום", **SCOPE,
+        "runtime": "hermes", "session_ref": "ses_שלום", **SCOPE, **WHO,
         "max_chars": 1, "max_response_chars": 1, "max_messages": 1,
         "previous_container_ref": SCOPE["container_ref"],
         "previous_endpoint_id": before["endpoint_id"],

@@ -139,13 +139,13 @@ class RelayMcpBridge:
     """Owned generations; a failed invocation is never replayed on its successor."""
 
     def __init__(self, *, python, repo, base_url, container_ref, actor_ref, visibility,
-                 memory_enabled=False):
+                 session_namespace, memory_enabled=False):
         if type(memory_enabled) is not bool:
             raise ValueError("memory_enabled must be a boolean")
         self.python, self.repo = str(python), str(repo)
         if not Path(self.python).is_file() or not (Path(self.repo) / "app/mcp/hermes.py").is_file():
             raise ValueError("Configure the Pallium MCP interpreter and checkout explicitly")
-        self.config = (base_url, container_ref, actor_ref, visibility, memory_enabled)
+        self.config = (base_url, container_ref, actor_ref, visibility, session_namespace, memory_enabled)
         self._config = self.config
         allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP",
                    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}
@@ -274,11 +274,12 @@ class RelayMcpBridge:
         if connection.retired.is_set():
             return
         python, repo, environment = self._launch
-        base, container, actor, visibility, memory_enabled = self._config
+        base, container, actor, visibility, namespace, memory_enabled = self._config
         params = StdioServerParameters(
             command=python, cwd=repo, env=dict(environment),
             args=["-m", "app.mcp.hermes", "--base-url", base, "--container-ref", container,
                   "--actor-ref", actor, "--visibility", visibility,
+                  "--session-namespace", namespace,
                   *(["--memory-enabled"] if memory_enabled else [])],
         )
         stack = AsyncExitStack()

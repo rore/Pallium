@@ -228,13 +228,14 @@ def test_claude_wake_control_request_cannot_outlive_deadline(operation, monkeypa
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "socket")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "token")
 
+    monkeypatch.setattr(common, "session_mailbox", lambda _session: ("container", "relay-session-" + "1" * 32, 0))
     if operation == "register":
-        result = common.register_claude_wake("session", "container")
+        result = common.register_claude_wake("session")
     else:
-        result = common.close_claude_wake("session", "container")
+        result = common.close_claude_wake("session")
 
     assert not result
-    assert joined == [1.5]
+    assert len(joined) == 1 and 0 < joined[0] <= 1.5
     release.set()
     workers[0].join(1)
 
@@ -285,7 +286,6 @@ def test_claude_prompt_emission_failure_leaves_relay_unacknowledged(monkeypatch)
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_a: "git:example/repo")
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_a: "actor")
     monkeypatch.setattr(hook, "register_claude_wake", lambda *_a, **_k: True)
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda *_a: ([], 0))
     monkeypatch.setattr(hook, "check_dedup", lambda *_a: False)
     monkeypatch.setattr(hook, "relay_turn", lambda *_a, **_k: {
         "session": {"endpoint_id": "relay-session-" + "c" * 32, "runtime": "claude-code",

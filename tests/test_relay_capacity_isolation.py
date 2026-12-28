@@ -2834,7 +2834,8 @@ def test_shared_wake_admission_preserves_ack_under_poll_and_projection(
             poll_bodies, futures = [], []
             with relay_admission_clock(storage, expected_admissions=(3 if claim_before_ack else 4) + 2 * held_polls):
                 for session in ("sender", "target"):
-                    response = http.post("/relay/turn", json={"runtime": "codex", "session_ref": session, **scope})
+                    own = {"session_namespace": common.SESSION_NAMESPACE} if session == "target" else {}
+                    response = http.post("/relay/turn", json={"runtime": "codex", "session_ref": session, **own, **scope})
                     assert response.status_code == 200, response.text
                 sent_message = http.post("/relay/messages", json={
                     "sender_runtime": "codex", "sender_session_ref": "sender",
@@ -2843,7 +2844,8 @@ def test_shared_wake_admission_preserves_ack_under_poll_and_projection(
                 assert sent_message.status_code == 200, sent_message.text
                 delivery, = sent_message.json()["deliveries"]
                 if not claim_before_ack:
-                    claimed = http.post("/relay/turn", json={"runtime": "codex", "session_ref": "target", **scope})
+                    claimed = http.post("/relay/turn", json={
+                        "runtime": "codex", "session_ref": "target", "session_namespace": common.SESSION_NAMESPACE, **scope})
                     assert claimed.status_code == 200, claimed.text
                     delivery, = claimed.json()["deliveries"]
                 for index in range(held_polls):

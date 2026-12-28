@@ -11,7 +11,7 @@ from core.codex_wake import CodexWakeRegistry, WAKE_RETRY_COOLDOWN_SECONDS
 from core.errors import ImmediateTransactionBusyError
 from core.relay import RELAY_CLAIM_LEASE_SECONDS
 from tests.test_codex_retained_wake import (
-    SCOPE, TARGET, _hook_runner, http_wake, recover, retained as retained_fixture,
+    OWN, SCOPE, TARGET, _hook_runner, http_wake, recover, retained as retained_fixture,
     _observe_transition_attempts, _single_typed_transition_refusal,
 )
 
@@ -183,7 +183,7 @@ def test_due_retry_reads_moved_scope_and_hook_acks_same_delivery(
     now[0] += timedelta(seconds=61)
     moved_scope = {"container_ref": "git:example.test/retry-current-scope"}
     moved = http.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": TARGET, "max_chars": 1,
+        "runtime": "codex", "session_ref": TARGET, **OWN, "max_chars": 1,
         "max_messages": 1, "previous_container_ref": SCOPE["container_ref"],
         "previous_endpoint_id": delivery["recipient_endpoint_id"],
         "previous_scope_generation": 0, **moved_scope,
@@ -313,12 +313,12 @@ def test_unloaded_hook_claim_failure_recovers_original_and_backlog(
     _freeze_clock(monkeypatch, now)
     sender_scope = dict(SCOPE)
     target = http.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": TARGET, "max_chars": 1, **SCOPE,
+        "runtime": "codex", "session_ref": TARGET, **OWN, "max_chars": 1, **SCOPE,
     }).json()["session"]
     if moved:
         destination = "git:example.test/moved-claim-東京"
         response = http.post("/relay/turn", json={
-            "runtime": "codex", "session_ref": TARGET, "max_chars": 1,
+            "runtime": "codex", "session_ref": TARGET, **OWN, "max_chars": 1,
             "previous_container_ref": SCOPE["container_ref"],
             "previous_endpoint_id": target["endpoint_id"],
             "previous_scope_generation": target["scope_generation"],
@@ -659,7 +659,7 @@ def test_unloaded_hook_claim_failure_recovers_original_and_backlog(
             later_sweep = refused and len(attempts) == 1
             if later_sweep:
                 candidate = relay.pending_candidate(
-                    runtime="codex", session_ref=TARGET, container_ref=SCOPE["container_ref"],
+                    runtime="codex", session_ref=TARGET, container_ref=SCOPE["container_ref"], **OWN,
                     delivery_id=first["delivery_id"],
                 )
                 assert candidate == {
@@ -821,7 +821,7 @@ def test_expired_claim_survives_repeated_lost_notifications_and_scope_move(
     sender_scope = dict(SCOPE)
     first = send()  # Native submission is simulated; no payload hook runs yet.
     claim = http.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": TARGET, **SCOPE,
+        "runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE,
     })
     assert claim.status_code == 200, claim.text
     assert claim.json()["deliveries"][0]["delivery_id"] == first["delivery_id"]
@@ -834,7 +834,7 @@ def test_expired_claim_survives_repeated_lost_notifications_and_scope_move(
     if moved:
         session = claim.json()["session"]
         response = http.post("/relay/turn", json={
-            "runtime": "codex", "session_ref": TARGET, "max_chars": 1,
+            "runtime": "codex", "session_ref": TARGET, **OWN, "max_chars": 1,
             "previous_container_ref": SCOPE["container_ref"],
             "previous_endpoint_id": first["recipient_endpoint_id"],
             "previous_scope_generation": session["scope_generation"],
@@ -885,7 +885,7 @@ def test_expired_claim_clock_rollback_clamps_without_replaying_active_lease(
     _freeze_clock(monkeypatch, now)
     first = send()
     claim = http.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": TARGET, **SCOPE,
+        "runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE,
     })
     assert claim.status_code == 200, claim.text
     now[0] += timedelta(seconds=60)
@@ -959,7 +959,7 @@ def test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
         claim_time.monotonic = count(step=0.001).__next__
         claim_patch.setattr(sqlite_queue, "time", claim_time)
         claim = http.post("/relay/turn", json={
-            "runtime": "codex", "session_ref": TARGET, **SCOPE,
+            "runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE,
         })
     assert sqlite_queue.time is native_queue_time
     assert claim.status_code == 200, claim.text
@@ -971,7 +971,7 @@ def test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
         desktop.state = change
     elif change == "closed":
         response = http.post("/relay/sessions/close", json={
-            "runtime": "codex", "session_ref": TARGET, **SCOPE,
+            "runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE,
         })
         assert response.status_code == 200, response.text
     elif change == "unresolved":
@@ -986,7 +986,7 @@ def test_expired_claim_retry_still_obeys_target_claim_ack_and_custody_guards(
         def competing_hook():
             desktop.on_state = None
             response = http.post("/relay/turn", json={
-                "runtime": "codex", "session_ref": TARGET, **SCOPE,
+                "runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE,
             })
             assert response.status_code == 200, response.text
             delivery = response.json()["deliveries"][0]
@@ -1062,7 +1062,7 @@ def test_concurrent_expired_claim_recovery_spends_one_new_generation(http_wake, 
         claim_time.monotonic = count(step=0.001).__next__
         claim_patch.setattr(sqlite_queue, "time", claim_time)
         response = http.post("/relay/turn", json={
-            "runtime": "codex", "session_ref": TARGET, **SCOPE,
+            "runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE,
         })
     assert sqlite_queue.time is native_queue_time
     assert response.status_code == 200, response.text

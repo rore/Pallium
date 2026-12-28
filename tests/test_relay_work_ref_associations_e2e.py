@@ -1130,3 +1130,55 @@ def test_batch_counts_reflect_attach_detach_before_aggregate_read(client):
     assert changed is True
     assert response.status_code == 200, response.text
     assert [row["participant_count"] for row in response.json()["counts"]] == [0, 1]
+
+
+def test_missing_turn_does_not_refresh_a_later_registration(client, monkeypatch):
+    store = client.app.state.pallium_service._storage
+    original_turn = store.relay_turn
+
+    def register_after_claim_only_turn(**kwargs):
+        result = original_turn(**kwargs)
+        assert result["session"] is None
+        created = original_turn(**{**kwargs, "register_session": True})
+        original_refresh(
+            runtime=kwargs["runtime"], session_ref=kwargs["session_ref"],
+            container_ref=kwargs["container_ref"], work_refs=[{
+                **BRANCH, "work_ref": readable_work_ref(**BRANCH).key,
+            }],
+        )
+        assert created["session"]["endpoint_id"]
+        return result
+
+    original_refresh = store.relay_refresh_structural_work_refs
+    monkeypatch.setattr(store, "relay_turn", register_after_claim_only_turn)
+    response = client.post("/relay/turn", json={
+        "runtime": "codex", "session_ref": "worker", "container_ref": CONTAINER,
+        "register_session": False, "structural_work_refs": [FEATURE],
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["session"] is None
+    assert body["deliveries"] == []
+    refs = [row["local_ref"] for row in _list(client)["work_refs"]]
+    assert (body["structural_work_refs_status"], refs) == ("unavailable", [BRANCH["local_ref"]])
+
+
+def test_structural_refresh_never_reaches_a_replacement_endpoint(client, monkeypatch):
+    from storage.sqlite_schema import RelaySessionRecord
+
+    store = client.app.state.pallium_service._storage
+    original_turn = store.relay_turn
+
+    def replaced_after_the_turn(**kwargs):
+        result = original_turn(**kwargs)
+        with store._relay_session_factory.begin() as db:
+            db.get(RelaySessionRecord, result["session"]["endpoint_id"]).id = "relay-session-" + "1" * 32
+        return result
+
+    monkeypatch.setattr(store, "relay_turn", replaced_after_the_turn)
+    response = client.post("/relay/turn", json={
+        "runtime": "codex", "session_ref": "worker", "container_ref": CONTAINER, "structural_work_refs": [FEATURE],
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["structural_work_refs_status"] == "unavailable"
+    assert _list(client)["work_refs"] == []

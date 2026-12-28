@@ -474,7 +474,7 @@ async def test_production_factory_keeps_http_responsive_during_build(monkeypatch
                         address = await mcp(client, "tools/call", tool_request)
                         assert not address["isError"] and endpoint in str(address)
                         assert tool_calls == [
-                            {"runtime": "opencode", "session_ref": "ses_fixture", "include_inactive": True},
+                            {"runtime": "opencode", "session_ref": "ses_fixture", "include_inactive": True, "current_session": True},
                         ]
                     else:
                         assert (await client.post("/mcp")).status_code == 404

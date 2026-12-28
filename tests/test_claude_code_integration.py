@@ -239,6 +239,17 @@ def _load_claude_hook(name: str, monkeypatch: pytest.MonkeyPatch):
     return module
 
 
+def _save_mailbox(
+    common, session: str, container_ref: str = "git:example/repo",
+    endpoint_id: str = "relay-session-" + "1" * 32,
+) -> None:
+    """What an answered turn leaves behind: wakes are registered for that mailbox."""
+    assert common._update_session_state(session, lambda state: {
+        **state, "last_confirmed_container_ref": container_ref,
+        "last_confirmed_endpoint_id": endpoint_id, "last_confirmed_scope_generation": 0,
+    })
+
+
 @pytest.mark.parametrize(
     "entrypoint", ("common", "session_start", "user_prompt_submit", "stop", "session_end")
 )
@@ -278,13 +289,15 @@ def test_claude_hook_loader_isolates_pinned_wake_binding(
         lambda *_args, **_kwargs: MockOpener(),
     )
     session = f"isolated-{entrypoint}"
-    assert common.register_claude_wake(session, "git:example/repo")
+    assert not common.register_claude_wake(session)  # No mailbox yet: nothing to wake.
+    _save_mailbox(common, session)
+    assert common.register_claude_wake(session)
     intent = common._wake_intent_path("claude-code", session, "git:example/repo")
     registered = json.loads(intent.read_text(encoding="utf-8"))
     assert registered["session_ref"] == session
     assert not registered.get("closed", False)
 
-    assert common.close_claude_wake(session, "git:example/repo")
+    assert common.close_claude_wake(session)
     closed = json.loads(intent.read_text(encoding="utf-8"))
     assert closed["session_ref"] == session
     assert closed["closed"] is True
@@ -306,8 +319,9 @@ def test_claude_hook_loader_blocks_default_http_without_changing_global_urllib(
     assert common.relay_request("GET", "/relay", {}, timeout=0.1) is None
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "mock-socket")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "mock-token")
-    assert not common.register_claude_wake("http-fence", "git:example/repo")
-    assert not common.close_claude_wake("http-fence", "git:example/repo")
+    _save_mailbox(common, "http-fence")
+    assert not common.register_claude_wake("http-fence")
+    assert not common.close_claude_wake("http-fence")
     assert urllib.request.urlopen is _ORIGINAL_URLOPEN
     assert urllib.request.build_opener is _ORIGINAL_BUILD_OPENER
 
@@ -347,10 +361,11 @@ def test_wake_intent_lock_setup_cannot_outlive_hook_deadline(
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "token")
     old = {
         "runtime": "claude-code", "session_ref": "deadline",
-        "container_ref": "git:example/repo", "intent_id": "old",
+        "container_ref": "git:example/repo", "session_namespace": common.SESSION_NAMESPACE, "intent_id": "old",
         "socket_path": "old-socket", "token": "old-token", "idle": True,
     }
     assert common._write_wake_intent(old)
+    _save_mailbox(common, "deadline")
     common.start_hook_deadline(0.015, clock=lambda: 0.0)
     original_open = open
     http_attempts: list[object] = []
@@ -366,7 +381,7 @@ def test_wake_intent_lock_setup_cannot_outlive_hook_deadline(
         lambda *args: http_attempts.append(args),
     )
 
-    assert not common.register_claude_wake("deadline", "git:example/repo", idle=True)
+    assert not common.register_claude_wake("deadline", idle=True)
     assert http_attempts == []
     path = common._wake_intent_path("claude-code", "deadline", "git:example/repo")
     assert json.loads(path.read_text(encoding="utf-8"))["intent_id"] == "old"
@@ -565,8 +580,6 @@ def test_claude_native_prompt_ids_preserve_identical_turns_and_retry_idempotentl
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_a, **_k: container_ref)
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_a, **_k: "claude-actor")
     monkeypatch.setattr(hook, "register_claude_wake", lambda *_a, **_k: None)
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda *_a: ([], 0))
-    monkeypatch.setattr(hook, "complete_relay_closes", lambda *_a: None)
     monkeypatch.setattr(
         hook, "check_dedup",
         lambda *_a: pytest.fail("valid native prompt IDs must use turn-key idempotence"),
@@ -657,8 +670,6 @@ def test_claude_hooks_link_prompt_ids_across_takeover_and_out_of_order_stop(
         monkeypatch.setattr(hook, "format_injection", lambda *_a, **_k: "scope")
         monkeypatch.setattr(hook, "pallium_request", ingest)
         monkeypatch.setattr(hook, "work_ref_warning", lambda *_a, **_k: "")
-    monkeypatch.setattr(prompt_hook, "get_pending_relay_close_batch", lambda *_a: ([], 0))
-    monkeypatch.setattr(prompt_hook, "complete_relay_closes", lambda *_a: None)
     monkeypatch.setattr(prompt_hook, "check_dedup", lambda *_a: False)
     monkeypatch.setattr(prompt_hook, "discover_work_refs", lambda *_a: None)
     monkeypatch.setattr(prompt_hook, "injected_work_ref", lambda *_a: None)
@@ -864,15 +875,11 @@ def test_claude_stop_without_current_message_keeps_transcript_unattributed(
     assert "source_turn_id" not in calls[0][0]
 
 
-@pytest.mark.parametrize("failure", ("missing", "invalid_cwd", "close"))
+@pytest.mark.parametrize("failure", ("missing", "close"))
 def test_session_end_is_fail_safe(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, failure: str) -> None:
     session_end = _load_claude_hook("session_end", monkeypatch)
     monkeypatch.setattr(session_end, "read_hook_input", lambda: {} if failure == "missing" else {"session_id": "session", "cwd": "bad"})
-    if failure == "invalid_cwd":
-        monkeypatch.setattr(session_end, "resolve_container_ref", lambda *_args: (_ for _ in ()).throw(OSError("invalid cwd")))
-    else:
-        monkeypatch.setattr(session_end, "resolve_container_ref", lambda *_args: "git:example/repo")
-    monkeypatch.setattr(session_end, "close_claude_wake", lambda *_args: (_ for _ in ()).throw(OSError("close failed")))
+    monkeypatch.setattr(session_end, "close_claude_wake", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("close failed")))
 
     session_end.main()
     captured = capsys.readouterr()
@@ -1024,9 +1031,8 @@ def test_stop_failure_hook_is_installed_and_restores_idle(monkeypatch: pytest.Mo
         sys.path.pop(0)
     calls = []
     monkeypatch.setattr(hook, "read_hook_input", lambda: {"session_id": "s1", "cwd": str(tmp_path), "error": "invalid_request"})
-    monkeypatch.setattr(hook, "resolve_container_ref", lambda cwd, sid, *flags: ("container", cwd, sid, flags))
     monkeypatch.setattr(hook, "register_claude_wake", lambda *a, **k: calls.append((a, k)))
     with pytest.raises(SystemExit) as exited:
         hook.main()
     assert exited.value.code == 0
-    assert calls == [(("s1", ("container", str(tmp_path), "s1", (True, False))), {"idle": True})]
+    assert calls == [(("s1",), {"idle": True})]

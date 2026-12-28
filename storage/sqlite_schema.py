@@ -5,8 +5,9 @@ import json
 from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import Column, DateTime, Float, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Column, DateTime, Float, Integer, MetaData, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Session, declarative_base
+from sqlalchemy.schema import CreateTable
 
 from core.work_ref import work_refs_from_metadata
 
@@ -613,9 +614,11 @@ class RelaySessionRecord(Base):
     last_seen_at = Column(DateTime(timezone=True), nullable=False)
     closed_at = Column(DateTime(timezone=True), nullable=True)
     trial_enrolled = Column(Integer, nullable=False, default=0)
+    # The host profile this session belongs to. With a value the session is found by who it is,
+    # not by project. NULL: found by project, as before. Uniqueness: idx_relay_sessions_(un)bound.
+    session_namespace = Column(String, nullable=True)
 
     __table_args__ = (
-        UniqueConstraint("container_ref", "runtime", "session_ref", name="uq_relay_session_scope"),
         UniqueConstraint("alias", name="uq_relay_session_alias"),
     )
 
@@ -827,6 +830,16 @@ class SQLiteSchemaMixin:
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_source_items_user_turn_snapshot "
             "ON source_items(source_type, container_ref, thread_ref, source_turn_id) "
             "WHERE role = 'user' AND source_turn_id IS NOT NULL"
+        ),
+        "idx_relay_sessions_bound": (
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_sessions_bound "
+            "ON relay_sessions(runtime, session_ref, session_namespace) "
+            "WHERE session_namespace IS NOT NULL"
+        ),
+        "idx_relay_sessions_unbound": (
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_sessions_unbound "
+            "ON relay_sessions(container_ref, runtime, session_ref) "
+            "WHERE session_namespace IS NULL"
         ),
         "idx_relay_sessions_global_exact": (
             "CREATE INDEX IF NOT EXISTS idx_relay_sessions_global_exact "
@@ -1172,6 +1185,7 @@ class SQLiteSchemaMixin:
             if include_relay:
                 self._ensure_relay_delivery_columns(self._engine)
                 self._ensure_relay_trial_column(self._engine)
+                self._ensure_relay_session_namespace(self._engine)
                 self._ensure_relay_wake_columns(self._engine)
             self._ensure_thread_processing_lease_nullable_thread_ref()
             self._ensure_thread_processing_lease_columns()
@@ -1222,6 +1236,7 @@ class SQLiteSchemaMixin:
             )
             self._ensure_relay_delivery_columns(engine)
             self._ensure_relay_trial_column(engine)
+            self._ensure_relay_session_namespace(engine)
             self._ensure_relay_wake_columns(engine)
             with engine.begin() as connection:
                 for name, create_sql in self._INDEX_MIGRATIONS.items():
@@ -1237,6 +1252,34 @@ class SQLiteSchemaMixin:
                 connection.execute(text(
                     "ALTER TABLE relay_sessions ADD COLUMN trial_enrolled INTEGER NOT NULL DEFAULT 0"
                 ))
+
+    @classmethod
+    def _ensure_relay_session_namespace(cls, engine) -> None:
+        """Rebuild relay_sessions once: SQLite cannot drop its old project uniqueness in place."""
+        with engine.begin() as connection:
+            columns = [row[1] for row in connection.execute(text("PRAGMA table_info(relay_sessions)"))]
+            if "session_namespace" in columns:
+                return
+            # sqlite3 opens no transaction for DDL by itself. A failure must leave the old table.
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            connection.execute(CreateTable(
+                RelaySessionRecord.__table__.to_metadata(MetaData(), name="relay_sessions_new")
+            ))
+            names = ", ".join(columns)
+            connection.execute(text(
+                f"INSERT INTO relay_sessions_new ({names}) SELECT {names} FROM relay_sessions"
+            ))
+            before, after = (
+                connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one()
+                for table in ("relay_sessions", "relay_sessions_new")
+            )
+            if before != after:
+                raise RuntimeError(f"Relay session rebuild copied {after} of {before} rows")
+            connection.execute(text("DROP TABLE relay_sessions"))
+            connection.execute(text("ALTER TABLE relay_sessions_new RENAME TO relay_sessions"))
+            for name, create_sql in cls._INDEX_MIGRATIONS.items():
+                if name.startswith("idx_relay_sessions_"):
+                    connection.execute(text(create_sql))
 
     @staticmethod
     def _ensure_relay_wake_columns(engine) -> None:

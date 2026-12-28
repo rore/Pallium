@@ -62,8 +62,6 @@ def _repo_metadata(path: Path) -> Path:
 def _quiet_common_side_effects(module, monkeypatch: pytest.MonkeyPatch) -> None:
     for name, replacement in (
         ("register_claude_wake", lambda *_a, **_k: None),
-        ("get_pending_relay_close_batch", lambda *_a, **_k: ([], 0)),
-        ("complete_relay_closes", lambda *_a, **_k: True),
         ("relay_request", lambda *_a, **_k: None),
         ("acknowledge_relay", lambda *_a, **_k: []),
     ):
@@ -423,9 +421,7 @@ def test_python_caller_scope_work_ref_round_trips_into_exact_http_search(
     )
     monkeypatch.setattr(prompt, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(prompt, "check_dedup", lambda *_a: False)
-    monkeypatch.setattr(prompt, "get_pending_relay_close_batch", lambda *_a: ([], 0))
     monkeypatch.setattr(prompt, "relay_request", lambda *_a, **_k: None)
-    monkeypatch.setattr(prompt, "complete_relay_closes", lambda *_a, **_k: True)
     if hasattr(prompt, "emit_context"):
         monkeypatch.setattr(
             prompt, "emit_context", lambda text, _event: emitted.append(text)
@@ -553,12 +549,10 @@ def test_python_relay_early_return_includes_structural_work_ref(
     )
     monkeypatch.setattr(module, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(module, "check_dedup", lambda *_a: False)
-    monkeypatch.setattr(module, "get_pending_relay_close_batch", lambda *_a: ([], 0))
     if hasattr(module, "register_claude_wake"):
         monkeypatch.setattr(
             module, "register_claude_wake", lambda *_a, **_k: None
         )
-    monkeypatch.setattr(module, "complete_relay_closes", lambda *_a, **_k: True)
     monkeypatch.setattr(module, "acknowledge_relay", lambda *_a, **_k: None)
     monkeypatch.setattr(
         module,
@@ -599,7 +593,7 @@ def test_python_relay_early_return_includes_structural_work_ref(
     assert '"work_ref":"git-branch:fix/alpha"' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("refusal", [None, "relay_only", "publication_and_relay", "preexisting_poison"])
+@pytest.mark.parametrize("refusal", [None, "state_locked", "preexisting_poison"])
 def test_codex_prompt_identity_cache_keeps_work_refs_live(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -687,23 +681,7 @@ def test_codex_prompt_identity_cache_keeps_work_refs_live(
         ))
         monkeypatch.setattr(prompt._common, "SESSIONS_DIR", ObservedSessionPath(state_dir / "sessions"))
     original_lock = prompt._common._acquire_session_lock
-    original_write = prompt._common._write_session_state_locked
     original_turn = prompt.relay_turn
-    original_provisional = prompt._common._cache_provisional_identity_context
-    refusals = {}
-
-    def provisional(*args, **kwargs):
-        if refusal != "publication_and_relay" or hook_turn[0] != 3:
-            return original_provisional(*args, **kwargs)
-        lock = original_lock("cache-session")
-        refusals["publication_lock_acquired"] = lock is not None
-        try:
-            result = original_provisional(*args, **kwargs)
-            refusals["publication_refused"] = result is False
-            return result
-        finally:
-            if lock is not None:
-                prompt._common._release_session_lock(lock)
 
     def acquire_lock(*args, **kwargs):
         remaining = prompt._common.remaining_safe_time(kwargs.get("deadline"))
@@ -712,26 +690,14 @@ def test_codex_prompt_identity_cache_keeps_work_refs_live(
                        "remaining_seconds": remaining if remaining != float("inf") else None})
         return result
 
-    def write_state(session_id, state):
-        result = original_write(session_id, state)
-        remaining = prompt._common.remaining_safe_time()
-        stages.append({"stage": "write", "turn": hook_turn[0], "written": result,
-                       "container_ref": state.get("container_ref"),
-                       "scope_generation": state.get("last_confirmed_scope_generation"),
-                       "has_turn_intent": "relay_turn_intent" in state,
-                       "remaining_seconds": remaining if remaining != float("inf") else None})
-        return result
-
     def turn(*args, **kwargs):
         result = None
         lock = None
         try:
-            if refusal in ("relay_only", "publication_and_relay") and hook_turn[0] == 3:
+            if refusal == "state_locked" and hook_turn[0] == 3:
                 lock = original_lock("cache-session")
-                refusals["relay_lock_acquired"] = lock is not None
+                assert lock is not None
             result = original_turn(*args, **kwargs)
-            if refusal in ("relay_only", "publication_and_relay") and hook_turn[0] == 3:
-                refusals["relay_refused"] = result is None
             return result
         finally:
             if lock is not None:
@@ -744,8 +710,6 @@ def test_codex_prompt_identity_cache_keeps_work_refs_live(
                            "remaining_seconds": remaining if remaining != float("inf") else None})
 
     monkeypatch.setattr(prompt._common, "_acquire_session_lock", acquire_lock)
-    monkeypatch.setattr(prompt._common, "_write_session_state_locked", write_state)
-    monkeypatch.setattr(prompt._common, "_cache_provisional_identity_context", provisional)
     monkeypatch.setattr(prompt, "relay_turn", turn)
     assert prompt._common.pin_container(
         "cache-session",
@@ -808,14 +772,13 @@ def test_codex_prompt_identity_cache_keeps_work_refs_live(
             http_statuses.append(response.status_code)
             relay_responses.append(response.json())
             return response.json()
-        moved = body["container_ref"] == "git:example.test/other"
         return {
             "session": {
                 "endpoint_id": "relay-session-00000000000000000000000000000001",
                 "runtime": "codex",
                 "session_ref": "cache-session",
-                "container_ref": body["container_ref"],
-                "scope_generation": 1 if moved else 0,
+                "container_ref": "git:example.test/repo",
+                "scope_generation": 0,
             },
             "deliveries": [],
             "has_more": False,
@@ -869,21 +832,8 @@ def test_codex_prompt_identity_cache_keeps_work_refs_live(
     with pytest.raises(SystemExit):
         prompt.main()
 
-    if refusal in ("relay_only", "publication_and_relay"):
-        assert refusals["relay_lock_acquired"] and refusals["relay_refused"], (refusals, stages)
-        assert len(relay_calls) == 2, (relay_calls, stages)
-        assert prompt._common.get_pinned_container("cache-session") == "git:example.test/repo"
-        state = prompt._common._read_session_state("cache-session")
-        if refusal == "publication_and_relay":
-            assert refusals["publication_lock_acquired"] and refusals["publication_refused"], (refusals, stages)
-            assert "provisional_identity_context" not in state
-            assert prompt._common._identity_context_matches(state, prompt._common._identity_context(str(repo)))
-            assert not prompt._common._identity_context_matches(state, prompt._common._identity_context(str(other_repo)))
-        else:
-            assert state["provisional_identity_context"] == prompt._common._identity_context(str(other_repo))
-        stages.append({"stage": "refusal", "turn": 3, **refusals,
-                       "pinned_container": state["container_ref"],
-                       "has_provisional_context": "provisional_identity_context" in state})
+    if refusal == "state_locked":  # The turn went through; only saving its answer had to wait.
+        assert len(relay_calls) == 3, (relay_calls, stages)
     if refusal is not None:
         if refusal == "preexisting_poison":
             assert requests[2]["container_ref"] == "git:example.test/other", (requests[2], stages)
@@ -949,18 +899,16 @@ def test_codex_prompt_identity_cache_keeps_work_refs_live(
         ]
     assert [request["actor_ref"] for request in requests] == expected_actors
     assert all(path == "/relay/turn" for path, _body in relay_calls)
-    assert len(relay_calls) == (5 if refusal == "preexisting_poison" else 3), stages
-    switch_call = relay_calls[2] if refusal == "preexisting_poison" else relay_calls[-1]
+    assert len(relay_calls) == {None: 3, "state_locked": 4, "preexisting_poison": 5}[refusal], stages
+    switch_call = relay_calls[2]
     assert switch_call[1]["container_ref"] == "git:example.test/other", stages
-    assert switch_call[1]["previous_container_ref"] == "git:example.test/repo"
+    assert not [name for name in switch_call[1] if name.startswith("previous_")]
     expected_endpoint = (
         relay_responses[0]["session"]["endpoint_id"] if refusal is not None
         else "relay-session-00000000000000000000000000000001"
     )
-    assert switch_call[1]["previous_endpoint_id"] == expected_endpoint
-    assert switch_call[1]["previous_scope_generation"] == 0
+    assert prompt._common.session_mailbox("cache-session") == ("git:example.test/repo", expected_endpoint, 0)
     assert prompt._common.get_pinned_container("cache-session") == "git:example.test/other", stages
-    assert prompt._common.get_pending_relay_closes("cache-session") == []
 
 
 @pytest.mark.parametrize("relative", [
@@ -1039,7 +987,7 @@ def test_unconfirmed_scope_actor_cache_is_fenced_through_actual_hook(
         assert state["container_ref"] == before["container_ref"]
         assert common._identity_context_matches(state, common._identity_context(str(repo)))
         assert "identity_container_ref" not in state
-        assert common.resolve_container_ref(str(repo), session, True, False) == scope
+        assert common.resolve_container_ref(str(repo), session, True) == scope
     else:
         assert common._read_session_state(session) == before
 
@@ -1055,6 +1003,12 @@ def test_python_hook_registry_association_round_trips_through_http_history(
     tmp_path,
     monkeypatch,
 ):
+    prompt = _load(
+        f"{host}_registry_hook_e2e",
+        Path("integrations") / relative / "user_prompt_submit.py",
+        monkeypatch,
+    )
+    own = {"session_namespace": prompt.relay_turn.__globals__["SESSION_NAMESPACE"]}
     container = "git:example.test/team/registry-hook"
     session = f"{host}-registry-hook"
     feature = {
@@ -1063,7 +1017,8 @@ def test_python_hook_registry_association_round_trips_through_http_history(
     }
     admitted = client.post(
         "/relay/turn",
-        json={"runtime": "codex" if host == "codex" else "claude-code", "session_ref": session, "container_ref": container},
+        json={"runtime": "codex" if host == "codex" else "claude-code", "session_ref": session,
+              "container_ref": container, **own},
     )
     assert admitted.status_code == 200, admitted.text
     attached = client.post(
@@ -1072,6 +1027,7 @@ def test_python_hook_registry_association_round_trips_through_http_history(
             "runtime": "codex" if host == "codex" else "claude-code",
             "session_ref": session,
             "container_ref": container,
+            **own,
             **feature,
         },
     )
@@ -1079,11 +1035,6 @@ def test_python_hook_registry_association_round_trips_through_http_history(
     key = attached.json()["attached"]["work_ref"]
 
     repo = _repo_metadata(tmp_path / f"{host}-registry-repo")
-    prompt = _load(
-        f"{host}_registry_hook_e2e",
-        Path("integrations") / relative / "user_prompt_submit.py",
-        monkeypatch,
-    )
     monkeypatch.setitem(prompt.relay_turn.__globals__, "SESSIONS_DIR", tmp_path / "sessions")
     monkeypatch.setattr(
         prompt,
@@ -1097,8 +1048,6 @@ def test_python_hook_registry_association_round_trips_through_http_history(
     monkeypatch.setattr(prompt, "resolve_container_ref", lambda *_args: container)
     monkeypatch.setattr(prompt, "derive_actor_ref", lambda *_args: "actor")
     monkeypatch.setattr(prompt, "check_dedup", lambda *_args: False)
-    monkeypatch.setattr(prompt, "get_pending_relay_close_batch", lambda *_args: ([], 0))
-    monkeypatch.setattr(prompt, "complete_relay_closes", lambda *_args, **_kwargs: True)
     if hasattr(prompt, "emit_context"):
         monkeypatch.setattr(prompt, "emit_context", lambda *_args: None)
     else:

@@ -243,12 +243,14 @@ def _proxy_cancel_scope(path):
     except (ValueError, UnicodeError):
         return None
     if (parts.scheme or parts.netloc or parts.path != "/relay/pending-candidate"
-            or parts.fragment or len(pairs) != 3):
-        return None
-    if {key for key, _ in pairs} != {"runtime", "session_ref", "container_ref"}:
+            or parts.fragment or len(pairs) not in (3, 4)):
         return None
     scope = dict(pairs)
-    if any(not value for value in scope.values()):
+    if len(scope) != len(pairs) or any(not value for value in scope.values()):
+        return None
+    if len(pairs) == 4 and scope.pop("session_namespace", None) is None:  # The plugin names its profile.
+        return None
+    if set(scope) != {"runtime", "session_ref", "container_ref"}:
         return None
     return scope
 

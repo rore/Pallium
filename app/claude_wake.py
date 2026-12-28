@@ -283,13 +283,15 @@ def take_claude_consumer_wake(
     owner = registry.authenticate_consumer("take", consumer_id, frame_id, mac)
     if owner is None:
         return None
-    session_ref, key, containers = owner
+    session_ref, key, scopes = owner
     # A lost answer is asked for again: only the mail this frame holds, never newer or older mail.
-    held = {container_ref: delivery_id for container_ref, delivery_id in containers.items() if delivery_id}
+    held = {scope: delivery_id for scope, delivery_id in scopes.items() if delivery_id}
     taken = None
-    for container_ref, original in (held or containers).items():
+    for (_, _, container_ref, *namespace), original in (held or scopes).items():
         scope = {"runtime": "claude-code", "session_ref": session_ref, "container_ref": container_ref}
-        found = relay_service.pending_candidate(**scope, delivery_id=original)
+        found = relay_service.pending_candidate(
+            **scope, delivery_id=original, **({"session_namespace": namespace[0]} if namespace else {}),
+        )
         if not isinstance(found, dict) or found.get("state") != "pending":
             continue
         delivery_id, endpoint_id = found["delivery_id"], found["recipient_endpoint_id"]
@@ -323,7 +325,9 @@ def take_claude_consumer_wake(
 
 def claude_wake_binding_verifier(relay_service: Any) -> Callable[..., bool | None]:
     """Idle authority: the scope must currently hold exactly this endpoint at this generation."""
-    def verify(*, runtime, session_ref, container_ref, endpoint_id, scope_generation) -> bool | None:
+    def verify(
+        *, runtime, session_ref, container_ref, endpoint_id, scope_generation, session_namespace=None,
+    ) -> bool | None:
         try:
             view = relay_service.session_view_by_endpoint(endpoint_id)
         except RelayNotFoundError:
@@ -336,6 +340,7 @@ def claude_wake_binding_verifier(relay_service: Any) -> Callable[..., bool | Non
             and view.get("session_ref") == session_ref
             and view.get("container_ref") == container_ref
             and view.get("scope_generation") == scope_generation
+            and view.get("session_namespace") == session_namespace
             and view.get("state") != "closed"
         )
     return verify
@@ -412,12 +417,10 @@ def recover_claude_relay_wakes(
     for candidate in registry.recovery_candidates():
         if candidate["state"] == "wake_inflight":
             continue
+        scope = {name: candidate[name] for name in (
+            "runtime", "session_ref", "container_ref", "session_namespace") if name in candidate}
         try:
-            status = relay_service.pending_candidate(
-                runtime="claude-code",
-                session_ref=candidate["session_ref"],
-                container_ref=candidate["container_ref"],
-            )
+            status = relay_service.pending_candidate(**scope)
         except Exception:
             continue
         if not isinstance(status, dict) or status.get("state") != "pending":
@@ -442,11 +445,8 @@ def recover_claude_relay_wakes(
             registry=registry,
             relay_service=relay_service,
             trace_callback=trace_callback,
-            on_unreachable=lambda attempt_started_at, candidate=candidate: relay_service.mark_unreachable(
-                runtime="claude-code",
-                session_ref=candidate["session_ref"],
-                container_ref=candidate["container_ref"],
-                attempt_started_at=attempt_started_at,
+            on_unreachable=lambda attempt_started_at, scope=scope: relay_service.mark_unreachable(
+                **scope, attempt_started_at=attempt_started_at,
             ),
         )
 

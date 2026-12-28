@@ -162,9 +162,24 @@ class _Registration:
     # Reservation authority the frame was written under: exact endpoint and scope generation.
     frame_endpoint: str | None = None
     frame_generation: int | None = None
+    # The host profile. Rows written before profiles were recorded have none.
+    session_namespace: str | None = None
 
 
 Transport = Callable[[str, str], object]
+
+
+_SCOPE = ("runtime", "session_ref", "container_ref", "session_namespace")
+
+
+def _key(
+    runtime: str, session_ref: str, container_ref: str, session_namespace: str | None = None,
+) -> tuple[str, ...]:
+    return (runtime, session_ref, container_ref) + (() if session_namespace is None else (session_namespace,))
+
+
+def _key_of(row: _Registration) -> tuple[str, ...]:
+    return _key(row.runtime, row.session_ref, row.container_ref, row.session_namespace)
 
 
 def _process(registration: _Registration) -> tuple[str, str, str]:
@@ -177,6 +192,7 @@ def _revocation_file(runtime: str, session_ref: str, container_ref: str, admissi
 
 
 _CONSUMER_ID_RE = re.compile(r"[0-9a-f]{64}")
+_NAMESPACE_RE = re.compile(r"[0-9a-f]{64}")
 _SIGNAL_CONTENT = b"pallium wake signal\n"
 
 
@@ -214,10 +230,10 @@ def _valid(value: object, maximum: int) -> bool:
 
 
 
-def _safe_session_file(runtime: str, session_ref: str, container_ref: str) -> str:
+def _safe_session_file(*scope: str) -> str:
     import hashlib
     identity = json.dumps(
-        [runtime, session_ref, container_ref],
+        list(scope),
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -278,6 +294,10 @@ def _release_intent_lock(lock_file) -> None:
         lock_file.close()
 
 
+def _valid_namespace(value: object) -> bool:
+    return isinstance(value, str) and _NAMESPACE_RE.fullmatch(value) is not None
+
+
 class ClaudeWakeRegistry:
     """Exact-scope capability state; persistence is trusted-local and fail closed."""
 
@@ -286,7 +306,7 @@ class ClaudeWakeRegistry:
         self._wall_clock = wall_clock
         self._lock = threading.RLock()
         self._generation = 0
-        self._registrations: dict[tuple[str, str, str], _Registration] = {}
+        self._registrations: dict[tuple[str, ...], _Registration] = {}
         self._state_dir = state_dir
         self._canonical = state_dir / "capabilities.json" if state_dir else None
         self._intents = state_dir / "intents" if state_dir else None
@@ -297,7 +317,7 @@ class ClaudeWakeRegistry:
         # Exact idle intent progress, in memory only (never idle proof): scope key ->
         # (intent_id, stage). Stages: replay-persisted/replay-completed for a replayed
         # (unconfirmed) idle, live-applied/live-completed for a live idle registration.
-        self._handled: dict[tuple[str, str, str], tuple[str, str]] = {}
+        self._handled: dict[tuple[str, ...], tuple[str, str]] = {}
         # Processes whose own mod takes wakes: they get a file signal, never a peer frame.
         self._set_consumers({})
         if state_dir is not None:
@@ -322,6 +342,7 @@ class ClaudeWakeRegistry:
         verify_binding: Callable[..., bool | None] | None = None,
         frame_id: str | None = None,
         consumer_key: str | None = None,
+        session_namespace: str | None = None,
     ) -> bool | None:
         """Admit safety state, then consume intent only after completion (False defers).
 
@@ -353,12 +374,15 @@ class ClaudeWakeRegistry:
             or self._state_dir is None or not bound or idle or frame_id is not None
         ):
             raise ValueError("invalid registration")
-        with self._lock, self._scoped_intent_lock(runtime, session_ref, container_ref) as acquired:
+        if session_namespace is not None and not (bound and _valid_namespace(session_namespace)):
+            raise ValueError("invalid registration")
+        key = _key(runtime, session_ref, container_ref, session_namespace)
+        scope = dict(zip(_SCOPE, key))
+        with self._lock, self._scoped_intent_lock(*key) as acquired:
             if not acquired:
                 return False
             if self._rehydration_refused:
                 return False
-            key = (runtime, session_ref, container_ref)
             if self._state_dir is None:
                 now = self._clock()
                 self._registrations = {
@@ -366,25 +390,45 @@ class ClaudeWakeRegistry:
                     if current.expires_at > now
                 }
             if self._state_dir is not None:
-                intent = self._read_intent_locked(runtime, session_ref, container_ref)
+                intent = self._read_intent_locked(*key)
                 # Compare-before-apply: a delayed request can never replace newer state.
                 if intent is None or intent.get("intent_id") != intent_id or not self._intent_matches(intent, runtime, session_ref, container_ref, socket_path, token, idle, frame_id) or (
                     intent.get("bound_endpoint_id") != bound_endpoint_id
                     or intent.get("bound_scope_generation") != bound_scope_generation
                     or intent.get("consumer_key") != consumer_key
+                    or intent.get("session_namespace") != session_namespace
                 ):
                     return False
             if bound:
                 verified = verify_binding(
-                    runtime=runtime, session_ref=session_ref, container_ref=container_ref,
-                    endpoint_id=bound_endpoint_id, scope_generation=bound_scope_generation,
+                    **scope, endpoint_id=bound_endpoint_id, scope_generation=bound_scope_generation,
                 ) if verify_binding is not None else False
                 if verified is None:
                     return None
                 if verified is not True:
                     # A stale binding can never become valid: retire it, arm nothing.
-                    self._delete_intent_locked(runtime, session_ref, container_ref, expected_intent_id=intent_id)
+                    self._delete_intent_locked(*key, expected_intent_id=intent_id)
                     return False
+            old = [
+                (other, row) for other, row in self._registrations.items() if session_namespace is not None
+                # Moved away and back, the row keeps its key, but its wake is of an earlier generation.
+                and (other != key or row.frame_generation not in (None, bound_scope_generation))
+                and (row.runtime, row.session_ref) == key[:2]
+                and bound_endpoint_id in (row.bound_endpoint_id, row.recipient_endpoint_id)
+            ]
+            if old:
+                # One mailbox has one row. It takes the binding just verified, and keeps its enrollment and a
+                # wake still on its way: dropped, a second wake would go out beside that one.
+                moved = {other: row for other, row in self._registrations.items() if other not in dict(old)}
+                row = next((row for _, row in old if row.state == "wake_inflight"), old[0][1])
+                moved.setdefault(key, replace(
+                    row, container_ref=container_ref, session_namespace=session_namespace,
+                    bound_endpoint_id=bound_endpoint_id, bound_scope_generation=bound_scope_generation,
+                    frame_generation=None if row.frame_generation is None else bound_scope_generation,
+                ))
+                if not self._write_canonical_locked(moved):
+                    return False
+                self._registrations = moved
             if self._state_dir is not None:
                 if key not in self._registrations:
                     # A replayed idle never evicts: retained intents would evict each other forever.
@@ -401,12 +445,10 @@ class ClaudeWakeRegistry:
                 return True  # Exact duplicate: no write, activation or unlink.
             if stage == "live-applied" or (replayed and stage == "replay-persisted"):
                 # Idle (or busy) is already persisted; finish only the activation.
-                if complete_registration is not None and complete_registration(
-                    runtime=runtime, session_ref=session_ref, container_ref=container_ref,
-                ) is False:
+                if complete_registration is not None and complete_registration(**scope) is False:
                     return False
                 if stage == "live-applied":
-                    self._delete_intent_locked(runtime, session_ref, container_ref, expected_intent_id=intent_id)
+                    self._delete_intent_locked(*key, expected_intent_id=intent_id)
                     self._handled[key] = (intent_id, "live-completed")
                     self.signal_reconcile()
                 else:
@@ -444,6 +486,7 @@ class ClaudeWakeRegistry:
                     idle=idle and not unconfirmed,
                     state="idle" if idle and not unconfirmed else "busy",
                     bound_endpoint_id=bound_endpoint_id, bound_scope_generation=bound_scope_generation,
+                    session_namespace=session_namespace,
                 )
             )
             consumers = None
@@ -479,36 +522,31 @@ class ClaudeWakeRegistry:
                 self._handled[key] = (intent_id, "replay-persisted" if unconfirmed else "live-applied")
             else:
                 self._handled.pop(key, None)
-            if complete_registration is not None and complete_registration(
-                runtime=runtime, session_ref=session_ref, container_ref=container_ref,
-            ) is False:
+            if complete_registration is not None and complete_registration(**scope) is False:
                 return False
             if unconfirmed:
                 self._handled[key] = (intent_id, "replay-completed")
                 return True  # Keep the intent for its own live request.
             if self._state_dir is not None:
-                self._delete_intent_locked(
-                    runtime, session_ref, container_ref,
-                    expected_intent_id=intent_id,
-                )
+                self._delete_intent_locked(*key, expected_intent_id=intent_id)
                 if tracked:
                     self._handled[key] = (intent_id, "live-completed")
                 self.signal_reconcile()
             return True
 
     def mark_busy(
-        self, *, runtime: str, session_ref: str, container_ref: str
+        self, *, runtime: str, session_ref: str, container_ref: str, endpoint_id: str | None = None,
     ) -> bool:
         """Fail closed immediately when a coordinator observes active Claude work."""
         with self._lock:
-            registration = self._active_locked(runtime, session_ref, container_ref)
-            if registration is None or registration.container_ref != container_ref:
+            registration = self._row_locked(runtime, session_ref, container_ref, endpoint_id)
+            if registration is None:
                 return False
             if registration.state == "wake_inflight":
                 return True
             self._generation += 1
             busy = replace(registration, generation=self._generation, idle=False, state="busy", delivery_id=None, attempted_at=None, recipient_endpoint_id=None)
-            key = (runtime, session_ref, container_ref)
+            key = _key_of(registration)
             if self._state_dir is None or self._write_canonical_locked({**self._registrations, key: busy}):
                 self._registrations[key] = busy
                 return True
@@ -565,11 +603,11 @@ class ClaudeWakeRegistry:
             return ActivationAttemptResult("deferred", "invalid_reservation")
         notify = False
         with self._lock:
-            registration = self._active_locked(runtime, session_ref, container_ref)
+            registration = self._row_locked(runtime, session_ref, container_ref, recipient_endpoint_id)
             enrolled = self._consumer_of(registration) if registration is not None else None
             if transport is None and consumer is None and not enrolled:
                 return ActivationAttemptResult("deferred", "transport_unavailable", native_retry_safe=True)
-            if registration is None or registration.container_ref != container_ref:
+            if registration is None:
                 return ActivationAttemptResult("deferred", "not_eligible")
             if consumer is not None:
                 if (
@@ -630,7 +668,7 @@ class ClaudeWakeRegistry:
                 frame_endpoint=recipient_endpoint_id if tagged else None,
                 frame_generation=recipient_scope_generation if tagged else None,
             )
-            key = (runtime, session_ref, container_ref)
+            key = _key_of(registration)
             granted = None if consumer is None else {
                 **self._consumers, consumer[0]: replace(self._consumers[consumer[0]], frame_id=consumer[1])}
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: consumed}, granted):
@@ -690,7 +728,7 @@ class ClaudeWakeRegistry:
         return name
 
     @staticmethod
-    def _valid_consumers(raw: object, rows: dict[tuple[str, str, str], _Registration]) -> dict[str, _Consumer] | None:
+    def _valid_consumers(raw: object, rows: dict[tuple[str, ...], _Registration]) -> dict[str, _Consumer] | None:
         """Persisted enrollments, or None when any of them cannot be trusted."""
         if not isinstance(raw, dict):
             return None
@@ -789,15 +827,15 @@ class ClaudeWakeRegistry:
         except OSError:
             return False
 
-    def consumer_enrolled(self, session_ref: str, container_ref: str) -> bool:
+    def consumer_enrolled(self, session_ref: str, container_ref: str, endpoint_id: str | None = None) -> bool:
         with self._lock:
-            item = self._registrations.get((RUNTIME, session_ref, container_ref))
+            item = self._row_locked(RUNTIME, session_ref, container_ref, endpoint_id)
             return item is not None and self._consumer_of(item) is not None
 
-    def authenticate_consumer(self, op: str, name: str, frame_id: str, mac: str) -> tuple[str, str, dict[str, str | None]] | None:
-        """(session, key, containers) for a request signed by this live enrollment.
+    def authenticate_consumer(self, op: str, name: str, frame_id: str, mac: str) -> tuple[str, str, dict[tuple[str, ...], str | None]] | None:
+        """(session, key, scopes) for a request signed by this live enrollment.
 
-        Each container comes with the delivery it already holds under this frame, if any.
+        Each scope comes with the delivery it already holds under this frame, if any.
         The first take from a reloaded copy also rules out every frame of the copies before
         it, even when there is no mail yet. A live reservation keeps its frame instead.
         """
@@ -807,20 +845,20 @@ class ClaudeWakeRegistry:
                 consumer_mac(consumer.key, op, frame_id).encode(), mac.encode("utf-8")
             ):
                 return None
-            containers: dict[str, str | None] = {}
+            scopes: dict[tuple[str, ...], str | None] = {}
             reserved = False
             for row in self._registrations.values():
                 if row.session_ref == consumer.session_ref and self._consumer_of(row) == name:
                     held = row.state == "wake_inflight"
                     reserved = reserved or held
-                    containers[row.container_ref] = row.delivery_id if held and frame_id and row.frame_id == frame_id else None
+                    scopes[_key_of(row)] = row.delivery_id if held and frame_id and row.frame_id == frame_id else None
             if op == "take" and not reserved and _ORDERED_FRAME_RE.fullmatch(frame_id) and int(frame_id[:4], 16) > 1:
                 before = f"{int(frame_id[:4], 16) - 1:04x}ffffffff8{'0' * 19}"  # The highest order of the copy before.
                 if not _spent(before, consumer.frame_id) and not self._write_canonical_locked(
                     self._registrations, {**self._consumers, name: replace(consumer, frame_id=before)},
                 ):
                     return None  # The hint repeats while mail is due.
-            return consumer.session_ref, consumer.key, containers
+            return consumer.session_ref, consumer.key, scopes
 
     def leave_consumer(self, name: str, mac: str) -> bool:
         """Return exactly this enrollment to the peer path; an outstanding frame keeps its fence.
@@ -836,15 +874,15 @@ class ClaudeWakeRegistry:
 
         with self._lock:
             owner = self.authenticate_consumer("leave", name, "", mac)
-            scopes = set() if owner is None else {(RUNTIME, owner[0], container_ref) for container_ref in owner[2]}
+            scopes = set() if owner is None else set(owner[2])
             # The same key can still wait in a project the session moved to. Locks none but its own.
             # A folder or file that cannot be read may hold it, so that ends nothing. glob() hides this.
             try:
                 for saved in os.listdir(self._intents) if self._intents else ():
                     path = self._intents / saved
                     if path.suffix == ".json" and signed(intent := self._read_present_json(path)):
-                        scope = tuple(intent.get(part) for part in ("runtime", "session_ref", "container_ref"))
-                        if all(isinstance(part, str) for part in scope) and path == self._intent_path(*scope):
+                        scope = self._intent_scope(intent)
+                        if scope is not None and path == self._intent_path(*scope):
                             scopes.add(scope)
             except FileNotFoundError:
                 pass  # No folder, so nothing is saved.
@@ -914,7 +952,7 @@ class ClaudeWakeRegistry:
                     and item.recipient_endpoint_id == recipient_endpoint_id
                 ):
                     return item.state
-            item = self._active_locked(RUNTIME, session_ref, container_ref)
+            item = self._row_locked(RUNTIME, session_ref, container_ref, recipient_endpoint_id)
             if item is not None and item.bound_endpoint_id is not None and (
                 item.bound_endpoint_id != recipient_endpoint_id
                 or type(scope_generation) is not int
@@ -946,9 +984,7 @@ class ClaudeWakeRegistry:
                 return []
             return [
                 {
-                    "runtime": registration.runtime,
-                    "session_ref": registration.session_ref,
-                    "container_ref": registration.container_ref,
+                    **dict(zip(_SCOPE, _key_of(registration))),
                     "state": registration.state,
                     "delivery_id": registration.delivery_id,
                     "attempted_at": registration.attempted_at,
@@ -976,11 +1012,8 @@ class ClaudeWakeRegistry:
                 if path.name.startswith("revoke-"):
                     self._recover_revocation_locked(path, intent)
                     continue
-                scope = tuple(
-                    intent.get(key)
-                    for key in ("runtime", "session_ref", "container_ref")
-                )
-                if not all(isinstance(value, str) for value in scope):
+                scope = self._intent_scope(intent)
+                if scope is None:
                     continue
                 intents.append((path, intent, scope, path == self._intent_path(*scope)))
             intents.sort(key=lambda item: not item[3])
@@ -989,10 +1022,11 @@ class ClaudeWakeRegistry:
                 if is_scoped:
                     try:
                         if intent.get("closed") is True:
-                            applied = self.close(**{key: intent[key] for key in ("runtime", "session_ref", "container_ref", "intent_id")})
+                            applied = self.close(**dict(zip(_SCOPE, scope)), intent_id=intent["intent_id"])
                         else:
                             applied = self.register(
-                                **{key: intent[key] for key in ("runtime", "session_ref", "container_ref", "socket_path", "token", "idle", "intent_id")},
+                                **dict(zip(_SCOPE, scope)),
+                                **{key: intent[key] for key in ("socket_path", "token", "idle", "intent_id")},
                                 complete_registration=complete_registration,
                                 replayed=True,
                                 bound_endpoint_id=intent.get("bound_endpoint_id"),
@@ -1079,34 +1113,31 @@ class ClaudeWakeRegistry:
         """Compatibility no-op: pending/absence reads never release a reservation."""
         return False
     def close(
-        self, *, runtime: str, session_ref: str, container_ref: str, intent_id: str | None = None
+        self, *, runtime: str, session_ref: str, container_ref: str, intent_id: str | None = None,
+        session_namespace: str | None = None,
     ) -> bool:
         """Consume an exact closed intent without opening or admitting its endpoint."""
-        with self._lock, self._scoped_intent_lock(runtime, session_ref, container_ref) as acquired:
+        if session_namespace is not None and not _valid_namespace(session_namespace):
+            raise ValueError("invalid registration")
+        scope = _key(runtime, session_ref, container_ref, session_namespace)
+        with self._lock, self._scoped_intent_lock(*scope) as acquired:
             if not acquired:
                 return False
             if self._state_dir is not None:
-                intent = self._read_intent_locked(runtime, session_ref, container_ref)
+                intent = self._read_intent_locked(*scope)
                 if not isinstance(intent, dict) or intent.get("intent_id") != intent_id or intent.get("closed") is not True:
                     return False
-                if any(intent.get(key) != value for key, value in {
-                    "runtime": runtime, "session_ref": session_ref, "container_ref": container_ref,
-                }.items()):
+                if self._intent_scope(intent) != scope:
                     return False
-            registration = self._registrations.get((runtime, session_ref, container_ref))
+            registration = self._registrations.get(scope)
             if self._state_dir is not None and "expected_admission_id" in intent:
                 if registration is None or registration.admission_id != intent["expected_admission_id"]:
-                    self._delete_intent_locked(runtime, session_ref, container_ref, expected_intent_id=intent_id)
+                    self._delete_intent_locked(*scope, expected_intent_id=intent_id)
                     return False
-            if registration is not None and (registration.container_ref != container_ref):
-                return False
             if registration is not None and registration.state == "wake_inflight":
-                self._delete_intent_locked(runtime, session_ref, container_ref, expected_intent_id=intent_id)
+                self._delete_intent_locked(*scope, expected_intent_id=intent_id)
                 return True
-            return self._remove_locked(
-                runtime, session_ref, container_ref,
-                expected_intent_id=intent_id,
-            )
+            return self._remove_locked(*scope, expected_intent_id=intent_id)
     def remove(self, *, runtime: str, session_ref: str, container_ref: str) -> bool:
         with self._lock, self._scoped_intent_lock(runtime, session_ref, container_ref) as acquired:
             if not acquired:
@@ -1117,27 +1148,28 @@ class ClaudeWakeRegistry:
             if registration.state == "wake_inflight":
                 return True
             return self._remove_locked(runtime, session_ref, container_ref)
-    def _remove_locked(
-        self,
-        runtime: str,
-        session_ref: str,
-        container_ref: str,
-        *,
-        expected_intent_id: str | None = None,
-    ) -> bool:
-        key = (runtime, session_ref, container_ref)
+    def _remove_locked(self, *key: str, expected_intent_id: str | None = None) -> bool:
         updated = dict(self._registrations)
         updated.pop(key, None)
         if self._state_dir is not None and not self._write_canonical_locked(updated):
             return False
         self._registrations = updated
         self._handled.pop(key, None)
-        self._delete_intent_locked(
-            runtime, session_ref, container_ref,
-            expected_intent_id=expected_intent_id,
-        )
+        self._delete_intent_locked(*key, expected_intent_id=expected_intent_id)
         self.signal_reconcile()
         return True
+
+    def _row_locked(
+        self, runtime: str, session_ref: str, container_ref: str, endpoint_id: str | None,
+    ) -> _Registration | None:
+        """This mailbox's row. A row that records its profile always names its mailbox."""
+        if endpoint_id is not None:
+            for row in self._registrations.values():
+                if row.session_namespace is not None and row.bound_endpoint_id == endpoint_id and (
+                    row.runtime, row.session_ref, row.container_ref,
+                ) == (runtime, session_ref, container_ref):
+                    return row
+        return self._active_locked(runtime, session_ref, container_ref)
 
     def _active_locked(
         self, runtime: str, session_ref: str, container_ref: str
@@ -1182,7 +1214,7 @@ class ClaudeWakeRegistry:
         ):
             self._rehydration_refused = True
             return
-        loaded: dict[tuple[str, str, str], _Registration] = {}
+        loaded: dict[tuple[str, ...], _Registration] = {}
         inflight_deliveries: set[str] = set()
         inflight_endpoints: set[str] = set()
         for item in raw["registrations"]:
@@ -1191,7 +1223,7 @@ class ClaudeWakeRegistry:
                 self._registrations = {}
                 return
             registration = _Registration(**item)
-            key = (registration.runtime, registration.session_ref, registration.container_ref)
+            key = _key_of(registration)
             if (
                 not self._valid_registration(
                     registration.runtime, registration.session_ref,
@@ -1256,7 +1288,8 @@ class ClaudeWakeRegistry:
             "attempted_at",
         }
         if (not required <= set(item)
-            or set(item) - required - {"recipient_endpoint_id", "admission_id", "bound_endpoint_id", "bound_scope_generation"}
+            or set(item) - required - {"recipient_endpoint_id", "admission_id", "bound_endpoint_id", "bound_scope_generation", "session_namespace"}
+            or ("session_namespace" in item and not ("bound_endpoint_id" in item and _valid_namespace(item["session_namespace"])))
             or ("admission_id" in item and not _valid(item["admission_id"], 128))
             or ("bound_endpoint_id" in item) != ("bound_scope_generation" in item)
             or ("bound_endpoint_id" in item and not (
@@ -1319,16 +1352,20 @@ class ClaudeWakeRegistry:
                 return exc.winerror == winerror.ERROR_FILE_NOT_FOUND
         except Exception:
             return False
-    def _intent_path(
-        self, runtime: str, session_ref: str, container_ref: str
-    ) -> Path | None:
-        return self._intents / _safe_session_file(
-            runtime, session_ref, container_ref
-        ) if self._intents else None
+    @staticmethod
+    def _intent_scope(intent: dict) -> tuple[str, ...] | None:
+        scope = tuple(intent.get(part) for part in _SCOPE[:3])
+        namespace = intent.get("session_namespace")
+        if not all(isinstance(part, str) for part in scope) or namespace is not None and not _valid_namespace(namespace):
+            return None
+        return _key(*scope, namespace)
+
+    def _intent_path(self, *scope: str) -> Path | None:
+        return self._intents / _safe_session_file(*scope) if self._intents else None
 
     @contextmanager
-    def _scoped_intent_lock(self, runtime: str, session_ref: str, container_ref: str):
-        path = self._intent_path(runtime, session_ref, container_ref)
+    def _scoped_intent_lock(self, *scope: str):
+        path = self._intent_path(*scope)
         lock_file = _acquire_intent_lock(path) if path is not None else None
         try:
             yield path is None or lock_file is not None
@@ -1336,10 +1373,8 @@ class ClaudeWakeRegistry:
             if lock_file is not None:
                 _release_intent_lock(lock_file)
 
-    def _read_intent_locked(
-        self, runtime: str, session_ref: str, container_ref: str
-    ) -> dict | None:
-        path = self._intent_path(runtime, session_ref, container_ref)
+    def _read_intent_locked(self, *scope: str) -> dict | None:
+        path = self._intent_path(*scope)
         raw = self._read_json(path) if path else None
         return raw if isinstance(raw, dict) else None
 
@@ -1350,14 +1385,8 @@ class ClaudeWakeRegistry:
             "socket_path": socket_path, "token": token, "idle": idle, "frame_id": frame_id,
         }.items())
 
-    def _delete_intent_locked(
-        self,
-        runtime: str,
-        session_ref: str,
-        container_ref: str,
-        expected_intent_id: str | None,
-    ) -> bool:
-        path = self._intent_path(runtime, session_ref, container_ref)
+    def _delete_intent_locked(self, *scope: str, expected_intent_id: str | None) -> bool:
+        path = self._intent_path(*scope)
         if path is None:
             return True
         raw = self._read_json(path)
@@ -1370,7 +1399,7 @@ class ClaudeWakeRegistry:
             return False
 
     def _write_canonical_locked(
-        self, registrations: dict[tuple[str, str, str], _Registration],
+        self, registrations: dict[tuple[str, ...], _Registration],
         consumers: dict[str, _Consumer] | None = None,
     ) -> bool:
         if self._canonical is None:
@@ -1379,7 +1408,7 @@ class ClaudeWakeRegistry:
         for row in rows:
             for frame_key in ("frame_id", "frame_socket", "frame_endpoint", "frame_generation"):
                 row.pop(frame_key)  # rows keep the strict legacy shape
-            for optional in ("admission_id", "bound_endpoint_id", "bound_scope_generation"):
+            for optional in ("admission_id", "bound_endpoint_id", "bound_scope_generation", "session_namespace"):
                 if row[optional] is None:
                     row.pop(optional)
         payload = {"version": 1, "registrations": rows}

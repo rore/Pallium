@@ -61,7 +61,7 @@ def test_busy_queue_recovery_stays_single_flight_and_competing_hook_blocks_overt
     from app.dependencies import recover_expired_relay_wakes
     from core.claude_wake import ClaudeWakeRegistry
     from integrations.codex.hooks import user_prompt_submit as hook
-    from tests.test_codex_wake import _CapturedWakeThread, _sqlite_wake_registry
+    from tests.test_codex_wake import _CapturedWakeThread, _profile, _sqlite_wake_registry
 
     service, desktop = register(retained)
     desktop.state = "idle"
@@ -101,7 +101,7 @@ def test_busy_queue_recovery_stays_single_flight_and_competing_hook_blocks_overt
     monkeypatch.setattr(sqlite_relay, "_now", controlled_now)
     for runtime, session in (("claude-code", "sender"), ("codex", "target")):
         assert route.post("/relay/turn", json={
-            "runtime": runtime, "session_ref": session, **scope,
+            "runtime": runtime, "session_ref": session, **scope, **_profile(runtime),
         }).status_code == 200
 
     workers = []
@@ -217,7 +217,7 @@ def test_busy_queue_recovery_stays_single_flight_and_competing_hook_blocks_overt
         f"/relay/messages/{sent['message_id']}", params=scope
     ).json()["deliveries"][0] == delivered
     assert route.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": "target", **scope,
+        "runtime": "codex", "session_ref": "target", **scope, **_profile("codex"),
     }).json()["deliveries"] == []
 
 

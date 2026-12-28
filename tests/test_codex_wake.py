@@ -80,6 +80,13 @@ def _delivery(delivery_id: str = "delivery-1", runtime: str = "codex") -> dict:
     }
 
 
+def _profile(runtime: str) -> dict:
+    """What the real Codex hook adds to its own session's requests."""
+    from integrations.codex.hooks import user_prompt_submit as hook
+
+    return {"session_namespace": hook._common.SESSION_NAMESPACE} if runtime == "codex" else {}
+
+
 def _schedule(result: dict) -> None:
     codex_wake.schedule_codex_relay_wake(result, SCOPE)
 
@@ -2873,7 +2880,7 @@ def test_no_hook_completion_preserves_delivery_until_real_hook_recovery(
             assert route.post("/relay/turn", json={
                 "runtime": runtime,
                 "session_ref": session,
-                **scope,
+                **scope, **_profile(runtime),
             }).status_code == 200
         sent = route.post("/relay/messages", json={
             "sender_runtime": "claude-code",
@@ -2900,7 +2907,6 @@ def test_no_hook_completion_preserves_delivery_until_real_hook_recovery(
     monkeypatch.setattr(codex_wake, "_codex_home", lambda: codex_home)
     monkeypatch.setattr(hook._common, "STATE_DIR", state_dir)
     monkeypatch.setattr(hook._common, "SESSIONS_DIR", state_dir / "sessions")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: scope["container_ref"])
     monkeypatch.setattr(
         hook,
@@ -2936,7 +2942,7 @@ def test_no_hook_completion_preserves_delivery_until_real_hook_recovery(
     assert delivered["destination_health"] == "active"
     assert delivered["attempts"] == 1
     final_turn = route.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": "target", **scope,
+        "runtime": "codex", "session_ref": "target", **_profile("codex"), **scope,
     })
     assert final_turn.status_code == 200, final_turn.text
     assert final_turn.json()["deliveries"] == []
@@ -3011,7 +3017,7 @@ def test_busy_queue_claims_at_hook_execution_without_stale_receipt_or_duplicate_
     monkeypatch.setattr(hook._common, "SESSIONS_DIR", state_dir / "sessions")
     for runtime, session in (("claude-code", "sender"), ("codex", "target-session")):
         assert client.post(
-            "/relay/turn", json={"runtime": runtime, "session_ref": session, **scope}
+            "/relay/turn", json={"runtime": runtime, "session_ref": session, **scope, **_profile(runtime)}
         ).status_code == 200
     sent = client.post(
         "/relay/messages",
@@ -3069,7 +3075,6 @@ def test_busy_queue_claims_at_hook_execution_without_stale_receipt_or_duplicate_
             hook.main()
         assert exited.value.code == 0
 
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: scope["container_ref"])
     monkeypatch.setattr(hook, "relay_request", relay_request)
     monkeypatch.setattr(hook._common, "relay_request", relay_request)
@@ -3190,7 +3195,6 @@ def test_busy_queue_recovery_stays_single_flight_and_competing_hook_blocks_overt
     state_dir = tmp_path / "overtaken-hook-state"
     monkeypatch.setattr(hook._common, "STATE_DIR", state_dir)
     monkeypatch.setattr(hook._common, "SESSIONS_DIR", state_dir / "sessions")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr(
         "app.dependencies.schedule_codex_relay_wake",
         codex_wake.schedule_codex_relay_wake,
@@ -3222,7 +3226,7 @@ def test_busy_queue_recovery_stays_single_flight_and_competing_hook_blocks_overt
         setup.setattr(storage, "relay_turn", initial_session)
         for runtime, session in (("claude-code", "sender"), ("codex", "target")):
             assert route.post("/relay/turn", json={
-                "runtime": runtime, "session_ref": session, **scope,
+                "runtime": runtime, "session_ref": session, **scope, **_profile(runtime),
             }).status_code == 200
     assert storage.relay_turn == native_turn and sqlite_queue.time is native_time
     assert native_time.monotonic is native_monotonic
@@ -3329,7 +3333,7 @@ def test_busy_queue_recovery_stays_single_flight_and_competing_hook_blocks_overt
         f"/relay/messages/{sent['message_id']}", params=scope
     ).json()["deliveries"][0] == delivered
     assert route.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": "target", **scope,
+        "runtime": "codex", "session_ref": "target", **_profile("codex"), **scope,
     }).json()["deliveries"] == []
 
 
@@ -3346,14 +3350,13 @@ def test_redaction_expansion_is_compacted_and_internal_wake_delivers_once(
     state_dir = tmp_path / "oversized-hook-state"
     monkeypatch.setattr(hook._common, "STATE_DIR", state_dir)
     monkeypatch.setattr(hook._common, "SESSIONS_DIR", state_dir / "sessions")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr(
         "app.dependencies.schedule_codex_relay_wake",
         lambda *_args, **_kwargs: None,
     )
     for runtime, session in (("claude-code", sender), ("codex", target)):
         assert client.post("/relay/turn", json={
-            "runtime": runtime, "session_ref": session, **scope,
+            "runtime": runtime, "session_ref": session, **scope, **_profile(runtime),
         }).status_code == 200
 
     payload = "pwd:a\n" * 2600
@@ -3420,7 +3423,6 @@ def test_actual_codex_hook_drains_bounded_backlog_and_arrival_once(
     state_dir = tmp_path / "drain-hook-state"
     monkeypatch.setattr(hook._common, "STATE_DIR", state_dir)
     monkeypatch.setattr(hook._common, "SESSIONS_DIR", state_dir / "sessions")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     scheduled = []
     monkeypatch.setattr(
         "app.dependencies.schedule_codex_relay_wake",
@@ -3428,7 +3430,7 @@ def test_actual_codex_hook_drains_bounded_backlog_and_arrival_once(
     )
     for runtime, session in (("claude-code", "drain-sender"), ("codex", "drain-target")):
         assert client.post("/relay/turn", json={
-            "runtime": runtime, "session_ref": session, **scope,
+            "runtime": runtime, "session_ref": session, **scope, **_profile(runtime),
         }).status_code == 200
 
     sent = []
@@ -3522,7 +3524,6 @@ def test_actual_codex_hook_keeps_maximum_delivery_with_notice_inside_budget(
     state_dir = tmp_path / "maximum-hook-state"
     monkeypatch.setattr(hook._common, "STATE_DIR", state_dir)
     monkeypatch.setattr(hook._common, "SESSIONS_DIR", state_dir / "sessions")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr("app.dependencies.schedule_codex_relay_wake", lambda *_args, **_kwargs: None)
 
     sender = "s" * 255
@@ -3535,7 +3536,7 @@ def test_actual_codex_hook_keeps_maximum_delivery_with_notice_inside_budget(
             assert client.post("/relay/turn", json={
                 "runtime": runtime,
                 "session_ref": session,
-                **scope,
+                **scope, **_profile(runtime),
             }).status_code == 200
     assert sqlite_queue.time is native_queue_time
 
@@ -3551,7 +3552,7 @@ def test_actual_codex_hook_keeps_maximum_delivery_with_notice_inside_budget(
     parent_claim = client.post("/relay/turn", json={
         "runtime": "codex",
         "session_ref": target,
-        "max_messages": 1,
+        **_profile("codex"), "max_messages": 1,
         **scope,
     }).json()["deliveries"][0]
     assert client.post("/relay/deliveries/ack", json={
@@ -4778,7 +4779,7 @@ def _observe_recovered_hook(monkeypatch, hook, evidence):
         for namespace, name, boundary in (
             (hook, "relay_turn", "turn"), (hook, "format_relay", "format"),
             (hook._common, "_acquire_session_lock", "lock"),
-            (hook._common, "_write_session_state_locked", "state_write"),
+            (hook._common, "_update_session_state", "state_write"),
         ):
             spies.setattr(namespace, name, observe(getattr(namespace, name), boundary))
         yield
@@ -4801,19 +4802,19 @@ def test_recovered_hook_evidence_preserves_calls_and_restores_spies(monkeypatch,
     acquire = MagicMock(return_value=lock)
     write = MagicMock(return_value=True)
     hook = SimpleNamespace(relay_turn=turn, format_relay=formatting, _common=SimpleNamespace(
-        _acquire_session_lock=acquire, _write_session_state_locked=write,
+        _acquire_session_lock=acquire, _update_session_state=write,
     ))
     with pytest.raises(RuntimeError) as failure:
         with _observe_recovered_hook(monkeypatch, hook, evidence):
             assert hook.relay_turn(timeout=1.5) is result
             assert hook._common._acquire_session_lock(timeout=1.5) is lock
-            assert hook._common._write_session_state_locked() is True
+            assert hook._common._update_session_state() is True
             assert hook.format_relay() is formatted
             hook.relay_turn()
     assert failure.value is error
     assert hook.relay_turn is turn and hook.format_relay is formatting
     assert hook._common._acquire_session_lock is acquire
-    assert hook._common._write_session_state_locked is write
+    assert hook._common._update_session_state is write
     assert turn.call_count == 2 and all(mock.call_count == 1 for mock in (formatting, acquire, write))
     assert "fixture-" not in repr(evidence) and fixture_item not in repr(evidence)
     if recording_fails:
@@ -4882,7 +4883,7 @@ def test_crash_after_claim_rewakes_and_actual_codex_hook_delivers_once(
         "runtime": "claude-code", "session_ref": "sender", **SCOPE,
     }).status_code == 200
     assert route.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": "crash-target", **SCOPE,
+        "runtime": "codex", "session_ref": "crash-target", **_profile("codex"), **SCOPE,
     }).status_code == 200
     sent_response = route.post("/relay/messages", json={
         "sender_runtime": "claude-code",
@@ -4906,7 +4907,6 @@ def test_crash_after_claim_rewakes_and_actual_codex_hook_delivers_once(
     state_dir = tmp_path / "timeout-hook-state"
     monkeypatch.setattr(hook._common, "STATE_DIR", state_dir)
     monkeypatch.setattr(hook._common, "SESSIONS_DIR", state_dir / "sessions")
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: SCOPE["container_ref"])
     monkeypatch.setattr(
         hook,
@@ -5050,7 +5050,7 @@ def test_crash_after_claim_rewakes_and_actual_codex_hook_delivers_once(
     )
     assert len(native_prompts) == 2
     assert relay.turn(
-        runtime="codex", session_ref="crash-target", **SCOPE
+        runtime="codex", session_ref="crash-target", **SCOPE, **_profile("codex")
     )["deliveries"] == []
 
 
@@ -5106,7 +5106,7 @@ def test_late_exact_hook_claim_is_correlated_before_expired_wake_sweep(
     route = TestClient(app)
     for runtime, session in (("claude-code", "sender"), ("codex", "late-target")):
         assert route.post("/relay/turn", json={
-            "runtime": runtime, "session_ref": session, **SCOPE,
+            "runtime": runtime, "session_ref": session, **SCOPE, **_profile(runtime),
         }).status_code == 200
     sent = route.post("/relay/messages", json={
         "sender_runtime": "claude-code", "sender_session_ref": "sender",
@@ -5169,7 +5169,6 @@ def test_late_exact_hook_claim_is_correlated_before_expired_wake_sweep(
         "cwd": str(tmp_path), "session_id": "late-target",
         "prompt": codex_wake._wake_prompt(first_id),
     })
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda *_: ([], 0))
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: SCOPE["container_ref"])
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(hook, "discover_work_refs", lambda *_: hook._common.WorkRefDiscovery())
@@ -5259,7 +5258,7 @@ def test_pending_and_expired_codex_work_rewakes_after_real_app_restart(
     with TestClient(create_app(config), client=("127.0.0.1", 50000)) as http_a:
         relay = RelayService(http_a.app.state.pallium_service._storage)
         relay.turn(runtime="claude-code", session_ref="sender", **SCOPE)
-        relay.turn(runtime="codex", session_ref="restart-target", **SCOPE)
+        relay.turn(runtime="codex", session_ref="restart-target", **SCOPE, **_profile("codex"))
         sent = relay.send(
             sender_runtime="claude-code",
             sender_session_ref="sender",
@@ -5268,10 +5267,10 @@ def test_pending_and_expired_codex_work_rewakes_after_real_app_restart(
             **SCOPE,
         )
         claimed = relay.turn(
-            runtime="codex", session_ref="restart-target", **SCOPE
+            runtime="codex", session_ref="restart-target", **SCOPE, **_profile("codex")
         )["deliveries"][0]
         assert claimed["delivery_id"] == sent["deliveries"][0]["delivery_id"]
-        relay.turn(runtime="codex", session_ref="pending-target", **SCOPE)
+        relay.turn(runtime="codex", session_ref="pending-target", **SCOPE, **_profile("codex"))
         pending = relay.send(
             sender_runtime="claude-code",
             sender_session_ref="sender",
@@ -5309,7 +5308,6 @@ def test_pending_and_expired_codex_work_rewakes_after_real_app_restart(
         state_dir = tmp_path / "restart-hook-state"
         monkeypatch.setattr(hook._common, "STATE_DIR", state_dir)
         monkeypatch.setattr(hook._common, "SESSIONS_DIR", state_dir / "sessions")
-        monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda _: ([], 0))
         monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: SCOPE["container_ref"])
         monkeypatch.setattr(
             hook,
@@ -5358,7 +5356,7 @@ def test_pending_and_expired_codex_work_rewakes_after_real_app_restart(
         assert pending_delivered["attempts"] == 1
         wake_calls.clear()
         assert relay.turn(
-            runtime="codex", session_ref="restart-target", **SCOPE
+            runtime="codex", session_ref="restart-target", **SCOPE, **_profile("codex")
         )["deliveries"] == []
         assert wake_calls == []
 

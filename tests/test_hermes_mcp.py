@@ -32,6 +32,7 @@ from app.mcp.hermes import HERMES_MEMORY_TOOLS, HERMES_TOOLS, _read_identity, cr
 from app.mcp.server import create_server
 from integrations.hermes.mcp_bridge import RelayMcpBridge
 from tests.test_hermes_relay_plugin import (
+    WHO,
     SCOPE,
     _admit_plugin_wake,
     _await as _plugin_await,
@@ -100,7 +101,7 @@ async def _exercise_stdio(base_url: str, *, peer_endpoint: str, reply_delivery: 
             "--base-url", base_url,
             "--container-ref", "git:test/hermes",
             "--actor-ref", "hermes-test-actor",
-            "--visibility", "private",
+            "--visibility", "private", "--session-namespace", "a" * 64,
         ],
         env=env,
     )
@@ -238,6 +239,7 @@ def test_dedicated_hermes_stdio_binds_identity_and_reuses_relay_tools(client) ->
     def register(runtime: str, session_ref: str) -> dict:
         response = client.post("/relay/turn", json={
             "runtime": runtime, "session_ref": session_ref, **scope,
+            **({"session_namespace": "a" * 64} if runtime == "hermes" else {}),
         })
         assert response.status_code == 200, response.text
         return response.json()["session"]
@@ -255,7 +257,7 @@ def test_dedicated_hermes_stdio_binds_identity_and_reuses_relay_tools(client) ->
     })
     assert incoming.status_code == 200, incoming.text
     delivered = client.post("/relay/turn", json={
-        "runtime": "hermes", "session_ref": "session-a",
+        "runtime": "hermes", "session_ref": "session-a", "session_namespace": "a" * 64,
         "max_chars": 2400, "max_messages": 1, **scope,
     })
     assert delivered.status_code == 200, delivered.text
@@ -481,7 +483,7 @@ def joined_bridge_recovery_context(client, monkeypatch):
 
     def create(scope, *, memory_enabled=False):
         return Bridge(
-            python=os.sys.executable, repo=str(Path(__file__).resolve().parents[1]),
+            session_namespace="a" * 64, python=os.sys.executable, repo=str(Path(__file__).resolve().parents[1]),
             base_url=f"http://127.0.0.1:{server.server_port}",
             container_ref=scope, actor_ref="bridge-test-actor", visibility="private",
             memory_enabled=memory_enabled,
@@ -551,7 +553,7 @@ def test_bridge_transport_failure_after_commit_is_not_replayed_and_next_call_rec
     # Recipient explicitly doubles as the later caller. Address does not register.
     for session in (sender, recipient):
         registered = client.post("/relay/turn", json={
-            "runtime": "hermes", "session_ref": session, "max_messages": 0, **scope,
+            "runtime": "hermes", "session_ref": session, "session_namespace": "a" * 64, "max_messages": 0, **scope,
         })
         assert registered.status_code == 200, "Normal endpoint registration failed; not behavioral RED"
         endpoints[session] = registered.json()["session"]["endpoint_id"]
@@ -636,7 +638,7 @@ def _bridge_lifecycle_case(client, joined, *, memory_enabled=False):
     endpoints = {}
     for identity in identities:
         response = client.post("/relay/turn", json={
-            "runtime": "hermes", "session_ref": identity, "max_messages": 0, **scope,
+            "runtime": "hermes", "session_ref": identity, "session_namespace": "a" * 64, "max_messages": 0, **scope,
         })
         assert response.status_code == 200, response.text
         endpoints[identity] = response.json()["session"]["endpoint_id"]
@@ -786,7 +788,7 @@ def test_bridge_healthy_refusals_and_invalid_bindings_do_not_reconnect_e2e(
     assert "error" in missing
     maximum = "调用" * 127 + "é"
     assert len(maximum) == 255
-    registered = client.post("/relay/turn", json={"runtime": "hermes", "session_ref": maximum, "max_messages": 0, **scope})
+    registered = client.post("/relay/turn", json={"runtime": "hermes", "session_ref": maximum, "session_namespace": "a" * 64, "max_messages": 0, **scope})
     assert registered.status_code == 200
     for identity in (maximum, identities[0], identities[1]):
         assert _bridge_address(bridge, identity)["session_ref"] == identity
@@ -1000,12 +1002,12 @@ def test_bridge_recovery_snapshots_private_reply_before_waiting_e2e(
     joined = joined_bridge_recovery_context
     bridge, scope, identities, endpoints = _bridge_lifecycle_case(client, joined)
     sent = client.post("/relay/messages", json={
-        "sender_runtime": "hermes", "sender_session_ref": identities[0],
+        "sender_runtime": "hermes", "sender_session_ref": identities[0], "session_namespace": "a" * 64,
         "recipient": endpoints[identities[1]], "payload": "question", **scope,
     })
     assert sent.status_code == 200
     received = client.post("/relay/turn", json={
-        "runtime": "hermes", "session_ref": identities[1], "max_messages": 1, **scope,
+        "runtime": "hermes", "session_ref": identities[1], "session_namespace": "a" * 64, "max_messages": 1, **scope,
     })
     assert received.status_code == 200 and len(received.json()["deliveries"]) == 1
     delivery = received.json()["deliveries"][0]
@@ -1641,7 +1643,7 @@ def test_hook_mcp_reply_trusted_gates_precede_message_errors_e2e(
         expected = "Pallium session is not registered by this host"
     elif scenario == "inactive":
         response = client.post("/relay/sessions/close", json={
-            "runtime": "hermes", "session_ref": joined.session, **SCOPE,
+            "runtime": "hermes", "session_ref": joined.session, **SCOPE, **WHO,
         })
         assert response.status_code == 200, response.text
         expected = "Pallium current session is inactive or changed"
@@ -2041,6 +2043,7 @@ def test_hermes_memory_catalog_is_explicitly_opt_in() -> None:
         "base_url": "http://127.0.0.1:19836",
         "container_ref": "git:test/hermes",
         "actor_ref": "hermes-test-actor",
+        "session_namespace": "a" * 64,
     }
     off = {tool.name for tool in asyncio.run(create_hermes_server(**kwargs).list_tools())}
     on = {tool.name for tool in asyncio.run(create_hermes_server(**kwargs, memory_enabled=True).list_tools())}
@@ -2085,7 +2088,7 @@ async def _exercise_memory_stdio(base_url: str, *, source_item_id: str, visible_
         command=os.sys.executable,
         args=["-m", "app.mcp.hermes", "--base-url", base_url,
               "--container-ref", "git:test/hermes", "--actor-ref", "hermes-test-actor",
-              "--visibility", "private", "--memory-enabled"],
+              "--visibility", "private", "--session-namespace", "a" * 64, "--memory-enabled"],
         env=env,
     )
     async with stdio_client(params) as (read, write):
@@ -2263,7 +2266,7 @@ async def _exercise_hermes_memory_lifecycle(
         args=[
             "-m", "app.mcp.hermes", "--base-url", base_url,
             "--container-ref", "git:test/hermes", "--actor-ref", "hermes-test-actor",
-            "--visibility", "private", "--memory-enabled",
+            "--visibility", "private", "--session-namespace", "a" * 64, "--memory-enabled",
         ],
         env=env,
     )
@@ -2373,6 +2376,7 @@ def test_hermes_server_rejects_non_private_loopback_topology(base_url: str) -> N
             container_ref="git:test/hermes",
             actor_ref="hermes-test-actor",
             visibility="private",
+            session_namespace="a" * 64,
         )
 
 
@@ -2388,6 +2392,7 @@ def test_hermes_server_rejects_invalid_fixed_scope(actor_ref: str, visibility: s
             container_ref="git:test/hermes",
             actor_ref=actor_ref,
             visibility=visibility,
+            session_namespace="a" * 64,
         )
 
 
@@ -2438,7 +2443,7 @@ async def _exercise_history_stdio(base_url: str, *, expected_ids: dict[str, str]
             "--base-url", base_url,
             "--container-ref", "git:test/hermes",
             "--actor-ref", "hermes-test-actor",
-            "--visibility", "private",
+            "--visibility", "private", "--session-namespace", "a" * 64,
         ],
         env=env,
     )
@@ -2676,7 +2681,7 @@ async def _exercise_history_pages(
         command=os.sys.executable,
         args=["-m", "app.mcp.hermes", "--base-url", base_url,
               "--container-ref", "git:test/hermes", "--actor-ref", "hermes-test-actor",
-              "--visibility", "private"],
+              "--visibility", "private", "--session-namespace", "a" * 64],
         env=env,
     )
     async with stdio_client(params) as (read, write):
