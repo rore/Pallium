@@ -39,7 +39,7 @@ An ordinary hook turn waits 0.75 s. When the service takes longer, it still clai
 The hook and the service run on the same machine and share its clock.
 
 **Plan:**
-In `relay_request`, add `claim_expires_at_ms` to a turn that reads mail. Its value is now plus the time this request may still wait, so a shorter hook budget gives an earlier expiry. Leave out exact Codex wakes, which set it themselves, and requests with `max_chars` 1, which read no mail.
+In `relay_request`, add `claim_expires_at_ms` to a turn that reads mail. Its value is now plus the time this request may still wait, so a shorter hook budget gives an earlier expiry. The clock is read before the remaining time, so a stalled read cannot move the expiry past the hook's own limit. Leave out exact Codex wakes, which set it themselves, and requests with `max_chars` 1, which read no mail.
 
 **Verification plan:**
 - Late turn → the real Claude prompt, Claude stop and Codex prompt hooks run against an isolated service. It is delayed once before the claim and once at the final write. The mail must be pending with no attempt, then delivered once by the next run, followed by a second message.
@@ -47,7 +47,7 @@ In `relay_request`, add `claim_expires_at_ms` to a turn that reads mail. Its val
 - Other hook behaviour → the existing hook, exact wake, saved move and mailbox tests.
 
 **Plan review:**
-Agent technical review: independent architect, technical YES on 2026-12-28 for this change on a separate branch, limited to late claims.
+Agent technical review: independent architect, technical YES on 2026-12-28 for this change on a separate branch, limited to late claims. The review of the first version asked for the clock to be read before the remaining time, and for the marked Claude wake and the saved move to stay in the tests. The corrected version still needs review.
 
 **Approvals:**
 No High-risk approval required.
@@ -59,7 +59,7 @@ No High-risk approval required.
 
 ## Evidence
 
-All eight new tests pass with the change. All eight fail with the hooks from main: in the six runs with real hooks, the mail is left claimed with one attempt.
+All 11 new tests pass with the change, and all 11 fail with the hooks from main. Nine of them run real hooks. They include a marked Claude wake with its 3 s limit, and a saved mailbox move, which stays saved after the late turn and is then made once. The clock test also fails with the first version of this change.
 
 ## Not covered
 
