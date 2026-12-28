@@ -43,6 +43,7 @@ Exact notice, no payload or tokens, one ACK and idle settlement → V2 singleton
 Malformed or mismatched metadata cannot authorize a claim → V2 singleton fixture negative controls.
 Stored legacy wake recovery and ordinary pickup → existing V2 plugin controls.
 Whole-change application validation → full off-machine application suite selected by `scripts/test-plan.py`, with the repository's required CI checks before merge.
+Outside-page proof reads and late poll custody → `test_compacted_admitted_wake_uses_exact_stock_page` positive and delayed-poll cases.
 
 **Plan review:**
 Agent technical review: independent plan review on `9a6c1c6e`, GO with explicit missing/malformed marker, legacy and custody coverage. Text and metadata must agree at each authority-bearing check. Legacy text alone confers no authority. Native host retention still needs qualification.
@@ -59,6 +60,8 @@ Not required at this risk level.
 
 The reservation-derived ID is now visible in the native notice. The plugin checks its agreement with metadata before using the notice in an exact custody path. New malformed notices cannot fall through to ordinary pickup. Stored bare notices retain their existing exact recognition.
 
+The compacted-history fixture counts the two proof reads when the first terminal request is dispatched. A companion holds a real admitted, nonterminal poll response until after settlement, releases it, and observes a fresh poll return no wake. The original one-prompt, one-ACK, and exact terminal checks still apply; the companion also counts rejected terminal attempts.
+
 ## Evidence
 
 - Production read-only incident check: the failed reply and trace used an ID different from OpenCode's recorded wake. The real delivery traced as `delivered/1`. No cross-service mismatch or lost mail was established.
@@ -67,6 +70,8 @@ The reservation-derived ID is now visible in the native notice. The plugin check
 - Isolated stock OpenCode 2.6.7 passed the issue-gate, unattended wake, quiet successor, and host restart journey. The final run passed in 83.66 seconds: the test extracted the exact ID from the native notice, traced it via the Relay API, and replied using the same ID without a receipt. The reply linked to the original message. The wake reached one durable ACK and its first successful native idle.
 - Two real-HTTP continuation controls failed at promotion/admission in the first candidate run; the same tests failed at the same assertions on unchanged `9a6c1c6e`. No assertions were weakened.
 - The first package-wide Node run used the wrong working directory. From `integrations/opencode`, the broader run reached the fresh-supersession group but timed out after six minutes with no final summary. The next fresh-supersession test passed alone. The V1 in-flight retry test timed out both in the candidate's common/V1 run and when run alone on unchanged `9a6c1c6e`.
+- [Off-machine CI 52258400762](https://github.com/rore/Pallium/actions/runs/52258400762) tested `254d1fab` on `b0b348bd`. Linux 3.12 and Windows smoke passed. Linux 3.13 had 10,369 passes and one failure in `test_compacted_admitted_wake_uses_exact_stock_page[o-success]`: three exact reads rather than two. The architect reproduced that count on both base and candidate by holding a pre-terminal poll response until after settlement. Both reproductions kept one prompt, one durable ACK, and one terminal for the exact delivery. The hosted run did not capture response order. Both full Windows jobs were still running when this failure was recorded.
+- The corrected fixture passed all six focused real-HTTP cases (`o-success`, `o-244`, `o-late-poll`, `o-exact-wrong`, `o-no-idle`, `o-changed`) in 25.30 seconds using temporary profiles, disposable SQLite, and a fixture-owned loopback listener. After making the pre-terminal tick robust to an in-flight poll, `o-late-poll` passed again in 5.90 seconds. Full validation of the corrected revision is pending.
 
 ## Result review
 
@@ -74,4 +79,4 @@ Agent technical review: independent source review against `9a6c1c6e`, GO; no aut
 Reviewed revision: the five implementation and test files on `fix/opencode-wake-delivery-id` against `9a6c1c6e`.
 Verification adequacy: focused V2 controls and real isolated native witness verify the changed behavior. Full application validation remains a pre-publication gate.
 
-The task owner directed completion through merge. Preserve the reviewed files in an exact local commit for off-machine validation. The architect is checking the isolated validation route. The installed environment is outside this task.
+The task owner directed completion through merge. The five reviewed files are unchanged between `9f00727d` and `254d1fab`. The architect approved the test-only correction plan; exact-result review and full off-machine validation are pending. Classify the existing Windows results before dispatching the corrected revision. The installed environment is outside this task.
