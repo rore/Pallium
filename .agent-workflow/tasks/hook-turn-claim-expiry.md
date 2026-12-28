@@ -47,15 +47,23 @@ In `relay_request`, add `claim_expires_at_ms` to a turn that reads mail. Its val
 - Other hook behaviour → the existing hook, exact wake, saved move and mailbox tests.
 
 **Plan review:**
-Agent technical review: independent architect, technical YES on 2026-12-28 for this change on a separate branch, limited to late claims. The review of the first version asked for the clock to be read before the remaining time, and for the marked Claude wake and the saved move to stay in the tests. The corrected version still needs review.
+Agent technical review: independent architect, technical YES on 2026-12-28 for this change on a separate branch, limited to late claims. The review of the first version asked for the clock to be read before the remaining time, and for the marked Claude wake and the saved move to stay in the tests. The corrected version passed. The review asked for one more test change: the clock test uses a virtual clock instead of a real sleep.
 
 **Approvals:**
 No High-risk approval required.
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: independent architect, Technical PASS on 2026-12-28 for late claims only. The reviewer ran separate clock checks and reused the marked wake and saved move checks.
+
+Reviewed revision: fc4390f937e2dc4da67fcd60adca39ade7ae03e9. After it, only this record and the clock test changed, as the review asked.
+
+Verification adequacy: real hook scripts run against an isolated service that answers too late, at two points, for both runtimes. The clock test uses a virtual clock, so machine load cannot change its result.
 
 ## Evidence
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event
@@ -177,12 +178,17 @@ def test_only_a_turn_that_reads_mail_says_how_long_its_hook_waits(monkeypatch, r
     assert 740 <= expiry(max_chars=0) <= 1000  # No limit still reads mail.
     assert 140 <= expiry(max_chars=2000, deadline=common.HookDeadline(time.monotonic() + .2)) <= 200
     # A clock read that stalls uses up the budget. It never moves the expiry past the hook's own deadline.
-    real, deadline = time.time, common.HookDeadline(time.monotonic() + .2)
-    latest = real() + .2
-    with monkeypatch.context() as stalled:
-        stalled.setattr(common.time, "time", lambda: (time.sleep(.15), real())[1])
-        common.relay_request("POST", "/relay/turn", {"runtime": runtime, "max_chars": 2000}, timeout=.75, deadline=deadline)
-    assert bodies.pop()["claim_expires_at_ms"] <= latest * 1000 + 5
+    elapsed = [0.0]
+
+    def stalled():
+        elapsed[0] += .15
+        return 1000 + elapsed[0]
+
+    with monkeypatch.context() as virtual:
+        virtual.setattr(common, "time", SimpleNamespace(time=stalled, monotonic=lambda: elapsed[0]))
+        common.relay_request("POST", "/relay/turn", {"runtime": runtime, "max_chars": 2000}, timeout=.75,
+                             deadline=common.HookDeadline(.2, clock=lambda: elapsed[0]))
+    assert 1_000_150 <= bodies.pop()["claim_expires_at_ms"] <= 1_000_200
     # A saved move and a registration read no mail; an exact Codex wake already says it.
     assert expiry(max_chars=1, previous_endpoint_id="relay-session-x") is None
     assert expiry(max_chars=2000, wake_delivery_id="relay-delivery-" + "0" * 32) is None
