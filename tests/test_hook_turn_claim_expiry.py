@@ -168,27 +168,27 @@ def test_only_a_turn_that_reads_mail_says_how_long_its_hook_waits(monkeypatch, r
 
     monkeypatch.setattr(common, "_urlopen", lambda request, timeout: bodies.append(json.loads(request.data)) or Answer())
 
-    def expiry(path="/relay/turn", deadline=None, **body):
-        began = time.time() * 1000
-        common.relay_request("POST", path, {"runtime": runtime, **body}, timeout=.75, deadline=deadline)
-        sent = bodies.pop().get("claim_expires_at_ms")
-        return None if sent is None else sent - began
+    elapsed, stall = [0.0], [0.0]  # A virtual clock, so the machine's load cannot change a result.
 
-    assert 740 <= expiry(max_chars=2000) <= 1000
-    assert 740 <= expiry(max_chars=0) <= 1000  # No limit still reads mail.
-    assert 140 <= expiry(max_chars=2000, deadline=common.HookDeadline(time.monotonic() + .2)) <= 200
-    # A clock read that stalls uses up the budget. It never moves the expiry past the hook's own deadline.
-    elapsed = [0.0]
-
-    def stalled():
-        elapsed[0] += .15
+    def read():
+        elapsed[0] += stall[0]
         return 1000 + elapsed[0]
 
-    with monkeypatch.context() as virtual:
-        virtual.setattr(common, "time", SimpleNamespace(time=stalled, monotonic=lambda: elapsed[0]))
-        common.relay_request("POST", "/relay/turn", {"runtime": runtime, "max_chars": 2000}, timeout=.75,
-                             deadline=common.HookDeadline(.2, clock=lambda: elapsed[0]))
-    assert 1_000_150 <= bodies.pop()["claim_expires_at_ms"] <= 1_000_200
+    monkeypatch.setattr(common, "time", SimpleNamespace(time=read, monotonic=lambda: elapsed[0]))
+
+    def expiry(path="/relay/turn", budget=None, **body):
+        elapsed[0] = 0.0
+        deadline = None if budget is None else common.HookDeadline(budget, clock=lambda: elapsed[0])
+        common.relay_request("POST", path, {"runtime": runtime, **body}, timeout=.75, deadline=deadline)
+        return bodies.pop().get("claim_expires_at_ms")
+
+    assert expiry(max_chars=2000) == 1_000_750
+    assert expiry(max_chars=0) == 1_000_750  # No limit still reads mail.
+    assert expiry(max_chars=2000, budget=.2) == 1_000_200
+    # A clock read that stalls uses up the budget. It never moves the expiry past the hook's own deadline.
+    stall[0] = .15
+    assert 1_000_150 <= expiry(max_chars=2000, budget=.2) <= 1_000_200
+    stall[0] = 0.0
     # A saved move and a registration read no mail; an exact Codex wake already says it.
     assert expiry(max_chars=1, previous_endpoint_id="relay-session-x") is None
     assert expiry(max_chars=2000, wake_delivery_id="relay-delivery-" + "0" * 32) is None

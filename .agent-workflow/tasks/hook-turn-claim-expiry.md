@@ -63,7 +63,7 @@ Agent technical review: independent architect, Technical PASS on 2026-12-28 for 
 
 Reviewed revision: fc4390f937e2dc4da67fcd60adca39ade7ae03e9. After it, only this record and the clock test changed, as the review asked.
 
-Verification adequacy: real hook scripts run against an isolated service that answers too late, at two points, for both runtimes. The clock test uses a virtual clock, so machine load cannot change its result.
+Verification adequacy: real hook scripts run against an isolated service that answers too late, at two points, for both runtimes. The clock test uses a virtual clock for every expiry it checks, so machine load cannot change its result. The last two of those checks moved to it after the pull request review.
 
 ## Evidence
 
