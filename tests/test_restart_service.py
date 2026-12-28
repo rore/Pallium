@@ -80,11 +80,14 @@ function Stop-Process {
 
 $script:TaskkillCalls = 0
 $global:SupervisorAlive = $true
+$global:Killed = @()
+$global:Enumerations = 0
 $global:ApiPid = 6161
 function taskkill {
     param([Parameter(ValueFromRemainingArguments = $true)]$Arguments)
     $script:TaskkillCalls++
     Log-Call ("taskkill " + ($Arguments -join " "))
+    $global:Killed += [int]$Arguments[-1]
     if ($env:RW010_SCENARIO -in "supervisor_respawns", "supervisor_will_not_die") {
         # The real behavior: a dying child makes /T fail for its parent, which then stays alive.
         $failed = $Arguments -contains 5151 -and ($Arguments -contains "/T" -or $env:RW010_SCENARIO -eq "supervisor_will_not_die")
@@ -124,6 +127,10 @@ function Get-NetTCPConnection {
         if ($global:ApiPid) { return [pscustomobject]@{ OwningProcess = $global:ApiPid } }
         return $null
     }
+    if ($env:RW010_SCENARIO -eq "listener_unknown" -and $script:NetTcpCalls -gt 1) { throw "simulated listener failure" }
+    if ($env:RW016_PID -and $env:RW010_SCENARIO -ne "stale_pid_file" -and $script:NetTcpCalls -eq 1) {
+        return [pscustomobject]@{ OwningProcess = [int]$env:RW016_PID }
+    }
     if ($env:RW010_SCENARIO -eq "slow_exit" -and $script:NetTcpCalls -lt 5) {
         return [pscustomobject]@{ OwningProcess = 6161 }
     }
@@ -155,11 +162,14 @@ function Get-CimInstance {
         if ($global:SupervisorAlive -and (-not $Filter -or $Filter -like "*app.run service run*")) { return $supervisor }
         return @()
     }
-    if ($env:RW010_SCENARIO -eq "slow_exit" -and -not $Filter -and $script:NetTcpCalls -lt 6) { return $supervisor }
-    if ($env:RW016_PID -and $env:RW010_SCENARIO -ne "stale_pid_file" -and $Filter -like "*app.run service run*") {
-        $supervisor.ProcessId = [int]$env:RW016_PID
+    if (-not $Filter) { $global:Enumerations++ }
+    if ($env:RW010_SCENARIO -eq "slow_exit" -and -not $Filter -and $global:Enumerations -lt 4) { return $supervisor }
+    if ($env:RW010_SUPERVISOR -and -not $Filter -and $global:Killed -notcontains 5151) {
+        $supervisor.CommandLine = $env:RW010_SUPERVISOR
+        if ($env:RW010_TASK_SHAPE -eq "legacy") { $supervisor.ExecutablePath = $env:RW010_PYTHON.Replace("python.exe", "pythonw.exe") }
         return $supervisor
     }
+    if ($env:RW010_SCENARIO -eq "one_failed_check" -and $global:Enumerations -eq 1) { throw "simulated busy moment" }
     if ($env:RW010_SCENARIO -eq "enumeration_failure" -and -not $Filter) {
         throw "simulated process enumeration failure"
     }
@@ -169,24 +179,13 @@ function Get-CimInstance {
     if ($env:RW010_SCENARIO -eq "redirected_worker_survivor" -and (-not $Filter -or $Filter -like "*app.processor*")) {
         return [pscustomobject]@{ ProcessId = 8484; ParentProcessId = 1; Name = "python.exe"; ExecutablePath = $env:RW010_NATIVE_PYTHON; CommandLine = ('"' + $env:RW010_PYTHON + '" -m app.processor --processor-id orphan') }
     }
-    if ($env:RW010_SCENARIO -eq "canonical_survivor" -and $Filter -like "*app.run service run*") {
+    if ($env:RW010_SCENARIO -eq "canonical_survivor" -and -not $Filter) {
+        $line = "python -m app.run service run --port {0} --home `"`"$env:RW010_SERVICE_HOME`"`""
         return @(
-            [pscustomobject]@{
-                ProcessId = 4242
-                Name = "python.exe"
-                ExecutablePath = $env:RW010_PYTHON
-                CommandLine = "python -m app.run service run --port 2198 --home `"`"$env:RW010_SERVICE_HOME`"`""
-            },
-            [pscustomobject]@{
-                ProcessId = 4343
-                Name = "python.exe"
-                ExecutablePath = $env:RW010_PYTHON
-                CommandLine = "python -m app.run service run --port 21987 --home `"`"$env:RW010_SERVICE_HOME`"`""
-            }
-        )
-    }
-    if ($env:RW010_SCENARIO -eq "canonical_survivor" -and $Filter -like "*app.run mcp*") {
-        return [pscustomobject]@{ ProcessId = 9999; Name = "python.exe" }
+            [pscustomobject]@{ ProcessId = 4242; Name = "python.exe"; ExecutablePath = $env:RW010_PYTHON; CommandLine = $line -f 2198 },
+            [pscustomobject]@{ ProcessId = 4343; Name = "python.exe"; ExecutablePath = $env:RW010_PYTHON; CommandLine = $line -f 21987 },
+            [pscustomobject]@{ ProcessId = 9999; Name = "python.exe"; ExecutablePath = $env:RW010_PYTHON; CommandLine = "python -m app.run mcp" }
+        ) | Where-Object { $global:Killed -notcontains $_.ProcessId }
     }
     return @()
 }
@@ -275,6 +274,8 @@ def _run_restart(
     working_directory: Path | None = None,
     service_home: Path | None = None,
     pid_file_value: int | None = None,
+    listener_pid: int | None = None,
+    supervisor: str | None = None,
     readiness_timeout_seconds: float = 2.0,
     stop_only: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
@@ -362,7 +363,8 @@ def _run_restart(
             if task_shape == "invalid_workdir"
             else str(working_directory or tmp_path)
         ),
-        RW016_PID="" if pid_file_value is None else str(pid_file_value),
+        RW016_PID=str(pid_file_value or listener_pid or ""),
+        RW010_SUPERVISOR=supervisor or "",
         RW010_READINESS_TIMEOUT_SECONDS=str(readiness_timeout_seconds),
         RW010_STOP_ONLY="1" if stop_only else "0",
     )
@@ -505,7 +507,7 @@ def test_canonical_unicode_home_controls_pid_cleanup_and_failure_log(tmp_path: P
         tmp_path,
         "start_failure",
         service_home=service_home,
-        pid_file_value=5151,
+        listener_pid=5151,
     )
 
     output = _assert_failure(result)
@@ -552,7 +554,7 @@ def test_partial_taskkill_error_continues_cleanup_and_restarts(tmp_path: Path) -
     result, calls = _run_restart(
         tmp_path,
         "partial_taskkill",
-        pid_file_value=5151,
+        listener_pid=5151,
     )
 
     assert result.returncode == 0, _output(result)
@@ -566,7 +568,7 @@ def test_nonzero_taskkill_error_continues_cleanup_and_restarts(tmp_path: Path) -
     result, calls = _run_restart(
         tmp_path,
         "nonzero_taskkill",
-        pid_file_value=5151,
+        listener_pid=5151,
     )
 
     assert result.returncode == 0, _output(result)
@@ -587,8 +589,60 @@ def test_the_supervisor_is_stopped_first_so_it_cannot_start_a_new_api(tmp_path: 
 def test_a_supervisor_that_cannot_be_stopped_is_an_error_and_starts_nothing(tmp_path: Path) -> None:
     result, calls = _run_restart(tmp_path, "supervisor_will_not_die")
 
-    assert "still listening" in _assert_failure(result)
+    assert "nothing else was stopped; PID(s): 5151" in _assert_failure(result)
+    assert not any("6161" in call for call in calls), "its API is left alone, or it would start another"
     assert "Start-ScheduledTask" not in calls
+
+
+@pytest.mark.parametrize("quote", ['"', ""])
+@pytest.mark.parametrize("port,suffix,ours", [
+    (21987, "", True), (21987, "-other", False), (21987, " other", False), (21987, r"\sub", False), (2198, "", False),
+])
+def test_only_the_supervisor_of_this_exact_home_and_port_is_stopped(tmp_path: Path, quote, port, suffix, ours) -> None:
+    if suffix == " other" and not quote:
+        pytest.skip("a path with a space is always quoted")
+    line = f"python -m app.run service run --port {port} --home {quote}{tmp_path / 'service-home'}{suffix}{quote}"
+    result, calls = _run_restart(tmp_path, "ready", supervisor=line)
+
+    assert result.returncode == 0, _output(result)
+    assert ("taskkill /F /PID 5151" in calls) is ours
+
+
+@pytest.mark.parametrize("stop_only", [True, False])
+@pytest.mark.parametrize("name,ours", [("service_launcher.py", True), ("other_launcher.py", False)])
+def test_a_legacy_launcher_is_found_by_its_exact_path(tmp_path: Path, name, ours, stop_only) -> None:
+    line = f'pythonw.exe "{tmp_path / name}"'
+    result, calls = _run_restart(tmp_path, "ready", task_shape="legacy", supervisor=line, stop_only=stop_only)
+
+    assert result.returncode == 0, _output(result)
+    assert ("taskkill /F /PID 5151" in calls) is ours
+
+
+def test_a_launcher_left_by_an_older_installation_is_stopped(tmp_path: Path) -> None:
+    line = f'pythonw.exe "{tmp_path / "service-home" / "service_launcher.py"}"'
+    result, calls = _run_restart(tmp_path, "ready", supervisor=line)
+
+    assert result.returncode == 0 and "taskkill /F /PID 5151" in calls, _output(result)
+
+
+def test_a_port_that_cannot_be_checked_is_an_error_and_starts_nothing(tmp_path: Path) -> None:
+    result, calls = _run_restart(tmp_path, "listener_unknown")
+
+    assert "simulated listener failure" in _assert_failure(result)
+    assert not {"Start-ScheduledTask", "Initialize-Wakes"} & set(calls)
+
+
+def test_processes_that_cannot_be_listed_leave_everything_running(tmp_path: Path) -> None:
+    result, calls = _run_restart(tmp_path, "enumeration_failure", listener_pid=5151)
+
+    assert "simulated process enumeration failure" in _assert_failure(result)
+    assert not any(call.startswith("taskkill") for call in calls) and "Start-ScheduledTask" not in calls
+
+
+def test_one_failed_check_does_not_leave_the_service_stopped(tmp_path: Path) -> None:
+    result, calls = _run_restart(tmp_path, "one_failed_check")
+
+    assert result.returncode == 0 and calls.count("Start-ScheduledTask") == 1, _output(result)
 
 
 def test_slowly_exiting_processes_are_waited_for(tmp_path: Path) -> None:
@@ -606,7 +660,7 @@ def test_a_stale_pid_file_never_kills_another_program(tmp_path: Path) -> None:
 
 
 def test_stop_only_rejects_nonzero_taskkill(tmp_path: Path) -> None:
-    result, calls = _run_restart(tmp_path, "nonzero_taskkill", pid_file_value=5151, stop_only=True)
+    result, calls = _run_restart(tmp_path, "nonzero_taskkill", listener_pid=5151, stop_only=True)
 
     assert "taskkill failed for PID 5151" in _assert_failure(result)
     assert "Start-ScheduledTask" not in calls

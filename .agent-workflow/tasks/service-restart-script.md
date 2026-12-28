@@ -39,14 +39,15 @@ In an outage the script failed and left the service half stopped. It killed the 
 The supervisor of an installed service can be found by its Python path, port and service home, as the script already did.
 
 **Plan:**
-- Find the supervisor by its command line and stop it alone, before its children.
+- Find the supervisor by its Python, exact port and exact home, or by its exact launcher file. Stop it alone and wait until it is gone. If it stays or the processes cannot be listed, stop nothing else and fail.
 - Then stop the listener and the remaining processes as before.
-- Check up to 15 times, 2 seconds apart, that everything is gone.
+- Check up to 15 times, 2 seconds apart, that everything is gone. A check that cannot be made counts as not stopped.
 - Remove the PID file step. The supervisor is already found by its command line.
 
 **Verification plan:**
 - Respawn → a simulated supervisor that starts a new API for every one killed and survives a tree kill.
-- Failure → a supervisor that cannot be stopped is an error, and nothing is started.
+- Failure → a supervisor that cannot be stopped, a port that cannot be checked or processes that cannot be listed are errors, and nothing is started. One failed check in between is not.
+- Identity → a service with a similar home or port, and another launcher file, are left alone. Older launchers are found by their path.
 - Slow exit → a process that stays for several checks does not fail the restart.
 - PID file → a number that belongs to another program is not touched.
 
@@ -63,8 +64,8 @@ No High-risk approval required.
 
 ## Evidence
 
-- All 41 restart script tests pass.
-- The new cases fail on the old script, see the pull request.
+- The restart script tests pass (58, one combination does not apply).
+- The respawn, slow exit and PID file cases fail on the script before this change.
 
 ## Not covered
 
