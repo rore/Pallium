@@ -776,7 +776,7 @@ def _watch(respond, connects=lambda now: True, seconds=400.0, during_probe=lambd
         now[0] += max(seconds, 1.0)
 
     def kill(process, **kwargs):
-        if process.returncode is None and kwargs.get("force"):
+        if kwargs.get("force"):
             kills.append(now[0])
         _fake_kill_fn(process, **kwargs)
 
@@ -818,7 +818,7 @@ def test_a_stop_during_the_final_request_shuts_down_normally(monkeypatch):
 def test_an_api_that_exits_during_the_final_request_is_restarted_without_a_kill():
     def exits(now, process):
         if 90 <= now < 100:
-            process._poll_returns, process.returncode = iter(()), 1
+            process.returncode = 1
 
     seen = _watch(lambda now: None if now < 95 else 0.0, during_probe=exits, seconds=130)
     assert seen.kills == [] and len(seen.starts) == 2

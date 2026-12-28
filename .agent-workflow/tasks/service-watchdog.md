@@ -47,15 +47,23 @@ After a successful connection, also ask `/health` for any answer, with 5 seconds
 - Real sockets → a frozen listener looks open but does not answer; 200, 503 and an invalid reply; slowly sent headers stop at the deadline.
 
 **Plan review:**
-Not reviewed yet.
+Agent technical review: independent architect, 2026-12-28. The first version restarted a slow service too early and was split and corrected. A synchronous final request of 30 seconds is accepted for this rare case, with its delay for other work written down.
 
 **Approvals:**
 No High-risk approval required.
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: independent architect, Technical PASS on 2026-12-28. The reviewer ran five separate cases: a full timeout, requests that end at once, an answer after 29 seconds, a stop and an exit during the request.
+
+Reviewed revision: 1003954b857261d41f61f5c5d2318f7be251eed2. After it, only this record and a test helper changed, as the review asked: the helper now counts every forced stop.
+
+Verification adequacy: the time rules run over virtual time through the real supervisor loop, and the answer check runs against real sockets.
 
 ## Evidence
 
