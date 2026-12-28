@@ -20,6 +20,7 @@ REPLY = "It keeps every message. é"
 
 @pytest.mark.parametrize("case, statuses, linked", [
     ("wake", [200], False),
+    ("wake with mail", [200], False),
     ("ordinary", [200], True),
     ("ordinary after a wake", [200], True),
     ("lost prompt", [409], None),
@@ -70,6 +71,7 @@ def test_only_the_reply_of_a_wake_turn_is_saved_without_a_link(client, tmp_path,
             input=json.dumps({"cwd": str(cwd), "session_id": "target", "prompt_id": turn, **extra}),
             text=True, encoding="utf-8", capture_output=True, timeout=40)
         assert done.returncode == 0, done.stderr
+        return done.stdout
 
     def saved():
         with client.app.state.pallium_service._storage._session_factory() as db:
@@ -80,11 +82,30 @@ def test_only_the_reply_of_a_wake_turn_is_saved_without_a_link(client, tmp_path,
         turn, here = str(uuid.uuid4()), "git:example.test/team/project"
         if case == "ordinary after a wake":
             run("user_prompt_submit.py", str(uuid.uuid4()), prompt=WAKE)
+        if case == "wake with mail":
+            namespace = subprocess.run(
+                [sys.executable, "-c", "import common; print(common.SESSION_NAMESPACE)"], env=env, text=True,
+                cwd=ROOT / "integrations" / "claude-code" / "hooks", capture_output=True, check=True).stdout.strip()
+            window = {"runtime": "claude-code", "session_ref": "target", "container_ref": here,
+                      "session_namespace": namespace}
+            assert original("POST", "/relay/turn", json={**window, "max_chars": 1}).status_code == 200
+            sender = {"runtime": "claude-code", "session_ref": "sender", "container_ref": here}
+            assert original("POST", "/relay/turn", json={**sender, "max_chars": 1}).status_code == 200
+            mailbox, = (item["endpoint_id"] for item in original(
+                "GET", "/relay/sessions", params=window).json())
+            sent = original("POST", "/relay/messages", json={
+                "sender_runtime": "claude-code", "sender_session_ref": "sender", "recipient": mailbox,
+                "payload": "Please check the queue.", "container_ref": here})
+            assert sent.status_code == 200, sent.text
         if case == "lost prompt":
             lose.set()
-        run("user_prompt_submit.py", turn, prompt=WAKE if "wake" in case and "after" not in case else QUESTION)
+        shown = run("user_prompt_submit.py", turn, prompt=WAKE if "wake" in case and "after" not in case else QUESTION)
         lose.clear()
-        prompts = [] if case in {"wake", "wake and moved", "lost prompt"} else [("user", turn, QUESTION, here)]
+        if case == "wake with mail":
+            assert "Please check the queue." in shown and "claim_attempt: 1" in shown
+            status = original("GET", "/relay/messages/" + sent.json()["message_id"], params={"container_ref": here}).json()
+            assert [item["state"] for item in status["deliveries"]] == ["delivered"]
+        prompts = [] if case in {"wake", "wake with mail", "wake and moved", "lost prompt"} else [("user", turn, QUESTION, here)]
         assert saved() == prompts
         if "forgotten" in case:
             with client.app.state.pallium_service._storage._session_factory() as db:
@@ -93,6 +114,10 @@ def test_only_the_reply_of_a_wake_turn_is_saved_without_a_link(client, tmp_path,
         posts.clear()
         run("stop.py", turn, cwd=other if "moved" in case else project, last_assistant_message=REPLY)
         assert posts == statuses
+        if linked is False:
+            with client.app.state.pallium_service._storage._session_factory() as db:
+                reply, = db.query(SourceItemRecord).filter_by(thread_ref="target")
+            assert (reply.relay_name, reply.relay_attribution_state) == (None, "unavailable")
         replies = [row for row in saved() if row[0] == "assistant"]
         assert replies == ([] if linked is None else [("assistant", turn if linked else None, REPLY, here)])
         for container in (here, here.replace("project", "other")):
