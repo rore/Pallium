@@ -306,11 +306,15 @@ def take_claude_consumer_wake(
                 current.get("delivery_id"), current.get("recipient_endpoint_id"), current.get("state"),
             ) == (delivery_id, endpoint_id, "pending")
 
+        def mail_settled(container: str, earlier: str) -> bool:
+            current = relay_service.pending_candidate(**{**scope, "container_ref": container}, delivery_id=earlier)
+            return isinstance(current, dict) and current.get("state") in {"delivered", "expired"}
+
         attempt_id = f"relay-activation-{uuid.uuid4().hex}"
         started = time.monotonic()
         _emit_trace(trace_callback, attempt_id, delivery_id, endpoint_id, "prepared")
         attempt = registry.attempt(
-            **scope, transport=None, delivery_id=delivery_id, recipient_endpoint_id=endpoint_id,
+            **scope, transport=None, mail_settled=mail_settled, delivery_id=delivery_id, recipient_endpoint_id=endpoint_id,
             still_pending=still_pending, recipient_scope_generation=generation, consumer=(consumer_id, frame_id),
         )
         _log_outcome(delivery_id, session_ref, attempt.reason, started)

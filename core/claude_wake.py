@@ -588,12 +588,14 @@ class ClaudeWakeRegistry:
         on_unreachable: Callable[[], None] | None = None,
         recipient_scope_generation: int | None = None,
         consumer: tuple[str, str] | None = None,
+        mail_settled: Callable[[str, str], bool] | None = None,
     ) -> ActivationAttemptResult:
         """Reserve and submit one wake.
 
         ``consumer`` is (consumer_id, frame_id) from the enrolled mod itself. It reserves
         that frame for the caller to submit, and replaces only the idle test: the host
-        holds the prompt until its own turn ends.
+        holds the prompt until its own turn ends. ``mail_settled`` (container, delivery) says
+        whether an earlier wake has nothing left to announce, so it stops blocking this one.
         """
         if delivery_id is not None and (
             not _valid(delivery_id, 128)
@@ -644,6 +646,16 @@ class ClaudeWakeRegistry:
                 same_endpoint = recipient_endpoint_id is not None and current.recipient_endpoint_id == recipient_endpoint_id
                 legacy_same_session = current.recipient_endpoint_id is None and current.runtime == runtime and current.session_ref == session_ref
                 if same_endpoint or legacy_same_session:
+                    # No hook confirmed that wake. If its prompt is still queued, it runs as one empty notice.
+                    try:
+                        if (
+                            consumer is not None and mail_settled is not None and current is registration
+                            and current.delivery_id and current.frame_socket == registration.socket_path
+                            and mail_settled(current.container_ref, current.delivery_id) is True
+                        ):
+                            continue
+                    except Exception:
+                        return ActivationAttemptResult("deferred", "pending_check_failed")
                     return ActivationAttemptResult("deferred", "reservation_exists")
             try:
                 if still_pending is not None and still_pending() is not True:

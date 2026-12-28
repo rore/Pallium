@@ -22,6 +22,7 @@ import core.claude_wake
 from app.claude_wake import drain_claude_relay_wakes, recover_claude_relay_wakes
 from app.dependencies import recover_expired_relay_wakes
 from core.claude_wake import ClaudeWakeRegistry, _Consumer, _Registration, _token_sha256, consumer_id
+from storage.sqlite_schema import RelayDeliveryRecord, RelayMessageRecord
 from tests.test_claude_wake_scope_move import _KEY, A, B, CRED, SID, harness  # noqa: F401 - shared fixture
 
 FRAME, OTHER = "a" * 32, "b" * 32
@@ -334,8 +335,11 @@ def test_a_repeated_take_ignores_older_mail_that_became_due_since(h, spent):
     change(older, lease_expires_at=now - timedelta(seconds=1))
     if spent:
         change(original, state="delivered", delivered_at=now)
-    assert h.taken() == (None if spent else original) and h.taken(OTHER) is None
-    assert h.row() == reserved, "never a new grant while this frame is reserved"
+    assert h.taken() == (None if spent else original) and h.row() == reserved, "this take never gets other mail"
+    if spent:
+        assert h.taken(OTHER) == older, "its mail was read, so it holds back nothing any more"
+    else:
+        assert h.taken(OTHER) is None and h.row() == reserved, "never a new grant while this frame is reserved"
 
 
 @pytest.mark.parametrize("when", ["after", "restart", "during"])
@@ -443,6 +447,47 @@ def test_an_uncertain_wake_keeps_its_fence_against_every_newer_frame(h, held):
     reopen(h)
     refused(h, ordered(1, 2), ordered(2, 1), OTHER)
     assert h.taken(held) == delivery and h.row().frame_id == held, "an exact repeat still gets its answer"
+
+
+@pytest.mark.parametrize("ended", ["read", "expired"])
+@pytest.mark.parametrize("reopened", [False, True])
+def test_a_wake_no_hook_confirmed_stops_blocking_once_its_mail_is_settled(h, reopened, ended):
+    """The woken turn reached no hook of this mailbox, and a tool read the mail instead."""
+    h.session_start()
+    first = h.send()
+    assert h.taken(ordered(1, 1)) == first
+    second = h.send()
+    refused(h, ordered(1, 2))  # Still unread: that prompt may yet read both.
+    mailbox = {"runtime": "claude-code", "session_ref": SID, "container_ref": A,
+               "session_namespace": h.common["SESSION_NAMESPACE"]}
+    if ended == "read":
+        item, = h.http.post("/relay/turn", json={**mailbox, "max_chars": 4000, "max_messages": 1}).json()["deliveries"]
+        assert item["delivery_id"] == first
+        refused(h, ordered(1, 2))  # Read, but not acknowledged: it may come back.
+        assert h.http.post("/relay/deliveries/ack", json={
+            "delivery_id": first, "claim_token": item["claim_token"], "container_ref": A}).status_code == 200
+    else:
+        with h.relay._store._relay_session_factory.begin() as db:
+            row = db.get(RelayDeliveryRecord, first)
+            db.get(RelayMessageRecord, row.message_id).expires_at = datetime(2020, 1, 1)
+    if reopened:
+        reopen(h)
+    assert h.taken(ordered(1, 2)) == second
+    assert h.taken(ordered(1, 2)) == second and h.taken(ordered(1, 1)) is None, "one wake, however often it is asked for"
+    assert h.woken_prompt(ordered(1, 2)).count(second) == 1
+    assert h.row().state == "busy" and h.row().frame_id is None
+
+
+def test_a_wake_in_another_window_blocks_even_once_its_mail_is_read(h, monkeypatch):
+    h.session_start()
+    h.send()
+    assert h.taken() is not None
+    assert h.natural_prompt().count("D-payload") == 1
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", CRED["socket_path"] + "-second")
+    h.session_start(marker=json.dumps({"socket": CRED["socket_path"] + "-second", "key": NEWER}))
+    h.send()
+    assert h.registry.consumer_enrolled(SID, A, h.row().bound_endpoint_id)
+    assert h.taken(OTHER, NEWER) is None and h.row().frame_id == FRAME
 
 
 @pytest.mark.parametrize("restart", [False, True])
