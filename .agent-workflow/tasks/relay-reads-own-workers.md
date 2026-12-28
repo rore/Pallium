@@ -50,11 +50,11 @@ Give read-only Relay routes, and the activation lookup that completes their answ
 Agent technical review: independent architect passed the code at `3891c90d` and the record at `0169875a` on 2026-12-28, including the case where two expired status requests could take both read workers. The correction after that review is covered by the result review below.
 
 **Approvals:**
-No High-risk approval required. The new limit in "Proposed requirement change" below has a go-ahead in context, not a verbatim approval. On 2026-12-28 the architect recommended to the user: "accept the two additional read slots, publish that fix". The user answered: "so let's start with closing all your P0 ones". The architect relayed both and then stated the four ordinary and two read operations as their reading of it. The manager holds the exact confirmation; this stays blocked until then.
+No High-risk approval required. The user approved the new limit in "Proposed requirement change" below on 2026-12-28. They were told that the live service handles 4 Relay requests at once today, and that the change adds 2 places used only for lookups, 6 in total. They answered: "yes to 6".
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Evidence
@@ -72,7 +72,7 @@ One existing test counts the operations given to each worker group. It now also 
 
 ## Proposed requirement change
 
-Its approval status is recorded under Approvals. It must be settled before this is published.
+The user approved this; see Approvals.
 
 - **Before:** At most four Relay storage operations run at once (`docs/context/operations.md`).
 - **After:** At most four ordinary Relay operations and two read-only ones run at once. At most three of the ordinary ones are wake work, as before.
