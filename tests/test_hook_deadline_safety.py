@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import socket
 import sys
 import threading
@@ -353,15 +354,18 @@ def test_claude_user_prompt_outer_timeout_preserves_process_startup_slack(
 
 
 @pytest.mark.parametrize("relative", COMMONS)
-def test_requests_reach_the_ipv4_service_without_resolving_localhost(relative, monkeypatch):
-    """Where localhost means IPv6 first, Windows spends 2 s on an address nothing listens on."""
+def test_requests_go_straight_to_the_ipv4_service(relative, monkeypatch):
+    """No localhost lookup: with IPv6 first, Windows spends 2 s on an address nothing listens on.
+
+    No proxy either: one that exempts only the name localhost would get these private requests.
+    """
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     class Service(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{"ok": true}')
+            self.wfile.write(json.dumps({"target": self.path}).encode())  # A proxy is sent the whole URL.
 
         def log_message(self, *_args):
             pass
@@ -376,14 +380,16 @@ def test_requests_reach_the_ipv4_service_without_resolving_localhost(relative, m
         monkeypatch.setenv("PALLIUM_PORT", str(server.server_port))
         monkeypatch.setenv("USERPROFILE", str(ROOT / "no-such-profile"))
         monkeypatch.setenv("HOME", str(ROOT / "no-such-profile"))
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("no_proxy", "localhost")
         common = _load("service_address_" + relative.replace("/", "_"), relative)
         monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-        answering = threading.Thread(target=server.handle_request)
-        answering.start()
+        serving = threading.Thread(target=server.serve_forever, args=(0.01,))
+        serving.start()
         try:
-            assert common.pallium_request("GET", "/status") == {"ok": True}
+            assert common.pallium_request("GET", "/status") == {"target": "/status"}
+            assert common.relay_request("GET", "/relay/sessions", {"a": 1}, timeout=5) == {
+                "target": "/relay/sessions?a=1"}
         finally:
-            server.timeout = 0
-            if answering.is_alive():
-                socket.create_connection(server.server_address, 1).close()
-            answering.join(5)
+            server.shutdown()
+            serving.join(5)

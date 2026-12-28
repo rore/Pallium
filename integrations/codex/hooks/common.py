@@ -1512,7 +1512,8 @@ def _build_opener(*handlers):
 
 
 def _urlopen(request, *, timeout):
-    return _build_opener().open(request, timeout=timeout)
+    # The service is on this machine, so a configured proxy must never see these requests.
+    return _build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
 
 
 def pallium_request(

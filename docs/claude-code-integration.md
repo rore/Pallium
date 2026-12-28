@@ -332,6 +332,7 @@ be inspected and removed manually.
 | Session History search is empty | Confirm the hooks are present in `~/.claude/settings.json` and search for a distinctive phrase from the earlier turn. |
 | Hook errors or slow responses | Check `http://localhost:19836/debug/queue/health` and the configured embedding provider. |
 | Derived memory is absent or irrelevant | Derived memory is optional. Use `pallium_query_debug` before changing prompts or policy. |
+| A manually started service gets no hook requests | Bind it to IPv4. The hooks call `127.0.0.1` directly, without a proxy, and do not try IPv6. The managed service already does this. |
 | MCP reports “Pallium not configured” | Re-run setup; it supplies `PALLIUM_BASE_URL` automatically. |
 
 ## Reference
