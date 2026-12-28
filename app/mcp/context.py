@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -26,6 +27,8 @@ class PalliumContext:
     actor_ref: str | None = None
     agent_ref: str | None = None
     visibility: str | None = None
+    # The host profile this server runs in; None for an intentional hookless setup.
+    session_namespace: str | None = None
 
     @property
     def is_configured(self) -> bool:
@@ -71,6 +74,20 @@ def _canonicalize_container_ref(value: str | None) -> str | None:
     # server and this MCP boundary share one definition. Kept for existing
     # imports/tests that reference this name.
     return canonicalize_container_ref(value)
+
+
+_PROFILE_FOLDERS = {"claude-code": ("CLAUDE_CONFIG_DIR", ".claude"), "codex": ("CODEX_HOME", ".codex")}
+
+
+def host_namespace(runtime: str | None) -> str | None:
+    """Hash of the profile folder of the host that started this process. The hooks make the same one."""
+    if runtime not in _PROFILE_FOLDERS:
+        return None
+    variable, default = _PROFILE_FOLDERS[runtime]
+    folder = os.environ.get(variable) or os.path.join(Path.home(), default)
+    if os.path.isabs(folder):  # A relative one stays as written: the working folder must not decide.
+        folder = os.path.realpath(folder)
+    return hashlib.sha256(os.path.normcase(folder).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _ancestor_pids() -> list[int]:
@@ -244,6 +261,7 @@ def resolve_context(
             actor_ref=hermes_request.context.actor_ref,
             agent_ref="hermes",
             visibility=hermes_request.context.visibility,
+            session_namespace=hermes_request.context.session_namespace,
         )
 
     resolved_agent = agent_ref if agent_ref is not None else os.environ.get("PALLIUM_AGENT_REF")
@@ -255,6 +273,10 @@ def resolve_context(
         actor_ref=actor_ref if actor_ref is not None else os.environ.get("PALLIUM_ACTOR_REF"),
         agent_ref=resolved_agent,
         visibility=visibility if visibility is not None else os.environ.get("PALLIUM_VISIBILITY"),
+        # Setup writes neither variable. They mark a hookless setup, which keeps finding its session by project.
+        session_namespace=None if os.environ.get("PALLIUM_CONTAINER_REF") is not None or (
+            resolved_agent != "codex" and os.environ.get("PALLIUM_THREAD_REF") is not None
+        ) else host_namespace(resolved_agent),
     )
 
 _RELAY_CONTAINER_REF_MAX_CHARS = 512

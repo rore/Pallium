@@ -120,6 +120,15 @@ def parse_selector(value: str) -> tuple[str | None, str, str]:
     return runtime, "session", _opaque(target, "recipient session_ref")
 
 
+def _namespace(value: str | None) -> dict[str, str]:
+    """The caller's host profile as a storage argument. Without it, only unbound rows are visible."""
+    if value is None:
+        return {}
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("session_namespace must be the hash of the host profile")
+    return {"session_namespace": value}
+
+
 class RelayService:
     """Validated Relay boundary over the optional SQLite relay capability."""
 
@@ -225,6 +234,7 @@ class RelayService:
         previous_endpoint_id: str | None = None,
         previous_scope_generation: int | None = None,
         now: datetime | None = None,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         container = self._scope(container_ref)
         if max_chars < 0:
@@ -239,6 +249,7 @@ class RelayService:
             raise ValueError("invalid Relay claim expiry")
         runtime = validate_runtime(runtime)
         session_ref = _opaque(session_ref, "session_ref")
+        namespace = _namespace(session_namespace)
         if exact_delivery_id is not None:
             exact_delivery_id = _opaque(
                 exact_delivery_id, "exact_delivery_id", maximum=128
@@ -302,6 +313,7 @@ class RelayService:
             previous_endpoint_id=previous_endpoint_id,
             previous_scope_generation=previous_scope_generation,
             now=now,
+            **namespace,
         )
         if structural_work_refs is None:
             result["structural_work_refs_status"] = "unchanged"
@@ -324,12 +336,18 @@ class RelayService:
                 raise RelayUnavailableError(
                     "relay work associations are not supported by configured storage"
                 )
+            # A second transaction: it may only reach the mailbox this turn just used.
+            session = result.get("session")
+            if not session:
+                raise RelayNotFoundError("this turn found no Relay session")
             result["work_refs"] = operation(
+                endpoint_id=session["endpoint_id"],
                 runtime=runtime,
                 session_ref=session_ref,
                 container_ref=container,
                 work_refs=normalized,
                 now=now,
+                **namespace,
             )
             result["structural_work_refs_status"] = "complete"
         except Exception:
@@ -354,7 +372,8 @@ class RelayService:
         )
 
     def session_work_refs(
-        self, *, runtime: str, session_ref: str, container_ref: str
+        self, *, runtime: str, session_ref: str, container_ref: str,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         operation = getattr(self._store, "relay_session_work_refs", None)
         if not callable(operation):
@@ -365,6 +384,7 @@ class RelayService:
             runtime=validate_runtime(runtime),
             session_ref=_opaque(session_ref, "session_ref"),
             container_ref=self._scope(container_ref),
+            **_namespace(session_namespace),
         )
         for item in result["work_refs"]:
             item["history_guidance"] = self._work_ref_guidance(item["work_ref"])
@@ -378,6 +398,7 @@ class RelayService:
         container_ref: str,
         scope_ref: str,
         local_ref: str,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         operation = getattr(self._store, "relay_attach_work_ref", None)
         if not callable(operation):
@@ -390,6 +411,7 @@ class RelayService:
             session_ref=_opaque(session_ref, "session_ref"),
             container_ref=self._scope(container_ref),
             work_ref=value,
+            **_namespace(session_namespace),
         )
         result["history_guidance"] = self._work_ref_guidance(value["work_ref"])
         return result
@@ -402,6 +424,7 @@ class RelayService:
         container_ref: str,
         scope_ref: str,
         local_ref: str,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         operation = getattr(self._store, "relay_detach_work_ref", None)
         if not callable(operation):
@@ -414,6 +437,7 @@ class RelayService:
             session_ref=_opaque(session_ref, "session_ref"),
             container_ref=self._scope(container_ref),
             work_ref=value["work_ref"],
+            **_namespace(session_namespace),
         )
         result.update(
             work_ref=value["work_ref"],
@@ -558,6 +582,7 @@ class RelayService:
             runtime=validate_runtime(scope["runtime"]),
             session_ref=_opaque(scope["session_ref"], "session_ref"),
             container_ref=container,
+            **_namespace(scope.get("session_namespace")),
         )
 
     def list_sessions(
@@ -569,6 +594,7 @@ class RelayService:
         include_inactive: bool = False,
         native_location: str | None = None,
         now: datetime | None = None,
+        session_namespace: str | None = None,
     ) -> list[dict[str, Any]]:
         container = self._scope(container_ref)
         validated_runtime = None if runtime is None else validate_runtime(runtime)
@@ -589,6 +615,7 @@ class RelayService:
             recent_seconds=RELAY_RECENT_SECONDS,
             native_location=native_location,
             now=now,
+            **_namespace(session_namespace),
         )
 
     def name_session(
@@ -599,6 +626,7 @@ class RelayService:
         container_ref: str,
         alias: str | None,
         replace_existing: bool = False,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         container = self._scope(container_ref)
         return self._store.relay_name_session(
@@ -607,29 +635,31 @@ class RelayService:
             container_ref=container,
             alias=None if alias is None else validate_alias(alias),
             replace_existing=replace_existing,
+            **_namespace(session_namespace),
         )
 
     def mark_unreachable(
         self, *, runtime: str, session_ref: str, container_ref: str,
-        attempt_started_at: datetime,
+        attempt_started_at: datetime, session_namespace: str | None = None,
     ) -> bool:
         operation = getattr(self._store, "relay_mark_unreachable", None)
         if not callable(operation):
             raise RelayUnavailableError("relay destination health is not supported by configured storage")
         container = self._scope(container_ref)
         return operation(runtime=validate_runtime(runtime), session_ref=_opaque(session_ref, "session_ref"),
-                         container_ref=container, attempt_started_at=attempt_started_at)
+                         container_ref=container, attempt_started_at=attempt_started_at,
+                         **_namespace(session_namespace))
 
     def mark_active(
         self, *, runtime: str, session_ref: str, container_ref: str,
-        now: datetime | None = None,
+        now: datetime | None = None, session_namespace: str | None = None,
     ) -> bool:
         operation = getattr(self._store, "relay_mark_active", None)
         if not callable(operation):
             raise RelayUnavailableError("relay destination health is not supported by configured storage")
         container = self._scope(container_ref)
         return operation(runtime=validate_runtime(runtime), session_ref=_opaque(session_ref, "session_ref"),
-                         container_ref=container, now=now)
+                         container_ref=container, now=now, **_namespace(session_namespace))
     def send(
         self,
         *,
@@ -642,6 +672,7 @@ class RelayService:
         in_reply_to: str | None = None,
         message_id: str | None = None,
         now: datetime | None = None,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         container = self._scope(container_ref)
         expiry_supplied = expires_in_seconds is not _RELAY_EXPIRY_OMITTED
@@ -670,6 +701,7 @@ class RelayService:
             expiry_supplied=expiry_supplied,
             in_reply_to=None if in_reply_to is None else _opaque(in_reply_to, "in_reply_to", maximum=128),
             now=now,
+            **_namespace(session_namespace),
         ))
 
     def _hint_opencode(self, result: dict[str, Any]) -> dict[str, Any]:
@@ -726,6 +758,7 @@ class RelayService:
         container_ref: str,
         delivery_id: str | None = None,
         scope_generation: int | None = None,
+        session_namespace: str | None = None,
     ) -> dict[str, Any] | None:
         """Read one exact-scope candidate without touching Relay delivery state.
 
@@ -742,6 +775,7 @@ class RelayService:
             container_ref=container,
             delivery_id=None if delivery_id is None else _opaque(delivery_id, "delivery_id", maximum=128),
             **extra,
+            **_namespace(session_namespace),
         )
 
     def opencode_wake(self, **request: Any) -> dict[str, Any]:

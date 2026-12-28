@@ -405,7 +405,7 @@ def _configure_observation_hook(module, tmp_path, *, rendered=True,
          if ack_ok else None)
     )
     writes = list(state_writes) if isinstance(state_writes, list) else None
-    module._common._write_session_state_locked = lambda *a, **k: (
+    module._common._update_session_state = lambda *a, **k: (
         writes.pop(0) if writes else True
     ) if writes is not None else state_writes
     module.format_relay = lambda deliveries, **kwargs: (
@@ -529,9 +529,9 @@ def test_observer_distinguishes_unavailable_from_malformed_target_response(
     assert any(row["delivery_id"] == DELIVERY for row in rows) is (response_case == "malformed"), diagnostic
 
 
-def test_observer_rejects_post_response_state_write_and_does_not_mark_rendered(module, tmp_path, observation_reader):
+def test_observer_records_a_failed_state_write_while_the_mail_is_still_shown(module, tmp_path, observation_reader):
     manifest, evidence, _ = setup_manifest(tmp_path, "observe")
-    _configure_observation_hook(module, tmp_path, state_writes=[True, False])
+    operations, _, _ = _configure_observation_hook(module, tmp_path, state_writes=False)
     undo = harness.wrap_hook(module, manifest, evidence)
     try:
         with pytest.raises(SystemExit):
@@ -541,7 +541,8 @@ def test_observer_rejects_post_response_state_write_and_does_not_mark_rendered(m
     rows = [json.loads(line) for line in observation_reader["wait"](evidence).splitlines()]
     assert any(row["stage"] == "relay_response" and row["target_present"] is True for row in rows)
     assert any(row["stage"] == "state_write_after" and row["outcome"] == "false" for row in rows)
-    assert not any(row["target_present"] for row in rows if row["stage"] == "format_relay")
+    assert any(row["target_present"] for row in rows if row["stage"] == "format_relay")
+    assert operations[-1] == ("http", "POST", "/relay/deliveries/ack")
 
 
 def test_observer_logger_failure_is_fail_open_and_restores_every_wrapper(
@@ -550,7 +551,7 @@ def test_observer_logger_failure_is_fail_open_and_restores_every_wrapper(
     manifest, evidence, _ = setup_manifest(tmp_path, "observe")
     _configure_observation_hook(module, tmp_path)
     original = (module.relay_turn, module.format_relay, module.emit_context,
-                module.acknowledge_relay, module._common._write_session_state_locked,
+                module.acknowledge_relay, module._common._update_session_state,
                 module._common.emit_utf8, getattr(module, "emit_utf8", None))
     append_entered = threading.Event()
     restored = []
@@ -561,7 +562,7 @@ def test_observer_logger_failure_is_fail_open_and_restores_every_wrapper(
         append_entered.set()
         restored.append((module.relay_turn, module.format_relay, module.emit_context,
                          module.acknowledge_relay,
-                         module._common._write_session_state_locked,
+                         module._common._update_session_state,
                          module._common.emit_utf8, getattr(module, "emit_utf8", None)) == original)
         raise OSError("must not escape")
 
@@ -574,7 +575,7 @@ def test_observer_logger_failure_is_fail_open_and_restores_every_wrapper(
     assert append_entered.wait(1)
     assert restored == [True]
     assert (module.relay_turn, module.format_relay, module.emit_context,
-            module.acknowledge_relay, module._common._write_session_state_locked,
+            module.acknowledge_relay, module._common._update_session_state,
             module._common.emit_utf8, getattr(module, "emit_utf8", None)) == original
     assert thread_errors == []
     assert capsys.readouterr().err == ""
@@ -668,7 +669,7 @@ def test_observer_partial_setup_failure_restores_and_calls_original(module, tmp_
     manifest, evidence, _ = setup_manifest(tmp_path, "observe")
     calls = install_fake_turn(module)
     original_turn = module.relay_turn
-    original_writer = module._common._write_session_state_locked
+    original_writer = module._common._update_session_state
     original_emit = module._common.emit_utf8
     original_patch = harness._Observation.patch
 
@@ -686,7 +687,7 @@ def test_observer_partial_setup_failure_restores_and_calls_original(module, tmp_
     assert response == claimed()
     assert calls == [("codex", SID)]
     assert module.relay_turn is original_turn
-    assert module._common._write_session_state_locked is original_writer
+    assert module._common._update_session_state is original_writer
     assert module._common.emit_utf8 is original_emit
     ledger = observation_reader["wait"](evidence)
     rows = [json.loads(line) for line in ledger.splitlines()]
@@ -854,7 +855,7 @@ def test_observer_concurrent_append_is_read_only_after_completion(module, tmp_pa
     results = []
     barrier = threading.Barrier(3)
     originals = (module.relay_turn, module.format_relay, module.emit_context,
-                 module.acknowledge_relay, module._common._write_session_state_locked,
+                 module.acknowledge_relay, module._common._update_session_state,
                  module._common.emit_utf8, getattr(module, "emit_utf8", None))
     observation_reader["pause"].set()
     undo = harness.wrap_hook(module, manifest, evidence)
@@ -885,7 +886,7 @@ def test_observer_concurrent_append_is_read_only_after_completion(module, tmp_pa
         assert time.monotonic() - started < 0.5
         assert observation_reader["opened"].wait(1)
         assert (module.relay_turn, module.format_relay, module.emit_context,
-                module.acknowledge_relay, module._common._write_session_state_locked,
+                module.acknowledge_relay, module._common._update_session_state,
                 module._common.emit_utf8, getattr(module, "emit_utf8", None)) == originals
         assert evidence.read_bytes() == b""
     finally:

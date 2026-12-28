@@ -31,9 +31,9 @@ def test_atomic_state_reader_keeps_coherent_snapshot_during_replacement(module, 
     monkeypatch.setattr(module, "SESSIONS_DIR", tmp_path)
     before = {"container_ref": "git:例/old", "relay_turn_intent": {"runtime": "codex"}}
     after = {"container_ref": "git:例/new"}
-    assert module._write_session_state_locked("session", before)
+    assert module._update_session_state("session", lambda _: before)
     with module._open_atomic_state_file(tmp_path / "session.json") as reader:
-        assert module._write_session_state_locked("session", after)
+        assert module._update_session_state("session", lambda _: after)
         assert json.loads(reader.read()) == before
         assert module._read_session_state("session") == after
     assert reader.closed
@@ -300,9 +300,8 @@ def test_atomic_state_native_failure_closes_only_owned_resource(module, failure_
 @pytest.mark.parametrize("module", (cc_common, codex_common))
 @pytest.mark.parametrize("phase", ("temporary_write", "atomic_replace"))
 @pytest.mark.parametrize("mode", ("native_codes", "noninteger_codes", "stderr_failure"))
-@pytest.mark.parametrize("writer", ("locked", "update"))
 def test_session_state_write_failure_is_sanitized_and_preserves_state(
-    module, phase, mode, writer, tmp_path, monkeypatch, capsys,
+    module, phase, mode, tmp_path, monkeypatch, capsys,
 ):
     from types import SimpleNamespace
 
@@ -331,10 +330,7 @@ def test_session_state_write_failure_is_sanitized_and_preserves_state(
     if mode == "stderr_failure":
         monkeypatch.setattr(module, "sys", SimpleNamespace(**dict(vars(module.sys), stderr=BrokenStderr())))
 
-    if writer == "update":
-        assert module.pin_container("private-session", "git:example.test/repo") is False
-    else:
-        assert module._write_session_state_locked("private-session", {"new": "private-marker"}) is False
+    assert module.pin_container("private-session", "git:example.test/repo") is False
     assert canonical.read_text(encoding="utf-8") == '{"old":true}'
     assert list(tmp_path.glob("*.tmp")) == []
     output = capsys.readouterr()
@@ -814,7 +810,7 @@ def test_old_writer_context_overwrite_cannot_reuse_cache_association(
             "https://example.test/other.git\n" if command[1] == "remote" else "fresh actor\n"})()
 
     monkeypatch.setattr(module.subprocess, "run", run)
-    resolved = module.resolve_container_ref(str(tmp_path), session, True, False)
+    resolved = module.resolve_container_ref(str(tmp_path), session, True)
     assert resolved == "git:example.test/other"
     assert calls == ["remote"]
     assert module.derive_actor_ref(str(tmp_path), session, resolved) == "fresh actor"
@@ -851,18 +847,18 @@ def test_refused_cache_association_stays_untrusted_until_locked_publication(
     lock = module._acquire_session_lock(session)
     assert lock is not None
     try:
-        assert module.resolve_container_ref(str(tmp_path), session, True, False) == scope
+        assert module.resolve_container_ref(str(tmp_path), session, True) == scope
         assert module.derive_actor_ref(str(tmp_path), session, scope) == "fresh actor"
         assert module._read_session_state(session) == before
     finally:
         module._release_session_lock(lock)
     assert calls == ["remote", "config"]
-    assert module.resolve_container_ref(str(tmp_path), session, True, False) == scope
+    assert module.resolve_container_ref(str(tmp_path), session, True) == scope
     assert calls == ["remote", "config", "remote"]
     assert module._read_session_state(session)["identity_container_ref"] == {
         "container_ref": scope, **context,
     }
-    assert module.resolve_container_ref(str(tmp_path), session, True, False) == scope
+    assert module.resolve_container_ref(str(tmp_path), session, True) == scope
     assert calls == ["remote", "config", "remote"]
 
 
@@ -1410,3 +1406,48 @@ def test_repository_scope_fallback_uses_full_root_hash(monkeypatch, module):
 
     monkeypatch.setattr(module.subprocess, "run", run)
     assert module.repository_scope_ref("checkout") == "repo:" + root.lower()
+
+
+@pytest.mark.parametrize("common", [cc_common, codex_common], ids=["claude", "codex"])
+@pytest.mark.parametrize("problem, imported", [
+    (PermissionError("denied"), False), (OSError(36, "File name too long"), False), (FileNotFoundError(), True),
+], ids=["denied", "name too long", "missing"])
+def test_state_that_cannot_be_inspected_stops_no_hook_and_imports_nothing(monkeypatch, tmp_path, common, problem, imported):
+    """Only a missing file lets the one from before profiles speak for this session."""
+    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "profile")
+    (tmp_path / "s.json").write_text(json.dumps({"container_ref": "git:example/old"}), encoding="utf-8")
+    stat = Path.stat
+
+    def inspect(path, **kwargs):
+        if path.parent == common.SESSIONS_DIR:
+            raise problem
+        return stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", inspect)
+    assert common._read_session_state("s") == ({"container_ref": "git:example/old"} if imported else None)
+
+
+@pytest.mark.parametrize("common", [cc_common, codex_common], ids=["claude", "codex"])
+@pytest.mark.parametrize("late", [1, 2])
+def test_a_late_answer_keeps_the_mailbox_saved_since_and_a_restored_service_is_believed(monkeypatch, tmp_path, common, late):
+    monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "sessions" / "profile")
+    monkeypatch.setattr(common, "_unsaved_mailboxes", {})
+    homes = [("git:a", "relay-session-e1", 0), ("git:b", "relay-session-e1", 1)]
+
+    def turn(generation, meanwhile=lambda: None):
+        def answer(*_args, **_options):
+            meanwhile()
+            return {"session": dict(zip(("container_ref", "endpoint_id", "scope_generation"), homes[generation]))}
+        common.relay_turn("codex", "late", "git:a", request=answer)
+        here = common.session_mailbox("late")
+        common._unsaved_mailboxes.clear()  # The next hook is a process of its own.
+        assert common.session_mailbox("late") == here
+        return here
+
+    def overlapping(count):
+        """Requests answered before the move, whose answers all arrive after the newer one was saved."""
+        assert turn(0, (lambda: overlapping(count - 1)) if count > 1 else (lambda: turn(1))) == homes[1]
+
+    turn(0)
+    overlapping(late)
+    assert turn(0) == homes[0], "asked after the newer one was saved: the service was restored"

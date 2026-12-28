@@ -23,6 +23,8 @@ from app.config import AppConfig
 from app.main import create_app
 from storage.vector_index import VectorIndexConfig
 from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
+from tests.test_claude_code_integration import _save_mailbox
+from tests.test_claude_wake_registration import _open_mailbox
 
 
 def _app(tmp_path: Path, name: str):
@@ -42,6 +44,8 @@ def _hook(monkeypatch: pytest.MonkeyPatch):
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
+    module.SESSIONS_DIR = Path.home() / "sessions"  # Never the developer's own profile.
+    _save_mailbox(module, "session")
     return module
 
 
@@ -65,7 +69,7 @@ def test_two_instances_real_hook_http_and_outage_recovery(
     hook = _hook(monkeypatch)
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", r"\\.\pipe\claude")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "secret-✓")
-    session, container = "session-✓", "git:répo/π"
+    session, container = "session-own", "git:répo/π"
     a_dir, b_dir = Path(binding_a["wake_dir"]), Path(binding_b["wake_dir"])
     b_before = {p.name: p.read_bytes() for p in b_dir.iterdir() if p.is_file()}
 
@@ -77,16 +81,17 @@ def test_two_instances_real_hook_http_and_outage_recovery(
             return nullcontext(response)
 
         monkeypatch.setattr(hook.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_a))
-        assert hook.register_claude_wake(session, container, idle=True), (hook._WAKE_BINDING, hook._wake_binding_matches_service(), hook.CLAUDE_WAKE_DIR, seen)
+        _open_mailbox(http_a, hook, session, container)
+        assert hook.register_claude_wake(session, idle=True), (hook._WAKE_BINDING, hook._wake_binding_matches_service(), hook.CLAUDE_WAKE_DIR, seen)
         assert seen == [(204, "")]
         assert app_a.state.claude_wake_registry.recovery_candidates()[0]["session_ref"] == session
         assert app_b.state.claude_wake_registry.recovery_candidates() == []
-        assert hook.close_claude_wake(session, container)
+        assert hook.close_claude_wake(session)
         assert app_a.state.claude_wake_registry.recovery_candidates() == []
         assert app_b.state.claude_wake_registry.recovery_candidates() == []
 
         monkeypatch.setattr(hook.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=lambda *_a, **_k: (_ for _ in ()).throw(OSError("offline"))))
-        assert not hook.register_claude_wake(session, container, idle=True)
+        assert not hook.register_claude_wake(session, idle=True)
         intent = hook._wake_intent_path("claude-code", session, container)
         assert intent.parent == a_dir / "intents" and intent.exists()
         assert json.loads(intent.read_text(encoding="utf-8"))["token"] == "secret-✓"
@@ -116,7 +121,7 @@ def test_two_instances_real_hook_http_and_outage_recovery(
                 # The offline idle is replayed unconfirmed (busy) and kept for its live request.
                 registry = restarted.state.claude_wake_registry
                 assert registry.recovery_candidates() == []
-                assert registry._registrations[("claude-code", session, container)].state == "busy"
+                assert registry._registrations[("claude-code", session, container, hook.SESSION_NAMESPACE)].state == "busy"
                 assert intent.exists()
                 assert {p.name: p.read_bytes() for p in b_dir.iterdir() if p.is_file()} == b_before
                 if park_first_pass:
@@ -151,17 +156,17 @@ def test_changed_marker_and_unbound_hook_fail_before_intent_or_http(tmp_path: Pa
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", r"\\.\pipe\claude")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "secret")
     monkeypatch.setattr(hook.urllib.request, "build_opener", lambda *_: pytest.fail("mismatched hook must not send HTTP"))
-    assert not hook.register_claude_wake("session", "git:example/repo")
+    assert not hook.register_claude_wake("session")
     assert not (Path(binding_a["wake_dir"]) / "intents").exists()
     assert not (Path(binding_b["wake_dir"]) / "intents").exists()
 
     hook_binding_path().unlink()
     unbound = _hook(monkeypatch)
-    assert not unbound.register_claude_wake("session", "git:example/repo")
+    assert not unbound.register_claude_wake("session")
     assert unbound.CLAUDE_WAKE_DIR is None
     monkeypatch.setenv("PALLIUM_CLAUDE_WAKE_DIR", binding_b["wake_dir"])
     unbound_override = _hook(monkeypatch)
-    assert not unbound_override.register_claude_wake("session", "git:example/repo")
+    assert not unbound_override.register_claude_wake("session")
     assert not (Path(binding_b["wake_dir"]) / "intents").exists()
 
 
@@ -208,11 +213,11 @@ def test_malformed_binding_and_conflicting_port_fail_closed(tmp_path: Path, monk
     malformed = _hook(monkeypatch)
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", r"\\.\pipe\claude")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "secret")
-    assert not malformed.register_claude_wake("session", "git:example/repo")
+    assert not malformed.register_claude_wake("session")
     write_json_atomic(hook_binding_path(), {"port": 20101, **binding})
     monkeypatch.setenv("PALLIUM_PORT", "20102")
     conflict = _hook(monkeypatch)
-    assert not conflict.register_claude_wake("session", "git:example/repo")
+    assert not conflict.register_claude_wake("session")
     assert not (Path(binding["wake_dir"]) / "intents").exists()
 
 
@@ -277,10 +282,6 @@ def test_installed_default_offline_hook_write_restart_and_close(tmp_path: Path, 
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "offline-secret")
     monkeypatch.setattr(hook.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=lambda *_a, **_k: (_ for _ in ()).throw(OSError("offline"))))
     session, container = "installed-session", "git:example/repo"
-    assert not hook.register_claude_wake(session, container, idle=True)
-    intent = hook._wake_intent_path("claude-code", session, container)
-    assert intent.exists()
-
     config = AppConfig(
         storage_backend="sqlite", sqlite_url=f"sqlite:///{data / 'pallium.db'}",
         relay_sqlite_url=relay_url, default_use_case="demo_agent_memory",
@@ -288,11 +289,17 @@ def test_installed_default_offline_hook_write_restart_and_close(tmp_path: Path, 
         vector_index=VectorIndexConfig(enabled=False),
     )
     with TestClient(create_app(config)) as app:
+        _open_mailbox(app, hook, session, container)
+    assert not hook.register_claude_wake(session, idle=True)
+    intent = hook._wake_intent_path("claude-code", session, container)
+    assert intent.exists()
+
+    with TestClient(create_app(config)) as app:
         registry = app.app.state.claude_wake_registry
         assert registry.recovery_candidates() == []  # replayed idle stays unconfirmed (busy)
-        assert registry._registrations[("claude-code", session, container)].state == "busy"
+        assert registry._registrations[("claude-code", session, container, hook.SESSION_NAMESPACE)].state == "busy"
     assert intent.exists()
-    assert not hook.close_claude_wake(session, container)
+    assert not hook.close_claude_wake(session)
     assert json.loads(intent.read_text(encoding="utf-8"))["closed"] is True
     with TestClient(create_app(config)) as app:
         assert app.app.state.claude_wake_registry.recovery_candidates() == []
@@ -326,7 +333,7 @@ def test_pinned_hook_rejects_conflicting_directory_override(tmp_path: Path, monk
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", r"\\.\pipe\claude")
     monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", "secret")
     monkeypatch.setattr(hook.urllib.request, "build_opener", lambda *_: pytest.fail("conflicting hook must not send HTTP"))
-    assert not hook.register_claude_wake("session", "git:example/repo")
+    assert not hook.register_claude_wake("session")
     assert not (Path(second["wake_dir"]) / "intents").exists()
 
 

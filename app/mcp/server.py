@@ -1325,6 +1325,21 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
                 "require integration-injected session identity."
             )
         return runtime, session_ref, None
+
+    def other_caller_error(ctx, request_ctx, runtime, session_ref):
+        """A managed host acts only as its own session. A hookless setup has no other identity to check."""
+        if ctx.session_namespace is None:
+            return None
+        own_runtime, own_session_ref, identity_error = current_relay_identity(ctx, request_ctx)
+        if identity_error:
+            return identity_error
+        if (runtime, session_ref) != (own_runtime, own_session_ref):
+            return (
+                "Error: the supplied runtime and session are not this session. "
+                "Copy them from the injected agent_ref and thread_ref."
+            )
+        return None
+
     @register_tool
     async def pallium_query(
         query: str,
@@ -1850,6 +1865,7 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
             runtime=runtime,
             session_ref=session_ref,
             include_inactive=True,
+            current_session=True,
         )
         if isinstance(result, dict) and "error" in result:
             return _relay_error_text(result)
@@ -1947,14 +1963,13 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
         )
         return _relay_global_recipients_text(result, offset, session_ref is not None)
 
-    @register_tool
-    @relay_tool
     async def pallium_relay_name(
         current_runtime: str,
         current_session_ref: str,
         name: str | None = None,
         replace_existing: bool = False,
         container_ref: str | None = None,
+        request_ctx: object | None = None,
     ) -> str:
         """Name the current Relay endpoint. Copy current_runtime from injected agent_ref and current_session_ref from injected thread_ref; never discover self from recipient listings. First try without takeover. If the service-global name is occupied, ask the user before retrying with replace_existing=true. Use replace_existing=true immediately only when the user already explicitly said to take over that name."""
         ctx, scope_error = resolve_relay_context(container_ref=container_ref)
@@ -1962,6 +1977,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
             return scope_error
         if not ctx.is_configured:
             return NOT_CONFIGURED_MSG
+        caller_error = other_caller_error(ctx, request_ctx, current_runtime, current_session_ref)
+        if caller_error:
+            return caller_error
         result = await PalliumMcpClient(ctx).relay_name(
             alias=name,
             current_runtime=current_runtime,
@@ -1969,6 +1987,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
             replace_existing=replace_existing,
         )
         return _relay_text(result)
+
+    pallium_relay_name.__annotations__["request_ctx"] = Context | None
+    register_tool(relay_tool(pallium_relay_name))
 
     async def pallium_relay_work_refs(
         container_ref: str | None = None,
@@ -2125,8 +2146,6 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
             {"error": "relay participant response exceeds the response budget"},
             _MCP_RELAY_WORK_REFS_MAX_CHARS,
         )
-    @register_tool
-    @relay_tool
     async def pallium_relay_send(
         message: str,
         recipient: str,
@@ -2135,6 +2154,7 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
         expires_in_seconds: int | None = Field(default_factory=lambda: _RELAY_EXPIRY_OMITTED, ge=60, le=604800),
         container_ref: str | None = None,
         message_id: str | None = Field(default=None, min_length=1, max_length=128),
+        request_ctx: object | None = None,
     ) -> str:
         """Send new text of at most 16,000 Unicode code points to one canonical endpoint ID (relay-session-...) or service-global name (@review). For a role recipient, use its current @name; before reusing an exact endpoint, rediscover and verify its session/container. Returned delivery identity is the admission snapshot. A successful send means the message was saved, not that the recipient started. `busy_queue` is a capability, not observed recipient busyness; a pending delivery is unconfirmed. If you need a response now, open the recipient task; let any current work finish, and start an ordinary turn if needed. Supply a unique message_id (1–128 characters) before sending to safely retry identical arguments with that same ID after an uncertain response. Omitted or null message_id creates a new identity on each call. Do not resend with a new identity just because delivery is pending. Bare runtimes are rejected and broadcast is not supported. Copy sender_runtime from injected agent_ref and sender_session_ref from injected thread_ref. Use pallium_relay_reply for one reply to a received delivery. New omitted expiry is 7 days; explicit expires_in_seconds=null requests durable delivery. Finite expiry is 60–604800 seconds. Omitted expiry on an existing-ID retry preserves its recorded expiry."""
         ctx, scope_error = resolve_relay_context(container_ref=container_ref)
@@ -2142,6 +2162,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
             return scope_error
         if not ctx.is_configured:
             return NOT_CONFIGURED_MSG
+        caller_error = other_caller_error(ctx, request_ctx, sender_runtime, sender_session_ref)
+        if caller_error:
+            return caller_error
         result = await PalliumMcpClient(ctx).relay_send(
             message=message,
             recipient=recipient,
@@ -2151,6 +2174,9 @@ def create_server(*, host: str = "127.0.0.1", port: int = 8001, lifespan=None,
             message_id=message_id,
         )
         return _relay_text(result)
+
+    pallium_relay_send.__annotations__["request_ctx"] = Context | None
+    register_tool(relay_tool(pallium_relay_send))
 
     @register_tool
     @relay_tool

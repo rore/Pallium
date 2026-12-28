@@ -308,9 +308,6 @@ class TestResolveContainerRef:
         )
         assert result == "git:github.com/new/repo"
         assert common.get_pinned_container("s1") == result
-        assert common.get_pending_relay_closes("s1") == ["git:old/repo"]
-        assert common.pin_container("s1", result, pending_relay_closes=[]) is True
-        assert common.get_pending_relay_closes("s1") == []
 
     @patch("common.subprocess.run")
     def test_transient_non_git_cwd_does_not_replace_git_pin(self, mock_run, tmp_state):
@@ -512,14 +509,13 @@ class TestIdentityCache:
 
         assert common.resolve_container_ref(str(root), "s1", True) == "git:example.test/fresh"
 
-    def test_interleaved_updates_preserve_unknown_and_pending_fields(self, tmp_state, tmp_path, monkeypatch):
+    def test_interleaved_updates_preserve_unknown_fields(self, tmp_state, tmp_path, monkeypatch):
         root, _git_dir = _fake_repo(tmp_path, monkeypatch)
         sessions = tmp_state / "sessions"
         sessions.mkdir(parents=True)
         (sessions / "s1.json").write_text(
             json.dumps({
                 "container_ref": "git:example/repo",
-                "pending_relay_closes": ["git:example/old"],
                 "legacy": {"keep": True},
             }),
             encoding="utf-8",
@@ -529,12 +525,10 @@ class TestIdentityCache:
         assert common.pin_container(
             "s1",
             "git:example/repo",
-            pending_relay_closes=["git:example/old"],
         ) is True
 
         state = json.loads((sessions / "s1.json").read_text(encoding="utf-8"))
         assert state["legacy"] == {"keep": True}
-        assert state["pending_relay_closes"] == ["git:example/old"]
         assert state["actor_ref"] == "Actor"
         assert list(sessions.glob("*.tmp")) == []
 
@@ -544,7 +538,6 @@ class TestIdentityCacheTransitions:
         assert common.pin_container(
             "s1",
             "git:example/repo",
-            pending_relay_closes=["git:example/old"],
         ) is True
         state_file = tmp_state / "sessions" / "s1.json"
         ancient = time.time() - common.SESSION_PIN_TTL_SECONDS - 60
@@ -557,61 +550,9 @@ class TestIdentityCacheTransitions:
             source="resume",
         )
         assert common.get_pinned_container("s1") == "git:example/repo"
-        assert common.get_pending_relay_closes("s1") == ["git:example/old"]
         assert state_file.stat().st_mtime > ancient
 
-    def test_overlapping_project_switch_unions_predecessor_under_lock(self, tmp_state):
-        assert common.pin_container("s1", "git:example/one", source="startup")
-        stale_pending = common.get_pending_relay_closes("s1")
-
-        assert common.pin_container("s1", "git:example/two")
-        assert common.pin_container(
-            "s1",
-            "git:example/three",
-            pending_relay_closes=stale_pending,
-        )
-
-        assert common.get_pinned_container("s1") == "git:example/three"
-        assert common.get_pending_relay_closes("s1") == [
-            "git:example/one",
-            "git:example/two",
-        ]
-
-    def test_stale_close_completion_cannot_erase_newer_transition(self, tmp_state):
-        assert common.pin_container("s1", "git:example/one", source="startup")
-        assert common.pin_container(
-            "s1",
-            "git:example/two",
-            pending_relay_closes=["git:example/one"],
-        )
-        pending, stale_generation = common.get_pending_relay_close_batch("s1")
-        assert pending == ["git:example/one"]
-
-        assert common.pin_container(
-            "s1",
-            "git:example/three",
-            pending_relay_closes=["git:example/one", "git:example/two"],
-        )
-        assert common.complete_relay_closes(
-            "s1",
-            ["git:example/one"],
-            stale_generation,
-        )
-        assert common.get_pinned_container("s1") == "git:example/three"
-        assert common.get_pending_relay_closes("s1") == [
-            "git:example/one",
-            "git:example/two",
-        ]
-
-        pending, current_generation = common.get_pending_relay_close_batch("s1")
-        assert common.complete_relay_closes(
-            "s1",
-            [pending[0]],
-            current_generation,
-        )
-        assert common.get_pending_relay_closes("s1") == ["git:example/two"]
-
-    def test_project_switch_lock_failure_keeps_existing_scope(
+    def test_project_switch_lock_failure_still_uses_the_current_project(
         self, tmp_state, monkeypatch,
     ):
         assert common.pin_container("s1", "git:example/old", source="startup") is True
@@ -623,9 +564,8 @@ class TestIdentityCacheTransitions:
             lambda _cwd: "git:example/new",
         )
 
-        assert common.resolve_container_ref("/new/repo", "s1", True) == "git:example/old"
-        assert common.get_pinned_container("s1") == "git:example/old"
-        assert common.get_pending_relay_closes("s1") == []
+        assert common.resolve_container_ref("/new/repo", "s1", True) == "git:example/new"
+        assert common.get_pinned_container("s1") == "git:example/old"  # Tried again next turn.
 
     def test_legacy_actor_without_identity_context_is_recomputed(
         self, tmp_state, tmp_path, monkeypatch,
@@ -676,44 +616,27 @@ def test_codex_helpers_mirror_claude_code(tmp_path, monkeypatch):
         sys.modules.pop("codex_common_test", None)
 
 
-class TestRelayTurnIntentRecovery:
-    def test_lost_response_replays_persisted_transition_intent(self, tmp_state, monkeypatch):
-        responses = [
-            {"session": {"endpoint_id": "e1", "container_ref": "git:a", "scope_generation": 0}, "deliveries": []},
-            None,
-            {"session": {"endpoint_id": "e1", "container_ref": "git:b", "scope_generation": 1}, "deliveries": []},
-        ]
-        calls = []
+class TestOneMailbox:
+    """The service answers with the session's one mailbox. The hook saves it and never moves it."""
 
-        def relay(_method, _path, payload, *, timeout, deadline=None):
-            calls.append(payload)
-            return responses.pop(0)
+    ANSWER = {"session": {"endpoint_id": "e1", "container_ref": "git:a", "scope_generation": 0}, "deliveries": []}
 
-        monkeypatch.setattr(common, "relay_request", relay)
+    def test_a_lost_response_leaves_nothing_to_recover(self, tmp_state, monkeypatch):
+        responses, calls = [self.ANSWER, None, self.ANSWER], []
+        monkeypatch.setattr(common, "relay_request", lambda _m, _p, body, **_k: calls.append(body) or responses.pop(0))
         assert common.relay_turn("claude-code", "recover", "git:a")
+        before = json.loads((tmp_state / "sessions" / "recover.json").read_text(encoding="utf-8"))
         assert common.relay_turn("claude-code", "recover", "git:b") is None
-        state = json.loads((tmp_state / "sessions" / "recover.json").read_text(encoding="utf-8"))
-        assert state["relay_turn_intent"]["destination_container_ref"] == "git:b"
+        assert json.loads((tmp_state / "sessions" / "recover.json").read_text(encoding="utf-8")) == before
         assert common.relay_turn("claude-code", "recover", "git:b")
-        assert "relay_turn_intent" not in json.loads(
-            (tmp_state / "sessions" / "recover.json").read_text(encoding="utf-8")
-        )
-        assert calls[-1]["previous_endpoint_id"] == "e1"
-        assert calls[-1]["previous_scope_generation"] == 0
+        assert common.session_mailbox("recover") == ("git:a", "e1", 0)
+        assert calls[1] == calls[2]
 
-    def test_scope_can_round_trip_a_b_a_and_continue_to_c(self, tmp_state, monkeypatch):
-        responses = [
-            {"session": {"endpoint_id": "e1", "container_ref": "git:a", "scope_generation": 0}, "deliveries": []},
-            {"session": {"endpoint_id": "e1", "container_ref": "git:b", "scope_generation": 1}, "deliveries": []},
-            {"session": {"endpoint_id": "e1", "container_ref": "git:a", "scope_generation": 2}, "deliveries": []},
-            {"session": {"endpoint_id": "e1", "container_ref": "git:c", "scope_generation": 3}, "deliveries": []},
-        ]
+    def test_work_in_other_projects_keeps_the_mailbox(self, tmp_state, monkeypatch):
         calls = []
-        monkeypatch.setattr(common, "relay_request", lambda _m, _p, payload, **_k: calls.append(payload) or responses.pop(0))
-        pending = []
-        for destination in ("git:a", "git:b", "git:a", "git:c"):
-            assert common.relay_turn("claude-code", "roundtrip", destination)
-            pending.append(common.get_pending_relay_closes("roundtrip"))
-        assert [call["container_ref"] for call in calls] == ["git:a", "git:b", "git:a", "git:c"]
-        assert [call.get("previous_scope_generation") for call in calls] == [None, 0, 1, 2]
-        assert pending == [[], ["git:a"], ["git:b"], ["git:b", "git:a"]]
+        monkeypatch.setattr(common, "relay_request", lambda _m, _p, body, **_k: calls.append(body) or self.ANSWER)
+        for project in ("git:a", "git:b", "git:a", "git:c"):
+            assert common.relay_turn("claude-code", "roundtrip", project)
+            assert common.session_mailbox("roundtrip") == ("git:a", "e1", 0)
+        assert [body["container_ref"] for body in calls] == ["git:a", "git:b", "git:a", "git:c"]
+        assert not [name for body in calls for name in body if name.startswith("previous_")]

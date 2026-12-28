@@ -451,12 +451,13 @@ finally:
             httpx.AsyncClient(base_url=base_url, timeout=30, event_hooks={"request": [observe_request]} if _diagnostics else None) as client,
             httpx.AsyncClient(base_url=base_url, timeout=30, event_hooks={"request": [observe_request]} if _diagnostics else None) as health_client,
         ):
-            for runtime, session in [
-                ("opencode", "mixed-sender"),
-                *[("codex", f"mixed-target-{i}") for i in range(caller_count)],
+            for runtime, session, profile in [
+                ("opencode", "mixed-sender", {}),
+                *[("codex", f"mixed-target-{i}", {"session_namespace": common.SESSION_NAMESPACE})
+                  for i in range(caller_count)],
             ]:
                 response = await client.post("/relay/turn", json={
-                    "runtime": runtime, "session_ref": session, **scope,
+                    "runtime": runtime, "session_ref": session, **scope, **profile,
                 })
                 assert response.status_code == 200, response.text
 

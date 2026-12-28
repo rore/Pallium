@@ -22,13 +22,12 @@ import core.claude_wake
 from app.claude_wake import drain_claude_relay_wakes, recover_claude_relay_wakes
 from app.dependencies import recover_expired_relay_wakes
 from core.claude_wake import ClaudeWakeRegistry, _Consumer, _Registration, _token_sha256, consumer_id
-from tests.test_claude_wake_scope_move import A, B, CRED, SID, harness  # noqa: F401 - shared fixture
+from tests.test_claude_wake_scope_move import _KEY, A, B, CRED, SID, harness  # noqa: F401 - shared fixture
 
 FRAME, OTHER = "a" * 32, "b" * 32
 KEY, NEWER = "1" * 64, "2" * 64
 ROUTE = "/internal/claude-wake/consumer"
 REGISTER = "/internal/claude-wake/register"
-ROW = ("claude-code", SID, A)
 MOD = Path("integrations/claude-code/mod/hooks/register.js")
 
 
@@ -95,7 +94,7 @@ def h(harness, monkeypatch, capsys, tmp_path):  # noqa: F811
     harness.leave = lambda key=KEY: harness.http.post(ROUTE, json={
         "op": "leave", "consumer_id": consumer_id(key), "mac": sign(key, "leave", "")})
     harness.signal = lambda key=KEY: harness.registry._signal_path(consumer_id(key))
-    harness.row = lambda: harness.registry._registrations[ROW]
+    harness.row = lambda: harness.registry._registrations[_KEY(harness)]
 
     def signalled(action, key=KEY):
         """Did this action touch the signal file?"""
@@ -149,13 +148,6 @@ def test_a_service_without_enrollment_keeps_todays_resume(h, status):
     assert out.count("D-payload") == 1 and "watchPaths" not in out and h.registry._consumers == {}
 
 
-def test_a_service_without_bindings_keeps_todays_resume(h):
-    h.capability[0] = False
-    h.send()
-    out = h.session_start()
-    assert out.count("D-payload") == 1 and "watchPaths" not in out and h.delayed == []
-
-
 @pytest.mark.parametrize("fault,stored", [
     (["after"], True), (["before"], False), ([409], False), ([500], False), ([503], False),
 ])
@@ -196,7 +188,7 @@ def test_a_refusal_after_an_unavailable_answer_is_not_a_legacy_service(h, monkey
 
     monkeypatch.setitem(common, "_build_opener", lambda *_: Opener())
     payload = {"consumer_key": KEY}
-    assert common["_post_claude_wake_registration"](payload, bound=True) is False and answers == []
+    assert common["_post_claude_wake_registration"](payload) is False and answers == []
 
 
 def test_an_unconfirmed_turn_enrolls_nothing_and_claims_nothing(h):
@@ -218,14 +210,13 @@ def test_a_delayed_older_registration_cannot_enroll_over_a_newer_one(h):
     assert not h.signal().exists() and list(h.registry._consumers) == [consumer_id(NEWER)]
 
 
-def test_enrollment_replaces_a_binding_left_by_an_earlier_idle(h):
-    h.run_stop()
-    assert h.row().idle and h.row().bound_scope_generation == 0
+def test_enrollment_replaces_an_earlier_idle_from_any_project(h):
     h.cwd[0] = B
     h.run_stop()
+    assert h.row().idle
     h.cwd[0] = A
     h.session_start()
-    assert h.row().bound_scope_generation == 2 and not h.row().idle
+    assert h.row().bound_scope_generation == 0 and not h.row().idle
     assert h.taken() is None
     delivery = h.send()
     assert h.taken() == delivery
@@ -469,17 +460,22 @@ def test_a_newer_enrollment_never_gets_an_older_ones_frame(h, restart):
     assert h.natural_prompt().count("D-payload") == 1, "a typed prompt still reads the mail"
 
 
-def test_a_repeat_after_the_scope_moved_grants_nothing(h):
+def test_a_repeat_after_the_mailbox_moved_grants_nothing(h):
     h.session_start()
     h.send()
     assert h.taken()
-    h.cwd[0] = B
-    h.run_stop()
+    h.relay.turn(
+        runtime="claude-code", session_ref=SID, container_ref=B, max_chars=1, **_profile(h), previous_container_ref=A,
+        previous_endpoint_id=h.row().bound_endpoint_id, previous_scope_generation=0)
     assert h.taken() is None
 
 
+def _profile(h):
+    return {"session_namespace": h.common["SESSION_NAMESPACE"]}
+
+
 def _close(h):
-    h.relay.close_session(runtime="claude-code", session_ref=SID, container_ref=A)
+    h.relay.close_session(runtime="claude-code", session_ref=SID, container_ref=A, **_profile(h))
 
 
 def _around_final_check(h, monkeypatch, *, before=None, after=None):
@@ -520,7 +516,7 @@ def test_a_closed_session_is_granted_nothing(h, monkeypatch, when, repeated):
     assert h.row() == row and h.registry._canonical.read_bytes() == saved
     if not repeated:  # Opened again, the same session gets the mail that waited.
         assert h.http.post("/relay/turn", json={"runtime": "claude-code", "session_ref": SID, "container_ref": A,
-                                                "max_chars": 1}).status_code == 200
+                                                "max_chars": 1, **_profile(h)}).status_code == 200
         assert h.taken() == delivery
 
 
@@ -539,7 +535,7 @@ def test_a_close_after_the_final_check_lets_that_grant_finish(h, monkeypatch, wh
         original = claude_wake.consumer_mac
         monkeypatch.setattr(claude_wake, "consumer_mac", lambda *parts: _close(h) or original(*parts))
     assert h.taken() == delivery
-    assert ClaudeWakeRegistry(state_dir=h.registry._state_dir)._registrations[ROW].delivery_id == delivery
+    assert ClaudeWakeRegistry(state_dir=h.registry._state_dir)._registrations[_KEY(h)].delivery_id == delivery
     assert h.taken() is None and h.row().state == "wake_inflight", "the next request sees the close"
 
 
@@ -561,7 +557,7 @@ def test_a_grant_that_cannot_be_saved_is_not_given(h, monkeypatch):
         failing.setattr(h.registry, "_write_canonical_locked", lambda *_: False)
         assert h.taken() is None
     for registry in (h.registry, ClaudeWakeRegistry(state_dir=h.registry._state_dir)):
-        assert registry._registrations[ROW].state == "busy" and registry._registrations[ROW].frame_id is None
+        assert registry._registrations[_KEY(h)].state == "busy" and registry._registrations[_KEY(h)].frame_id is None
     assert h.taken() == delivery
 
 
@@ -717,7 +713,7 @@ def test_leave_returns_to_the_peer_path_and_keeps_an_outstanding_frame(h):
 def test_a_leave_ends_a_registration_the_service_never_saw(h, reopened):
     h.fault[:] = ["before"]
     h.session_start()
-    intent = h.registry._intent_path(*ROW)
+    intent = h.registry._intent_path(*_KEY(h))
     saved = json.loads(intent.read_bytes())
     assert saved["consumer_key"] == KEY and h.registry._consumers == {}
     assert h.leave(NEWER).status_code == 409
@@ -728,7 +724,7 @@ def test_a_leave_ends_a_registration_the_service_never_saw(h, reopened):
     h.http.post(REGISTER, content=h.delayed[0], headers={"Content-Type": "application/json"})
     registry = ClaudeWakeRegistry(state_dir=h.registry._state_dir) if reopened else h.registry
     recover_claude_relay_wakes(registry, h.relay)
-    assert registry._consumers == {} and registry._registrations[ROW].state == "busy" and not h.signal().exists()
+    assert registry._consumers == {} and registry._registrations[_KEY(h)].state == "busy" and not h.signal().exists()
     assert h.leave().status_code == 409
 
 
@@ -750,7 +746,7 @@ def _applied_but_still_saved(h, monkeypatch, step):
             register = h.registry.register
             failing.setattr(h.registry, "register", lambda **k: register(**{**k, "complete_registration": lambda **_: False}))
         h.session_start()
-    intent = h.registry._intent_path(*ROW)
+    intent = h.registry._intent_path(*_KEY(h))
     assert list(h.registry._consumers) == [consumer_id(KEY)] and json.loads(intent.read_bytes())["consumer_key"] == KEY
     return intent
 
@@ -774,7 +770,7 @@ def test_a_leave_also_ends_the_saved_copy_of_a_live_enrollment(h, monkeypatch, s
         registry = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
     for _ in range(2):
         recover_claude_relay_wakes(registry, h.relay)
-    row = registry._registrations[ROW]
+    row = registry._registrations[_KEY(h)]
     assert registry._consumers == {} and not h.signal().exists()
     assert not row.idle and row.frame_id == frame and row.state == ("wake_inflight" if held else "busy")
 
@@ -789,7 +785,7 @@ def test_a_leave_that_cannot_finish_changes_nothing_and_can_be_repeated(h, monke
     else:
         h.fault[:] = ["before"]
         h.session_start()
-        intent = h.registry._intent_path(*ROW)
+        intent = h.registry._intent_path(*_KEY(h))
     before = intent.read_bytes(), dict(h.registry._consumers), h.registry._canonical.read_bytes() if live else None
     with monkeypatch.context() as failing:
         if fault == "lock":
@@ -809,18 +805,18 @@ def test_a_leave_that_cannot_finish_changes_nothing_and_can_be_repeated(h, monke
 def test_a_leave_locks_and_changes_only_its_own_saved_request(h, monkeypatch):
     h.fault[:] = ["before"]
     h.session_start()
-    own = h.registry._intent_path(*ROW)
+    own = h.registry._intent_path(*_KEY(h))
     for n in range(20):
-        other = h.registry._intent_path("claude-code", f"other-{n}", A)
+        other = h.registry._intent_path("claude-code", f"other-{n}", *_KEY(h)[2:])
         other.write_text(json.dumps({**json.loads(own.read_bytes()), "session_ref": f"other-{n}", "consumer_key": f"{n:064x}"}))
     kept = {path: path.read_bytes() for path in own.parent.glob("*.json") if path != own}
     locked, lock = [], h.registry._scoped_intent_lock
     monkeypatch.setattr(h.registry, "_scoped_intent_lock", lambda *scope: locked.append(scope) or lock(*scope))
     assert h.leave(NEWER).status_code == 409 and locked == []
-    assert h.leave().status_code == 200 and locked == [ROW]
+    assert h.leave().status_code == 200 and locked == [_KEY(h)]
     h.session_start()
     locked.clear()
-    assert h.leave().status_code == 200 and locked == [ROW]
+    assert h.leave().status_code == 200 and locked == [_KEY(h)]
     assert {path: path.read_bytes() for path in kept} == kept
 
 
@@ -841,7 +837,7 @@ def test_enrollment_and_fence_survive_a_restart_and_the_signal_holds_no_data(h):
     assert h.taken()
     assert h.signal().read_bytes() == b"pallium wake signal\n"
     again = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
-    assert again.consumer_enrolled(SID, A) and again._registrations[ROW].frame_id == FRAME
+    assert again.consumer_enrolled(SID, A, h.row().bound_endpoint_id) and again._registrations[_KEY(h)].frame_id == FRAME
 
 
 @pytest.mark.parametrize("damage", [
@@ -868,8 +864,8 @@ def test_an_older_reader_keeps_the_fence_and_drops_only_the_enrollment(h):
     raw.pop("consumers")
     h.registry._canonical.write_text(json.dumps(raw))
     after = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
-    assert not after.consumer_enrolled(SID, A) and not h.signal().exists()
-    assert after._registrations[ROW].state == "wake_inflight" and after._registrations[ROW].frame_id == FRAME
+    assert not after.consumer_enrolled(SID, A, h.row().bound_endpoint_id) and not h.signal().exists()
+    assert after._registrations[_KEY(h)].state == "wake_inflight" and after._registrations[_KEY(h)].frame_id == FRAME
 
 
 def test_startup_cleanup_removes_only_the_services_own_files(h, tmp_path):
@@ -922,7 +918,7 @@ def test_a_failed_signal_stays_busy_and_recovers_from_its_intent(h, monkeypatch,
     out = h.session_start()
     assert "D-payload" not in out and h.deliveries() == [("pending", 0, A)] and h.acks == []
     drain_claude_relay_wakes(h.registry)
-    intent = h.registry._intent_path(*ROW)
+    intent = h.registry._intent_path(*_KEY(h))
     assert h.row().state == "busy" and h.registry._consumers == {} and h.transport == []
     assert intent.exists() and not h.signal().parent.exists() and not h.signal(NEWER).exists()
     durable = h.registry._canonical.read_bytes()
@@ -944,23 +940,20 @@ def test_a_signal_folder_that_is_not_ours_is_never_reused(h):
     assert list(h.registry._consumers) == [consumer_id(KEY)] and h.signal().exists()
 
 
-def test_a_cached_binding_cannot_replace_an_unconfirmed_turn(h, monkeypatch):
-    h.run_stop()
-    assert h.registry_common["_confirmed_wake_binding"](SID, A) is not None
-    h.send()
+def test_a_state_file_that_cannot_be_locked_still_enrolls_the_known_mailbox(h, monkeypatch):
+    delivery = h.send()
     monkeypatch.setitem(h.registry_common, "_acquire_session_lock", lambda *_: None)
     out = h.session_start()
-    assert "D-payload" not in out and "watchPaths" not in out and h.delayed == []
-    assert h.registry._consumers == {} and h.deliveries() == [("pending", 0, A)] and h.acks == []
-
-
-def test_take_follows_the_session_to_its_current_container(h):
-    h.session_start()
-    delivery = h.send()
-    h.cwd[0] = B
-    h.run_stop()  # The Stop hook moves the endpoint and binds the new scope.
+    assert "D-payload" not in out and "watchPaths" in out and h.acks == []
     assert h.taken() == delivery
-    assert h.registry._registrations[("claude-code", SID, B)].state == "wake_inflight"
+
+
+def test_take_works_while_the_session_works_in_another_project(h):
+    h.session_start()
+    h.cwd[0] = B
+    h.run_stop()
+    delivery = h.send()
+    assert h.taken() == delivery and h.row().state == "wake_inflight"
 
 
 # --- the shipped mod, with stubbed host calls -----------------------------
@@ -1140,27 +1133,10 @@ def test_stop_settles_a_frame_whose_prompt_reached_the_service_with_nothing(live
     with monkeypatch.context() as lost:
         lost.setitem(h.prompt.relay_turn.__globals__, "_post_claude_wake_registration", lambda *_a, **_k: False)
         assert delivery not in h.wake() and h.row().frame_id is not None
-    h.run_stop()
-    assert h.row().frame_id is None and h.row().idle and h.deliveries() == [("pending", 0, A)]
-    assert h.wake().count(delivery) == 1
+    with pytest.raises(SystemExit) as emitted:
+        h.stop.main()  # Settles the frame and hands over the mail itself.
+    assert emitted.value.code == 2 and h.deliveries() == [("delivered", 1, A)]
     assert h.acks == [(delivery, 200)] and h.row().frame_id is None and h.transport == []
-
-
-@pytest.mark.parametrize("change", [
-    {"destination_container_ref": B}, {"source_container_ref": B}, {"source_container_ref": None}, {"scope_generation": 1},
-    {"endpoint_id": "relay-session-" + "0" * 32}, {"runtime": "codex"}, {"extra": 1},
-    {"scope_generation": False}, {"scope_generation": 0.0},
-])
-def test_only_an_unanswered_turn_in_the_same_scope_keeps_the_binding_for_a_frame(live, change):
-    h = live
-    h.lose[:] = ["before"]
-    h.run_stop()
-    binding, path = h.common["_confirmed_wake_binding"], Path(h.common["SESSIONS_DIR"]) / f"{SID}.json"
-    assert binding(SID, A, frame=True) == (h.row().bound_endpoint_id, 0) and binding(SID, A) is None
-    state = json.loads(path.read_text(encoding="utf-8"))
-    state["relay_turn_intent"].update(change)
-    path.write_text(json.dumps(state), encoding="utf-8")
-    assert binding(SID, A, frame=True) is None
 
 
 UNENROLLED = [
@@ -1171,18 +1147,18 @@ UNENROLLED = [
 
 
 @pytest.mark.parametrize("change", UNENROLLED)
-def test_only_this_sessions_own_mod_may_look_past_an_unanswered_turn(live, monkeypatch, change):
+def test_a_wake_settles_after_a_lost_turn_whatever_the_mod_left(live, monkeypatch, change):
     h, own = live, os.environ["PALLIUM_CLAUDE_CONSUMER"]
     h.lose[:] = ["before"]
     h.run_stop()
     delivery = h.send()
     monkeypatch.setenv("PALLIUM_CLAUDE_CONSUMER", change(json.loads(own)))
     assert h.wake().count(delivery) == 1
-    assert h.row().state == "wake_inflight" and h.row().frame_id is not None, "the older fence stays"
+    assert h.acks == [(delivery, 200)] and h.row().frame_id is None
 
 
 @pytest.mark.parametrize("change", UNENROLLED)
-def test_only_this_sessions_own_mod_recovers_at_stop_past_an_unanswered_turn(live, monkeypatch, change):
+def test_stop_settles_after_a_lost_turn_whatever_the_mod_left(live, monkeypatch, change):
     h, own = live, os.environ["PALLIUM_CLAUDE_CONSUMER"]
     h.lose[:] = ["before"]
     h.run_stop()
@@ -1192,14 +1168,12 @@ def test_only_this_sessions_own_mod_recovers_at_stop_past_an_unanswered_turn(liv
         lost.setitem(h.prompt.relay_turn.__globals__, "_post_claude_wake_registration", lambda *_a, **_k: False)
         h.wake()
     frame, recover = h.row().frame_id, h.stop.recover_claude_wake_admission
-    prompt_id = str(uuid.UUID(frame))
+    assert frame is not None
     monkeypatch.setenv("PALLIUM_CLAUDE_CONSUMER", change(json.loads(own)))
-    assert recover(SID, A, prompt_id) is False and h.row().frame_id == frame
-    monkeypatch.setenv("PALLIUM_CLAUDE_CONSUMER", own)
-    assert recover(SID, A, prompt_id) is True and h.row().frame_id is None
+    assert recover(SID, str(uuid.UUID(frame))) is True and h.row().frame_id is None
 
 
-def test_a_tagged_peer_wake_without_the_mod_keeps_todays_fence(h, monkeypatch):
+def test_a_tagged_peer_wake_without_the_mod_settles_after_a_lost_turn(h, monkeypatch):
     class Tagged:
         accepts_frame_id = True
 
@@ -1217,7 +1191,7 @@ def test_a_tagged_peer_wake_without_the_mod_keeps_todays_fence(h, monkeypatch):
     h.lose[:] = ["before"]
     h.natural_prompt()  # A turn whose request never arrived.
     assert h.woken_prompt(frame).count("D-payload") == 1
-    assert h.row().state == "wake_inflight" and h.row().frame_id == frame
+    assert h.row().state == "busy" and h.row().frame_id is None
 
 
 def test_mail_claimed_by_a_lost_stop_answer_waits_for_its_lease_and_blocks_no_sibling(live):
@@ -1728,16 +1702,15 @@ def test_overlapping_starts_that_all_fail_leave_nothing_enrolled(h, copies, orde
 
 
 def waiting_elsewhere(h, copies):
-    """Overlapping starts share a key, and the later one can run in another project: A is live, B only saved."""
+    """Overlapping starts share a key, and the later one can run in another project: its registration is only saved."""
     copy = overlapping(h, copies)
     key = copy.begin("a")
     assert copy.begin("b") == key
     copy.finish("a")
     h.cwd[0], h.fault[:] = B, ["before"]
     copy.finish("b")
-    waiting = h.registry._intent_path("claude-code", SID, B)
+    waiting = h.registry._intent_path(*_KEY(h))
     assert set(h.registry._consumers) == {consumer_id(key)} and json.loads(waiting.read_bytes())["consumer_key"] == key
-    assert ("claude-code", SID, B) not in h.registry._registrations
     return copy, key, waiting
 
 
@@ -1785,14 +1758,14 @@ def test_a_leave_ignores_saved_files_that_are_gone_or_damaged(h, monkeypatch, mi
 
 
 @pytest.mark.parametrize("reopened", [False, True])
-def test_a_leave_ends_a_registration_still_waiting_in_the_project_the_session_moved_to(h, copies, reopened):
+def test_a_leave_ends_a_registration_still_waiting_from_another_project(h, copies, reopened):
     copy, _, _ = waiting_elsewhere(h, copies)
     copy.serve(copy.step(event="session.end", input={"reason": "unload"}))
     if reopened:
         reopen(h)
     recover_claude_relay_wakes(h.registry, h.relay)
-    assert h.registry._registrations[("claude-code", SID, B)].state == "busy"
-    assert h.registry._consumers == {} and not h.registry.consumer_enrolled(SID, B)
+    assert h.row().state == "busy"
+    assert h.registry._consumers == {} and not h.registry.consumer_enrolled(SID, A, h.row().bound_endpoint_id)
 
 
 @pytest.mark.parametrize("turn_first", [False, True])

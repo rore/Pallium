@@ -6,7 +6,7 @@ import copy
 
 import pytest
 
-from tests.test_hermes_relay_plugin import SCOPE, _plugin_wake, mcp_plugin_context, plugin_context
+from tests.test_hermes_relay_plugin import SCOPE, WHO, _plugin_wake, mcp_plugin_context, plugin_context
 
 
 @pytest.fixture
@@ -163,7 +163,7 @@ def test_capture_exact_work_association_is_searchable_later(client, history_plug
     _module, ctx, _config, writes = history_plugin
     _register(ctx)
     attached = client.post("/relay/sessions/work-refs/attach", json={
-        **SCOPE, "runtime": "hermes", "session_ref": "session_שלום",
+        **SCOPE, **WHO, "runtime": "hermes", "session_ref": "session_שלום",
         "scope_ref": "roadmap:test/history", "local_ref": "item:history",
     })
     assert attached.status_code == 200, attached.text

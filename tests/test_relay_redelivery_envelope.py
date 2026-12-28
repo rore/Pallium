@@ -54,9 +54,10 @@ def test_storage_envelope_normalizes_attempt_presence_without_changing_projectio
     assert len(floor) + 1 == len(first), "explicit lower-bound projection must not be recomputed"
 
 
-def _send(client, payload="Inspect target state 😀", *, message_id=None):
+def _send(client, payload="Inspect target state 😀", *, message_id=None, own=None):
     for runtime, session in (("codex", "sender"), ("codex", "target")):
-        response = client.post("/relay/turn", json={"runtime": runtime, "session_ref": session, **SCOPE})
+        response = client.post("/relay/turn", json={
+            "runtime": runtime, "session_ref": session, **SCOPE, **(own or {} if session == "target" else {})})
         assert response.status_code == 200, response.text
     response = client.post("/relay/messages", json={
         "sender_runtime": "codex", "sender_session_ref": "sender", "recipient": "codex:target",
@@ -83,12 +84,11 @@ def test_hook_redelivery_after_emit_or_ack_gap_preserves_exact_id_and_receipt(
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "profile"))
     monkeypatch.setattr(hook._common, "STATE_DIR", tmp_path / "hook-state")
     monkeypatch.setattr(hook._common, "SESSIONS_DIR", tmp_path / "hook-state" / "sessions")
-    sent = _send(client)
+    sent = _send(client, own={"session_namespace": hook._common.SESSION_NAMESPACE})
     delivery_id = sent["deliveries"][0]["delivery_id"]
     monkeypatch.setattr(hook, "read_hook_input", lambda: {
         "cwd": str(tmp_path), "session_id": "target", "prompt": codex_wake._wake_prompt(delivery_id),
     })
-    monkeypatch.setattr(hook, "get_pending_relay_close_batch", lambda *_: ([], 0))
     monkeypatch.setattr(hook, "resolve_container_ref", lambda *_: SCOPE["container_ref"])
     monkeypatch.setattr(hook, "derive_actor_ref", lambda *_: "actor")
     monkeypatch.setattr(hook, "check_dedup", lambda *_: False)

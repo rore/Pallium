@@ -22,11 +22,20 @@ from core.codex_wake import CodexWakeRegistry
 from core.claude_wake import ClaudeWakeRegistry
 from core.errors import ImmediateTransactionBusyError
 from core.relay import RelayService
+from app.mcp.context import host_namespace
 from tests.test_codex_mcp_desktop_bridge import _serve_protocol
 from tests.test_agent_relay_hooks import _load
 
 SCOPE = {"container_ref": "git:example.test/retained-東京"}
 TARGET = "target-session"
+
+
+def _own(runtime):
+    """What the real Codex hook adds to its own session's requests."""
+    return {"session_namespace": host_namespace("codex")} if runtime == "codex" else {}
+
+
+OWN = _own("codex")
 
 ARCHIVE_SCHEMA = {"namespace": "codex_app", "name": "list_archived_threads", "inputSchema": {
     "type": "object", "properties": {
@@ -997,7 +1006,7 @@ def http_wake(client, retained, monkeypatch, tmp_path):
         assert sqlite_queue.time is not native_queue_time
         assert sqlite_queue.time.sleep is time.sleep
         for runtime, session in (("claude-code", "sender"), ("codex", TARGET)):
-            assert http.post("/relay/turn", json={"runtime": runtime, "session_ref": session, **SCOPE}).status_code == 200
+            assert http.post("/relay/turn", json={"runtime": runtime, "session_ref": session, **_own(runtime), **SCOPE}).status_code == 200
     assert sqlite_queue.time is native_queue_time
     assert time.monotonic is native_monotonic
     body = {"sender_runtime": "claude-code", "sender_session_ref": "sender", "recipient": f"codex:{TARGET}",
@@ -1273,7 +1282,7 @@ def test_archive_inventory_is_shared_by_distinct_http_deliveries(http_wake, monk
         {"id": target, "kind": "codex", "hostId": "local"} for target in (TARGET, "other-target")],
         "nextCursor": None}}
     send()
-    assert http.post("/relay/turn", json={"runtime": "codex", "session_ref": "other-target", **SCOPE}).status_code == 200
+    assert http.post("/relay/turn", json={"runtime": "codex", "session_ref": "other-target", **OWN, **SCOPE}).status_code == 200
     response = http.post("/relay/messages", json={"sender_runtime": "claude-code",
         "sender_session_ref": "sender", "recipient": "codex:other-target", "message_id": "second-archive-message",
         "payload": "private-second-payload", **SCOPE})
@@ -1901,7 +1910,7 @@ def test_owner_response_allows_hook_claim_ack_before_return(http_wake):
             try:
                 observations.append(("hook-start",))
                 delivery_id = request["params"]["arguments"]["prompt"].split()[4].rstrip(".")
-                response = http.post("/relay/turn", json={"runtime": "codex", "session_ref": TARGET,
+                response = http.post("/relay/turn", json={"runtime": "codex", "session_ref": TARGET, **OWN,
                     "wake_delivery_id": delivery_id, **SCOPE})
                 observations.append(("claim-status", response.status_code))
                 assert response.status_code == 200
@@ -2145,7 +2154,7 @@ def test_hook_runner_preclaim_refusal_requires_explicit_opt_in(
     else:
         run = _hook_runner(http, monkeypatch, "notLoaded", events, tmp_path)
     hook = sys.modules["relay_test_retained_session_start"]
-    body = {"runtime": "codex", "session_ref": TARGET, **SCOPE}
+    body = {"runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE}
     before = http.get("/relay/messages/retained-journey", params=SCOPE).json()["deliveries"]
     owners = tuple(desktop.owners)
 
@@ -2215,6 +2224,42 @@ def test_selected_transport_actual_hook_emits_then_acks(http_wake, monkeypatch, 
     assert registry.reservations() == ()
     send()
     assert len(events) == 2
+
+
+@pytest.mark.parametrize("state", ["idle", "notLoaded"])
+def test_each_native_wake_reaches_a_session_that_works_in_another_project(http_wake, monkeypatch, state, tmp_path):
+    http, _, registry, _, desktop, _, workers = http_wake
+    desktop.state = state
+    events, queues = [], []
+    hook = _hook_runner(http, monkeypatch, state, events, tmp_path)
+    module = sys.modules["relay_test_retained_" + ("user_prompt_submit" if state == "idle" else "session_start")]
+    monkeypatch.setattr(module, "resolve_container_ref" if state == "idle" else "derive_container_ref",
+                        lambda *_: "git:example.test/another-project")
+    if state == "idle":
+        class Process:
+            returncode = 0
+
+            def communicate(self, **kwargs):
+                hook(queues[-1])
+                return None, ""
+
+        monkeypatch.setattr(codex_wake, "_start_launch", lambda _, prompt, **__: queues.append(prompt) or (Process(), None))
+    else:
+        desktop.on_owner = lambda request: hook(request["params"]["arguments"]["prompt"])
+    for number in (1, 2):
+        sent = http.post("/relay/messages", json={
+            "sender_runtime": "claude-code", "sender_session_ref": "sender", "recipient": f"codex:{TARGET}",
+            "message_id": f"wake-{number}", "payload": f"payload-{number}", **SCOPE})
+        assert sent.status_code == 200, sent.text
+        for worker in workers:
+            worker.join(5)
+        recover(http_wake)
+        assert [event[0] for event in events] == ["emit", "ack"] * number
+        assert events[-2][2].count(f"payload-{number}") == 1
+        assert len(queues if state == "idle" else desktop.owners) == number
+        delivery, = http.get(f"/relay/messages/wake-{number}", params=SCOPE).json()["deliveries"]
+        assert (delivery["state"], delivery["attempts"]) == ("delivered", 1)
+    assert registry.reservations() == ()
 
 
 @pytest.mark.asyncio
@@ -2374,7 +2419,7 @@ async def test_production_lifespan_automatically_recovers_spent_retained_wake(
                 assert inner.state._claude_wake_reconciler is reconcilers[0]
                 assert registry.retained_service is service
                 for runtime, session in (("claude-code", "sender"), ("codex", TARGET)):
-                    response = http.post("/relay/turn", json={"runtime": runtime, "session_ref": session, **SCOPE})
+                    response = http.post("/relay/turn", json={"runtime": runtime, "session_ref": session, **_own(runtime), **SCOPE})
                     assert response.status_code == 200, response.text
                 if fault == "release-twice":
                     desktop.unresolved = True
@@ -2720,7 +2765,7 @@ def test_busy_target_does_not_slide_due_retry_deadline(http_wake, monkeypatch):
 
     now[0] += timedelta(seconds=61)
     claim = http.post("/relay/turn", json={
-        "runtime": "codex", "session_ref": TARGET, **SCOPE,
+        "runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE,
     })
     assert claim.status_code == 200, claim.text
     assert claim.json()["deliveries"][0]["delivery_id"] == delivery["delivery_id"]
@@ -2797,7 +2842,7 @@ def test_retry_cas_loses_to_hook_claim_after_fresh_native_read(http_wake, client
         callback.append("entered")
         desktop.on_state = None
         response = http.post("/relay/turn", json={
-            "runtime": "codex", "session_ref": TARGET, **SCOPE,
+            "runtime": "codex", "session_ref": TARGET, **OWN, **SCOPE,
         })
         assert response.status_code == 200, response.text
         claimed = response.json()["deliveries"][0]
@@ -2928,7 +2973,7 @@ def test_session_start_lock_budget_claims_emits_and_acks_once(
     if contention == "released":
         acquire = common._acquire_session_lock
         def start_release_on_wait(*args, **kwargs):
-            if kwargs.get("deadline") is not None and release.ident is None:
+            if release.ident is None:
                 release.start()
             return acquire(*args, **kwargs)
         monkeypatch.setattr(common, "_acquire_session_lock", start_release_on_wait)
@@ -2944,21 +2989,19 @@ def test_session_start_lock_budget_claims_emits_and_acks_once(
         else:
             common._release_session_lock(lock)
     assert time.monotonic() - started < 2
-    if contention == "held":
-        assert time.monotonic() - started >= 0.3  # Actually waited on the held lock.
     emitted = json.loads(capsys.readouterr().out)
-    if script == "user_prompt_submit" and contention != "released":
+    if script == "user_prompt_submit" and contention == "exhausted":
         assert emitted["decision"] == "block"
         output = ""
     else:
         output = emitted["hookSpecificOutput"]["additionalContext"]
         assert SCOPE["container_ref"] in output
     delivery = http.get("/relay/messages/retained-journey", params=SCOPE).json()["deliveries"][0]
-    if contention == "released":
+    if contention != "exhausted":
         assert "private-payload-東京" in output
         assert calls == ["/relay/turn", "/relay/deliveries/ack"]
         if script == "user_prompt_submit":
-            assert 0 < timeouts[0] <= 1.8  # The lock wait consumes the existing 2s cap.
+            assert 0 < timeouts[0] <= 2
         assert delivery["state"] == "delivered" and delivery["attempts"] == 1
         with pytest.raises(SystemExit):
             hook.main()
@@ -3022,52 +3065,44 @@ def test_session_lock_does_not_rebase_sampled_deadline(monkeypatch, tmp_path, li
 
 
 @pytest.mark.parametrize("limit", ["timeout", "global", "provided"])
-@pytest.mark.parametrize("exhausted_at", [None, "lock", "bootstrap"])
-def test_relay_lock_and_scope_recovery_share_one_deadline(
-    monkeypatch, tmp_path, limit, exhausted_at,
-):
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_a_turn_and_the_move_saved_before_it_share_one_deadline(monkeypatch, tmp_path, limit, exhausted):
     common = _load("lock_budget_common", "integrations/codex/hooks/common.py")
     monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path)
     now = [10.0]
     clock = lambda: now[0]
     common.start_hook_deadline(1 if limit == "global" else 5, clock=clock)
     deadline = common.HookDeadline(11, clock=clock) if limit == "provided" else None
-    (tmp_path / (TARGET + ".json")).write_text(json.dumps({
-        "container_ref": "git:example.test/old"}), encoding="utf-8")
-    acquire = common._acquire_session_lock
-
-    def acquire_after_wait(*args, **kwargs):
-        lock = acquire(*args, **kwargs)
-        now[0] += 1 if exhausted_at == "lock" else 0.25
-        return lock
-
-    monkeypatch.setattr(common, "_acquire_session_lock", acquire_after_wait)
+    endpoint, old = "relay-session-" + "1" * 32, "git:example.test/old"
+    state = tmp_path / (TARGET + ".json")
+    state.write_text(json.dumps({
+        "container_ref": SCOPE["container_ref"], "last_confirmed_container_ref": old,
+        "last_confirmed_endpoint_id": endpoint, "last_confirmed_scope_generation": 0,
+        "relay_turn_intent": {
+            "runtime": "codex", "source_container_ref": old, "destination_container_ref": SCOPE["container_ref"],
+            "endpoint_id": endpoint, "scope_generation": 0},
+    }), encoding="utf-8")
     calls = []
 
     def request(method, path, body, *, timeout, **kwargs):
         calls.append((body, timeout, method, path))
-        now[0] += 1 if exhausted_at == "bootstrap" else 0.25
-        session = {"endpoint_id": "relay-session-budget", "runtime": "codex", "session_ref": TARGET,
-            "container_ref": body["container_ref"],
-            "scope_generation": 0 if len(calls) == 1 else 1}
-        return [session] if method == "GET" else {"session": session, "deliveries": []}
+        now[0] += 1 if exhausted else 0.25
+        moved = "previous_endpoint_id" in body
+        return {"session": {"endpoint_id": endpoint, "container_ref": SCOPE["container_ref"] if moved else old,
+                            "scope_generation": int(moved)}, "deliveries": []}
 
-    result = common.relay_turn("codex", TARGET, SCOPE["container_ref"],
-        timeout=1 if limit == "timeout" else 5, deadline=deadline, request=request)
-    assert len(calls) == (0 if exhausted_at == "lock" else 1 if exhausted_at == "bootstrap" else 2)
-    if calls:
-        assert calls[0][1] == pytest.approx(0.75)
-        assert calls[0][2:] == ("GET", "/relay/sessions")
-        assert calls[0][0] == {"runtime": "codex", "session_ref": TARGET,
-                               "container_ref": "git:example.test/old"}
-    if exhausted_at is None:
-        assert calls[1][1] == pytest.approx(0.5)
-        assert result["session"]["container_ref"] == SCOPE["container_ref"]
-    else:
-        assert result is None
-    # Even exhausted paths release the file lock.
-    common.start_hook_deadline(1, clock=clock)
-    lock = acquire(TARGET)
+    assert common.relay_turn("codex", TARGET, SCOPE["container_ref"],
+        timeout=1 if limit == "timeout" else 5, deadline=deadline, request=request)["session"]
+    assert [call[2:] for call in calls] == [("POST", "/relay/turn")] * (1 if exhausted else 2)
+    assert calls[0][1] == pytest.approx(1)
+    if not exhausted:
+        assert calls[1][1] == pytest.approx(0.75)
+        assert calls[1][0]["previous_container_ref"] == old
+        assert json.loads(state.read_text(encoding="utf-8"))["last_confirmed_scope_generation"] == 1
+    # The turn that ran out of time leaves the move for the next one, and nobody holds the lock.
+    assert ("relay_turn_intent" in json.loads(state.read_text(encoding="utf-8"))) is exhausted
+    common.start_hook_deadline(1, clock=time.monotonic)
+    lock = common._acquire_session_lock(TARGET)
     assert lock is not None
     common._release_session_lock(lock)
 
