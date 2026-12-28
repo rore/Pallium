@@ -1752,7 +1752,7 @@ def register_claude_consumer(session_ref: str, key: str) -> tuple[bool, str | No
     certainly does not know enrollment. Any unclear answer claims nothing: the intent
     stays, and the service may still apply it.
     """
-    mailbox = session_mailbox(session_ref)
+    mailbox = _own_mailbox(session_ref)
     if mailbox is None or CLAUDE_WAKE_DIR is None:
         return False, None
     if _register_claude_wake(session_ref, mailbox, idle=False, consumer_key=key) is None:

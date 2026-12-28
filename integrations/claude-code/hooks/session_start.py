@@ -217,9 +217,11 @@ def main() -> None:
             metadata_only = source in ("startup", "clear") or modded
             relay_response = turn(1 if metadata_only else RELAY_TURN_BUDGET)
             if consumer_key is not None:
+                # An unanswered turn still enrolls: this is the only chance while the window is open,
+                # the session has one mailbox, and the service checks the binding itself.
                 confirmed = isinstance(relay_response.get("session"), dict)
                 may_claim = confirmed and relay_response.get("claude_wake_binding") != 1
-                if confirmed and not may_claim:  # A binding cached from an earlier turn proves nothing now.
+                if not may_claim:
                     may_claim, signal_path = register_claude_consumer(session_id, consumer_key)
                 if may_claim and source == "resume":
                     relay_response = turn(RELAY_TURN_BUDGET)
