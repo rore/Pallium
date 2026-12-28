@@ -418,6 +418,7 @@ be inspected and removed manually.
 | Hooks do not run | Ensure `hooks = true` under `[features]` in `~/.codex/config.toml`, and approve the Pallium hooks if Codex asks you to review new or changed hook commands. If setup reports another live checkout, rerun it from the intended installation with `--replace-existing-checkout`, then review and restart Codex. |
 | MCP reports “Relay scope requires container_ref” | Copy the injected `container_ref` exactly. If none was injected, check that hooks are enabled and trusted; an intentional hookless MCP integration may configure a trusted `PALLIUM_CONTAINER_REF`. Never infer scope from the working directory or session IDs. |
 | Derived memory is absent or irrelevant | Derived memory is optional. Use `pallium_query_debug` before changing prompts or policy. |
+| A manually started service gets no hook requests | Bind it to IPv4. The hooks call `127.0.0.1` directly, without a proxy, and do not try IPv6. The managed service already does this. |
 | MCP reports “Pallium not configured” | Re-run setup; it supplies `PALLIUM_BASE_URL` automatically. |
 
 Relay recovery receive uses current Codex request metadata: top-level `threadId`

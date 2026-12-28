@@ -128,7 +128,7 @@ _WAKE_PORT_CONFLICT = (
     and _WAKE_PORT_OVERRIDE != str(_WAKE_BINDING["port"])
 )
 PALLIUM_PORT = int(_WAKE_BINDING["port"]) if _WAKE_BINDING else int(_WAKE_PORT_OVERRIDE or "19836")
-PALLIUM_BASE_URL = f"http://localhost:{PALLIUM_PORT}"
+PALLIUM_BASE_URL = f"http://127.0.0.1:{PALLIUM_PORT}"  # Not "localhost": the service has no IPv6 address, and Windows may spend 2 s trying one.
 HTTP_TIMEOUT = 6
 SUBPROCESS_TIMEOUT = 3
 STATE_DIR = Path.home() / ".pallium" / "hooks" / "state"
@@ -1411,7 +1411,8 @@ def _build_opener(*handlers):
 
 
 def _urlopen(request, *, timeout):
-    return _build_opener().open(request, timeout=timeout)
+    # The service is on this machine, so a configured proxy must never see these requests.
+    return _build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
 
 
 def pallium_request(

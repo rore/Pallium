@@ -1057,7 +1057,7 @@ def test_codex_hooks_import_cleanly_as_subprocess(
         "def _urlopen(request, *args, **kwargs):\n"
         " url = request.full_url if hasattr(request, 'full_url') else str(request)\n"
         " parsed = urllib.parse.urlsplit(url)\n"
-        " if parsed.scheme != 'http' or parsed.hostname != 'localhost' or parsed.path not in {'/relay/turn', '/query', '/item-and-query'}:\n"
+        " if parsed.scheme != 'http' or parsed.hostname != '127.0.0.1' or parsed.path not in {'/relay/turn', '/query', '/item-and-query'}:\n"
         "  return _deny('urlopen ' + url)(request, *args, **kwargs)\n"
         " return io.BytesIO(b'{}')\n"
         "urllib.request.urlopen = _urlopen\n"
