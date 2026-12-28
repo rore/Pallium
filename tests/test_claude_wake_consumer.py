@@ -509,7 +509,7 @@ def test_a_newer_enrollment_never_gets_an_older_ones_frame(h, restart):
 
 
 @pytest.mark.parametrize("contacts", [1, 2])
-@pytest.mark.parametrize("frame", [FRAME, ordered(1, 1), ordered(2, 1)])
+@pytest.mark.parametrize("frame", [FRAME, ordered(1, 1), ordered(2, 1), ordered(2, 0xffffffff, "0")])
 def test_a_contact_never_gives_a_newer_enrollment_an_older_ones_frame(h, frame, contacts):
     h.session_start()
     delivery = h.send()
@@ -523,7 +523,7 @@ def test_a_contact_never_gives_a_newer_enrollment_an_older_ones_frame(h, frame, 
 
 
 @pytest.mark.parametrize("contacts", [1, 2, 3])
-@pytest.mark.parametrize("frame", [FRAME, ordered(1, 1)])
+@pytest.mark.parametrize("frame", [FRAME, ordered(1, 1), ordered(2, 0xffffffff, "0"), ordered(2, 0xffffffff, "d")])
 def test_an_enrollment_can_repeat_its_own_frame_after_any_number_of_contacts(h, frame, contacts):
     h.session_start()
     delivery = h.send()
@@ -533,6 +533,21 @@ def test_an_enrollment_can_repeat_its_own_frame_after_any_number_of_contacts(h, 
         reopen(h)
     assert h.taken(frame) == delivery
     assert h.taken(ordered(1, 9)) is None and h.taken(OTHER) is None
+
+
+@pytest.mark.parametrize("names", [None, "x", {}, {"other": "x"}])
+def test_a_reservation_saved_without_its_enrollment_loads_and_repeats_for_nobody(h, names):
+    h.session_start()
+    delivery = h.send()
+    assert h.taken(FRAME) == delivery
+    path = h.registry._canonical
+    state = json.loads(path.read_text(encoding="utf-8"))
+    assert list(state["frame_consumers"]) == [delivery] and state["frame_consumers"][delivery] in state["consumers"]
+    del state["frame_consumers"]
+    path.write_text(json.dumps(state if names is None else {**state, "frame_consumers": names}), encoding="utf-8")
+    reopen(h)
+    assert h.taken(FRAME) is None
+    assert h.row().state == "wake_inflight" and h.row().frame_id == FRAME
 
 
 def test_a_repeat_after_the_mailbox_moved_grants_nothing(h):

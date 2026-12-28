@@ -39,7 +39,7 @@ The service reserves each wake until a hook of the woken turn confirms it. If no
 The part inside Claude asks only while no turn is running, and only after its previous prompt was handed over.
 
 **Plan:**
-When the same window asks for newer mail, look up the message of the reserved wake. If it is delivered or expired, that wake has nothing left to announce, so grant the newer mail in its place. This costs one read, and only when a reservation is in the way. The first contact of a reloaded copy also rules out every older copy while a wake is reserved. Otherwise a delayed request of an old copy could take the place of the finished wake and block the new copy. A repeated request is recognised by the reservation itself, so it keeps its answer. It is only accepted from the enrollment that was granted it. When an enrollment's order is raised, the saved value keeps a short proof of its last own grant for that check. The saved format does not change.
+When the same window asks for newer mail, look up the message of the reserved wake. If it is delivered or expired, that wake has nothing left to announce, so grant the newer mail in its place. This costs one read, and only when a reservation is in the way. The first contact of a reloaded copy also rules out every older copy while a wake is reserved. Otherwise a delayed request of an old copy could take the place of the finished wake and block the new copy. A repeated request is recognised by the reservation itself, so it keeps its answer. It is only accepted from the enrollment that was granted it. The reservation is saved together with the name of that enrollment, under a new top-level key that earlier versions ignore. The order of the copies is saved as before, so an earlier version still enforces it after a rollback.
 
 **Verification plan:**
 - Blocked wake → reserve a wake, let no hook confirm it, settle its mail by reading or by expiry, and ask again, with and without a service restart. Before the mail is settled, the request must still be refused.
@@ -50,7 +50,7 @@ When the same window asks for newer mail, look up the message of the reserved wa
 - Other behaviour → all consumer and mailbox move tests.
 
 **Plan review:**
-The first version was held in review: a delayed request of a copy from before a reload could take the next mail and block the reloaded copy. The second version was held too: after a contact, a newer window could be given the grant of the window before it. This version changes both and still needs review.
+The first version was held in review: a delayed request of a copy from before a reload could take the next mail and block the reloaded copy. The second version was held too: after a contact, a newer window could be given the grant of the window before it. The third version read the saved order for this check, which was wrong for the highest possible wake number. This version saves the enrollment with the reservation instead, and still needs review.
 
 **Approvals:**
 No High-risk approval required.

@@ -41,27 +41,6 @@ def _spent(frame_id: str, last: str | None) -> bool:
     if last is None or not _ORDERED_FRAME_RE.fullmatch(last):
         return frame_id == last
     return not _ORDERED_FRAME_RE.fullmatch(frame_id) or frame_id[:12] <= last[:12]
-
-
-def _proof(frame_id: str) -> str:
-    return hashlib.sha256(frame_id.encode("ascii")).hexdigest()[:19]
-
-
-def _raised(last: str) -> bool:
-    return bool(_ORDERED_FRAME_RE.fullmatch(last)) and last[4:12] == "f" * 8
-
-
-def _floor(generation: int, last: str | None) -> str:
-    """The highest order of the copies before this one. Its tail still proves the last granted frame."""
-    proof = "0" * 19 if last is None else last[13:] if _raised(last) else _proof(last)
-    return f"{generation - 1:04x}{'f' * 8}8{proof}"
-
-
-def _granted(frame_id: str, last: str | None) -> bool:
-    """Whether this is the last frame granted to this very enrollment."""
-    return last is not None and (last == frame_id or _raised(last) and last[13:] == _proof(frame_id))
-
-
 # Reader-first rollout: this stage reads and enforces tagged frames but never creates them,
 # so a later tag-writing stage can always roll back to a reader that keeps their fences.
 _WRITE_FRAME_TAGS = True
@@ -183,6 +162,8 @@ class _Registration:
     # Reservation authority the frame was written under: exact endpoint and scope generation.
     frame_endpoint: str | None = None
     frame_generation: int | None = None
+    # The enrollment that was granted this frame. Only it may ask for the frame again.
+    frame_consumer: str | None = None
     # The host profile. Rows written before profiles were recorded have none.
     session_namespace: str | None = None
 
@@ -652,7 +633,7 @@ class ClaudeWakeRegistry:
             ):
                 return ActivationAttemptResult("deferred", "not_eligible")
             # Only the take response was lost: the enrollment that got this frame asks again.
-            repeated = consumer is not None and _granted(consumer[1], self._consumers[consumer[0]].frame_id) and registration.state == "wake_inflight" and (
+            repeated = consumer is not None and registration.frame_consumer == consumer[0] and registration.state == "wake_inflight" and (
                 registration.delivery_id, registration.frame_id, registration.frame_socket,
                 registration.frame_endpoint, registration.frame_generation,
             ) == (delivery_id, consumer[1], registration.socket_path, recipient_endpoint_id, recipient_scope_generation)
@@ -701,6 +682,7 @@ class ClaudeWakeRegistry:
                 frame_socket=registration.socket_path if tagged else None,
                 frame_endpoint=recipient_endpoint_id if tagged else None,
                 frame_generation=recipient_scope_generation if tagged else None,
+                frame_consumer=consumer[0] if consumer is not None else None,
             )
             key = _key_of(registration)
             granted = None if consumer is None else {
@@ -735,6 +717,7 @@ class ClaudeWakeRegistry:
                 state="unreachable" if result.destination_health_update == "unreachable" else "idle",
                 delivery_id=None, attempted_at=None, recipient_endpoint_id=None,
                 frame_id=None, frame_socket=None, frame_endpoint=None, frame_generation=None,
+                frame_consumer=None,
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: updated}):
                 self._rehydration_refused = True
@@ -885,7 +868,7 @@ class ClaudeWakeRegistry:
                     held = row.state == "wake_inflight" and frame_id and row.frame_id == frame_id
                     scopes[_key_of(row)] = row.delivery_id if held else None
             if op == "take" and _ORDERED_FRAME_RE.fullmatch(frame_id) and int(frame_id[:4], 16) > 1:
-                before = _floor(int(frame_id[:4], 16), consumer.frame_id)
+                before = f"{int(frame_id[:4], 16) - 1:04x}ffffffff8{'0' * 19}"  # The highest order of the copy before.
                 if not _spent(before, consumer.frame_id) and not self._write_canonical_locked(
                     self._registrations, {**self._consumers, name: replace(consumer, frame_id=before)},
                 ):
@@ -1284,7 +1267,7 @@ class ClaudeWakeRegistry:
                 if registration.recipient_endpoint_id is not None:
                     inflight_endpoints.add(registration.recipient_endpoint_id)
             self._generation = max(self._generation, registration.generation)
-        frames = raw.get("frame_ids", {})
+        frames, takers = raw.get("frame_ids", {}), raw.get("frame_consumers")
         if not isinstance(frames, dict) or any(
             not isinstance(delivery_id, str) or delivery_id not in inflight_deliveries
             or not isinstance(frame, dict) or set(frame) != {"frame_id", "socket_path", "endpoint_id", "scope_generation"}
@@ -1308,6 +1291,7 @@ class ClaudeWakeRegistry:
                 loaded[key] = replace(
                     registration, frame_id=frame["frame_id"], frame_socket=frame["socket_path"],
                     frame_endpoint=frame["endpoint_id"], frame_generation=frame["scope_generation"],
+                    frame_consumer=takers.get(registration.delivery_id) if isinstance(takers, dict) else None,
                 )
         self._registrations = loaded
         self._set_consumers(consumers)
@@ -1438,7 +1422,7 @@ class ClaudeWakeRegistry:
             return True
         rows = [asdict(item) for item in registrations.values()]
         for row in rows:
-            for frame_key in ("frame_id", "frame_socket", "frame_endpoint", "frame_generation"):
+            for frame_key in ("frame_id", "frame_socket", "frame_endpoint", "frame_generation", "frame_consumer"):
                 row.pop(frame_key)  # rows keep the strict legacy shape
             for optional in ("admission_id", "bound_endpoint_id", "bound_scope_generation", "session_namespace"):
                 if row[optional] is None:
@@ -1451,6 +1435,9 @@ class ClaudeWakeRegistry:
         if frames:
             # Older strict readers ignore unknown top-level keys, so rollback still loads.
             payload["frame_ids"] = frames
+            payload["frame_consumers"] = {
+                item.delivery_id: item.frame_consumer for item in registrations.values()
+                if item.delivery_id in frames and item.frame_consumer is not None}
         live = self._consumers if consumers is None else consumers
         if live:
             names = {(item.session_ref, item.socket_path): name for name, item in live.items()}
