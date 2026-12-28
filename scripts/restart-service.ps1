@@ -42,10 +42,11 @@ function Get-ReadinessProbeTimeoutSeconds(
     return [int][Math]::Min($MaximumSeconds, $remaining)
 }
 
-function Stop-ProcessTree([int]$ProcessId, [switch]$Strict) {
+function Stop-ProcessTree([int]$ProcessId, [switch]$Strict, [switch]$Alone) {
     $failed = $false
     try {
-        taskkill /F /T /PID $ProcessId 2>$null | Out-Null
+        if ($Alone) { taskkill /F /PID $ProcessId 2>$null | Out-Null }
+        else { taskkill /F /T /PID $ProcessId 2>$null | Out-Null }
         $failed = $LASTEXITCODE -ne 0
     } catch {
         $failed = $true
@@ -183,39 +184,37 @@ if ($preflight.ExitCode -ne 0) {
 Write-Host "Stopping Pallium..."
 Stop-ScheduledTask -TaskName $TaskName -ErrorAction $(if ($StopOnly) { "Stop" } else { "SilentlyContinue" })
 
-# Kill the process tree — Stop-ScheduledTask only marks the task stopped,
-# it doesn't kill the VBS → pythonw → supervisor → server process chain.
-# Strategy 1: kill by listening port (normal case)
-$listenerPids = @(Get-ListenerPids $Port -Strict:$StopOnly)
-foreach ($procId in $listenerPids) {
+# Stop-ScheduledTask only marks the task stopped; the processes stay.
+# Stop the supervisor first and by itself. While it lives it starts a new API for every one killed,
+# and taskkill /T refuses to stop a parent when one of its children is already dying.
+# It is found by its command line. A PID from a file can belong to another program by now.
+$serviceHomePattern = [regex]::Escape($ServiceHome)
+$servicePortPattern = '(?i)(?:^|\s)--port\s+{0}(?=\s|$)' -f [regex]::Escape($Port.ToString())
+foreach ($sig in @("app.run service run", "service_launcher.py")) {
+    # python.exe is a foreground console, pythonw.exe the installed service.
+    $procs = Get-CimInstance Win32_Process `
+        -Filter "(Name='python.exe' OR Name='pythonw.exe') AND CommandLine LIKE '%$sig%'" `
+        -ErrorAction $(if ($StopOnly) { "Stop" } else { "SilentlyContinue" })
+    foreach ($p in $procs) {
+        $samePython = $p.ExecutablePath -and $pythonPaths.Contains([IO.Path]::GetFullPath([string]$p.ExecutablePath))
+        $samePort = $sig -eq "service_launcher.py" -or $p.CommandLine -match $servicePortPattern
+        if (-not $samePython -or -not $samePort -or $p.CommandLine -notmatch $serviceHomePattern) { continue }
+        Write-Host "  Killing supervisor PID $($p.ProcessId) ($($p.Name) $sig)..."
+        Stop-ProcessTree $p.ProcessId -Strict:$StopOnly -Alone
+    }
+}
+
+foreach ($procId in @(Get-ListenerPids $Port -Strict:$StopOnly)) {
     Write-Host "  Killing process tree (PID $procId) on port $Port..."
     Stop-ProcessTree ([int]$procId) -Strict:$StopOnly
 }
 
-# Strategy 2: kill by PID file (handles WinError 64 stuck-socket where port is
-# no longer in Listen state — process alive but accept loop dead)
-$PidFile = "$ServiceHome\run\pallium.pid"
-if (Test-Path $PidFile) {
-    $filePid = [int](Get-Content $PidFile -ErrorAction SilentlyContinue)
-    if ($filePid -and ($filePid -notin $listenerPids)) {
-        $proc = Get-Process -Id $filePid -ErrorAction SilentlyContinue
-        if ($proc) {
-            Write-Host "  Killing stale process tree (PID $filePid) from PID file..."
-            Stop-ProcessTree $filePid -Strict:$StopOnly
-        }
-    }
-}
-
-# Strategy 3: kill by commandline signature — catches the supervisor and its
-# processor/cleaner/Relay-expiry/snapshot subprocesses even when the parent chain was
-# severed by the wscript → pythonw fire-and-forget launcher pattern.
+# Kill the rest by command line: the supervisor's other processes, and those whose parent is gone.
 # Standalone `app.run mcp` processes are client-owned stdio bridges; killing
 # one disconnects its Codex task permanently, so service restart leaves them
 # running. They proxy the newly started HTTP service without stale service code.
 Write-Host "  Sweeping surviving Pallium subprocesses by commandline..."
-$serviceHomePattern = [regex]::Escape($ServiceHome)
 $signatures = @(
-    "service_launcher.py",
     "app.processor",
     "app.cleaner",
     "app.relay_expiry_cleaner",
@@ -234,36 +233,13 @@ foreach ($sig in $signatures) {
         -ErrorAction $(if ($StopOnly) { "Stop" } else { "SilentlyContinue" })
     foreach ($p in $procs) {
         $samePython = $p.ExecutablePath -and $pythonPaths.Contains([IO.Path]::GetFullPath([string]$p.ExecutablePath))
-        $sameLauncher = $sig -ne "service_launcher.py" -or ([string]$p.CommandLine -match $serviceHomePattern)
-        if (-not $samePython -or -not $sameLauncher) { continue }
+        if (-not $samePython) { continue }
         Write-Host "    Killing PID $($p.ProcessId) ($($p.Name) $sig)..."
         Stop-ProcessTree $p.ProcessId -Strict:$StopOnly
     }
 }
 
-$servicePattern = "%app.run service run%"
-$servicePortPattern = '(?i)(?:^|\s)--port\s+{0}(?=\s|$)' -f [regex]::Escape($Port.ToString())
-$serviceProcs = Get-CimInstance Win32_Process `
-    -Filter "(Name='python.exe' OR Name='pythonw.exe') AND CommandLine LIKE '$servicePattern'" `
-    -ErrorAction $(if ($StopOnly) { "Stop" } else { "SilentlyContinue" })
-foreach ($p in $serviceProcs) {
-    $samePython = $p.ExecutablePath -and $pythonPaths.Contains([IO.Path]::GetFullPath([string]$p.ExecutablePath))
-    if (-not $samePython -or $p.CommandLine -notmatch $servicePortPattern -or $p.CommandLine -notmatch $serviceHomePattern) {
-        continue
-    }
-    Write-Host "    Killing PID $($p.ProcessId) ($($p.Name) app.run service run on port $Port)..."
-    Stop-ProcessTree $p.ProcessId -Strict:$StopOnly
-}
-
-Start-Sleep -Seconds 2
-
-$remainingPids = @(Get-ListenerPids $Port -Strict:$StopOnly)
-if ($remainingPids.Count -gt 0) {
-    $pidDetail = "; listener PID(s): $($remainingPids -join ', ')"
-    Stop-WithError "Could not stop Pallium; port $Port is still listening$pidDetail"
-}
-
-& {
+function Get-ManagedSurvivors {
     try {
         $allManagedProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop)
     } catch {
@@ -281,13 +257,28 @@ if ($remainingPids.Count -gt 0) {
             if ($managedIds.Contains([int]$proc.ParentProcessId)) { [void]$managedIds.Add([int]$proc.ProcessId) }
         }
     } while ($managedIds.Count -gt $before)
-    $survivors = @($allManagedProcesses | Where-Object {
+    @($allManagedProcesses | Where-Object {
         $c = [string]$_.CommandLine
         $inTree = $managedIds.Contains([int]$_.ProcessId)
         $managedComponent = $_.ExecutablePath -and $pythonPaths.Contains([IO.Path]::GetFullPath([string]$_.ExecutablePath)) -and ($c -match '(?i)(?:app\.(?:processor|cleaner|relay_expiry_cleaner|snapshot)|app\.run\s+(?:serve|all))')
         $codexQueue = $c -match '(?i)^\s*(?:"[^"]*[\\/]codex(?:\.exe)?"|(?:\S*[\\/])?codex(?:\.exe)?)\s+queue\s+--profile\s+pallium-relay\b'
         (($inTree -and $c -match '(?i)app\.run\s+service\s+run' -and $c -match $servicePortPattern) -or $managedComponent -or $codexQueue)
     })
+}
+
+# A killed process can need many seconds to disappear on a busy machine.
+for ($check = 1; $check -le 15; $check++) {
+    Start-Sleep -Seconds 2
+    $remainingPids = @(Get-ListenerPids $Port -Strict:$StopOnly)
+    $survivors = @(if (-not $remainingPids.Count) { Get-ManagedSurvivors })
+    if (-not $remainingPids.Count -and -not $survivors.Count) { break }
+}
+if ($remainingPids.Count -gt 0) {
+    $pidDetail = "; listener PID(s): $($remainingPids -join ', ')"
+    Stop-WithError "Could not stop Pallium; port $Port is still listening$pidDetail"
+}
+
+& {
     if ($survivors.Count) { Stop-WithError "Managed Pallium process(es) survived stop: $($survivors.ProcessId -join ', ')" }
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
     if ($task.State -notin @('Ready', 'Disabled')) { Stop-WithError "Pallium scheduled task remains $($task.State) after stop" }

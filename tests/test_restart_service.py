@@ -79,10 +79,20 @@ function Stop-Process {
 }
 
 $script:TaskkillCalls = 0
+$global:SupervisorAlive = $true
+$global:ApiPid = 6161
 function taskkill {
     param([Parameter(ValueFromRemainingArguments = $true)]$Arguments)
     $script:TaskkillCalls++
     Log-Call ("taskkill " + ($Arguments -join " "))
+    if ($env:RW010_SCENARIO -in "supervisor_respawns", "supervisor_will_not_die") {
+        # The real behavior: a dying child makes /T fail for its parent, which then stays alive.
+        $failed = $Arguments -contains 5151 -and ($Arguments -contains "/T" -or $env:RW010_SCENARIO -eq "supervisor_will_not_die")
+        if ($Arguments -contains 5151 -and -not $failed) { $global:SupervisorAlive = $false }
+        if ($Arguments -contains $global:ApiPid) { $global:ApiPid = if ($global:SupervisorAlive) { $global:ApiPid + 1 } else { 0 } }
+        $global:LASTEXITCODE = [int]$failed
+        return
+    }
     if ($env:RW010_SCENARIO -eq "partial_taskkill" -and $script:TaskkillCalls -eq 1) {
         $global:LASTEXITCODE = 1
         throw "simulated child-exit race"
@@ -110,6 +120,13 @@ function Get-NetTCPConnection {
             [pscustomobject]@{ OwningProcess = 6262 }
         )
     }
+    if ($env:RW010_SCENARIO -in "supervisor_respawns", "supervisor_will_not_die") {
+        if ($global:ApiPid) { return [pscustomobject]@{ OwningProcess = $global:ApiPid } }
+        return $null
+    }
+    if ($env:RW010_SCENARIO -eq "slow_exit" -and $script:NetTcpCalls -lt 5) {
+        return [pscustomobject]@{ OwningProcess = 6161 }
+    }
     if ($env:RW010_SCENARIO -eq "surviving_listener" -and $script:NetTcpCalls -gt 1) {
         return @(
             [pscustomobject]@{ OwningProcess = 6161 },
@@ -130,6 +147,19 @@ function Get-Process {
 function Get-CimInstance {
     param($ClassName, $Filter, $ErrorAction)
     Log-Call "Get-CimInstance:$Filter"
+    $supervisor = [pscustomobject]@{
+        ProcessId = 5151; ParentProcessId = 1; Name = "python.exe"; ExecutablePath = $env:RW010_PYTHON
+        CommandLine = "python -m app.run service run --port 21987 --home `"`"$env:RW010_SERVICE_HOME`"`""
+    }
+    if ($env:RW010_SCENARIO -in "supervisor_respawns", "supervisor_will_not_die") {
+        if ($global:SupervisorAlive -and (-not $Filter -or $Filter -like "*app.run service run*")) { return $supervisor }
+        return @()
+    }
+    if ($env:RW010_SCENARIO -eq "slow_exit" -and -not $Filter -and $script:NetTcpCalls -lt 6) { return $supervisor }
+    if ($env:RW016_PID -and $env:RW010_SCENARIO -ne "stale_pid_file" -and $Filter -like "*app.run service run*") {
+        $supervisor.ProcessId = [int]$env:RW016_PID
+        return $supervisor
+    }
     if ($env:RW010_SCENARIO -eq "enumeration_failure" -and -not $Filter) {
         throw "simulated process enumeration failure"
     }
@@ -544,6 +574,35 @@ def test_nonzero_taskkill_error_continues_cleanup_and_restarts(tmp_path: Path) -
     assert calls.count("Start-ScheduledTask") == 1
     assert calls.count("Get-NetTCPConnection:21987") >= 2
     _assert_port(result, calls, 21987)
+
+
+def test_the_supervisor_is_stopped_first_so_it_cannot_start_a_new_api(tmp_path: Path) -> None:
+    result, calls = _run_restart(tmp_path, "supervisor_respawns")
+
+    assert result.returncode == 0, _output(result)
+    assert [call for call in calls if call.startswith("taskkill")][:2] == ["taskkill /F /PID 5151", "taskkill /F /T /PID 6161"]
+    assert calls.count("Start-ScheduledTask") == 1
+
+
+def test_a_supervisor_that_cannot_be_stopped_is_an_error_and_starts_nothing(tmp_path: Path) -> None:
+    result, calls = _run_restart(tmp_path, "supervisor_will_not_die")
+
+    assert "still listening" in _assert_failure(result)
+    assert "Start-ScheduledTask" not in calls
+
+
+def test_slowly_exiting_processes_are_waited_for(tmp_path: Path) -> None:
+    result, calls = _run_restart(tmp_path, "slow_exit")
+
+    assert result.returncode == 0, _output(result)
+    assert calls.count("Start-ScheduledTask") == 1
+
+
+def test_a_stale_pid_file_never_kills_another_program(tmp_path: Path) -> None:
+    result, calls = _run_restart(tmp_path, "stale_pid_file", pid_file_value=5151)
+
+    assert result.returncode == 0, _output(result)
+    assert not [call for call in calls if "5151" in call or call == "Stop-Process"]
 
 
 def test_stop_only_rejects_nonzero_taskkill(tmp_path: Path) -> None:
