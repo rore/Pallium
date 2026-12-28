@@ -7,7 +7,7 @@
 **Constraints:** Preserve the existing deadline and proof requirements. No cached payload, new issue, prompt, claim, ACK or enrollment. No publication or live change.
 **Completion criteria:** One fresh admitted restoration of the same delivered attempt succeeds. Missing proof or failure refuses. Verify one tool execution, first successful idle and a distinct unattended successor.
 **Requirement baseline:** {"source":"roadmap/features/fix-opencode-plugin-reliability.md","outcome":"Evaluate whether one fresh admission check keeps the same tool turn running after an ACK response times out.","scope":"Isolated plugin context recovery and caller tests, with disposable native verification.","constraints":"Preserve the existing deadline and proof requirements. No cached payload, new issue, prompt, claim, ACK or enrollment. No publication or live change.","completion_criteria":"One fresh admitted restoration of the same delivered attempt succeeds. Missing proof or failure refuses. Verify one tool execution, first successful idle and a distinct unattended successor."}
-**Relationships:** {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:fix-opencode-plugin-reliability"}],"pull_requests":[]}
+**Relationships:** {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:fix-opencode-plugin-reliability"}],"pull_requests":["https://github.com/rore/Pallium/pull/516"]}
 **Risk:** Elevated
 **Complexity:** Moderate
 **Reason:** Gray integration paths. A second asynchronous read crosses owner and admission transitions.
@@ -53,3 +53,7 @@ Agent technical review: Independent source and evidence review of the local eval
 Reviewed revision: `51d7fc849ffd1d59310c72c816f081d06b1cfe9f`, plugin `de98c1565941db85a98d80ecd31333774307981a`, tests `6b38d73d3cfefa9f0e832f1c3b00117035c24cf9`.
 
 Verification adequacy: All 20 new `post-tool pending admission reread` cases and five adjacent controls passed on the reviewed revision. The stock host loaded the reviewed plugin and its native test report recorded one pass. The failed baseline and successful first idle, terminal and distinct successor establish the isolated result. The active roadmap item remains open for off-machine validation, publication and installed acceptance.
+
+## Hosted qualification
+
+The local evaluation ended at `f78ad81f`. The release lead then requested [PR #516](https://github.com/rore/Pallium/pull/516) under the owner's reliability approval. Both merge previews (`072177b7` and `11ccd753`) produced the same plugin (`a24f9a8f`) and tests (`6b38d73d`). The integration patch matches the independent review. Four focused caller checks passed on the latter preview, including a pending reread and a replaced tool result. Workflow validation passed. The full suite runs on hosted CI. The roadmap owner will link the PR. Installation and live acceptance remain separate.
