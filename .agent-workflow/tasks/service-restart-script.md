@@ -39,9 +39,9 @@ In an outage the script failed and left the service half stopped. It killed the 
 The supervisor of an installed service can be found by its Python path, port and service home, as the script already did.
 
 **Plan:**
-- Find the supervisor by its Python, exact port and exact home, or by its exact launcher file. Stop it alone and wait until it is gone. If it stays or the processes cannot be listed, stop nothing else and fail.
+- Find the supervisor by its Python and by what it runs: the service with the exact port and home, or the exact launcher file. A program that only names them is left alone. Stop it alone and wait until it is gone. If it stays or the processes cannot be listed, stop nothing else and fail.
 - Then stop the listener and the remaining processes as before.
-- Check up to 15 times, 2 seconds apart, that everything is gone. A check that cannot be made counts as not stopped.
+- In both steps, check up to 15 times, 2 seconds apart, that everything is gone. That is up to 30 seconds for the supervisor and again for the rest. A check that cannot be made counts as not stopped.
 - Remove the PID file step. The supervisor is already found by its command line.
 
 **Verification plan:**
@@ -64,7 +64,8 @@ No High-risk approval required.
 
 ## Evidence
 
-- The restart script tests pass (58, one combination does not apply).
+- The restart script tests pass (62, one combination does not apply).
+- Checked read-only against the processes of one installation: the rule matches the supervisor and its launcher process, and none of the other 18 Pallium processes.
 - The respawn, slow exit and PID file cases fail on the script before this change.
 
 ## Not covered

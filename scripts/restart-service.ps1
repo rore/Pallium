@@ -190,11 +190,13 @@ function Get-ArgumentPattern([string]$Value) {
     return "\s(?:`"+$exact`"+|$exact)(?=\s|$)"
 }
 
-# The supervisor of exactly this service: its Python, and its port and home or its launcher file.
-$servicePattern = '(?i)app\.run\s+service\s+run\b'
+# The supervisor of exactly this service: its Python, running its launcher file, or running
+# app.run service run with its port and home. Naming them in a later argument is not enough.
+$interpreterPattern = '(?i)^\s*(?:"[^"]*"|[^\s"]+)'
+$servicePattern = $interpreterPattern + '\s+-m\s+app\.run\s+service\s+run(?=\s)'
 $servicePortPattern = '(?i)\s--port' + (Get-ArgumentPattern $Port)
 $serviceHomePattern = '(?i)\s--home' + (Get-ArgumentPattern $ServiceHome)
-$launcherPattern = '(?i)' + (Get-ArgumentPattern $(if ($launcherPath) { $launcherPath } else { "$ServiceHome\service_launcher.py" }))
+$launcherPattern = $interpreterPattern + (Get-ArgumentPattern $(if ($launcherPath) { $launcherPath } else { "$ServiceHome\service_launcher.py" }))
 
 function Test-ServicePython($Process) {
     return $Process.ExecutablePath -and $pythonPaths.Contains([IO.Path]::GetFullPath([string]$Process.ExecutablePath))

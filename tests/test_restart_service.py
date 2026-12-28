@@ -601,7 +601,7 @@ def test_a_supervisor_that_cannot_be_stopped_is_an_error_and_starts_nothing(tmp_
 def test_only_the_supervisor_of_this_exact_home_and_port_is_stopped(tmp_path: Path, quote, port, suffix, ours) -> None:
     if suffix == " other" and not quote:
         pytest.skip("a path with a space is always quoted")
-    line = f"python -m app.run service run --port {port} --home {quote}{tmp_path / 'service-home'}{suffix}{quote}"
+    line = f'"C:\\Program Files\\Python\\python.exe" -m app.run service run --port {port} --home {quote}{tmp_path / "service-home"}{suffix}{quote}'
     result, calls = _run_restart(tmp_path, "ready", supervisor=line)
 
     assert result.returncode == 0, _output(result)
@@ -616,6 +616,19 @@ def test_a_legacy_launcher_is_found_by_its_exact_path(tmp_path: Path, name, ours
 
     assert result.returncode == 0, _output(result)
     assert ("taskkill /F /PID 5151" in calls) is ours
+
+
+@pytest.mark.parametrize("task_shape,line", [
+    ("canonical", 'python -m otherapp.run service run --port 21987 --home "{home}"'),
+    ("canonical", 'python tool.py -m app.run service run --port 21987 --home "{home}"'),
+    ("legacy", 'pythonw.exe -m py_compile "{launcher}"'),
+    ("legacy", 'pythonw.exe tool.py "{launcher}"'),
+])
+def test_a_program_that_only_names_the_service_is_left_alone(tmp_path: Path, task_shape, line) -> None:
+    line = line.format(home=tmp_path / "service-home", launcher=tmp_path / "service_launcher.py")
+    result, calls = _run_restart(tmp_path, "ready", task_shape=task_shape, supervisor=line)
+
+    assert result.returncode == 0 and not any("5151" in call for call in calls), _output(result)
 
 
 def test_a_launcher_left_by_an_older_installation_is_stopped(tmp_path: Path) -> None:
