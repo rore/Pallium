@@ -239,8 +239,10 @@ sequence and restoration, not file durability, host receipt or model consumption
 Missing/truncated evidence or `incomplete` is not success; target absence does
 not prove the target was claimed. Use a fresh case and retain its evidence.
 
-Relay storage calls use a four-operation AnyIO capacity limiter independent of the
-default synchronous route pool, and `/health` stays on the event loop. Client
+Relay storage calls use a four-operation AnyIO capacity limiter. Requests that only
+read Relay data use a separate two-operation limiter, so writes that wait for the
+write lock cannot hold them up. Both are independent of the default synchronous route
+pool, and `/health` stays on the event loop. Client
 cancellation does not cancel an already-running SQLite operation; service shutdown
 waits for active Relay operations before closing either database. Slow and busy
 server operations log only the static operation name, outcome, and duration. Hook

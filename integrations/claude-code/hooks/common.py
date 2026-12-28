@@ -1752,7 +1752,7 @@ def register_claude_consumer(session_ref: str, key: str) -> tuple[bool, str | No
     certainly does not know enrollment. Any unclear answer claims nothing: the intent
     stays, and the service may still apply it.
     """
-    mailbox = session_mailbox(session_ref)
+    mailbox = _own_mailbox(session_ref)
     if mailbox is None or CLAUDE_WAKE_DIR is None:
         return False, None
     if _register_claude_wake(session_ref, mailbox, idle=False, consumer_key=key) is None:
@@ -1930,6 +1930,14 @@ def relay_request(
     method: str, path: str, payload: Any, *, timeout: float, deadline: HookDeadline | None = None
 ) -> dict | list | None:
     """Short-deadline Relay request; failures never block a host turn."""
+    now = time.time()  # Read before the remaining budget, so the expiry never passes the caller's deadline.
+    request_timeout = _bounded_timeout(timeout, deadline)
+    if request_timeout <= 0:
+        return None
+    if (method == "POST" and path == "/relay/turn" and type(payload) is dict and payload.get("max_chars") != 1
+            and "wake_delivery_id" not in payload and "claim_expires_at_ms" not in payload):
+        # Mail claimed after this hook stops waiting would be hidden until its lease ends. Leave it pending.
+        payload = {**payload, "claim_expires_at_ms": int((now + request_timeout) * 1000)}
     url = f"{PALLIUM_BASE_URL}{path}"
     body = None
     if method == "GET":
@@ -1942,9 +1950,6 @@ def relay_request(
         method=method,
         headers={"Content-Type": "application/json"} if body else {},
     )
-    request_timeout = _bounded_timeout(timeout, deadline)
-    if request_timeout <= 0:
-        return None
     started = time.monotonic()
     retry_exact_claim = (
         method == "POST" and path == "/relay/turn" and type(payload) is dict

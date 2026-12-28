@@ -819,6 +819,7 @@ def build_router(
     codex_wake_registry: CodexWakeRegistry | None = None,
     relay_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
     relay_wake_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
+    relay_read_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
     diagnostic_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
     relay_trace_enqueue: Callable[[Callable[[dict[str, object]], object], dict[str, object]], bool] | None = None,
 ):
@@ -995,5 +996,6 @@ def build_router(
         relay_activation_callback_factory=(_relay_activation_factory if relay_service is not None else None),
         relay_runner=relay_runner,
         relay_wake_runner=relay_wake_runner,
+        relay_read_runner=relay_read_runner,
         diagnostic_runner=diagnostic_runner,
     )

@@ -3627,6 +3627,74 @@ for (const fault of ["timeout", "reset", "busy", "startup", "repeated", "pending
   });
 }
 
+for (const fault of ["none", "pending", "first mismatch", "wrong attempt", "claimed", "terminal", "wrong owner",
+  "outage", "busy", "409", "deadline", "retired", "changed input", "changed call", "missing call", "missing result",
+  "replaced tool", "changed result", "final replacement", "final session"]) {
+  test(`post-tool pending admission reread: ${fault}`, async (t) => {
+    const user = projectedWake(), part = { type: "tool-result", id: "call", result: "résultat" };
+    if (fault === "missing call") delete part.id;
+    if (fault === "missing result") delete part.result;
+    const tool = { role: "tool", content: [part] };
+    const replace = () => { tool.content[0] = { ...part, id: "other" }; };
+    let final = false;
+    const f = await contextOutageFixture(t, {
+      admitted: false, claim: { ...delivery, state: "claimed" }, confirm: "ack-body-lost",
+      get: ({ sessionID: id }) => {
+        if (final && fault === "final replacement") replace();
+        if (final && fault === "final session") return { id: "ses_other", location: { directory: location } };
+        return { id, location: { directory: location } };
+      },
+      reply: async (attempt, _body, _init, restored) => {
+        const value = restored();
+        if (attempt === 1) {
+          value.deliveries[0].payload = "PENDING";
+          if (fault === "first mismatch") value.deliveries[0].attempts++;
+          return outageResponse(value);
+        }
+        if (fault === "outage") throw Error("connection reset");
+        if (fault === "busy") return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+        if (fault === "409") return outageResponse({ detail: "OpenCode registration is missing or stale" }, 409);
+        if (fault === "replaced tool") replace();
+        if (fault === "changed result") part.result = "other";
+        value.wake = { ...value.wake, admitted: fault !== "pending", terminal: fault === "terminal" };
+        value.deliveries[0].payload = "FRESH_界";
+        if (fault === "wrong attempt") value.deliveries[0].attempts++;
+        if (fault === "claimed") value.deliveries[0].state = "claimed";
+        if (fault === "wrong owner") value.session = { ...value.session, endpoint_id: "relay-session-" + "f".repeat(32) };
+        final = true;
+        return outageResponse(value);
+      },
+    });
+    const result = f.hooks.context({ sessionID, messages: [user, tool] }).then(() => null, error => error);
+    try {
+      await outageUntil(() => f.attempts() === 1);
+      if (fault === "retired") await f.dispose();
+      if (fault === "changed input") user.metadata.generation++;
+      if (fault === "changed call") part.id = "other";
+      await f.advance(fault === "deadline" ? 120000 : 2500);
+      const once = ["first mismatch", "deadline", "retired", "changed input", "changed call", "missing call", "missing result"].includes(fault);
+      assert.equal(f.attempts(), once ? 1 : 2);
+      const error = await result;
+      if (fault === "none") {
+        assert.ifError(error);
+        assert.equal(user.content.length, 2);
+        assert.equal(user.content[1].text.split("FRESH_界").length, 2);
+        assert.doesNotMatch(user.content[1].text, /PENDING|שלום wake payload/);
+        assert.equal(tool.content[0], part);
+      } else {
+        assert.ok(error);
+        assert.equal(user.content.length, 1);
+      }
+      const contexts = f.calls.filter(c => c.body.operation === "context");
+      for (const request of contexts) assert.deepEqual(request.body, contexts[0].body);
+      assert.equal(f.acks(), 1);
+      assert.equal(f.enrollments(), 0);
+      assert.equal(f.native.prompt.length, 0);
+      assert.ok(!f.calls.some(c => c.body.operation === "issue" || c.path === "/relay/turn"));
+    } finally { await f.close(); }
+  });
+}
+
 for (const mode of ["ack", "restored", "admitted", "uncertain", "ack-body-lost", "unconfirmed-startup"]) {
   test(`outage continuation requires confirmed original custody: ${mode}`, async (t) => {
     const confirm = mode === "unconfirmed-startup" ? "admitted" : mode;
