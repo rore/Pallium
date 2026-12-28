@@ -5,14 +5,19 @@ from __future__ import annotations
 from contextlib import contextmanager
 import itertools
 import os
+import socket
 import subprocess
 import sys
+import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from app.supervisor import (
+    _api_answers,
+    _tcp_probe,
     _API_HEALTH_PROBE_FAIL_THRESHOLD,
     _API_HEALTH_PROBE_INTERVAL,
     _MAX_RAPID_RESTARTS,
@@ -694,7 +699,7 @@ def test_health_probe_no_kill_on_single_failure():
     def tcp_probe(host, port):
         return next(probe_results, True)
 
-    with patch("app.supervisor._tcp_probe", side_effect=tcp_probe):
+    with patch("app.supervisor._tcp_probe", side_effect=tcp_probe), patch("app.supervisor._api_answers", return_value=True):
         run_supervisor(
             _BASE_ARGS,
             popen_factory=popen_factory,
@@ -731,7 +736,7 @@ def test_health_probe_no_kill_when_process_alive_and_healthy():
     ]
     clock = _make_clock(clock_values)
 
-    with patch("app.supervisor._tcp_probe", return_value=True):
+    with patch("app.supervisor._tcp_probe", return_value=True), patch("app.supervisor._api_answers", return_value=True):
         run_supervisor(
             _BASE_ARGS,
             popen_factory=popen_factory,
@@ -743,6 +748,123 @@ def test_health_probe_no_kill_when_process_alive_and_healthy():
         )
 
     assert not api_proc._killed, "API must not be killed when health probes always succeed"
+
+
+def _watch(respond, connects=lambda now: True, seconds=400.0):
+    """Run the supervisor over virtual time. ``respond(now)`` is how long the API takes to answer, or None."""
+    now, kills, starts, asked = [0.0], [], [], []
+
+    def popen_factory(cmd, **kwargs):
+        starts.append(now[0])
+        return FakePopen(poll_returns=[])
+
+    def answers(host, port, timeout):
+        asked.append((now[0], timeout))
+        took = respond(now[0])
+        now[0] += timeout if took is None or took > timeout else took
+        return took is not None and took <= timeout
+
+    def tick(seconds):
+        now[0] += max(seconds, 1.0)
+
+    def kill(process, **kwargs):
+        if process.returncode is None:
+            kills.append(now[0])
+        _fake_kill_fn(process, **kwargs)
+
+    with patch("app.supervisor._tcp_probe", side_effect=lambda *_: connects(now[0])), \
+            patch("app.supervisor._api_answers", side_effect=answers):
+        run_supervisor(
+            ["--host", "127.0.0.1", "--port", "19999", "--processors", "0", "--cleaners", "0"],
+            popen_factory=popen_factory, sleep_fn=tick, wait_for_api_fn=lambda *_, **__: True,
+            clock=lambda: now[0], should_stop=lambda: now[0] >= seconds, kill_fn=kill,
+        )
+    kills = [at for at in kills if at < seconds]  # The supervisor also stops its children at the end.
+    return SimpleNamespace(kills=kills, starts=starts, asked=asked)
+
+
+def test_an_api_that_never_answers_is_replaced_once_after_ninety_seconds():
+    seen = _watch(lambda now: None if now < 100 else 0.0)
+    [killed] = seen.kills
+    assert 90 <= killed <= 110
+    assert len(seen.starts) == 2, "exactly one replacement, which then stays"
+
+
+def test_a_replacement_gets_the_full_time_again():
+    first, second = _watch(lambda now: None, seconds=230).kills
+    assert second - first >= 90
+
+
+@pytest.mark.parametrize("took", [6.0, 11.3, 29.0])
+def test_an_api_that_answers_slowly_is_never_killed(took):
+    seen = _watch(lambda now: took)
+    assert seen.kills == [] and len(seen.starts) == 1
+    assert {timeout for _, timeout in seen.asked} == {5.0, 30.0}
+
+
+def test_one_answer_starts_the_count_again():
+    seen = _watch(lambda now: 0.0 if 50 <= now < 62 else None, seconds=145)
+    assert seen.kills == []
+
+
+def test_a_refused_connection_between_unanswered_probes_does_not_hide_the_silence():
+    seen = _watch(lambda now: None, connects=lambda now: not 28 <= now < 40, seconds=120)
+    assert len(seen.kills) == 1 and seen.kills[0] >= 90
+
+
+def test_two_refused_connections_still_restart_it_within_the_old_time():
+    seen = _watch(lambda now: 0.0, connects=lambda now: not 40 <= now < 70, seconds=100)
+    assert len(seen.kills) == 1 and seen.kills[0] <= 65 and len(seen.starts) == 2
+
+
+def test_a_frozen_listener_looks_open_but_does_not_answer():
+    """The system completes the connection from the backlog, without the process."""
+    with socket.create_server(("127.0.0.1", 0)) as frozen:
+        port = frozen.getsockname()[1]
+        assert _tcp_probe("127.0.0.1", port) is True
+        assert _api_answers("127.0.0.1", port, 0.3) is False
+
+
+@pytest.mark.parametrize("reply,wait,expected", [
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 0.0, True),
+    (b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n", 0.0, True),
+    (b"HTTP/1.1 500 Error\r\n\r\n", 0.3, True),
+    (b"not http\r\n\r\n", 0.0, False),
+])
+def test_any_http_answer_in_time_means_the_api_is_alive(reply, wait, expected):
+    with _one_reply(lambda peer: (time.sleep(wait), peer.sendall(reply))) as port:
+        assert _api_answers("127.0.0.1", port, 5.0) is expected
+
+
+def test_trickled_headers_cannot_hold_the_supervisor_past_the_deadline():
+    def trickle(peer):
+        peer.sendall(b"HTTP/1.1 200 OK\r\n")
+        for _ in range(100):
+            peer.sendall(b"X-A: b\r\n")
+            time.sleep(.05)
+
+    with _one_reply(trickle) as port:
+        began = time.monotonic()
+        assert _api_answers("127.0.0.1", port, 0.4) is False
+        assert time.monotonic() - began < 3
+
+
+@contextmanager
+def _one_reply(reply):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def serve():
+            peer, _ = server.accept()
+            with peer:
+                peer.recv(4096)
+                try:
+                    reply(peer)
+                except OSError:
+                    pass  # The probe gave up.
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        yield server.getsockname()[1]
+        thread.join(timeout=10)
 
 
 # ---------------------------------------------------------------------------
