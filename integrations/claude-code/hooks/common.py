@@ -1284,6 +1284,20 @@ def pin_container(
     return updated
 
 
+def remember_wake_turn(session_id: str | None, source_turn_id: str | None, container_ref: str) -> None:
+    """A wake notice is not saved in History. Note it, so its reply is not linked to it."""
+    sid = _safe_session_id(session_id)
+    if sid is not None and source_turn_id is not None:
+        _update_session_state(sid, lambda state: {**state, "wake_turn": [source_turn_id, container_ref]})
+
+
+def is_wake_turn(session_id: str | None, source_turn_id: str, container_ref: str) -> bool:
+    """Whether exactly this turn started from a wake notice in this project."""
+    sid = _safe_session_id(session_id)
+    state = _read_session_state(sid) if sid is not None else None
+    return state is not None and state.get("wake_turn") == [source_turn_id, container_ref]
+
+
 def get_pinned_container(session_id: str | None) -> str | None:
     """Return the pinned container_ref for session_id, or None if absent/invalid."""
     sid = _safe_session_id(session_id)

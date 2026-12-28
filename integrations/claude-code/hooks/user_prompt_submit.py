@@ -31,6 +31,7 @@ from common import (
     injected_work_ref,
     work_ref_warning,
     register_claude_wake,
+    remember_wake_turn,
     relay_name_snapshot,
     session_mailbox,
     start_hook_deadline,
@@ -140,6 +141,9 @@ def main() -> None:
             if not emit_utf8("\n\n".join((relay_output, relay_scope))):
                 return
             acknowledge_relay(rendered_deliveries, container_ref=container_ref)
+        if internal_wake:
+            remember_wake_turn(session_id, source_turn_id, container_ref)
+        if rendered_deliveries:
             sys.exit(0)
         if internal_wake:
             return
