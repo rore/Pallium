@@ -1055,6 +1055,59 @@ def test_a_flight_from_before_the_issued_column_keeps_legacy_submit_and_is_never
     assert _wake(client, base, "poll").json()["wake"]["delivery_id"] == wake["delivery_id"]
 
 
+@pytest.mark.parametrize("held_by", [None, "unexpired", "admitted", "wake claim", "granted", "missing delivery"])
+def test_an_expired_wake_from_before_the_issued_column_lets_newer_mail_through(client, monkeypatch, held_by):
+    from storage import sqlite_relay
+    from storage.sqlite_schema import RelayDeliveryRecord, RelayOpenCodeWakeRecord
+
+    store = client.app.state.pallium_service._storage
+    base = _setup(client)
+    _send(client, base, "old", expires_in_seconds=60)
+    wake = _wake(client, base, "poll").json()["wake"]
+    old = _snapshot(base, wake)
+    if held_by == "wake claim":
+        delivery, = _wake(client, base, "context", **old).json()["deliveries"]
+    else:
+        delivery, = _turn(client)["deliveries"]
+    assert client.post("/relay/deliveries/ack", json={
+        "delivery_id": delivery["delivery_id"], "claim_token": delivery["claim_token"], **SCOPE}).status_code == 200
+    if held_by == "admitted":
+        assert _wake(client, base, "admitted", **old).status_code == 200
+    with store._relay_session_factory.begin() as db:
+        db.get(RelayOpenCodeWakeRecord, base["endpoint_id"]).issued = 1 if held_by == "granted" else None  # as migrated
+        if held_by == "missing delivery":
+            db.delete(db.get(RelayDeliveryRecord, wake["delivery_id"]))
+    newer = _send(client, base, "newer").json()["deliveries"][0]["delivery_id"]
+    if held_by != "unexpired":
+        real_now, later = sqlite_relay._now, datetime.now(timezone.utc) + timedelta(seconds=61)
+        monkeypatch.setattr(sqlite_relay, "_now", lambda value=None: real_now(value) if value is not None else later)
+
+    picked = _wake(client, base, "poll").json()["wake"]
+    if held_by is not None:
+        assert picked["delivery_id"] == wake["delivery_id"] and picked["generation"] == wake["generation"]
+        return
+    assert picked["delivery_id"] == newer and picked["generation"] == wake["generation"] + 1
+    assert picked["native_input_id"] != wake["native_input_id"] and picked["unissued"] is True
+
+    # The old input may still arrive. It gets nothing and changes nothing for the newer mail.
+    late = _wake(client, base, "context", **old)
+    assert late.status_code == 409 and late.json()["detail"] == "OpenCode native wake snapshot is stale"
+    for operation, extra in (("issue", {}), ("admitted", {}), ("terminal", {"terminal_message_id": "msg_late"})):
+        assert _wake(client, base, operation, **old, **extra).status_code == 409
+    assert _wake(client, base, "poll").json()["wake"] == picked
+
+    # A restarted OpenCode takes over the newer wake, and it runs once.
+    assert _wake(client, base, "detach").status_code == 200
+    successor = {**base, "owner_id": "opencode-owner-" + "e" * 32}
+    assert _wake(client, successor, "enroll").status_code == 200
+    current = _wake(client, successor, "poll").json()["wake"]
+    assert current["delivery_id"] == newer
+    snap = _snapshot(successor, current)
+    assert _wake(client, successor, "issue", **snap).json()["issue"] == "granted"
+    received, = _wake(client, successor, "context", **snap).json()["deliveries"]
+    assert received["payload"].endswith("newer")
+
+
 @pytest.mark.parametrize("case", ["admitted", "terminal", "incomplete", "stale", "other_owner"])
 def test_issue_rejections_leave_the_wake_unchanged(client, relay_admission_clock, case):
     base = _setup(client, relay_admission_clock=relay_admission_clock)
