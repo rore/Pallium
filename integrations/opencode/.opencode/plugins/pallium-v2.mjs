@@ -1445,9 +1445,7 @@ export default {
           if (!resolved?.current()) return;
           await restore(id, resolved);
         }
-        if (resolved ? !resolved.current() : !initial()) return;
-        if (item.wake?.native_input_id === event.messageID && item.wake.generation === event.metadata.generation &&
-            item.wake.delivery_id === event.metadata.delivery_id) return;
+        return; // Current or stale, a wake notice is not the user's text: it pins and captures nothing.
       }
       if (isExactWakeNotice(event.prompt?.text)) return;
       const content = pallium.stripIdeContext(event.prompt?.text || "");

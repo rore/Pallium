@@ -598,6 +598,14 @@ class SQLiteRelayMixin:
                         wake.claim_attempts = wake.payload_chars = None
                         wake.failures += 1
                         wake.retry_not_before = None
+                elif (wake.issued is None and not wake.admitted and wake.claim_attempts is None
+                      and anchor is not None and anchor.state == "delivered"
+                      and message is not None and _now(message.expires_at) <= current):
+                    # From before the issue grant, so nothing can prove whether its input was submitted.
+                    # An ordinary turn took this mail, never the wake, and it has expired: a late input
+                    # can neither claim nor restore it. Holding on would only keep out newer mail.
+                    wake.delivery_id = None
+                    wake.failures = 0
                 if wake.delivery_id is None:
                     observe("candidate_execute")
                     candidate = db.execute(
