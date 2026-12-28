@@ -39,17 +39,18 @@ The service reserves each wake until a hook of the woken turn confirms it. If no
 The part inside Claude asks only while no turn is running, and only after its previous prompt was handed over.
 
 **Plan:**
-When the same window asks for newer mail, look up the message of the reserved wake. If it is delivered or expired, that wake has nothing left to announce, so grant the newer mail in its place. This costs one read, and only when a reservation is in the way. The first contact of a reloaded copy also rules out every older copy while a wake is reserved. Otherwise a delayed request of an old copy could take the place of the finished wake and block the new copy. A repeated request is recognised by the reservation itself, so it keeps its answer.
+When the same window asks for newer mail, look up the message of the reserved wake. If it is delivered or expired, that wake has nothing left to announce, so grant the newer mail in its place. This costs one read, and only when a reservation is in the way. The first contact of a reloaded copy also rules out every older copy while a wake is reserved. Otherwise a delayed request of an old copy could take the place of the finished wake and block the new copy. A repeated request is recognised by the reservation itself, so it keeps its answer. It is only accepted from the enrollment that was granted it. When an enrollment's order is raised, the saved value keeps a short proof of its last own grant for that check. The saved format does not change.
 
 **Verification plan:**
 - Blocked wake → reserve a wake, let no hook confirm it, settle its mail by reading or by expiry, and ask again, with and without a service restart. Before the mail is settled, the request must still be refused.
 - Reloaded copy → the new copy makes contact before the read, after it, or during a delayed request of the old copy. The old copy must get nothing and the new one the next mail.
 - Late prompt → the prompt of the finished wake arrives after the next grant. The new mail is read once, and later wakes still work.
+- Newer window → a window that took over the same connection asks for the frame of the window before it, after one or two contacts and a service restart. It must get nothing, and a window must still be able to repeat its own request.
 - Other window → a reservation of another window keeps blocking even after its mail was read.
 - Other behaviour → all consumer and mailbox move tests.
 
 **Plan review:**
-The first version was held in review: a delayed request of a copy from before a reload could take the next mail and block the reloaded copy. This version changes that and still needs review.
+The first version was held in review: a delayed request of a copy from before a reload could take the next mail and block the reloaded copy. The second version was held too: after a contact, a newer window could be given the grant of the window before it. This version changes both and still needs review.
 
 **Approvals:**
 No High-risk approval required.
@@ -69,7 +70,8 @@ No High-risk approval required.
 
 - The four new cases fail on main and pass with the change. The other-window test fails when the window check is removed.
 - The six reload cases fail on the first version of this change and pass now.
-- The consumer and mailbox move tests pass.
+- The newer-window cases fail on the second version and pass now.
+- The consumer and mailbox move tests pass (468 passed).
 
 ## Not covered
 
