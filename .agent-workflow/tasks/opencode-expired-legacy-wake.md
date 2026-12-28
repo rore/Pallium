@@ -53,9 +53,9 @@ In the plugin's prompt hook, return for every valid wake notice, not only for th
 **Plan review:**
 Agent technical review: independent architect, review of the product change at `9c0da20e` against main `492349f5` on 2026-12-28. It recommends advancing only this narrow release, with the visible stale-input error tracked separately. The review then asked for the plugin change on 2026-12-28 and held the first version of the real-host test. The same reviewer then passed the plugin change and the second timing, run together with the read isolation change. They added a private case in which the newer wake used a tool before the old input ran. On 2026-12-28 the reviewer passed the corrected first and third timings at `a92fe29f` as well.
 
-**Approvals:** Approved by user 2026-12-26: "i always approve bug fixes!"
+**Approvals:** Approved by user 2026-12-28: "i already gave you approval for eveyrthing needed for reliability fixes. no need to ask again and again"
 
-This is a standing approval for bug fixes, given before this bug was found.
+This was the answer to the question whether to publish this fix, after which a valid stale wake notice no longer pins the project or appears as user text in Session History.
 
 **Exceptions:** —
 
