@@ -90,6 +90,7 @@ def h(harness, monkeypatch, capsys, tmp_path):  # noqa: F811
             assert answer["mac"] == sign(key, "taken", frame, answer["delivery_id"])
         return answer["delivery_id"]
 
+    harness.start = start
     harness.session_start, harness.take, harness.taken = session_start, take, taken
     harness.leave = lambda key=KEY: harness.http.post(ROUTE, json={
         "op": "leave", "consumer_id": consumer_id(key), "mac": sign(key, "leave", "")})
@@ -191,14 +192,69 @@ def test_a_refusal_after_an_unavailable_answer_is_not_a_legacy_service(h, monkey
     assert common["_post_claude_wake_registration"](payload) is False and answers == []
 
 
-def test_an_unconfirmed_turn_enrolls_nothing_and_claims_nothing(h):
+@pytest.mark.parametrize("project", [A, B])
+@pytest.mark.parametrize("registration", [None, "before", "after"])
+@pytest.mark.parametrize("lost", ["before", "after"])
+def test_an_unanswered_start_still_enrolls_and_claims_nothing(h, lost, registration, project):
+    """A busy service at start-up must not cost the window its wakes for as long as it is open."""
+    h.cwd[0] = project
+    delivery = h.send()
+    h.lose[:] = [lost]
+    h.fault[:] = [registration]
+    out = json.loads(h.session_start())["hookSpecificOutput"]
+    assert h.lose == [] and out["watchPaths"] == [str(h.signal())] and "D-payload" not in json.dumps(out)
+    assert h.deliveries() == [("pending", 0, A)] and h.acks == []
+    recover_claude_relay_wakes(h.registry, h.relay)
+    assert h.taken() == delivery
+    assert h.woken_prompt().count("D-payload") == 1
+    assert h.acks == [(delivery, 200)] and h.row().frame_id is None and h.transport == []
+
+
+def test_after_an_unanswered_start_a_lost_stop_answer_does_not_strand_the_next_mail(h):
+    """Both happened in one window: opened during a stall, then a slow end of a turn."""
+    h.lose[:] = ["after"]
+    h.session_start()
+    h.natural_prompt()
+    h.lose[:] = ["after"]
+    h.run_stop()
+    assert h.lose == [] and not h.row().idle
+    deliveries = []
+    assert h.signalled(lambda: deliveries.append(h.send()))
+    assert h.taken() == deliveries[0] and h.woken_prompt().count("D-payload") == 1
+    assert h.deliveries() == [("delivered", 1, A)] and h.transport == []
+
+
+@pytest.mark.parametrize("status", [400, 404, 409])
+@pytest.mark.parametrize("lost", ["before", "after"])
+def test_an_unanswered_start_claims_nothing_whatever_the_registration_answers(h, lost, status):
     h.send()
-    h.turns.clear()
-    h.lose[:] = ["after", "after", "after"]
-    out = h.session_start()
-    assert h.turns, "the turn was attempted"
-    assert "D-payload" not in out and "watchPaths" not in out and h.row().state == "busy"
-    assert h.registry._consumers == {} and h.deliveries() == [("pending", 0, A)]
+    h.lose[:] = [lost]
+    h.fault[:] = [status]
+    assert "D-payload" not in h.session_start()
+    assert h.deliveries() == [("pending", 0, A)] and h.acks == [] and h.row().state == "busy"
+    assert h.natural_prompt().count("D-payload") == 1
+
+
+def test_an_unanswered_start_looks_an_unknown_mailbox_up_once(h, monkeypatch):
+    common, asked = h.registry_common, []
+    monkeypatch.setitem(common, "session_mailbox", lambda *_: None)
+    monkeypatch.setattr(h.start, "session_mailbox", lambda *_: None)
+    monkeypatch.setitem(common, "relay_request", lambda method, path, *a, **k: asked.append((method, path)))
+    h.lose[:] = ["before"]
+    h.session_start()
+    assert asked == [("GET", "/relay/sessions")] and h.registry._consumers == {}
+
+
+def test_a_first_start_without_a_known_mailbox_asks_the_service_for_it(h, monkeypatch):
+    common = h.registry_common
+    known = common["session_mailbox"](SID)
+    monkeypatch.setitem(common, "session_mailbox", lambda *_: None)
+    asked = []
+    monkeypatch.setitem(common, "relay_request", lambda method, path, *a, **k: asked.append(path) or [
+        {"container_ref": known[0], "endpoint_id": known[1], "scope_generation": known[2]}])
+    enrolled = common["register_claude_consumer"](SID, KEY)
+    assert enrolled == (False, str(h.signal())) and asked == ["/relay/sessions"]
+    assert list(h.registry._consumers) == [consumer_id(KEY)]
 
 
 def test_a_delayed_older_registration_cannot_enroll_over_a_newer_one(h):
