@@ -112,6 +112,33 @@ test("Relay HTTP error observation preserves legacy null results and body cleanu
   } finally { globalThis.fetch = previous; }
 });
 
+test("a turn tells the service when it stops waiting for mail", async (t) => {
+  const previous = globalThis.fetch, bodies = [];
+  globalThis.fetch = async (url, init) => {
+    bodies.push([new URL(url).pathname, JSON.parse(init.body)]);
+    return { ok: true, text: async () => "{}" };
+  };
+  t.mock.method(Date, "now", () => 1_000_000.9);
+  t.mock.method(performance, "now", () => 50);
+  try {
+    const turn = { runtime: "opencode" };
+    await P.relayRequest("POST", "/relay/turn", turn, 6000);
+    await P.relayRequest("POST", "/relay/turn", turn, 6000, undefined, undefined, undefined, 50 + 700.5);
+    await P.relayRequest("POST", "/relay/turn", turn, 6000, undefined, undefined, undefined, 50 + 9000);
+    await P.relayRequest("POST", "/relay/turn", turn, 6000, undefined, undefined, undefined, 50);
+    await P.relayRequest("POST", "/relay/opencode/wake", turn, 6000);
+    await P.relayRequest("POST", "/relay/turn", { ...turn, max_chars: 1 }, 6000);  // Only registers.
+    await P.relayRequest("POST", "/relay/turn", { ...turn, max_chars: 0 }, 6000);  // No limit still reads mail.
+    assert.deepEqual(bodies, [
+      ...[1_006_000, 1_000_701, 1_006_000].map((end) => ["/relay/turn", { ...turn, claim_expires_at_ms: end }]),
+      ["/relay/opencode/wake", turn],
+      ["/relay/turn", { ...turn, max_chars: 1 }],
+      ["/relay/turn", { ...turn, max_chars: 0, claim_expires_at_ms: 1_006_000 }],
+    ]);
+    assert.deepEqual(turn, { runtime: "opencode" });
+  } finally { globalThis.fetch = previous; }
+});
+
 test("Relay error observer excludes bodies that complete after the request deadline", async () => {
   const previous = globalThis.fetch;
   let release;
