@@ -30,8 +30,13 @@ class _FullCollectionsBetweenTests:
         self.started = count(1)
 
     @pytest.hookimpl(wrapper=True)
-    def pytest_runtest_protocol(self):
-        if next(self.started) % 50 == 0:  # Bounds what waits to be freed at what 50 tests leave behind.
+    def pytest_runtest_protocol(self, item):
+        number = next(self.started)
+        if number == 1:  # Here, so a process that only hands tests to workers keeps its own setting.
+            native = gc.get_threshold()
+            gc.set_threshold(*native[:2], 2**31 - 1)
+            item.config.add_cleanup(lambda: gc.set_threshold(*native))
+        if number % 50 == 0:
             gc.collect()
         return (yield)
 
@@ -39,9 +44,6 @@ class _FullCollectionsBetweenTests:
 def pytest_configure(config: pytest.Config) -> None:
     # Only the hosted suites run long enough to need this, and only these versions were measured.
     if os.environ.get("GITHUB_ACTIONS") == "true" and sys.version_info[:2] in ((3, 12), (3, 13)):
-        native = gc.get_threshold()
-        gc.set_threshold(*native[:2], 2**31 - 1)
-        config.add_cleanup(lambda: gc.set_threshold(*native))
         config.pluginmanager.register(_FullCollectionsBetweenTests())
 
 

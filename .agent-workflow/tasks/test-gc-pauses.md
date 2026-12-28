@@ -23,7 +23,7 @@
 
 **Reason:** Test support only. Redline classifies both paths as blue.
 
-**Approach:** Raise only the threshold for full collections, and let a pytest hook around each test start one every 50 tests in the worker that runs them. Young collections stay as they are. In the helper, drain the wake registry before resetting the signal file's time.
+**Approach:** Raise only the threshold for full collections, and let a pytest hook around each test start one every 50 tests in the process that runs them. The threshold changes when a process starts its first test, so the process that only hands out tests keeps its own setting. Young collections stay as they are. In the helper, drain the wake registry before resetting the signal file's time.
 
 **Verification:** Count full collections inside and between tests with and without the hosted setting. Measure pauses, peak memory and elapsed time on hosted Linux 3.12 and 3.13 against main. Force the helper race with a delay. Run the normal hosted checks.
 
@@ -47,6 +47,6 @@
 
 Both freezing policies are rejected. Freezing once leaves the long collections inside tests. Freezing before every test keeps dead objects until the process ends.
 
-**Selected policy.** A local sample of 202 Relay tests started 11 full collections inside tests without the hosted setting and none with it; four ran between tests. The thresholds were back to Python's own at exit. Hosted measurements are added when their run completes.
+**Selected policy.** A local sample of 202 Relay tests started 11 full collections inside tests without the hosted setting and none with it; four ran between tests. With two workers and with none, each process that ran tests had no full collection inside a test, nothing frozen, and Python's own thresholds back at exit. The process that only handed out tests never changed its thresholds. Fifty tests is an interval, not a limit on time or memory. Hosted measurements are reported on the pull request, so that adding them does not restart its checks.
 
 **Signal helper.** A send signals by itself on another thread. If that touch lands before the helper resets the file's time, the action under test finds a signal already sent and adds none, and the helper reports a missing signal. This failed `test_a_lost_stop_answer_strands_neither_the_next_mail_nor_the_one_after[after]` once on hosted Python 3.12, with no long collection involved. With a 0.3 s delay in the send's own signal the failure occurs every time without the change and never with it.
