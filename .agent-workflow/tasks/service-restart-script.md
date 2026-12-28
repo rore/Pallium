@@ -8,7 +8,7 @@ The restart script restarts the installed Windows service also when a process is
 The stop part of `scripts/restart-service.ps1`.
 
 **Scope:**
-The stop part of `scripts/restart-service.ps1`, its tests, and this Work Record.
+The stop part of `scripts/restart-service.ps1`, its tests, and this Work Record. One expectation in tests/test_codex_integration.py about how the script finds the launcher.
 
 **Constraints:**
 Client-owned `app.run mcp` bridges keep running. The script still fails, and starts nothing, when the port or a managed process survives. The start part stays unchanged.
@@ -20,7 +20,7 @@ The supervisor is stopped first and by itself. The script waits up to 30 seconds
 {"source": "roadmap/features/harden-relay-wake-reliability.md", "outcome": "The restart script restarts the installed Windows service also when a process is slow to die.", "scope": "The stop part of `scripts/restart-service.ps1`, its tests, and this Work Record.", "constraints": "Client-owned `app.run mcp` bridges keep running. The script still fails, and starts nothing, when the port or a managed process survives. The start part stays unchanged.", "completion_criteria": "The supervisor is stopped first and by itself. The script waits up to 30 seconds for stopped processes to disappear. It never stops a process because of a number in a file. The required checks pass."}
 
 **Behavior changes:**
-[]
+[{"target": "task-context.scope", "classification": "coverage-only", "before": "The stop part of `scripts/restart-service.ps1`, its tests, and this Work Record.", "after": "The stop part of `scripts/restart-service.ps1`, its tests, and this Work Record. One expectation in tests/test_codex_integration.py about how the script finds the launcher.", "reason": "The hosted checks found a test that reads the script's list of process names and still expected the launcher there. The script now matches the launcher exactly instead. The check that the Codex bridge is never stopped is unchanged."}]
 
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}

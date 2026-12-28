@@ -782,8 +782,9 @@ def test_windows_service_restart_preserves_codex_mcp_bridge() -> None:
     signatures = script.split("$signatures = @(", 1)[1].split(")", 1)[0]
 
     assert '"app.run mcp"' not in signatures
+    # The launcher is the supervisor. It is matched exactly, not by this loose list.
+    assert "service_launcher.py" not in signatures and "service_launcher.py" in script
     for service_process in (
-        "service_launcher.py",
         "app.processor",
         "app.cleaner",
         "app.snapshot",
