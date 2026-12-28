@@ -164,6 +164,14 @@ _RAPID_RESTART_WINDOW_SECONDS = 60.0
 # without flooding the API with probe traffic.
 _API_HEALTH_PROBE_INTERVAL = 10.0   # seconds between probes
 _API_HEALTH_PROBE_FAIL_THRESHOLD = 2  # consecutive failures before kill
+# Windows accepts connections for a frozen process, so an open port proves nothing about it.
+# A restart itself takes 30-150 s, so an API that is only slow must never be killed: after a minute
+# without an answer the requests get more time, and only the full silence restarts it.
+# While such a request waits, other children are not restarted and a stop is handled after it.
+_API_ANSWER_TIMEOUT = 5.0
+_API_SUSPECT_AFTER = 60.0
+_API_CONFIRM_TIMEOUT = 30.0
+_API_SILENCE_LIMIT = 90.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -199,8 +207,12 @@ _API_HEALTH_BODY_MAX_BYTES = 64 * 1024
 
 def _probe_initialized_health(
     host: str, port: int, timeout: float, *, expected_nonce: str | None = None, fail_fast: bool = False,
+    any_answer: bool = False,
 ) -> bool | None:
-    """Check the responding launch before interpreting its managed health."""
+    """Check the responding launch before interpreting its managed health.
+
+    ``any_answer`` only asks whether the process answers in time, whatever it says about itself.
+    """
     if timeout <= 0:
         return False
     deadline = time.monotonic() + timeout
@@ -236,6 +248,8 @@ def _probe_initialized_health(
         timer.start()
         watchdog = timer
         response = connection.getresponse()
+        if any_answer:
+            return time.monotonic() < deadline
         if expected_nonce is not None:
             proofs = response.headers.get_all(PROOF_HEADER, [])
             if (expected_proof is None or len(proofs) != 1 or not proofs[0].isascii()
@@ -344,6 +358,10 @@ def _tcp_probe(host: str, port: int) -> bool:
             return True
     except OSError:
         return False
+
+
+def _api_answers(host: str, port: int, timeout: float) -> bool:
+    return _probe_initialized_health(host, port, timeout, any_answer=True) is True
 
 
 def _start_api_with_retry(
@@ -606,6 +624,7 @@ def run_supervisor(
 
             _last_probe = clock()
             _probe_failures = 0
+            _last_answer = _last_probe
 
             while True:
                 if should_stop is not None and should_stop():
@@ -671,20 +690,33 @@ def run_supervisor(
                         pending_api = None
                         _probe_failures = 0
                         _last_probe = clock()  # give new API a full probe interval before first check
+                        _last_answer = _last_probe
                     if stop.requested:
                         break
                 if stop.requested:
                     break
-                # Periodic TCP health probe — detects the WinError 64 stuck-socket case
-                # where the API process is alive but the accept loop is dead (Python 3.13
-                # asyncio IOCP does not exit the process on this error).
+                # Periodic health probe. No connection: the WinError 64 stuck-socket case, where the
+                # API process is alive but the accept loop is dead (Python 3.13 asyncio IOCP does not
+                # exit the process on this error). A connection but no answer: the process is frozen.
                 api_slot = next((s for s in slots if s.label == "api"), None)
                 if api_slot is not None and api_slot.process.poll() is None:
                     now_probe = clock()
                     if now_probe - _last_probe >= _API_HEALTH_PROBE_INTERVAL:
                         _last_probe = now_probe
+                        frozen = False
                         if _tcp_probe(parsed.host, parsed.port):
                             _probe_failures = 0
+                            suspect = now_probe - _last_answer >= _API_SUSPECT_AFTER
+                            if _api_answers(parsed.host, parsed.port, _API_CONFIRM_TIMEOUT if suspect else _API_ANSWER_TIMEOUT):
+                                _last_answer = clock()
+                            else:
+                                silent = clock() - _last_answer
+                                frozen = silent >= _API_SILENCE_LIMIT  # A request can also fail at once.
+                                emit_runtime_log(
+                                    "supervisor",
+                                    f"api accepts connections but has not answered for {silent:.0f}s",
+                                    stderr=frozen,
+                                )
                         else:
                             _probe_failures += 1
                             emit_runtime_log(
@@ -692,11 +724,14 @@ def run_supervisor(
                                 f"api health probe failed ({_probe_failures}/{_API_HEALTH_PROBE_FAIL_THRESHOLD})",
                                 stderr=_probe_failures >= _API_HEALTH_PROBE_FAIL_THRESHOLD,
                             )
-                            if _probe_failures >= _API_HEALTH_PROBE_FAIL_THRESHOLD:
-                                emit_runtime_log("supervisor", "killing api for restart (unresponsive)", stderr=True)
-                                kill_fn(api_slot.process, force=True, log=emit_runtime_log)
-                                _probe_failures = 0
-                                _last_probe = clock()  # replacement gets full probe interval before first check
+                        if stop.requested or api_slot.process.poll() is not None:
+                            continue  # Changed while the probe waited: a normal stop or exit, not a kill.
+                        if frozen or _probe_failures >= _API_HEALTH_PROBE_FAIL_THRESHOLD:
+                            emit_runtime_log("supervisor", "killing api for restart (unresponsive)", stderr=True)
+                            kill_fn(api_slot.process, force=True, log=emit_runtime_log)
+                            _probe_failures = 0
+                            _last_probe = clock()  # replacement gets full probe interval before first check
+                            _last_answer = _last_probe
                 sleep_fn(0.1)
             return exit_code
 
