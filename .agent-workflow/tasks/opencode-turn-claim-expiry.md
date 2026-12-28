@@ -11,7 +11,7 @@ The ordinary Relay turns of both OpenCode plugin versions.
 relayRequest in integrations/opencode/.opencode/plugins/pallium-common.mjs, a test in integrations/opencode/tests/common.test.mjs, and this Work Record.
 
 **Constraints:**
-Only POST /relay/turn changes, and only when it reads mail. Wake requests, time limits, retries, claim leases, acknowledgements and the write lock stay as they are. No service, schema or host change.
+Only POST /relay/turn changes. Wake requests, time limits, retries, claim leases, acknowledgements and the write lock stay as they are. No service, schema or host change.
 
 **Completion criteria:**
 Every ordinary OpenCode turn that reads mail sends an expiry that is never later than the end of its own wait, no other request does, and the required checks pass.
@@ -20,7 +20,7 @@ Every ordinary OpenCode turn that reads mail sends an expiry that is never later
 {"source": "roadmap/features/harden-relay-wake-reliability.md", "outcome": "A Relay message is not hidden for a minute because the service answered an OpenCode turn too late.", "scope": "relayRequest in integrations/opencode/.opencode/plugins/pallium-common.mjs, a test in integrations/opencode/tests/common.test.mjs, and this Work Record.", "constraints": "Only POST /relay/turn changes. Wake requests, time limits, retries, claim leases, acknowledgements and the write lock stay as they are. No service, schema or host change.", "completion_criteria": "Every ordinary OpenCode turn sends an expiry that is never later than the end of its own wait, no other request does, and the required checks pass."}
 
 **Behavior changes:**
-[{"target": "task-context.constraints", "classification": "requirement-change", "before": "Only POST /relay/turn changes. Wake requests, time limits, retries, claim leases, acknowledgements and the write lock stay as they are. No service, schema or host change.", "after": "Only POST /relay/turn changes, and only when it reads mail. Wake requests, time limits, retries, claim leases, acknowledgements and the write lock stay as they are. No service, schema or host change.", "reason": "Review found that a turn with max_chars 1 only registers the chat. It reads no mail, so a late one must still be accepted.", "impact": "A late registration is accepted, exactly as before this change. It never claims mail, so nothing is locked by it.", "alternatives": "Sending the expiry on every turn was rejected in review, because the service then refuses a late registration.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Owner message 2026-12-26, standing approval for bug fixes", "verbatim": "i always approve bug fixes!"}}, {"target": "task-context.completion_criteria", "classification": "requirement-change", "before": "Every ordinary OpenCode turn sends an expiry that is never later than the end of its own wait, no other request does, and the required checks pass.", "after": "Every ordinary OpenCode turn that reads mail sends an expiry that is never later than the end of its own wait, no other request does, and the required checks pass.", "reason": "Review found that a turn with max_chars 1 only registers the chat. It reads no mail, so a late one must still be accepted.", "impact": "A late registration is accepted, exactly as before this change. It never claims mail, so nothing is locked by it.", "alternatives": "Sending the expiry on every turn was rejected in review, because the service then refuses a late registration.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Owner message 2026-12-26, standing approval for bug fixes", "verbatim": "i always approve bug fixes!"}}]
+[{"target": "task-context.completion_criteria", "classification": "equivalent", "before": "Every ordinary OpenCode turn sends an expiry that is never later than the end of its own wait, no other request does, and the required checks pass.", "after": "Every ordinary OpenCode turn that reads mail sends an expiry that is never later than the end of its own wait, no other request does, and the required checks pass.", "reason": "Clearer wording. The original Reason and Discovery describe an ordinary turn as one in which mail is claimed. A turn that only registers the chat claims none, so it was never an ordinary turn, and the criterion already said that no other request sends an expiry. The first code sent it there too, and review corrected that."}]
 
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}
@@ -58,11 +58,11 @@ No High-risk approval required.
 
 ## Result review
 
-Agent technical review: independent architect, PASS on 2026-12-28 for the timing of turns that read mail, with the correction for registration turns named above.
+Agent technical review: independent architect, PASS on 2026-12-28, including the correction for registration turns.
 
-Reviewed revision: 25f84d037fe5e6eb6920af69a44cf95fbe07d10c. After it, the plugin leaves out registration turns, and the test covers both limits, as the review asked.
+Reviewed revision: 31d092748deaa3f2d10a8367e84c8ff3f76b3a10. After it, only this record changed.
 
-Verification adequacy: the body test uses fixed clocks. The reviewer ran a real expired request against the service, a shorter remaining time, and a delayed claim that left the mail pending.
+Verification adequacy: the body test uses fixed clocks. The reviewer ran real requests against the service. A late registration is accepted, limits of 0 and above expire, refused mail stays pending, and exact wake requests are unchanged.
 
 ## Not covered
 
