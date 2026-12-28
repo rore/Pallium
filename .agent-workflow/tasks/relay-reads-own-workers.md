@@ -47,7 +47,7 @@ Give read-only Relay routes, and the activation lookup that completes their answ
 - Other behavior → the Relay and worker tests, then the normal hosted checks.
 
 **Plan review:**
-Agent technical review: independent architect passed the code at `3891c90d` and the record at `0169875a` on 2026-12-28, including the case where two expired status requests could take both read workers. A correction after that review is described under Evidence and still needs review.
+Agent technical review: independent architect passed the code at `3891c90d` and the record at `0169875a` on 2026-12-28, including the case where two expired status requests could take both read workers. The correction after that review is covered by the result review below.
 
 **Approvals:**
 No High-risk approval required. The new limit in "Proposed requirement change" below has a go-ahead in context, not a verbatim approval. On 2026-12-28 the architect recommended to the user: "accept the two additional read slots, publish that fix". The user answered: "so let's start with closing all your P0 ones". The architect relayed both and then stated the four ordinary and two read operations as their reading of it. The manager holds the exact confirmation; this stays blocked until then.
@@ -78,6 +78,12 @@ Its approval status is recorded under Approvals. It must be settled before this 
 - **After:** At most four ordinary Relay operations and two read-only ones run at once. At most three of the ordinary ones are wake work, as before.
 - **Impact:** Up to six Relay operations can run at once. The two extra ones never wait for the write lock.
 - **Alternative:** Keep four in total and reserve one or two of them for reads. That leaves fewer workers for writes and wake work.
+
+## Result review
+
+Agent technical review: independent architect, technical PASS on 2026-12-28.
+Reviewed revision: c646bb6f
+Verification adequacy: The reviewer ran 24 independent checks with the locked AnyIO 4.14.2, and all passed. They cover the whole status test file, both tests with held workers, the limiter, and an expired message that was paged and claimed. The hosted checks still have to run on the pull request.
 
 ## Not covered
 
