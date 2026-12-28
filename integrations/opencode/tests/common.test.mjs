@@ -127,9 +127,13 @@ test("a turn tells the service when it stops waiting for mail", async (t) => {
     await P.relayRequest("POST", "/relay/turn", turn, 6000, undefined, undefined, undefined, 50 + 9000);
     await P.relayRequest("POST", "/relay/turn", turn, 6000, undefined, undefined, undefined, 50);
     await P.relayRequest("POST", "/relay/opencode/wake", turn, 6000);
+    await P.relayRequest("POST", "/relay/turn", { ...turn, max_chars: 1 }, 6000);  // Only registers.
+    await P.relayRequest("POST", "/relay/turn", { ...turn, max_chars: 0 }, 6000);  // No limit still reads mail.
     assert.deepEqual(bodies, [
       ...[1_006_000, 1_000_701, 1_006_000].map((end) => ["/relay/turn", { ...turn, claim_expires_at_ms: end }]),
       ["/relay/opencode/wake", turn],
+      ["/relay/turn", { ...turn, max_chars: 1 }],
+      ["/relay/turn", { ...turn, max_chars: 0, claim_expires_at_ms: 1_006_000 }],
     ]);
     assert.deepEqual(turn, { runtime: "opencode" });
   } finally { globalThis.fetch = previous; }

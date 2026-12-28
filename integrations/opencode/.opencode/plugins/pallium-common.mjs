@@ -555,7 +555,8 @@ export async function relayRequest(method, reqPath, payload, timeoutMs, signal, 
       timer = setTimeout(() => controller.abort(), wait);
     }
     // Mail claimed after this turn stops waiting would be hidden until its lease ends. Leave it pending.
-    if (!isGet) init.body = JSON.stringify(reqPath === "/relay/turn"
+    // A turn with max_chars 1 only registers and claims nothing, so it is welcome late.
+    if (!isGet) init.body = JSON.stringify(reqPath === "/relay/turn" && payload?.max_chars !== 1
       ? { ...payload, claim_expires_at_ms: Math.floor(now + wait) } : payload);
     fetching = true;
     const resp = await fetch(`${PALLIUM_BASE_URL}${reqPath}${query}`, init);
