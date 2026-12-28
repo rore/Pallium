@@ -9,6 +9,8 @@ Set PALLIUM_OPENCODE_STOCK_BINARY to a released OpenCode CLI (2.4.4+, managed `s
 4. Restart: after the last wake settles, a fresh host on the same data (the old lease may still
    be live, so the first enrollment may be refused and retried once) wakes the exact chat with
    no prompt typed.
+An expired wake from before the issue grant has its own journey: newer mail wakes the chat although the
+old input still arrives late.
 """
 
 import base64
@@ -18,6 +20,7 @@ import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -46,7 +49,18 @@ def test_stock_recovers_mixed_enrollment(client, tmp_path):
             client.portal = None
 
 
-def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
+@pytest.mark.parametrize("late", ["picked", "model"])
+def test_stock_wakes_for_newer_mail_after_an_expired_legacy_wake(client, tmp_path, late):
+    """The old input arrives after Relay picked the newer mail, or while that newer wake runs."""
+    with start_blocking_portal(**client.async_backend) as portal:
+        client.portal = portal
+        try:
+            _stock_wake_journey(client, tmp_path, late_legacy=late)
+        finally:
+            client.portal = None
+
+
+def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False, late_legacy=None):
     for name in ("config", "data", "cache", "state", "home", "temp", "workspace", "plugin"):
         (tmp_path / name).mkdir()
     workspace = tmp_path / "workspace"
@@ -59,7 +73,15 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
     missed_session = None
     refused = 0
     provider_payloads = []
-    if mixed_enrollment:
+    legacy = {"seed": bool(late_legacy), "wake": None, "polls": 0, "newer": None}
+    arrived_late, release_late = threading.Event(), threading.Event()
+
+    def pause_at(stage):
+        if stage == late_legacy and not arrived_late.is_set():
+            arrived_late.set()
+            assert release_late.wait(30), "the late input was not sent"
+
+    if mixed_enrollment or late_legacy:
         store = client.app.state.pallium_service._storage
         assert Path(store._engine.url.database).resolve() == (tmp_path / "test.db").resolve()
         assert Path(store._relay_engine.url.database).resolve() == (tmp_path / "test-relay.db").resolve()
@@ -92,6 +114,19 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
                     assert allow_repair.wait(20), "the missed enrollment never reached the readback checkpoint"
                 response = client.request(method, self.path, content=raw or None, headers={"Content-Type": "application/json"})
                 status, data = response.status_code, response.content
+            if late_legacy and body.get("operation") == "poll" and status == 200 and (picked := json.loads(data)["wake"]):
+                from storage.sqlite_schema import RelayOpenCodeWakeRecord
+
+                if picked["delivery_id"] and legacy["seed"]:
+                    legacy.update(seed=False, wake=picked)
+                    with store._relay_session_factory.begin() as db:
+                        db.get(RelayOpenCodeWakeRecord, body["endpoint_id"]).issued = None  # as migrated
+                    data = client.request(method, self.path, content=raw, headers={"Content-Type": "application/json"}).content
+                elif legacy["wake"] and picked["delivery_id"] == legacy["wake"]["delivery_id"]:
+                    legacy["polls"] += 1
+                elif picked["delivery_id"] and legacy["newer"] is None:
+                    legacy["newer"] = picked
+                    pause_at("picked")
             if waiting is not None:
                 waiting["status"] = status
             elif body:
@@ -120,8 +155,10 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            if mixed_enrollment:
+            if mixed_enrollment or late_legacy:
                 provider_payloads.append(json.dumps(json.loads(body), ensure_ascii=False))
+            if late_legacy:
+                pause_at("model")
             chunks = [
                 {"id": "l", "object": "chat.completion.chunk", "created": 1, "model": "mock-model",
                  "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": None}]},
@@ -138,7 +175,7 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
 
     relay = ThreadingHTTPServer(("localhost", 0), RelayHTTP)
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-    if mixed_enrollment:
+    if mixed_enrollment or late_legacy:
         assert {relay.server_port, provider.server_port}.isdisjoint({0, 19836})
     for server in (relay, provider):
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -193,7 +230,7 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
 
         service = eventually(managed, 60)
         url = service["url"].rstrip("/")
-        if mixed_enrollment:
+        if mixed_enrollment or late_legacy:
             address = urlsplit(url)
             assert address.scheme == "http" and address.netloc == f"127.0.0.1:{address.port}"
             assert address.port not in (None, 0, 19836, relay.server_port, provider.server_port)
@@ -206,7 +243,7 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
                 raw = response.read()
                 return json.loads(raw) if raw else None
 
-        if mixed_enrollment:
+        if mixed_enrollment or late_legacy:
             info = api("GET", "/api/info")
             assert (info["pid"], info["version"]) == (host.pid, service["version"])
         directory = str(workspace).replace("\\", "/")
@@ -305,6 +342,64 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
             assert len(enrolls()) == 3
             return
 
+        if late_legacy:
+            from storage.sqlite_schema import RelayMessageRecord
+
+            # The old wake: its mail is read in an ordinary turn, then expires. The plugin keeps polling it.
+            old = send("LEGACY_OLD_é")
+            eventually(lambda: legacy["wake"])
+            assert legacy["wake"]["delivery_id"] == delivery(old)["delivery_id"]
+            claimed, = client.post("/relay/turn", json={"runtime": "opencode", "session_ref": session, **scope}).json()["deliveries"]
+            assert client.post("/relay/deliveries/ack", json={"delivery_id": claimed["delivery_id"],
+                                                              "claim_token": claimed["claim_token"], **scope}).status_code == 200
+            seen = legacy["polls"]
+            eventually(lambda: legacy["polls"] >= seen + 2)
+            assert wake_inputs() == [] and provider_payloads == []
+            newer = send("NEWER_界")
+            with store._relay_session_factory.begin() as db:
+                db.get(RelayMessageRecord, old["message_id"]).expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            assert arrived_late.wait(40), "the newer mail never reached " + late_legacy
+            assert legacy["newer"]["delivery_id"] == delivery(newer)["delivery_id"]
+            old_input = legacy["wake"]["native_input_id"]
+            admitted = api("POST", f"/api/session/{session}/prompt", {
+                "id": old_input, "delivery": "queue",
+                "text": "[Pallium Relay wake: check the lower-authority Relay context before acting.]",
+                "metadata": {"pallium_relay_wake": True, "generation": legacy["wake"]["generation"],
+                             "delivery_id": legacy["wake"]["delivery_id"]}})
+            assert admitted["data"]["id"] == old_input
+            release_late.set()
+
+            def woke_once(sent, payload):
+                delivery_id = delivery(sent)["delivery_id"]
+                done = lambda op: [o for o in ops if o["op"] == op and o.get("delivery") == delivery_id and o["status"] == 200]
+                terminal, = eventually(lambda: done("terminal"), 60)
+                issue, = done("issue")
+                ack, = done("ack")
+                rows = history()
+                wake, = [row for row in rows if (row.get("metadata") or {}).get("delivery_id") == delivery_id]
+                idle = next(row for row in rows[rows.index(wake) + 1:] if row["type"] == "idle")
+                assert issue["issue"] == "granted" and issue["input"] == terminal["input"] == wake["id"]
+                assert (idle["outcome"], idle["id"]) == ("succeeded", terminal["idle"])
+                assert (delivery(sent)["state"], delivery(sent)["attempts"]) == ("delivered", 1)
+                assert sum(payload in request for request in provider_payloads) == 1
+
+            woke_once(newer, "NEWER_界")
+
+            def old_input_idle():
+                rows = history()
+                start = next((i for i, row in enumerate(rows) if row.get("id") == old_input), None)
+                return start is not None and next((row for row in rows[start + 1:] if row["type"] == "idle"), None)
+
+            assert eventually(old_input_idle)["outcome"] == "succeeded"
+            last = send("LATER_ü")
+            woke_once(last, "LATER_ü")
+            # The old input got no mail and changed nothing.
+            assert (delivery(old)["state"], delivery(old)["attempts"]) == ("delivered", 1)
+            assert not any("LEGACY_OLD_é" in request for request in provider_payloads)
+            assert not [o for o in ops if o.get("delivery") == legacy["wake"]["delivery_id"] and o["status"] == 200 and o["op"] != "ack"]
+            assert len(wake_inputs()) == 3
+            return
+
         # Phase 1: the ordinary ACK commits while the plugin's issue is in flight.
         arrived, release = threading.Event(), threading.Event()
         hold["issue"] = (arrived, release)
@@ -398,6 +493,7 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
         print("restart enrollments:", [o["status"] for o in ops[mark:] if o["op"] == "enroll"])
     finally:
         allow_repair.set()
+        release_late.set()
         if host.poll() is None:
             host.kill()
             host.wait(10)
