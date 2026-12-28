@@ -1435,9 +1435,10 @@ class ClaudeWakeRegistry:
         if frames:
             # Older strict readers ignore unknown top-level keys, so rollback still loads.
             payload["frame_ids"] = frames
-            payload["frame_consumers"] = {
-                item.delivery_id: item.frame_consumer for item in registrations.values()
-                if item.delivery_id in frames and item.frame_consumer is not None}
+            takers = {item.delivery_id: item.frame_consumer for item in registrations.values()
+                      if item.delivery_id in frames and item.frame_consumer is not None}
+            if takers:  # The mailbox repair tool refuses keys it does not know.
+                payload["frame_consumers"] = takers
         live = self._consumers if consumers is None else consumers
         if live:
             names = {(item.session_ref, item.socket_path): name for name, item in live.items()}
