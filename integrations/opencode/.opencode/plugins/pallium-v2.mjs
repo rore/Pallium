@@ -1503,6 +1503,17 @@ export default {
       const item = state(id);
       const signal = item.abort.signal;
       const deadline = performance.now() + 120000, marked = internal(user);
+      const lastToolResult = () => {
+        for (let i = event.messages.length - 1; i >= 0 && event.messages[i] !== user; i--) {
+          const message = event.messages[i];
+          if (message?.role !== "tool" || !Array.isArray(message.content)) continue;
+          const part = message.content.findLast(p => p?.type === "tool-result");
+          if (part) return part;
+        }
+      };
+      const entryClaim = marked && item.attachedWake;
+      const tool = entryClaim && lastToolResult();
+      const callId = tool?.id, result = tool?.result;
       const reservedWake = () => internal(user) && item.wake?.native_input_id === user.id &&
         item.wake.generation === user.metadata.generation && item.wake.delivery_id === user.metadata.delivery_id &&
         sameLocation(item.wake.native_location, cwd);
@@ -1539,7 +1550,7 @@ export default {
         if (!marked) throw new Error("Pallium internal wake input changed");
         guard.bind(); // Same entry deadline; now freeze the restored exact binding.
       }
-        let response, recovery, pendingRestore;
+      let response, recovery, pendingRestore, admissionReread = false;
       if (wake) {
         if (maxChars === 1) throw new Error("Pallium internal wake has no Relay output budget");
         const binding = Object.freeze(base(id, item)), known = Object.freeze({ ...item.wake });
@@ -1569,10 +1580,8 @@ export default {
         const pendingAck = () => matchingConfirmation() && confirmed.fromAck === true && confirmed.wake.admitted === false;
         // A tool result proves progress, not ACK success. Only Relay can restore the delivered attempt.
         const attached = item.attachedWake;
-        const afterTool = () => event.messages.slice(event.messages.lastIndexOf(user) + 1).some(m =>
-          m?.role === "tool" && Array.isArray(m.content) && m.content.some(part => part?.type === "tool-result"));
-        const toolRestore = attached && afterTool() && !continuationProof();
-        const canRestore = toolRestore ? () => item.attachedWake === attached && matches(attached) && afterTool() &&
+        const toolRestore = attached && lastToolResult() && !continuationProof();
+        const canRestore = toolRestore ? () => item.attachedWake === attached && matches(attached) && lastToolResult() &&
           (!item.confirmedWake || item.confirmedWake.attempt === attached.attempt) : pendingAck;
         const unavailable = (seen) => !seen.headers ||
           seen.status === 503 && (!seen.errorSeen || seen.error?.detail?.retryable === true);
@@ -1612,6 +1621,24 @@ export default {
           // A direct 409 retains the existing single guarded enrollment. A retry never starts one.
           if (pendingRestore || toolRestore && !registrationMissing || pendingAtSend && seen.transportFailed) {
             const attempt = toolRestore ? attached.attempt : confirmed.attempt;
+            // Admission can finish independently after Relay took this snapshot. Never attach it.
+            if (toolRestore && entryClaim === attached && typeof callId === "string" && callId.trim() &&
+                result !== undefined && !confirmed && !pendingRestore && !recovery && !outage &&
+                known.admitted === false && attached.wake.admitted === false &&
+                restoredWakeContext(id, item, user, response, attempt, false)) {
+              const currentTool = () => item.attachedWake === attached && matches(attached) && !item.confirmedWake &&
+                lastToolResult() === tool && tool.id === callId && tool.result === result;
+              if (!currentTool()) throw new Error("Pallium internal wake continuation recovery refused");
+              response = null;
+              await guard.pause();
+              if (!currentTool() || !await wait(owned(id, item, signal, undefined, guard, true)) || !currentTool())
+                throw new Error("Pallium internal wake continuation recovery refused");
+              admissionReread = true;
+              response = await wait(wakeRequest(id, item, "context", fields, undefined, guard.request()));
+              pendingRestore = () => currentTool() && restoredWakeContext(id, item, user, response, attempt);
+              if (!pendingRestore()) throw new Error("Pallium internal wake continuation recovery refused");
+              break;
+            }
             pendingRestore ??= () => canRestore() && (restoredWakeContext(id, item, user, response, attempt) ||
               pendingAck() && item.wake.admitted === false && restoredWakeContext(id, item, user, response, attempt, false));
             if (response && pendingRestore()) break;
@@ -1734,7 +1761,7 @@ export default {
       // Unproven marker inputs remain fail-open but cannot register or claim.
       // This also fences an overtaken real wake without treating a forged marker
       // as authority to abort somebody's ordinary work.
-      if (!current() || !await wait(owned(id, item, signal, undefined, guard)) || !current() || recovery && !recovery.current()) {
+      if (!current() || !await wait(owned(id, item, signal, undefined, guard, admissionReread)) || !current() || recovery && !recovery.current()) {
         if (wake) throw new Error("Pallium internal wake owner retired");
         return;
       }
