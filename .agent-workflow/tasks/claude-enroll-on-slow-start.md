@@ -53,7 +53,7 @@ The skip came from an earlier review. A session then had a mailbox in each proje
 - First start → no saved mailbox, found by one lookup, or not found and not asked again.
 
 **Plan review:**
-Not reviewed yet.
+The first version was held in review: an unanswered start could still claim mail when the enrollment was refused, and an unknown mailbox was looked up twice. This version changes both and still needs review.
 
 **Approvals:**
 No High-risk approval required.
@@ -66,7 +66,7 @@ No High-risk approval required.
 ## Evidence
 
 - The new tests pass, and they fail on the hooks before this change.
-- The consumer, mailbox, move, saved move and integration tests pass (455 passed).
+- The consumer, mailbox, move, saved move and integration tests pass (462 passed).
 - `test_an_unconfirmed_turn_enrolls_nothing_and_claims_nothing` asserted the old rule. It is replaced by the start-up cases. They keep its check that nothing is claimed.
 
 ## Not covered
