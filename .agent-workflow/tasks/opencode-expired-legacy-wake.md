@@ -51,14 +51,14 @@ In the plugin's prompt hook, return for every valid wake notice, not only for th
 - Still held → the same test with unexpired mail, an admitted wake, a wake that claimed its mail, a granted wake, and a missing delivery.
 
 **Plan review:**
-Agent technical review: independent architect, review of the product change at `9c0da20e` against main `492349f5` on 2026-12-28. It recommends advancing only this narrow release, with the visible stale-input error tracked separately. The review then asked for the plugin change on 2026-12-28 and held the first version of the real-host test. The same reviewer then passed the plugin change and the second timing, run together with the read isolation change. They added a private case in which the newer wake used a tool before the old input ran. The corrected first and third timings still need review.
+Agent technical review: independent architect, review of the product change at `9c0da20e` against main `492349f5` on 2026-12-28. It recommends advancing only this narrow release, with the visible stale-input error tracked separately. The review then asked for the plugin change on 2026-12-28 and held the first version of the real-host test. The same reviewer then passed the plugin change and the second timing, run together with the read isolation change. They added a private case in which the newer wake used a tool before the old input ran. On 2026-12-28 the reviewer passed the corrected first and third timings at `a92fe29f` as well.
 
 **Approvals:**
 No High-risk approval required.
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Evidence
@@ -74,6 +74,12 @@ Stock OpenCode 2.6.7. The old input arrives while:
 In each journey a second message then wakes the chat as well. The old input gets no mail.
 
 Without the service change, newer mail was not picked in 40 s. With the service change but without the plugin change, the second timing fails: the newer wake ends without confirming its mail. The review saw that mail arrive after 65.8 s, on the second claim.
+
+## Result review
+
+Agent technical review: independent architect, technical PASS on 2026-12-28.
+Reviewed revision: a92fe29f
+Verification adequacy: The reviewer ran all three timings with stock OpenCode 2.6.7 and all passed, plus the private case in which the newer wake used a tool before the old input ran. The plugin tests passed apart from one check that only runs through npm. The hosted checks still have to run on the pull request.
 
 ## Remaining risk
 
