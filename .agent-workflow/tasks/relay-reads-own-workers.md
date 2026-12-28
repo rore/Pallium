@@ -17,20 +17,20 @@ No change to the write lock, its time limits, claims, acknowledgements, wake adm
 All seven read-only Relay routes answer while every ordinary Relay worker waits for the write lock, and the required checks pass.
 
 **Requirement baseline:**
-{"source": "roadmap/features/harden-relay-wake-reliability.md", "outcome": "Relay requests that only read are answered at once while a Relay write is stuck.", "scope": "The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, a read-only option for message status in core/relay.py and storage/sqlite_relay.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.", "constraints": "No change to the write lock, its time limits, claims, acknowledgements, wake admission, stored data or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.", "completion_criteria": "All seven read-only Relay routes answer while every ordinary Relay worker waits for the write lock, and the required checks pass."}
+{"source": "roadmap/features/harden-relay-wake-reliability.md", "outcome": "Relay requests that only read are answered at once while a Relay write is stuck.", "scope": "The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.", "constraints": "No change to the write lock, its time limits, claims, acknowledgements, wake admission, storage or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.", "completion_criteria": "All seven read-only Relay routes answer while every ordinary Relay worker waits for the write lock, and the required checks pass."}
 
 **Behavior changes:**
-[]
+[{"target": "task-context.scope", "classification": "requirement-change", "before": "The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.", "after": "The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, a read-only option for message status in core/relay.py and storage/sqlite_relay.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.", "reason": "The review found that a status request for an expired message must also settle it, which is a write. The read worker needs an option that only finds this out.", "impact": "Message status gains an internal option. Responses stay the same.", "alternatives": "Keep settling on the read workers. Two expired status requests could then hold both of them while a write is stuck.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Standing approval for bug fixes, given on 2026-12-26, before this change was found.", "verbatim": "i always approve bug fixes!"}}, {"target": "task-context.constraints", "classification": "requirement-change", "before": "No change to the write lock, its time limits, claims, acknowledgements, wake admission, storage or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.", "after": "No change to the write lock, its time limits, claims, acknowledgements, wake admission, stored data or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.", "reason": "Message status code in storage changes, so 'no change to storage' was too broad. What is stored does not change.", "impact": "None for stored data or responses.", "alternatives": "Leave message status on the ordinary workers. It would then still wait behind a stuck write.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Standing approval for bug fixes, given on 2026-12-26, before this change was found.", "verbatim": "i always approve bug fixes!"}}]
 
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}
 
-**Risk:** Elevated
+**Risk:** High
 
 **Complexity:** Simple
 
 **Reason:**
-A small change, but it decides which worker serves each Relay read.
+A small change, but it decides which worker serves each Relay read, and it touches `core/relay.py`, which the repository treats as high risk.
 
 **Discovery:**
 Relay reads and writes share four workers. Reads use a database snapshot and do not need the write lock. When one write is stuck, up to four other writes wait for the lock, and each keeps its worker while it waits. A read then waits for a free worker, although nothing blocks the read itself.
@@ -49,8 +49,9 @@ Give read-only Relay routes, and the activation lookup that completes their answ
 **Plan review:**
 Agent technical review: independent architect passed the code at `3891c90d` and the record at `0169875a` on 2026-12-28, including the case where two expired status requests could take both read workers. The correction after that review is covered by the result review below.
 
-**Approvals:**
-No High-risk approval required. The user approved the new limit in "Proposed requirement change" below on 2026-12-28. They were told that the live service handles 4 Relay requests at once today, and that the change adds 2 places used only for lookups, 6 in total. They answered: "yes to 6".
+**Approvals:** Approved by user 2026-12-28: "yes to 6"
+
+The user was told that the live service handles 4 Relay requests at once today, and that the change adds 2 places used only for lookups, 6 in total. See "Proposed requirement change" below.
 
 **Exceptions:** —
 
