@@ -53,15 +53,23 @@ The skip came from an earlier review. A session then had a mailbox in each proje
 - First start → no saved mailbox, found by one lookup, or not found and not asked again.
 
 **Plan review:**
-The first version was held in review: an unanswered start could still claim mail when the enrollment was refused, and an unknown mailbox was looked up twice. This version changes both and still needs review.
+Agent technical review: independent architect, 2026-12-28. The change to the old expectation was approved: a saved mailbox is only a hint, because the service checks the binding itself. The first version was held: an unanswered start could still claim mail when the enrollment was refused, and an unknown mailbox was looked up twice. This version passed.
 
 **Approvals:**
 No High-risk approval required.
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: independent architect, PASS on 2026-12-28. The reviewer ran 31 cases on this change together with the separate fix for unconfirmed wakes. They include unanswered starts, refusals, an unknown mailbox, a damaged saved mailbox, a lost answer at the end of a turn, and a later window.
+
+Reviewed revision: 71f9b45e80729069ea826167f5f63c8cdce5e087. After it, only this record changed.
+
+Verification adequacy: real hook code runs against an isolated service that loses answers before or after it handled them.
 
 ## Evidence
 
