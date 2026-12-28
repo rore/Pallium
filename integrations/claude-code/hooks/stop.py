@@ -21,6 +21,7 @@ from common import (
     emit_utf8,
     format_injection,
     format_relay,
+    is_wake_turn,
     pallium_request,
     read_hook_input,
     read_turn,
@@ -148,7 +149,7 @@ def main() -> None:
             "visibility": "private",
             "artifact_kind": "message",
         }
-        if source_turn_id is not None:
+        if source_turn_id is not None and not is_wake_turn(session_id, source_turn_id, container_ref):
             item_payload["source_turn_id"] = source_turn_id
         if metadata:
             item_payload["metadata"] = metadata
