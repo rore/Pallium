@@ -220,14 +220,12 @@ def main() -> None:
                 # An unanswered turn still enrolls: this is the only chance while the window is open,
                 # the session has one mailbox, and the service checks the binding itself.
                 confirmed = isinstance(relay_response.get("session"), dict)
-                may_claim = confirmed and relay_response.get("claude_wake_binding") != 1
-                if not may_claim:
+                legacy = confirmed and relay_response.get("claude_wake_binding") != 1
+                if not legacy:
                     legacy, signal_path = register_claude_consumer(session_id, consumer_key)
-                    may_claim = legacy and confirmed  # An unanswered start never claims mail.
-                if may_claim and source == "resume":
+                if legacy and confirmed and source == "resume":  # An unanswered start never claims mail.
                     relay_response = turn(RELAY_TURN_BUDGET)
-            known = session_mailbox(session_id)  # None: the lookup above failed too, so do not repeat it.
-            if signal_path is None and known is not None and (consumer_key is not None or known != mailbox):
+            if legacy if consumer_key is not None else session_mailbox(session_id) != mailbox:
                 register_claude_wake(session_id, idle=False)  # This turn first named the mailbox.
         relay_output, rendered = format_relay(
             relay_response.get("deliveries") or [],
