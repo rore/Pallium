@@ -71,7 +71,7 @@ No High-risk approval required.
 - The four new cases fail on main and pass with the change. The other-window test fails when the window check is removed.
 - The six reload cases fail on the first version of this change and pass now.
 - The newer-window cases fail on the second version and pass now.
-- The consumer and mailbox move tests pass (468 passed).
+- The consumer and mailbox move tests pass (480 passed).
 
 ## Not covered
 
