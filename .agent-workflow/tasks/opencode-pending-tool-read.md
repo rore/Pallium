@@ -21,13 +21,27 @@
 - Same-turn completion → Reuse isolated stock 2.6.7 with a delayed ACK response and independent admission. Match committed ACK timeout, pending response and admitted reread to the same delivery and attempt. Verify one completed tool and final response, first successful idle and terminal, then a distinct unattended delivery with one ACK per input.
 **Plan review:** Agent technical review: independent GO on revised plan blob `e7d41d31`, see Plan review below.
 **Approvals:** Not required at this risk level.
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
 
 ## Implementation
 
 Local evaluation on `fix/opencode-pending-tool-read`, base `492349f5`. Target files: `integrations/opencode/.opencode/plugins/pallium-v2.mjs` and `integrations/opencode/tests/v2-plugin.test.mjs`. Manager owns [the roadmap item](../../roadmap/features/fix-opencode-plugin-reliability.md).
 
+The hook discards the pending snapshot, waits one existing poll interval under the original deadline, verifies the native session and reads the same context once. It requires fresh admitted proof before and after the last ownership lookup. This request bypasses the outage and registration retry paths. No service or protocol change.
+
+An observer on the disposable stock host confirmed that the call identifier is `id`, and that the part includes `result`. The candidate now requires the original attachment, the same part, its nonblank call ID and its result across the waits. There is no fallback to an inferred call ID.
+
 ## Plan review
 
 Independent review confirmed Elevated risk and required a stable tool result, proof that only the fresh payload is used and explicit refusal without fallback. The reviewer cleared the revised plan after those corrections.
+
+## Evidence
+
+The new success case failed on the base plugin with one read instead of two. On plugin `78b82527` and tests `f5226769`, 16 new hook checks and 78 adjacent controls passed. These include pending admission, direct registration recovery, outage, and tool continuations. Import boundaries passed. Redline classified the two integration files gray with no boundary violations or protected contract changes. The selector requires the full suite off this production machine before publication.
+
+Stock OpenCode 2.6.7 ran in a disposable profile against isolated databases with the installed SQLite overlay. The fixture delayed the committed ACK response by 737 ms and held the pending post-tool response until independent admission completed. Base `e14188f0` refused and failed its first idle. Candidate `78b82527` read the same context 2.73 s after the pending snapshot. The new response restored the same admitted delivery on attempt one. The local model fixture received the payload and tool result together. One real read completed, the model finished the answer and the first idle succeeded with matching terminal. A distinct unattended input succeeded. Both had one issue, prompt and ACK and reached delivered on attempt one.
+
+The initial fixture counted all startup enrollments. Two occurred even on the baseline. The comparison checks the recovery interval starting at the post-tool response and found no enrollment there. Both test reports show one pass and zero errors or failures. The combined shell returned nonzero with connection resets from the disposable HTTP server. This reproduces a failure mode in isolation; the installed incident's exact ordering remains unverified.
+
+On `de98c156` with SQLite overlay `640aaa08`, the observer measured a local ACK abort after 503 ms. The same attempt was restored and admitted 2.84 s after the pending snapshot. The stock journey passed again. Read-only history confirmed exactly two distinct marked inputs, one completed read and two successful first idles without other inputs.
