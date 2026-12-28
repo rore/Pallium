@@ -64,7 +64,7 @@ No High-risk approval required.
 
 Agent technical review: independent architect, PASS on 2026-12-28 for wakes granted by this version (11 of 11 cases). They include the highest possible wake number, reloads, and a newer window on the same connection.
 
-Reviewed revision: 9094af4b04e45e1793c9fd14993d5162baa0f599. After it, main was merged and one automated review finding was fixed: the new field is written only when it holds something, because the mailbox repair tool refuses a file with an unknown field. This change has its own test. The architect has not reviewed it yet.
+Reviewed revision: 9094af4b04e45e1793c9fd14993d5162baa0f599. After it, main was merged and two review findings were fixed. The mailbox repair tool refuses a file with an unknown field, so the new field is saved only for enrollments that still exist. A window that leaves keeps its fence, but nobody can repeat that wake. Both changes have their own tests. The second one is not reviewed yet.
 
 Verification adequacy: the tests drive the real wake code of the service and of Claude, with service restarts and damaged state files.
 
