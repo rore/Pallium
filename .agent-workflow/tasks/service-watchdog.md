@@ -39,10 +39,10 @@ The supervisor only checked that the port accepts a connection. Windows complete
 A local HTTP answer of any status proves that the process runs.
 
 **Plan:**
-After a successful connection, also ask `/health` for any answer, with 5 seconds to reply. After 60 seconds without one, a single request with 30 seconds to reply decides. The existing startup check already enforces an overall deadline, so it gets one option instead of a second implementation.
+After a successful connection, also ask `/health` for any answer, with 5 seconds to reply. After 60 seconds without one, a request gets 30 seconds to reply. The API is replaced only when the measured silence reaches 90 seconds. A stop or an exit during the request leads to the normal path instead of a kill. The existing startup check already enforces an overall deadline, so it gets one option instead of a second implementation.
 
 **Verification plan:**
-- Time rules → run the supervisor over virtual time: silence, slow answers of 6, 11.3 and 29 seconds, one answer in between, refused connections in between, a second freeze.
+- Time rules → run the supervisor over virtual time: silence, slow answers of 6, 11.3 and 29 seconds, one answer in between, refused connections in between, requests that fail at once, a stop or an exit during the last request, a second freeze.
 - Replacement → exactly one new API, which stays.
 - Real sockets → a frozen listener looks open but does not answer; 200, 503 and an invalid reply; slowly sent headers stop at the deadline.
 
@@ -59,10 +59,10 @@ No High-risk approval required.
 
 ## Evidence
 
-- The supervisor and service logging tests pass (124).
+- The supervisor tests pass (117).
 
 ## Not covered
 
 - Why the service froze. This change limits the length of an outage, it does not prevent one.
 - The supervisor itself. When it is frozen too, nothing restarts the service.
-- While the final request waits, for at most 30 seconds, the supervisor does not restart other processes.
+- While a request waits, for at most 30 seconds, the supervisor does not restart other processes, and it handles a stop only afterwards.

@@ -750,25 +750,33 @@ def test_health_probe_no_kill_when_process_alive_and_healthy():
     assert not api_proc._killed, "API must not be killed when health probes always succeed"
 
 
-def _watch(respond, connects=lambda now: True, seconds=400.0):
-    """Run the supervisor over virtual time. ``respond(now)`` is how long the API takes to answer, or None."""
-    now, kills, starts, asked = [0.0], [], [], []
+def _watch(respond, connects=lambda now: True, seconds=400.0, during_probe=lambda now, process: None, fails_after=None):
+    """Run the supervisor over virtual time. ``respond(now)`` is how long the API takes to answer, or None.
+
+    A request that gets no answer takes its whole timeout, or fails after ``fails_after`` seconds.
+    """
+    now, kills, starts, asked, processes = [0.0], [], [], [], []
 
     def popen_factory(cmd, **kwargs):
         starts.append(now[0])
-        return FakePopen(poll_returns=[])
+        processes.append(FakePopen(poll_returns=[]))
+        return processes[-1]
 
     def answers(host, port, timeout):
         asked.append((now[0], timeout))
         took = respond(now[0])
-        now[0] += timeout if took is None or took > timeout else took
+        if took is None and fails_after is not None:
+            now[0] += fails_after
+        else:
+            now[0] += timeout if took is None or took > timeout else took
+        during_probe(now[0], processes[-1])
         return took is not None and took <= timeout
 
     def tick(seconds):
         now[0] += max(seconds, 1.0)
 
     def kill(process, **kwargs):
-        if process.returncode is None:
+        if process.returncode is None and kwargs.get("force"):
             kills.append(now[0])
         _fake_kill_fn(process, **kwargs)
 
@@ -788,6 +796,32 @@ def test_an_api_that_never_answers_is_replaced_once_after_ninety_seconds():
     [killed] = seen.kills
     assert 90 <= killed <= 110
     assert len(seen.starts) == 2, "exactly one replacement, which then stays"
+
+
+def test_requests_that_fail_at_once_do_not_shorten_the_ninety_seconds():
+    seen = _watch(lambda now: None, fails_after=0.0, seconds=120)
+    [killed] = seen.kills
+    assert 90 <= killed <= 101 and len(seen.starts) == 2
+
+
+def test_a_stop_during_the_final_request_shuts_down_normally(monkeypatch):
+    stop = SimpleNamespace(requested=False)
+    _use_stop(monkeypatch, stop)
+
+    def request_stop(now, process):
+        stop.requested = now >= 90
+
+    seen = _watch(lambda now: None, during_probe=request_stop)
+    assert seen.kills == [] and len(seen.starts) == 1
+
+
+def test_an_api_that_exits_during_the_final_request_is_restarted_without_a_kill():
+    def exits(now, process):
+        if 90 <= now < 100:
+            process._poll_returns, process.returncode = iter(()), 1
+
+    seen = _watch(lambda now: None if now < 95 else 0.0, during_probe=exits, seconds=130)
+    assert seen.kills == [] and len(seen.starts) == 2
 
 
 def test_a_replacement_gets_the_full_time_again():

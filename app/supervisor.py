@@ -166,10 +166,12 @@ _API_HEALTH_PROBE_INTERVAL = 10.0   # seconds between probes
 _API_HEALTH_PROBE_FAIL_THRESHOLD = 2  # consecutive failures before kill
 # Windows accepts connections for a frozen process, so an open port proves nothing about it.
 # A restart itself takes 30-150 s, so an API that is only slow must never be killed: after a minute
-# without an answer, one patient request decides.
+# without an answer the requests get more time, and only the full silence restarts it.
+# While such a request waits, other children are not restarted and a stop is handled after it.
 _API_ANSWER_TIMEOUT = 5.0
 _API_SUSPECT_AFTER = 60.0
 _API_CONFIRM_TIMEOUT = 30.0
+_API_SILENCE_LIMIT = 90.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -708,10 +710,11 @@ def run_supervisor(
                             if _api_answers(parsed.host, parsed.port, _API_CONFIRM_TIMEOUT if suspect else _API_ANSWER_TIMEOUT):
                                 _last_answer = clock()
                             else:
-                                frozen = suspect
+                                silent = clock() - _last_answer
+                                frozen = silent >= _API_SILENCE_LIMIT  # A request can also fail at once.
                                 emit_runtime_log(
                                     "supervisor",
-                                    f"api accepts connections but has not answered for {clock() - _last_answer:.0f}s",
+                                    f"api accepts connections but has not answered for {silent:.0f}s",
                                     stderr=frozen,
                                 )
                         else:
@@ -721,6 +724,8 @@ def run_supervisor(
                                 f"api health probe failed ({_probe_failures}/{_API_HEALTH_PROBE_FAIL_THRESHOLD})",
                                 stderr=_probe_failures >= _API_HEALTH_PROBE_FAIL_THRESHOLD,
                             )
+                        if stop.requested or api_slot.process.poll() is not None:
+                            continue  # Changed while the probe waited: a normal stop or exit, not a kill.
                         if frozen or _probe_failures >= _API_HEALTH_PROBE_FAIL_THRESHOLD:
                             emit_runtime_log("supervisor", "killing api for restart (unresponsive)", stderr=True)
                             kill_fn(api_slot.process, force=True, log=emit_runtime_log)
