@@ -329,7 +329,7 @@ try {
     "timeout", "malformed-registration", "oversize-registration", "empty-page",
     "malformed-page", "malformed-cursor", "invalid-record-id", "missing-idle",
     # Outside-page proof (anchor older than the latest full page) on measured hosts only.
-    "o-success", "o-244", "o-unknown", "o-in-page", "o-exact-404", "o-exact-wrong", "o-partial",
+    "o-success", "o-244", "o-late-poll", "o-unknown", "o-in-page", "o-exact-404", "o-exact-wrong", "o-partial",
     "o-no-idle", "o-changed", "o-revert", "o-duplicate",
     "251-in-page", "251-changed-prefix", "o-251-outside",
     "r251-context", "r251-changed", "r251-stale", "r251-outside", "r251-duplicate",
@@ -372,7 +372,7 @@ def test_compacted_admitted_wake_uses_exact_stock_page(client, tmp_path, monkeyp
                "251-in-page": "2.5.1", "251-changed-prefix": "2.5.1", "o-251-outside": "2.5.1"}.get(
                    case, "2.4.6" if case.startswith("o-") else "2.4.3")
     positive = case in ("success", "legacy-abort", "199", "200", "failed", "interrupted", "backend-close",
-                        "terminal-close", "o-success", "o-244", "o-in-page", "251-in-page")
+                        "terminal-close", "o-success", "o-244", "o-late-poll", "o-in-page", "251-in-page")
     negative_251 = case in ("251-changed-prefix", "o-251-outside")
     successor = []
     old_owner = None
@@ -575,6 +575,9 @@ const turn=()=>new Promise(resolve=>setImmediate(resolve));
 const until=async check=>{const end=Date.now()+10000;while(!check()){
  assert.ok(Date.now()<end,JSON.stringify(logs));await new Promise(r=>setTimeout(r,5));}await turn();};
  const calls=[],dispatched=[],enrollRequests=[],originalFetch=globalThis.fetch;
+ const latePoll=mode==='o-late-poll';
+ let firstTerminalReads, stalePollHeld=false, settledPollSeen=false, releaseStalePoll;
+ const stalePollRelease=new Promise(resolve=>{releaseStalePoll=resolve});
  let ackAbortNotice;
  const formerWriters=new Set();
 globalThis.fetch=async(input,options)=>{
@@ -613,12 +616,34 @@ globalThis.fetch=async(input,options)=>{
         ackAbortNotice=originalFetch(origin+'/fixture/ack-aborted',{method:'POST'});
        },{once:true});
       }
+       if(body?.operation==='terminal'&&firstTerminalReads===undefined){
+        firstTerminalReads=exactReads;
+        if(latePoll){
+         // Take the poll snapshot before the terminal can reach Relay.
+         await until(()=>{if(!stalePollHeld)tick();return stalePollHeld;});
+        }
+       }
       const request=originalFetch(input,options);
      const formerWriter=successorReload&&!replaced&&['enroll','poll'].includes(body?.operation);
      if(formerWriter)formerWriters.add(request);
      let response;
      try{response=await request}
      finally{if(formerWriter)formerWriters.delete(request)}
+      if(latePoll&&body?.operation==='poll'&&firstTerminalReads!==undefined){
+       assert.ok(response.ok);
+       const {wake}=await response.clone().json();
+       if(!stalePollHeld){
+        assert.equal(wake?.admitted,true);
+        assert.equal(wake.terminal,false);
+        assert.equal(wake.native_input_id,native[0].id);
+        assert.equal(wake.delivery_id,native[0].metadata.delivery_id);
+        stalePollHeld=true;
+        await stalePollRelease;
+       }else{
+        assert.equal(wake,null);
+        settledPollSeen=true;
+       }
+      }
      if(plain===1)await heldPlain;
     if(replaced&&body?.operation==='enroll'&&body.terminal_message_id&&response.ok)proofCommitted=true;
    const header='Pallium-OpenCode-Wake-Input', heldInput=response.headers.get(header);
@@ -931,13 +956,19 @@ try{
   if(delivers)await successorDelivered();
   else if(positive)await until(()=>terminals().length===1);
   else assert.equal(terminals().length,0,JSON.stringify(calls));
+  if(latePoll){
+   releaseStalePoll();
+   // The binding permits only one poll in flight. The next poll observes settled custody.
+   await until(()=>{if(!settledPollSeen)tick();return settledPollSeen;});
+   assert.equal(dispatched.filter(body=>body.operation==='terminal').length,1);
+  }
   if(!delivers)assert.equal(prompts.length,1);
   if(process.env.HISTORY_DELAY_ACK==='1'){
    assert.ok(ackAbortNotice,'ACK response was held beyond the caller deadline');
    assert.equal((await ackAbortNotice).status,200);
   }
- writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,waits,prompts,terminals:terminals(),logs}));
-  }finally{releasePage();releasePlain();if(!retired)await cleanup?.()}
+ writeFileSync(process.env.HISTORY_REPORT,JSON.stringify({historyReads,exactReads,firstTerminalReads,waits,prompts,terminals:terminals(),logs}));
+  }finally{releasePage();releasePlain();releaseStalePoll();if(!retired)await cleanup?.()}
 })();
 """, encoding="utf-8")
     root = Path(__file__).resolve().parents[1]
@@ -1005,8 +1036,8 @@ try{
             wake = [row["wake"] for row in calls if row.get("wake")][-1]
             assert wake["admitted"] is True and wake["terminal"] is False
             assert all(wake[key] == original[key] for key in ("delivery_id", "generation", "native_input_id"))
-        if case in ("o-success", "o-244"):
-            assert report["exactReads"] == 2, report  # Exact read before the page, in both proofs.
+        if case in ("o-success", "o-244", "o-late-poll"):
+            assert report["firstTerminalReads"] == 2, report  # Exact read before the page, in both proofs.
         elif case == "o-no-idle":
             assert report["exactReads"] >= 1, report  # Reached the outside-page guard, which holds.
         elif not case.startswith(("o-", "r251-", "r266-")):

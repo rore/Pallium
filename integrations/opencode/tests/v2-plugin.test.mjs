@@ -576,7 +576,24 @@ for (const batch of [false, true]) test(`V2 exact ${batch ? "batch" : "singleton
         waitCount++;
         const user = messages.find((m) => m.id === nativeID);
         if (!user) return;
+        assert.ok(user.text.startsWith(`[Pallium Relay wake: delivery_id=${user.metadata.delivery_id}.`));
+        assert.match(user.text, /If it is missing, trace this exact ID; do not claim or resend/);
+        assert.ok(!user.text.includes(delivery.payload));
+        assert.ok(!user.text.includes(delivery.claim_token));
+        assert.ok(!user.text.includes(sibling.claim_token));
         const projected = { id: user.id, role: "user", content: [{ type: "text", text: user.text }], metadata: user.metadata };
+        if (!batch) {
+          for (const metadata of [undefined, { ...user.metadata, delivery_id: undefined },
+            { ...user.metadata, delivery_id: sibling.delivery_id }, { ...user.metadata, generation: "1" }]) {
+            const before = calls.length;
+            await hooks.prompt({ sessionID, messageID: user.id, prompt: { text: user.text }, metadata });
+            const unproven = { ...projected, content: [...projected.content], metadata };
+            await hooks.context({ sessionID, messages: [unproven] });
+            assert.doesNotMatch(unproven.content.at(-1).text, /שלום wake payload/);
+            assert.ok(!calls.slice(before).some((c) => c.body.operation === "context" ||
+              c.path === "/relay/turn" || c.path === "/relay/deliveries/ack"));
+          }
+        }
         modelBound = projected;
         await hooks.context({ sessionID, messages: [projected] });
         assert.match(projected.content.at(-1).text, /שלום wake payload/);
