@@ -98,6 +98,7 @@ def h(harness, monkeypatch, capsys, tmp_path):  # noqa: F811
 
     def signalled(action, key=KEY):
         """Did this action touch the signal file?"""
+        drain_claude_relay_wakes(harness.registry)  # A send signals by itself, and would take this action's place.
         os.utime(harness.signal(key), (1, 1))
         action()
         drain_claude_relay_wakes(harness.registry)
