@@ -707,6 +707,7 @@ def create_router(
     relay_activation_callback_factory: Callable[[Callable], Callable] | None = None,
     relay_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
     relay_wake_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
+    relay_read_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
     diagnostic_runner: Callable[[Callable[[], Any]], Awaitable[Any]] | None = None,
 ) -> APIRouter:
     router = APIRouter()
@@ -754,16 +755,18 @@ def create_router(
             or any(_has_codex_runtime(value.get(key)) for key in ("session", "participants", "deliveries"))
         )
 
-    async def _with_relay_activation(value: object, *, wake_admission=False) -> object:
+    async def _with_relay_activation(value: object, *, wake_admission=False, read=False) -> object:
         if relay_activation_callback is None:
             return value
         return await _relay_call(
             "activation_projection", lambda: _project_relay_activation(value),
-            wake_admission=wake_admission or _has_codex_runtime(value),
+            wake_admission=wake_admission or _has_codex_runtime(value), read=read,
         )
 
-    async def _run_relay_operation(operation, *, wake_admission=False):
+    async def _run_relay_operation(operation, *, wake_admission=False, read=False):
         runner = relay_wake_runner if wake_admission and relay_wake_runner is not None else relay_runner
+        if read and relay_read_runner is not None:
+            runner = relay_read_runner
         if runner is not None:
             return await runner(operation)
         import anyio
@@ -856,12 +859,12 @@ def create_router(
         except relay_errors as exc:
             raise _relay_http_error(exc) from exc
 
-    async def _relay_call(operation_name: str, operation, *, wake_admission=False, delivery_ref=None):
+    async def _relay_call(operation_name: str, operation, *, wake_admission=False, read=False, delivery_ref=None):
         started = time.monotonic()
         try:
             return await _run_relay_operation(
                 lambda: _relay_sync_call(operation_name, operation, started=started, delivery_ref=delivery_ref),
-                wake_admission=wake_admission,
+                wake_admission=wake_admission, read=read,
             )
         except relay_errors as exc:
             raise _relay_http_error(exc) from exc
@@ -1067,6 +1070,7 @@ def create_router(
                 runtime=runtime, session_ref=session_ref, container_ref=container_ref,
                 session_namespace=session_namespace,
             ),
+            read=True,
         )
 
     @router.post("/relay/sessions/close", response_model=RelaySessionResponse)
@@ -1140,8 +1144,9 @@ def create_router(
                 include_inactive=include_inactive,
                 native_location=native_location,
                 session_namespace=session_namespace,
-            )
-        ))
+            ),
+            read=True,
+        ), read=True)
 
     @router.get(
         "/relay/sessions/work-refs",
@@ -1161,7 +1166,8 @@ def create_router(
                 container_ref=container_ref,
                 session_namespace=session_namespace,
             ),
-        ))
+            read=True,
+        ), read=True)
 
     @router.post(
         "/relay/sessions/work-refs/attach",
@@ -1207,7 +1213,8 @@ def create_router(
                 offset=offset,
                 limit=limit,
             ),
-        ))
+            read=True,
+        ), read=True)
 
     @router.post(
         "/relay/work-refs/participant-counts",
@@ -1219,6 +1226,7 @@ def create_router(
             lambda: _relay().work_ref_participant_counts(
                 references=[item.model_dump() for item in request.references]
             ),
+            read=True,
         )
 
     @router.post("/relay/sessions/name", response_model=RelaySessionResponse)
@@ -1279,7 +1287,8 @@ def create_router(
                 offset=offset,
                 page_size=page_size,
             ),
-        ))
+            read=True,  # An expired message is also tidied up here, with the usual bounded lock wait.
+        ), read=True)
     @router.get(
         "/relay/messages/{message_id:path}/trace",
         response_model=RelayDeliveryTraceResponse,
@@ -1298,6 +1307,7 @@ def create_router(
                 after_sequence=after_sequence,
                 as_of_sequence=as_of_sequence,
             ),
+            read=True,
         )
 
     async def _complete_relay_ack(result, scope, callback_name):

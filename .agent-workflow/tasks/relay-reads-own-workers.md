@@ -1,0 +1,74 @@
+# Keep Relay reads apart from waiting writes
+
+<!-- agent-workflow:start -->
+**Outcome:**
+Relay requests that only read are answered at once while a Relay write is stuck.
+
+**Target:**
+The worker threads that serve Relay requests.
+
+**Scope:**
+The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.
+
+**Constraints:**
+No change to the write lock, its time limits, claims, acknowledgements, wake admission, storage or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.
+
+**Completion criteria:**
+All seven read-only Relay routes answer while every ordinary Relay worker waits for the write lock, and the required checks pass.
+
+**Requirement baseline:**
+{"source": "roadmap/features/harden-relay-wake-reliability.md", "outcome": "Relay requests that only read are answered at once while a Relay write is stuck.", "scope": "The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.", "constraints": "No change to the write lock, its time limits, claims, acknowledgements, wake admission, storage or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.", "completion_criteria": "All seven read-only Relay routes answer while every ordinary Relay worker waits for the write lock, and the required checks pass."}
+
+**Behavior changes:**
+[]
+
+**Relationships:**
+{"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}
+
+**Risk:** Elevated
+
+**Complexity:** Simple
+
+**Reason:**
+A small change, but it decides which worker serves each Relay read.
+
+**Discovery:**
+Relay reads and writes share four workers. Reads use a database snapshot and do not need the write lock. When one write is stuck, up to four other writes wait for the lock, and each keeps its worker while it waits. A read then waits for a free worker, although nothing blocks the read itself.
+
+**Material assumptions:**
+Two workers are enough for reads. In the measurement below a read took about 5 ms. A status request for an expired message also tidies up that message. That part still needs the write lock and can hold a read worker for its usual limit of 0.45 s.
+
+**Plan:**
+Give read-only Relay routes, and the activation lookup that completes their answer, a separate limit of two workers. Leave all other work where it is.
+
+**Verification plan:**
+- Reads during a stuck write → a test holds the lock, fills the ordinary workers with waiting writes, and calls all seven routes.
+- Effect under load → compare read times with and without the change on a private service with one stuck write.
+- Other behavior → the Relay and worker tests, then the normal hosted checks.
+
+**Plan review:**
+Pending independent architect review.
+
+**Approvals:**
+No High-risk approval required.
+
+**Exceptions:** —
+
+**State:** Blocked
+<!-- agent-workflow:end -->
+
+## Evidence
+
+A private service with six sessions that send, take and acknowledge messages, and one write that holds the lock for 1 s, four times in 12 s:
+
+| Reads while a write is stuck | Median | Slowest |
+|---|---|---|
+| Before | 467 ms | 984 ms |
+| After | 5 ms | 13 ms |
+
+The new test fails without the route change. One existing test counts the operations given to each worker group. It now also counts the new group, and its expected numbers are unchanged.
+
+## Not covered
+
+- Other writes are still refused after 0.45 s while a write is stuck. This change does not affect that.
+- Why a write or the whole service gets stuck is a separate question.
