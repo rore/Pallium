@@ -33,7 +33,7 @@ When the start-up request is lost or late, the window is still enrolled, claims 
 A small change that decides whether a window can be woken for as long as it is open.
 
 **Discovery:**
-One window opened while another operation held the Relay database for several seconds. Its start-up request took 1.7 seconds and the hook waits 0.75. The hook then skipped enrollment, and nothing enrolls a window later. That window depended on the older route, which needs a confirmed answer at the end of every turn. Forty-five minutes later one such answer took 1.2 seconds, the window stayed marked as busy, and the next message did not wake it.
+One window opened while another operation held the Relay database for several seconds. A Relay turn in the same seconds took 1.7 seconds, and the hook waits 0.75. That this was the start-up request is inferred from the timing, there is no log of the hook. The window was found not enrolled. After an unanswered start the hook skips enrollment, and nothing enrolls a window later. That window depended on the older route, which needs a confirmed answer at the end of every turn. Forty-five minutes later one such answer took 1.2 seconds, the window stayed marked as busy, and the next message did not wake it.
 
 The skip came from an earlier review. A session then had a mailbox in each project, so a saved one could be the wrong one. Since then a session has one mailbox.
 
@@ -43,12 +43,14 @@ The skip came from an earlier review. A session then had a mailbox in each proje
 
 **Plan:**
 - Enroll with the saved mailbox when the start-up request is not answered.
-- Without a saved mailbox, ask the service for it, as other registrations already do.
+- Without a saved mailbox, ask the service for it once, as other registrations already do.
+- Claim mail at start-up only when the start-up request was answered, also when the service does not know enrollment.
 
 **Verification plan:**
 - Start-up → the request is lost before or after the service handled it, the enrollment itself is answered, lost before or lost after, in the same project and in another one. Each case wakes once and claims nothing at start-up.
 - The reported sequence → a lost start-up answer, then a lost answer at the end of a turn, then a message.
-- First start → no saved mailbox.
+- Refusals → an unanswered start claims nothing when the enrollment is refused with 400, 404 or 409.
+- First start → no saved mailbox, found by one lookup, or not found and not asked again.
 
 **Plan review:**
 Not reviewed yet.
@@ -63,7 +65,7 @@ No High-risk approval required.
 
 ## Evidence
 
-- The new tests pass, and they fail on the hooks before this change (14 of 14).
+- The new tests pass, and they fail on the hooks before this change.
 - The consumer, mailbox, move, saved move and integration tests pass (455 passed).
 - `test_an_unconfirmed_turn_enrolls_nothing_and_claims_nothing` asserted the old rule. It is replaced by the start-up cases. They keep its check that nothing is claimed.
 

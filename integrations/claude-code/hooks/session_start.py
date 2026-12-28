@@ -222,10 +222,12 @@ def main() -> None:
                 confirmed = isinstance(relay_response.get("session"), dict)
                 may_claim = confirmed and relay_response.get("claude_wake_binding") != 1
                 if not may_claim:
-                    may_claim, signal_path = register_claude_consumer(session_id, consumer_key)
+                    legacy, signal_path = register_claude_consumer(session_id, consumer_key)
+                    may_claim = legacy and confirmed  # An unanswered start never claims mail.
                 if may_claim and source == "resume":
                     relay_response = turn(RELAY_TURN_BUDGET)
-            if signal_path is None and (consumer_key is not None or session_mailbox(session_id) != mailbox):
+            known = session_mailbox(session_id)  # None: the lookup above failed too, so do not repeat it.
+            if signal_path is None and known is not None and (consumer_key is not None or known != mailbox):
                 register_claude_wake(session_id, idle=False)  # This turn first named the mailbox.
         relay_output, rendered = format_relay(
             relay_response.get("deliveries") or [],
