@@ -69,3 +69,9 @@ No High-risk approval required.
 ## Not changed
 
 The OpenCode plugin and the Codex MCP settings written by setup also use localhost. Their delay was not measured.
+
+## Result review
+
+Agent technical review: Independent architect, review of the hook address change on 2026-12-28. The first result was held because a configured proxy could receive local requests. The recheck of the proxy change passed.
+Reviewed revision: 60ed179ed362a234a16dc5a2d3539275f89531ae
+Verification adequacy: The reviewer's 7 isolated checks passed: the reproduced proxy cases now connect directly for both packages and both request helpers, and the localhost controls, the real IPv4 listener tests and Claude's registration guard still hold. The scope entry above was agreed to be equivalent. The hosted Windows results predate the proxy change, so the normal checks on the final revision are still needed.
