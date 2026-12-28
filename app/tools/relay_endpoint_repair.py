@@ -276,7 +276,7 @@ def _claude_store(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]] | No
     if not path.exists():
         return {"status": "missing", "sha256": None, "count": 0, "path": str(path.resolve())}, None
     raw = _load_json(path)
-    if not isinstance(raw, dict) or set(raw) - {"version", "registrations", "frame_ids"} or raw.get("version") != 1 or not isinstance(raw.get("registrations"), list) or len(raw["registrations"]) > 256:
+    if not isinstance(raw, dict) or set(raw) - {"version", "registrations", "frame_ids", "frame_consumers"} or raw.get("version") != 1 or not isinstance(raw.get("registrations"), list) or len(raw["registrations"]) > 256:
         raise ValueError("unsupported or invalid Claude capability store")
     keys: set[tuple[str | None, ...]] = set()
     inflight_deliveries: dict[str, str | None] = {}
@@ -305,6 +305,12 @@ def _claude_store(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]] | No
         or type(frame["scope_generation"]) is not int
         or frame["scope_generation"] < 0
         for delivery_id, frame in frames.items()
+    ):
+        raise ValueError("unsupported or invalid Claude capability store")
+    takers = raw.get("frame_consumers", {})  # Which enrollment got each of those frames.
+    if not isinstance(takers, dict) or any(
+        delivery_id not in frames or not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{64}", name)
+        for delivery_id, name in takers.items()
     ):
         raise ValueError("unsupported or invalid Claude capability store")
     return {"status": "valid", "sha256": _digest(raw), "count": len(raw["registrations"]), "path": str(path.resolve())}, raw["registrations"]

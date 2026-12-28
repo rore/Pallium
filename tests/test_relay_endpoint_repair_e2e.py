@@ -543,7 +543,8 @@ def test_suppression_preserves_blocking_claude_reservation(client, tmp_path, mon
     assert set(_apply(storage, manifest, now)["suppressed_delivery_ids"]) == {DELIVERY_A, DELIVERY_B}
     assert (claude / "capabilities.json").read_bytes() == before
 
-@pytest.mark.parametrize("case", ["not-map", "orphan", "marker", "socket", "endpoint", "generation", "extra-field"])
+@pytest.mark.parametrize("case", ["not-map", "orphan", "marker", "socket", "endpoint", "generation", "extra-field",
+                                  "takers-not-map", "taker-orphan", "taker-name", "taker-type"])
 def test_repair_rejects_invalid_tagged_capabilities(client, tmp_path, monkeypatch, case):
     storage = client.app.state.pallium_service._storage
     _seed(storage, datetime.now(timezone.utc), runtime="claude-code")
@@ -561,8 +562,11 @@ def test_repair_rejects_invalid_tagged_capabilities(client, tmp_path, monkeypatc
         "extra-field": {"unexpected": None},
     }
     frames = {DELIVERY_B if case == "orphan" else DELIVERY_A: frame | invalid_fields.get(case, {})}
+    takers = {"takers-not-map": [], "taker-orphan": {DELIVERY_B: "a" * 64}, "taker-name": {DELIVERY_A: "A" * 64},
+              "taker-type": {DELIVERY_A: None}}.get(case, {DELIVERY_A: "a" * 64})
     _write_store(claude / "capabilities.json", {
         "version": 1, "registrations": [inflight], "frame_ids": [] if case == "not-map" else frames,
+        "frame_consumers": takers,
     })
     with pytest.raises(ValueError, match="invalid Claude capability store"):
         _manifest(storage, [{"delivery_id": DELIVERY_A, "disposition": "adopt"}, {"delivery_id": DELIVERY_B, "disposition": "suppress"}])

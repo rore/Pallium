@@ -162,6 +162,8 @@ class _Registration:
     # Reservation authority the frame was written under: exact endpoint and scope generation.
     frame_endpoint: str | None = None
     frame_generation: int | None = None
+    # The enrollment that was granted this frame. Only it may ask for the frame again.
+    frame_consumer: str | None = None
     # The host profile. Rows written before profiles were recorded have none.
     session_namespace: str | None = None
 
@@ -588,12 +590,14 @@ class ClaudeWakeRegistry:
         on_unreachable: Callable[[], None] | None = None,
         recipient_scope_generation: int | None = None,
         consumer: tuple[str, str] | None = None,
+        mail_settled: Callable[[str, str], bool] | None = None,
     ) -> ActivationAttemptResult:
         """Reserve and submit one wake.
 
         ``consumer`` is (consumer_id, frame_id) from the enrolled mod itself. It reserves
         that frame for the caller to submit, and replaces only the idle test: the host
-        holds the prompt until its own turn ends.
+        holds the prompt until its own turn ends. ``mail_settled`` (container, delivery) says
+        whether an earlier wake has nothing left to announce, so it stops blocking this one.
         """
         if delivery_id is not None and (
             not _valid(delivery_id, 128)
@@ -629,7 +633,7 @@ class ClaudeWakeRegistry:
             ):
                 return ActivationAttemptResult("deferred", "not_eligible")
             # Only the take response was lost: the enrollment that got this frame asks again.
-            repeated = consumer is not None and self._consumers[consumer[0]].frame_id == consumer[1] and registration.state == "wake_inflight" and (
+            repeated = consumer is not None and registration.frame_consumer == consumer[0] and registration.state == "wake_inflight" and (
                 registration.delivery_id, registration.frame_id, registration.frame_socket,
                 registration.frame_endpoint, registration.frame_generation,
             ) == (delivery_id, consumer[1], registration.socket_path, recipient_endpoint_id, recipient_scope_generation)
@@ -644,6 +648,17 @@ class ClaudeWakeRegistry:
                 same_endpoint = recipient_endpoint_id is not None and current.recipient_endpoint_id == recipient_endpoint_id
                 legacy_same_session = current.recipient_endpoint_id is None and current.runtime == runtime and current.session_ref == session_ref
                 if same_endpoint or legacy_same_session:
+                    # No hook confirmed that wake. If its prompt is still queued, it reads the newer mail
+                    # and the newer notice is the empty one, or the other way round.
+                    try:
+                        if (
+                            consumer is not None and mail_settled is not None and current is registration
+                            and current.delivery_id and current.frame_socket == registration.socket_path
+                            and mail_settled(current.container_ref, current.delivery_id) is True
+                        ):
+                            continue
+                    except Exception:
+                        return ActivationAttemptResult("deferred", "pending_check_failed")
                     return ActivationAttemptResult("deferred", "reservation_exists")
             try:
                 if still_pending is not None and still_pending() is not True:
@@ -667,6 +682,7 @@ class ClaudeWakeRegistry:
                 frame_socket=registration.socket_path if tagged else None,
                 frame_endpoint=recipient_endpoint_id if tagged else None,
                 frame_generation=recipient_scope_generation if tagged else None,
+                frame_consumer=consumer[0] if consumer is not None else None,
             )
             key = _key_of(registration)
             granted = None if consumer is None else {
@@ -701,6 +717,7 @@ class ClaudeWakeRegistry:
                 state="unreachable" if result.destination_health_update == "unreachable" else "idle",
                 delivery_id=None, attempted_at=None, recipient_endpoint_id=None,
                 frame_id=None, frame_socket=None, frame_endpoint=None, frame_generation=None,
+                frame_consumer=None,
             )
             if self._state_dir is not None and not self._write_canonical_locked({**self._registrations, key: updated}):
                 self._rehydration_refused = True
@@ -837,7 +854,7 @@ class ClaudeWakeRegistry:
 
         Each scope comes with the delivery it already holds under this frame, if any.
         The first take from a reloaded copy also rules out every frame of the copies before
-        it, even when there is no mail yet. A live reservation keeps its frame instead.
+        it, even when there is no mail yet. A live reservation keeps its frame, which only repeats.
         """
         with self._lock:
             consumer = self._consumers.get(name)
@@ -846,13 +863,11 @@ class ClaudeWakeRegistry:
             ):
                 return None
             scopes: dict[tuple[str, ...], str | None] = {}
-            reserved = False
             for row in self._registrations.values():
                 if row.session_ref == consumer.session_ref and self._consumer_of(row) == name:
-                    held = row.state == "wake_inflight"
-                    reserved = reserved or held
-                    scopes[_key_of(row)] = row.delivery_id if held and frame_id and row.frame_id == frame_id else None
-            if op == "take" and not reserved and _ORDERED_FRAME_RE.fullmatch(frame_id) and int(frame_id[:4], 16) > 1:
+                    held = row.state == "wake_inflight" and frame_id and row.frame_id == frame_id
+                    scopes[_key_of(row)] = row.delivery_id if held else None
+            if op == "take" and _ORDERED_FRAME_RE.fullmatch(frame_id) and int(frame_id[:4], 16) > 1:
                 before = f"{int(frame_id[:4], 16) - 1:04x}ffffffff8{'0' * 19}"  # The highest order of the copy before.
                 if not _spent(before, consumer.frame_id) and not self._write_canonical_locked(
                     self._registrations, {**self._consumers, name: replace(consumer, frame_id=before)},
@@ -864,8 +879,8 @@ class ClaudeWakeRegistry:
         """Return exactly this enrollment to the peer path; an outstanding frame keeps its fence.
 
         Its registration can still wait on disk, before the service saw it or after it was applied.
-        That copy loses its key first, so recovery or a late request enrolls nothing. The rest of
-        it stays, and a step that fails leaves the enrollment as it is for the same leave to finish.
+        That copy loses its key first, so recovery or a late request enrolls nothing. If it is the only
+        proof, the wake loses its owner before that. A step that fails lets the same leave finish.
         """
         def signed(intent: object) -> bool:
             key = intent.get("consumer_key") if isinstance(intent, dict) else None
@@ -889,6 +904,13 @@ class ClaudeWakeRegistry:
             except OSError:
                 return False
             left = owner is not None
+            kept = {key: replace(row, frame_consumer=None) if row.frame_consumer == name else row
+                    for key, row in self._registrations.items()}  # The fence stays, but nobody can repeat it.
+            if owner is None and scopes and kept != self._registrations:
+                # Only the saved copy proves this leave, so its key goes last.
+                if not self._write_canonical_locked(kept):
+                    return False
+                self._registrations = kept
             for scope in sorted(scopes):
                 with self._scoped_intent_lock(*scope) as acquired:
                     if not acquired:
@@ -901,8 +923,14 @@ class ClaudeWakeRegistry:
                         if not self._atomic_write(path, {**intent, "consumer_key": None}):
                             return False
                         left = True
-            return left if owner is None else self._write_canonical_locked(
-                self._registrations, {other: item for other, item in self._consumers.items() if other != name})
+            if owner is None:
+                return left
+            if not self._write_canonical_locked(
+                kept, {other: item for other, item in self._consumers.items() if other != name},
+            ):
+                return False
+            self._registrations = kept
+            return True
 
     def release_delivery(self, delivery_id: str) -> bool:
         """Release only the exact ACK-authoritative activation reservation."""
@@ -1252,7 +1280,7 @@ class ClaudeWakeRegistry:
                 if registration.recipient_endpoint_id is not None:
                     inflight_endpoints.add(registration.recipient_endpoint_id)
             self._generation = max(self._generation, registration.generation)
-        frames = raw.get("frame_ids", {})
+        frames, takers = raw.get("frame_ids", {}), raw.get("frame_consumers")
         if not isinstance(frames, dict) or any(
             not isinstance(delivery_id, str) or delivery_id not in inflight_deliveries
             or not isinstance(frame, dict) or set(frame) != {"frame_id", "socket_path", "endpoint_id", "scope_generation"}
@@ -1276,6 +1304,7 @@ class ClaudeWakeRegistry:
                 loaded[key] = replace(
                     registration, frame_id=frame["frame_id"], frame_socket=frame["socket_path"],
                     frame_endpoint=frame["endpoint_id"], frame_generation=frame["scope_generation"],
+                    frame_consumer=takers.get(registration.delivery_id) if isinstance(takers, dict) else None,
                 )
         self._registrations = loaded
         self._set_consumers(consumers)
@@ -1406,7 +1435,7 @@ class ClaudeWakeRegistry:
             return True
         rows = [asdict(item) for item in registrations.values()]
         for row in rows:
-            for frame_key in ("frame_id", "frame_socket", "frame_endpoint", "frame_generation"):
+            for frame_key in ("frame_id", "frame_socket", "frame_endpoint", "frame_generation", "frame_consumer"):
                 row.pop(frame_key)  # rows keep the strict legacy shape
             for optional in ("admission_id", "bound_endpoint_id", "bound_scope_generation", "session_namespace"):
                 if row[optional] is None:
@@ -1419,6 +1448,11 @@ class ClaudeWakeRegistry:
         if frames:
             # Older strict readers ignore unknown top-level keys, so rollback still loads.
             payload["frame_ids"] = frames
+            # Kept while an enrollment is only interrupted, so it can ask again once it is back.
+            takers = {item.delivery_id: item.frame_consumer for item in registrations.values()
+                      if item.delivery_id in frames and item.frame_consumer is not None}
+            if takers:
+                payload["frame_consumers"] = takers
         live = self._consumers if consumers is None else consumers
         if live:
             names = {(item.session_ref, item.socket_path): name for name, item in live.items()}

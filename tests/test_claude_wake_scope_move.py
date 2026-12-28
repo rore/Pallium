@@ -642,3 +642,19 @@ def test_hook_admission_reader_rejects_malformed_bound_rows(tmp_path, monkeypatc
     path.write_text(json.dumps({"version": 1, "registrations": [
         {**row, "bound_endpoint_id": E, "bound_scope_generation": 1}]}), encoding="utf-8")
     assert common._captured_wake_admission(SID, B) == (True, None)
+
+
+def test_a_wake_sent_to_the_inbox_leaves_a_file_that_the_repair_tool_reads(tmp_path: Path) -> None:
+    from app.tools.relay_endpoint_repair import _claude_store
+
+    def transport(*_args, frame_id):
+        return bool(frame_id)
+
+    transport.accepts_frame_id = True
+    registry = ClaudeWakeRegistry(state_dir=tmp_path)
+    _intent(registry, A, "i1", True)
+    assert _register(registry, A, "i1", True) is True
+    assert _wake(registry, A, 0, transport) == "transport_accepted"
+    assert set(json.loads(registry._canonical.read_text(encoding="utf-8"))) == {"version", "registrations", "frame_ids"}
+    _summary, rows = _claude_store(registry._canonical)
+    assert [row["state"] for row in rows] == ["wake_inflight"]

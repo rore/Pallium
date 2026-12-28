@@ -13,6 +13,7 @@ import subprocess
 import threading
 import urllib.error
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -22,6 +23,7 @@ import core.claude_wake
 from app.claude_wake import drain_claude_relay_wakes, recover_claude_relay_wakes
 from app.dependencies import recover_expired_relay_wakes
 from core.claude_wake import ClaudeWakeRegistry, _Consumer, _Registration, _token_sha256, consumer_id
+from storage.sqlite_schema import RelayDeliveryRecord, RelayMessageRecord
 from tests.test_claude_wake_scope_move import _KEY, A, B, CRED, SID, harness  # noqa: F401 - shared fixture
 
 FRAME, OTHER = "a" * 32, "b" * 32
@@ -390,8 +392,11 @@ def test_a_repeated_take_ignores_older_mail_that_became_due_since(h, spent):
     change(older, lease_expires_at=now - timedelta(seconds=1))
     if spent:
         change(original, state="delivered", delivered_at=now)
-    assert h.taken() == (None if spent else original) and h.taken(OTHER) is None
-    assert h.row() == reserved, "never a new grant while this frame is reserved"
+    assert h.taken() == (None if spent else original) and h.row() == reserved, "this take never gets other mail"
+    if spent:
+        assert h.taken(OTHER) == older, "its mail was read, so it holds back nothing any more"
+    else:
+        assert h.taken(OTHER) is None and h.row() == reserved, "never a new grant while this frame is reserved"
 
 
 @pytest.mark.parametrize("when", ["after", "restart", "during"])
@@ -430,6 +435,40 @@ def ordered(generation, wake, fill="e"):
 
 
 UUID_FRAME, ZEROS_FRAME = "f" * 12 + "4" + "a" * 19, "0" * 12 + "4" + "b" * 19  # As earlier mods sent them.
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("failing", [None, "capabilities.json", "intents"])
+def test_an_interrupted_enrollment_that_leaves_cannot_repeat_its_wake(h, monkeypatch, failing, reopened):
+    h.session_start()
+    delivery, frame = h.send(), ordered(1, 1)
+    assert h.taken(frame) == delivery
+    with monkeypatch.context() as patch:
+        patch.setattr(h.registry, "_create_signal", lambda _name: False)
+        h.session_start()
+    endpoint = "relay-session-" + "9" * 32
+    other = replace(h.row(), session_ref="other", delivery_id="relay-delivery-" + "9" * 32, bound_endpoint_id=endpoint,
+                    recipient_endpoint_id=endpoint, frame_endpoint=endpoint, frame_consumer=consumer_id(NEWER))
+    h.registry._registrations[core.claude_wake._key_of(other)] = other
+    assert h.registry._write_canonical_locked(h.registry._registrations)
+    if failing:
+        with monkeypatch.context() as patch:
+            write = h.registry._atomic_write
+            patch.setattr(h.registry, "_atomic_write",
+                          lambda path, data: failing not in (path.name, path.parent.name) and write(path, data))
+            assert h.leave().status_code != 200
+        if reopened:
+            reopen(h)
+    assert h.leave().status_code == 200, "a failed leave can be repeated"
+    assert h.row().frame_consumer is None and repairable(h)
+    saved = json.loads(h.registry._canonical.read_text(encoding="utf-8"))
+    assert saved["frame_consumers"] == {"relay-delivery-" + "9" * 32: consumer_id(NEWER)}, "another owner stays"
+    if reopened:
+        reopen(h)
+    h.session_start()
+    assert h.registry.consumer_enrolled(SID, A, h.row().bound_endpoint_id)
+    assert h.taken(frame) is None and h.taken(ordered(1, 2)) is None and h.row().frame_id == frame, "the fence stays"
+    assert h.deliveries()[0][:2] == ("pending", 0)
 
 
 def reopen(h):
@@ -497,8 +536,52 @@ def test_an_uncertain_wake_keeps_its_fence_against_every_newer_frame(h, held):
     delivery = h.send()
     assert h.taken(held) == delivery
     reopen(h)
+    reserved = h.row()
+    refused(h, ordered(1, 2), OTHER)
+    assert h.taken(ordered(2, 1)) is None and h.row() == reserved, "its first contact is saved, the wake stays"
     refused(h, ordered(1, 2), ordered(2, 1), OTHER)
     assert h.taken(held) == delivery and h.row().frame_id == held, "an exact repeat still gets its answer"
+
+
+@pytest.mark.parametrize("ended", ["read", "expired"])
+@pytest.mark.parametrize("reopened", [False, True])
+def test_a_wake_no_hook_confirmed_stops_blocking_once_its_mail_is_settled(h, reopened, ended):
+    """The woken turn reached no hook of this mailbox, and a tool read the mail instead."""
+    h.session_start()
+    first = h.send()
+    assert h.taken(ordered(1, 1)) == first
+    second = h.send()
+    refused(h, ordered(1, 2))  # Still unread: that prompt may yet read both.
+    mailbox = {"runtime": "claude-code", "session_ref": SID, "container_ref": A,
+               "session_namespace": h.common["SESSION_NAMESPACE"]}
+    if ended == "read":
+        item, = h.http.post("/relay/turn", json={**mailbox, "max_chars": 4000, "max_messages": 1}).json()["deliveries"]
+        assert item["delivery_id"] == first
+        refused(h, ordered(1, 2))  # Read, but not acknowledged: it may come back.
+        assert h.http.post("/relay/deliveries/ack", json={
+            "delivery_id": first, "claim_token": item["claim_token"], "container_ref": A}).status_code == 200
+    else:
+        with h.relay._store._relay_session_factory.begin() as db:
+            row = db.get(RelayDeliveryRecord, first)
+            db.get(RelayMessageRecord, row.message_id).expires_at = datetime(2020, 1, 1)
+    if reopened:
+        reopen(h)
+    assert h.taken(ordered(1, 2)) == second
+    assert h.taken(ordered(1, 2)) == second and h.taken(ordered(1, 1)) is None, "one wake, however often it is asked for"
+    assert h.woken_prompt(ordered(1, 2)).count(second) == 1
+    assert h.row().state == "busy" and h.row().frame_id is None
+
+
+def test_a_wake_in_another_window_blocks_even_once_its_mail_is_read(h, monkeypatch):
+    h.session_start()
+    h.send()
+    assert h.taken() is not None
+    assert h.natural_prompt().count("D-payload") == 1
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", CRED["socket_path"] + "-second")
+    h.session_start(marker=json.dumps({"socket": CRED["socket_path"] + "-second", "key": NEWER}))
+    h.send()
+    assert h.registry.consumer_enrolled(SID, A, h.row().bound_endpoint_id)
+    assert h.taken(OTHER, NEWER) is None and h.row().frame_id == FRAME
 
 
 @pytest.mark.parametrize("restart", [False, True])
@@ -514,6 +597,48 @@ def test_a_newer_enrollment_never_gets_an_older_ones_frame(h, restart):
     assert h.taken(key=NEWER) is None and h.taken(OTHER, NEWER) is None
     assert h.row().state == "wake_inflight" and h.row().frame_id == FRAME, "the fence stays"
     assert h.natural_prompt().count("D-payload") == 1, "a typed prompt still reads the mail"
+
+
+@pytest.mark.parametrize("contacts", [1, 2])
+@pytest.mark.parametrize("frame", [FRAME, ordered(1, 1), ordered(2, 1), ordered(2, 0xffffffff, "0")])
+def test_a_contact_never_gives_a_newer_enrollment_an_older_ones_frame(h, frame, contacts):
+    h.session_start()
+    delivery = h.send()
+    assert h.taken(frame) == delivery
+    h.session_start(key=NEWER)
+    for generation in range(3, 3 + contacts):
+        assert h.taken(ordered(generation, 1), NEWER) is None
+        reopen(h)
+    assert h.taken(frame, NEWER) is None
+    assert h.row().state == "wake_inflight" and h.row().frame_id == frame
+
+
+@pytest.mark.parametrize("contacts", [1, 2, 3])
+@pytest.mark.parametrize("frame", [FRAME, ordered(1, 1), ordered(2, 0xffffffff, "0"), ordered(2, 0xffffffff, "d")])
+def test_an_enrollment_can_repeat_its_own_frame_after_any_number_of_contacts(h, frame, contacts):
+    h.session_start()
+    delivery = h.send()
+    assert h.taken(frame) == delivery
+    for generation in range(3, 3 + contacts):
+        assert h.taken(ordered(generation, 1)) is None
+        reopen(h)
+    assert h.taken(frame) == delivery
+    assert h.taken(ordered(1, 9)) is None and h.taken(OTHER) is None
+
+
+@pytest.mark.parametrize("names", [None, "x", {}, {"other": "x"}])
+def test_a_reservation_saved_without_its_enrollment_loads_and_repeats_for_nobody(h, names):
+    h.session_start()
+    delivery = h.send()
+    assert h.taken(FRAME) == delivery
+    path = h.registry._canonical
+    state = json.loads(path.read_text(encoding="utf-8"))
+    assert list(state["frame_consumers"]) == [delivery] and state["frame_consumers"][delivery] in state["consumers"]
+    del state["frame_consumers"]
+    path.write_text(json.dumps(state if names is None else {**state, "frame_consumers": names}), encoding="utf-8")
+    reopen(h)
+    assert h.taken(FRAME) is None
+    assert h.row().state == "wake_inflight" and h.row().frame_id == FRAME
 
 
 def test_a_repeat_after_the_mailbox_moved_grants_nothing(h):
@@ -756,13 +881,49 @@ def test_recovery_of_registrations_reads_no_mail_for_enrolled_idle_sessions(h):
     assert h.row().idle and h.registry.recovery_candidates() == []
 
 
-def test_leave_returns_to_the_peer_path_and_keeps_an_outstanding_frame(h):
+def repairable(h):
+    """The mailbox repair tool can read the saved state."""
+    from app.tools.relay_endpoint_repair import _claude_store
+
+    return _claude_store(h.registry._canonical)[1] is not None
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_leave_returns_to_the_peer_path_and_keeps_an_outstanding_frame(h, reopened):
     h.session_start()
     h.send()
     assert h.taken()
     assert h.leave().status_code == 200
     assert not h.signal().parent.exists() and h.row().frame_id == FRAME
     assert h.take(OTHER).status_code == 409 and h.registry._consumers == {}
+    assert repairable(h) and "frame_consumers" not in json.loads(h.registry._canonical.read_text(encoding="utf-8"))
+    if reopened:
+        reopen(h)
+    h.session_start()
+    assert h.registry.consumer_enrolled(SID, A, h.row().bound_endpoint_id)
+    assert h.taken() is None and h.taken(OTHER) is None and h.row().frame_id == FRAME, "the fence stays"
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("cause", ["no signal file", "another enrollment"])
+def test_an_enrollment_that_was_only_interrupted_can_still_repeat_its_wake(h, monkeypatch, cause, reopened):
+    h.session_start()
+    delivery, frame = h.send(), ordered(1, 1)
+    assert h.taken(frame) == delivery
+    if cause == "no signal file":
+        with monkeypatch.context() as patch:
+            patch.setattr(h.registry, "_create_signal", lambda _name: False)
+            h.session_start()
+        assert h.registry._consumers == {} and repairable(h)
+    else:
+        h.session_start(key=NEWER)
+        assert h.taken(frame, NEWER) is None and h.taken(ordered(1, 2), NEWER) is None
+    assert consumer_id(KEY) not in h.registry._consumers
+    if reopened:
+        reopen(h)
+    h.session_start()
+    assert h.taken(ordered(1, 2)) is None and h.taken(frame) == delivery, "the same wake, never other mail"
+    assert h.row().frame_id == frame and h.woken_prompt(frame).count(delivery) == 1
 
 
 @pytest.mark.parametrize("reopened", [False, True])
@@ -916,8 +1077,8 @@ def test_an_older_reader_keeps_the_fence_and_drops_only_the_enrollment(h):
     h.send()
     assert h.taken()
     raw = json.loads(h.registry._canonical.read_text())
-    assert set(raw) == {"version", "registrations", "frame_ids", "consumers"}
-    raw.pop("consumers")
+    assert set(raw) == {"version", "registrations", "frame_ids", "frame_consumers", "consumers"}
+    raw.pop("consumers"), raw.pop("frame_consumers")
     h.registry._canonical.write_text(json.dumps(raw))
     after = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
     assert not after.consumer_enrolled(SID, A, h.row().bound_endpoint_id) and not h.signal().exists()
@@ -2009,8 +2170,9 @@ def test_a_contact_leaves_a_live_reservation_alone_and_counts_once_it_is_settled
     assert reloaded.post(reloaded.stale) == first
     if reopened:
         reopen(h)
+    reserved = h.row()
+    assert reloaded.contact() == [] and h.row() == reserved, "the old copy may still have submitted it"
     before = saved(h)
-    assert reloaded.contact() == [] and saved(h) == before, "the old copy may still have submitted it"
     assert reloaded.post(reloaded.stale) == first and saved(h) == before, "an exact repeat keeps its answer"
     assert h.woken_prompt(reloaded.stale["frame_id"]).count(first) == 1
     [again] = reloaded.requests(reloaded.changed(h.signal(reloaded.key)))
@@ -2020,6 +2182,63 @@ def test_a_contact_leaves_a_live_reservation_alone_and_counts_once_it_is_settled
     [again] = reloaded.requests(reloaded.changed(h.signal(reloaded.key)))
     [text] = reloaded.contact()
     assert h.woken_prompt(text[-33:-1]).count(second) == 1 and h.deliveries() == [("delivered", 1, A)] * 2
+
+
+def read_by_tool(h):
+    """The mail is read and confirmed, but no hook says which wake it was."""
+    scope = {"runtime": "claude-code", "session_ref": SID, "container_ref": A, "session_namespace": h.common["SESSION_NAMESPACE"]}
+    [item] = h.http.post("/relay/turn", json={**scope, "max_chars": 4000, "max_messages": 1}).json()["deliveries"]
+    assert h.http.post("/relay/deliveries/ack", json={
+        "delivery_id": item["delivery_id"], "claim_token": item["claim_token"], "container_ref": A}).status_code == 200
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("contact", ["before_read", "after_read", "during_older_take"])
+def test_an_older_copy_never_takes_the_place_of_a_read_wake_after_the_newer_ones_contact(h, monkeypatch, contact, reopened):
+    h.session_start()
+    h.send()
+    assert h.taken(ordered(1, 1)), "granted to the old copy, and no hook confirms it"
+    if contact == "before_read":
+        assert h.taken(ordered(2, 1)) is None
+    read_by_tool(h)
+    if contact == "after_read":
+        assert h.taken(ordered(2, 1)) is None
+    if contact == "during_older_take":
+        real, sent = h.registry.authenticate_consumer, []
+
+        def overtaken(*args):
+            owner = real(*args)
+            monkeypatch.setattr(h.registry, "authenticate_consumer", real)
+            assert h.taken(ordered(2, 1)) is None
+            sent.append(h.send())
+            return owner
+
+        monkeypatch.setattr(h.registry, "authenticate_consumer", overtaken)
+    else:
+        sent = [h.send()]
+    if reopened and contact != "during_older_take":
+        reopen(h)
+    assert h.taken(ordered(1, 2)) is None and h.row().frame_id == ordered(1, 1)
+    if reopened:
+        reopen(h)
+    assert h.taken(ordered(2, 1)) == sent[0] and h.woken_prompt(ordered(2, 1)).count(sent[0]) == 1
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_a_late_prompt_of_a_read_wake_costs_one_empty_turn_and_no_mail(h, reopened):
+    h.session_start()
+    h.send()
+    assert h.taken(ordered(1, 1))
+    read_by_tool(h)
+    second = h.send()
+    if reopened:
+        reopen(h)
+    assert h.taken(ordered(1, 2)) == second
+    assert h.woken_prompt(ordered(1, 1)).count(second) == 1 and h.row().frame_id == ordered(1, 2)
+    assert h.woken_prompt(ordered(1, 2)).count(second) == 0 and h.row().frame_id is None
+    third = h.send()
+    assert h.taken(ordered(1, 3)) == third and h.woken_prompt(ordered(1, 3)).count(third) == 1
+    assert h.deliveries() == [("delivered", 1, A)] * 3
 
 
 def test_an_older_take_overtaken_by_the_first_contact_reserves_nothing(h, reloaded, monkeypatch):
