@@ -52,15 +52,23 @@ The supervisor of an installed service can be found by its Python path, port and
 - PID file → a number that belongs to another program is not touched.
 
 **Plan review:**
-Not reviewed yet.
+Agent technical review: independent architect, 2026-12-28. Two versions were held. The first could stop another service, missed older launchers, went on after a supervisor that did not stop, and took a failed port check for a free port. The second still accepted programs that only name the service in an argument. This version passed.
 
 **Approvals:**
 No High-risk approval required.
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: independent architect, PASS on 2026-12-28. The reviewer ran nine simulated Windows cases, including two unrelated programs that must be left alone, both supervisor forms, a supervisor that does not stop, and a failed port check at the end.
+
+Reviewed revision: f7c361f3cdb144a9a9c5f7f8bf636e556f6dc43a. After it, only this record changed.
+
+Verification adequacy: the tests run the real script with simulated processes. Nothing was restarted for this change.
 
 ## Evidence
 
