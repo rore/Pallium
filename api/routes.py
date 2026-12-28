@@ -1288,9 +1288,9 @@ def create_router(
                 **options,
             )
 
-        result = await _relay_call("message_status", status(read_only=True), read=True)
+        result = await _relay_call("message_status", status(settle=False), read=True)
         if result is None:  # Expired: settling it needs the write lock, so it leaves the read workers.
-            result = await _relay_call("message_status", status())
+            result = await _relay_call("message_status", status(settle=True))
         return await _with_relay_activation(result, read=True)
 
     @router.get(

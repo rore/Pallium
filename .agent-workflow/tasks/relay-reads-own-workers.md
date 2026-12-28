@@ -47,10 +47,10 @@ Give read-only Relay routes, and the activation lookup that completes their answ
 - Other behavior → the Relay and worker tests, then the normal hosted checks.
 
 **Plan review:**
-Pending independent architect review.
+Agent technical review: independent architect passed the code at `3891c90d` and the record at `0169875a` on 2026-12-28, including the case where two expired status requests could take both read workers. A correction after that review is described under Evidence and still needs review.
 
 **Approvals:**
-No High-risk approval required.
+No High-risk approval required. The new limit in "Proposed requirement change" below has a go-ahead in context, not a verbatim approval. On 2026-12-28 the architect recommended to the user: "accept the two additional read slots, publish that fix". The user answered: "so let's start with closing all your P0 ones". The architect relayed both and then stated the four ordinary and two read operations as their reading of it. The manager holds the exact confirmation; this stays blocked until then.
 
 **Exceptions:** —
 
@@ -66,11 +66,13 @@ A private service with six sessions that send, take and acknowledge messages, an
 | Before | 467 ms | 984 ms |
 | After | 5 ms | 13 ms |
 
-The new test fails without the route change. Its second case also fails on the first version of this change, where two expired status requests could take both read workers. One existing test counts the operations given to each worker group. It now also counts the new group, and its expected numbers are unchanged.
+The new test fails without the route change. Its second case also fails on the first version of this change, where two expired status requests could take both read workers. An existing status test failed on the reviewed version: settling an expired message looked the message up a second time before it took the write lock. The settling step now goes straight to the write lock, and that test passes unchanged.
+
+One existing test counts the operations given to each worker group. It now also counts the new group, and its expected numbers are unchanged.
 
 ## Proposed requirement change
 
-Not approved yet. It must be settled before this is published.
+Its approval status is recorded under Approvals. It must be settled before this is published.
 
 - **Before:** At most four Relay storage operations run at once (`docs/context/operations.md`).
 - **After:** At most four ordinary Relay operations and two read-only ones run at once. At most three of the ordinary ones are wake work, as before.

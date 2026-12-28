@@ -3251,23 +3251,28 @@ class SQLiteRelayMixin:
         offset: int | None = None,
         page_size: int | None = None,
         now: datetime | None = None,
-        read_only: bool = False,
+        settle: bool | None = None,
     ) -> dict[str, Any] | None:
-        """With `read_only`, None means the message has expired and the writer must settle it."""
+        """Read the status; an expired message is settled first, under the write lock.
+
+        `settle=False` only reads, and returns None for an expired message.
+        `settle=True` goes straight to the write lock, after such a None.
+        """
         current = _now(now)
-        with self._relay_session_factory() as db:
-            # Pin message, delivery and endpoint reads to one WAL snapshot.
-            db.connection().exec_driver_sql("BEGIN")
-            message = db.get(RelayMessageRecord, message_id)
-            if message is None:
-                raise RelayNotFoundError("relay entity not found in the requested scope")
-            if _now(message.expires_at) > current:
-                return self._relay_status_in_session(
-                    db, message, current,
-                    payload_offset=offset or 0,
-                    payload_limit=page_size,
-                )
-        if read_only:
+        if settle is not True:
+            with self._relay_session_factory() as db:
+                # Pin message, delivery and endpoint reads to one WAL snapshot.
+                db.connection().exec_driver_sql("BEGIN")
+                message = db.get(RelayMessageRecord, message_id)
+                if message is None:
+                    raise RelayNotFoundError("relay entity not found in the requested scope")
+                if _now(message.expires_at) > current:
+                    return self._relay_status_in_session(
+                        db, message, current,
+                        payload_offset=offset or 0,
+                        payload_limit=page_size,
+                    )
+        if settle is False:
             return None
         # Expiry cleanup needs a fresh writer transaction and identity map.
         with self._begin_relay_immediate() as db:
