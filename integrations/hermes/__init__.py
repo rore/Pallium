@@ -144,7 +144,7 @@ def _has_claimed_context(request, contexts):
 
     return contains(request)
 
-def _render(delivery, nonce, session_id, turn_id, container):
+def _render(delivery, nonce, session_id, turn_id):
     fields = {key: delivery.get(key) for key in (
         "delivery_id", "sender_runtime", "sender_session_ref", "sender_endpoint_id",
         "recipient_session_ref", "recipient_endpoint_id", "recipient_container_ref",
@@ -156,7 +156,7 @@ def _render(delivery, nonce, session_id, turn_id, container):
             or not _text(fields["sender_endpoint_id"], 128)
             or fields["recipient_session_ref"] != session_id
             or not _text(fields["recipient_endpoint_id"], 128)
-            or fields["recipient_container_ref"] != container
+            or not _text(fields["recipient_container_ref"], 512)
             or not isinstance(fields["payload"], str)
             or len(fields["payload"]) > MAX_PAYLOAD_CHARS
             or fields["payload_offset"] != 0
@@ -253,6 +253,8 @@ def register(ctx):
             or parsed.username or parsed.password or parsed.query or parsed.fragment
             or not _text(container, 512)):
         raise ValueError("Configure an explicit loopback service_url and exact container_ref")
+    # The mailbox belongs to this profile and session, whatever project it was opened in.
+    who = {"session_namespace": hashlib.sha256(profile.encode("utf-8", "surrogatepass")).hexdigest()}
     lock, stop = threading.RLock(), threading.Event()
     reply_identity = contextvars.ContextVar("pallium_hermes_reply_identity", default=None)
     sessions, claims, observed_requests, ended_turns = {}, {}, {}, {}
@@ -265,7 +267,7 @@ def register(ctx):
         from .mcp_bridge import RelayMcpBridge
 
         bridge = RelayMcpBridge(
-            python=topology_signature[2], repo=topology_signature[3], base_url=base,
+            python=topology_signature[2], repo=topology_signature[3], base_url=base, **who,
             container_ref=container, actor_ref=topology_signature[4], visibility=topology_signature[5],
             memory_enabled=topology_signature[6],
         )
@@ -393,7 +395,7 @@ def register(ctx):
 
     def active(session, session_id, endpoint):
         return (isinstance(session, dict) and session.get("runtime") == RUNTIME
-                and session.get("session_ref") == session_id and session.get("container_ref") == container
+                and session.get("session_ref") == session_id
                 and session.get("endpoint_id") == endpoint and session.get("state") == "recent"
                 and session.get("destination_health") == "active")
 
@@ -412,10 +414,10 @@ def register(ctx):
                 wake_targets.pop(session_id, None)
         if route is None:
             return None
-        transition = {}
+        project, transition = container, {}
         if saved:
             rows = _json_request(base, "GET", "/relay/sessions", query={
-                "runtime": RUNTIME, "session_ref": session_id, "container_ref": container,
+                "runtime": RUNTIME, "session_ref": session_id, "container_ref": container, **who,
                 "include_inactive": "true",
             })
             if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
@@ -423,21 +425,22 @@ def register(ctx):
             session = rows[0]
             generation = session.get("scope_generation")
             if (session.get("runtime") != RUNTIME or session.get("session_ref") != session_id
-                    or session.get("container_ref") != container
+                    or not _text(session.get("container_ref"), 512)
                     or session.get("endpoint_id") != saved["endpoint_id"]
                     or session.get("state") not in {"recent", "dormant"}
                     or session.get("destination_health") != "active"
                     or type(generation) is not int or generation < 0):
                 return None
-            transition = {"previous_container_ref": container,
+            project = session["container_ref"]
+            transition = {"previous_container_ref": project,
                           "previous_endpoint_id": saved["endpoint_id"],
                           "previous_scope_generation": generation}
         if not profile_ok() or expected is not None and scope(session_id) != expected:
             return None
         result = _json_request(base, "POST", "/relay/turn", body={
-            "runtime": RUNTIME, "session_ref": session_id, "container_ref": container,
+            "runtime": RUNTIME, "session_ref": session_id, "container_ref": container, **who,
             "max_chars": 1, "max_response_chars": 1, "max_messages": 1,
-            **transition,
+            **transition, "container_ref": project,
         })
         session = result.get("session") if isinstance(result, dict) else None
         if not isinstance(session, dict) or not _text(session.get("endpoint_id"), 128) or not active(
@@ -464,7 +467,7 @@ def register(ctx):
             if not target or target[0] != record:
                 return
         candidate = _json_request(base, "GET", "/relay/pending-candidate", query={
-            "runtime": RUNTIME, "session_ref": session_id, "container_ref": container,
+            "runtime": RUNTIME, "session_ref": session_id, "container_ref": container, **who,
         })
         if (not isinstance(candidate, dict) or candidate.get("state") != "pending"
                 or candidate.get("recipient_endpoint_id") != record["endpoint_id"]
@@ -586,7 +589,7 @@ def register(ctx):
             wake = dict(current, state="claim_attempted", turn_id=turn_id)
             state.set(key("wake", session_id), wake)
         result = _json_request(base, "POST", "/relay/turn", body={
-            "runtime": RUNTIME, "session_ref": session_id, "container_ref": container,
+            "runtime": RUNTIME, "session_ref": session_id, "container_ref": container, **who,
             "register_session": False, "max_chars": 20_000,
             "max_response_chars": 48_000, "max_messages": MAX_WAKE_DELIVERIES,
             "wake_delivery_id": wake["delivery_id"],
@@ -611,7 +614,7 @@ def register(ctx):
                     or not _text(delivery.get("receipt"), 512)):
                 break
             try:
-                block = _render(delivery, wake["nonce"], session_id, turn_id, container)
+                block = _render(delivery, wake["nonce"], session_id, turn_id)
             except (TypeError, ValueError):
                 LOG.warning("Hermes refused incomplete Relay delivery %s", delivery_id)
                 break
@@ -911,7 +914,7 @@ def register(ctx):
                 return json.dumps({"error": "Pallium session is not registered by this host"})
             try:
                 rows = _json_request(base, "GET", "/relay/sessions", query={
-                    "runtime": RUNTIME, "session_ref": session_id, "container_ref": container,
+                    "runtime": RUNTIME, "session_ref": session_id, "container_ref": container, **who,
                     "include_inactive": "true",
                 })
             except Exception:
@@ -977,7 +980,7 @@ def register(ctx):
         metadata = {"capture_stage": "post_llm_call", "hermes_turn_id": turn_id}
         try:
             refs = _json_request(base, "GET", "/relay/sessions/work-refs", query={
-                "runtime": RUNTIME, "session_ref": session_id, "container_ref": container,
+                "runtime": RUNTIME, "session_ref": session_id, "container_ref": container, **who,
             })
             record = scope(session_id)
             if (record and isinstance(refs, dict)

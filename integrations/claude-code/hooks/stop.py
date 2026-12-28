@@ -14,8 +14,6 @@ from common import (
     acknowledge_relay,
     build_work_trace_metadata,
     build_work_refs_metadata,
-    claude_scope_move_pending,
-    claude_scope_move_then_bind_idle,
     claude_wake_credentials_usable,
     fetch_confirmed_work_refs,
     derive_actor_ref,
@@ -50,27 +48,17 @@ def main() -> None:
         session_id = payload.get("session_id")
         cwd = payload.get("cwd", ".")
         transcript_path = payload.get("transcript_path", "")
-        container_ref = resolve_container_ref(cwd, session_id, True, False)
+        container_ref = resolve_container_ref(cwd, session_id, True)
         actor_ref = derive_actor_ref(cwd, session_id, container_ref)
         has_session = isinstance(session_id, str) and bool(session_id)
         admitted_busy = has_session and recover_claude_wake_admission(
-            session_id, container_ref, payload.get("prompt_id"),
+            session_id, payload.get("prompt_id"),
         )
-        # A credentialed scope move never arms idle before the move is confirmed:
-        # metadata-only move, then idle bound to the confirmed endpoint/generation.
-        move = None
-        if (
-            has_session
-            and claude_wake_credentials_usable()
-            and claude_scope_move_pending(session_id, container_ref)
-        ):
-            move = claude_scope_move_then_bind_idle(session_id, container_ref)
-        legacy = move in (None, "legacy")
-        if legacy and has_session and payload.get("stop_hook_active") is True:
-            register_claude_wake(session_id, container_ref, idle=True)
-        elif legacy and has_session:
+        if has_session and payload.get("stop_hook_active") is True:
+            register_claude_wake(session_id, idle=True)
+        elif has_session:
             try:
-                busy_confirmed = admitted_busy or register_claude_wake(session_id, container_ref, idle=False) is True
+                busy_confirmed = admitted_busy or register_claude_wake(session_id, idle=False) is True
                 relay_scope = format_injection(
                     [], container_ref, budget_chars=RELAY_OUTPUT_BUDGET,
                     thread_ref=session_id, actor_ref=actor_ref,
@@ -80,7 +68,7 @@ def main() -> None:
                     relay_turn(
                         "claude-code", session_id, container_ref,
                         max_chars=RELAY_TURN_BUDGET, timeout=0.75, request=relay_request,
-                        legacy_stop=True,
+                        register_session=False,  # Only a prompt opens or moves a mailbox.
                         claude_turn_admission="none" if busy_confirmed else None,
                     )
                 ) if relay_scope else None
@@ -91,7 +79,7 @@ def main() -> None:
                         not deliveries and turn.get("has_more") is False
                         and type(remaining_count) is int and remaining_count == 0
                     ):
-                        register_claude_wake(session_id, container_ref, idle=True)
+                        register_claude_wake(session_id, idle=True)
                     elif deliveries:
                         rendered, claimed = format_relay(
                             deliveries, budget_chars=RELAY_OUTPUT_BUDGET,
@@ -100,7 +88,7 @@ def main() -> None:
                         if rendered and (
                             busy_confirmed
                             or not claude_wake_credentials_usable()
-                            or register_claude_wake(session_id, container_ref, idle=False) is True
+                            or register_claude_wake(session_id, idle=False) is True
                         ):
                             _emit_relay("\n\n".join((rendered, relay_scope)))
                             acknowledge_relay(claimed, container_ref=container_ref)

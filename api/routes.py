@@ -1059,11 +1059,13 @@ def create_router(
         runtime: RelayRuntime,
         session_ref: str = Query(min_length=1, max_length=255),
         container_ref: str = Query(min_length=1, max_length=512),
+        session_namespace: str | None = Query(default=None, pattern=r"^[0-9a-f]{64}$"),
     ):
         return await _relay_call(
             "pending_candidate",
             lambda: _relay().pending_candidate(
                 runtime=runtime, session_ref=session_ref, container_ref=container_ref,
+                session_namespace=session_namespace,
             ),
         )
 
@@ -1127,6 +1129,7 @@ def create_router(
         session_ref: str | None = Query(default=None, max_length=255),
         include_inactive: bool = False,
         native_location: str | None = Query(default=None, min_length=1, max_length=4096),
+        session_namespace: str | None = Query(default=None, pattern=r"^[0-9a-f]{64}$"),
     ):
         return await _with_relay_activation(await _relay_call(
             "list_sessions",
@@ -1136,6 +1139,7 @@ def create_router(
                 session_ref=session_ref,
                 include_inactive=include_inactive,
                 native_location=native_location,
+                session_namespace=session_namespace,
             )
         ))
 
@@ -1147,6 +1151,7 @@ def create_router(
         runtime: str = Query(min_length=1, max_length=32),
         session_ref: str = Query(min_length=1, max_length=255),
         container_ref: str = Query(min_length=1, max_length=512),
+        session_namespace: str | None = Query(default=None, pattern=r"^[0-9a-f]{64}$"),
     ):
         return await _with_relay_activation(await _relay_call(
             "session_work_refs",
@@ -1154,6 +1159,7 @@ def create_router(
                 runtime=runtime,
                 session_ref=session_ref,
                 container_ref=container_ref,
+                session_namespace=session_namespace,
             ),
         ))
 
@@ -1349,7 +1355,7 @@ def create_router(
     async def register_claude_wake(http_request: Request) -> Response:
         try:
             payload = await _claude_wake_body(http_request)
-            if not isinstance(payload, dict) or set(payload) not in ({
+            if not isinstance(payload, dict) or set(payload) - {"session_namespace"} not in ({
                 "runtime", "session_ref", "container_ref", "socket_path", "token",
             }, {
                 "runtime", "session_ref", "container_ref", "socket_path", "token", "idle",
@@ -1395,7 +1401,7 @@ def create_router(
     async def close_claude_wake(http_request: Request) -> Response:
         try:
             payload = await _claude_wake_body(http_request)
-            if not isinstance(payload, dict) or set(payload) != {"runtime", "session_ref", "container_ref", "intent_id"}:
+            if not isinstance(payload, dict) or set(payload) - {"session_namespace"} != {"runtime", "session_ref", "container_ref", "intent_id"}:
                 raise ValueError
             if not await _run_relay_operation(lambda: wake_registry.close(**payload)):
                 raise ValueError

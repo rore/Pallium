@@ -243,9 +243,11 @@ def test_exact_claim_real_http_recovers_only_known_busy_and_emits_acks_once(tmp_
     assert app.state.codex_wake_registry.initialize(old_owner_drained=True)
     scope = {"container_ref":"git:example.test/rejected-claim"}
     for session in ("sender-session", "target-session"):
-        response = backend.post("/relay/turn", json={"runtime":"codex", "session_ref":session, **scope})
+        response = backend.post("/relay/turn", json={"runtime":"codex", "session_ref":session,
+                                                     "session_namespace": hook.SESSION_NAMESPACE, **scope})
         assert response.status_code == 200, response.text
     sent = backend.post("/relay/messages", json={"sender_runtime":"codex", "sender_session_ref":"sender-session",
+        "session_namespace": hook.SESSION_NAMESPACE,
         "recipient":"codex:target-session", "payload":"Continue the review — 東京", **scope})
     assert sent.status_code == 200, sent.text
     message = sent.json()

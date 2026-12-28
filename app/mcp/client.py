@@ -448,14 +448,22 @@ class PalliumMcpClient:
                 return _relay_transport_error("GET", exc)
             return {"error": str(exc)}
 
+    def _relay_caller_params(self) -> dict[str, Any]:
+        """Scope for an operation on the session that calls it: found by its host profile, if it has one."""
+        params = self._relay_scope_params()
+        if self._ctx.session_namespace is not None:
+            params["session_namespace"] = self._ctx.session_namespace
+        return params
+
     async def relay_recipients(
         self,
         *,
         runtime: str | None = None,
         session_ref: str | None = None,
         include_inactive: bool = False,
+        current_session: bool = False,
     ) -> Any:
-        params = self._relay_scope_params()
+        params = self._relay_caller_params() if current_session else self._relay_scope_params()
         if runtime is not None:
             params["runtime"] = runtime
         if session_ref is not None:
@@ -487,7 +495,7 @@ class PalliumMcpClient:
         payload: dict[str, Any] = {
             "runtime": current_runtime,
             "session_ref": current_session_ref,
-            **self._relay_scope_params(),
+            **self._relay_caller_params(),
         }
         if alias is not None:
             payload["alias"] = alias
@@ -503,7 +511,7 @@ class PalliumMcpClient:
             {
                 "runtime": current_runtime,
                 "session_ref": current_session_ref,
-                **self._relay_scope_params(),
+                **self._relay_caller_params(),
             },
         )
 
@@ -522,7 +530,7 @@ class PalliumMcpClient:
                 "session_ref": current_session_ref,
                 "scope_ref": scope_ref,
                 "local_ref": local_ref,
-                **self._relay_scope_params(),
+                **self._relay_caller_params(),
             },
         )
 
@@ -541,7 +549,7 @@ class PalliumMcpClient:
                 "session_ref": current_session_ref,
                 "scope_ref": scope_ref,
                 "local_ref": local_ref,
-                **self._relay_scope_params(),
+                **self._relay_caller_params(),
             },
         )
 
@@ -580,7 +588,7 @@ class PalliumMcpClient:
             "sender_runtime": sender_runtime,
             "sender_session_ref": sender_session_ref,
             "message_id": message_id or f"relay-msg-{uuid.uuid4().hex}",
-            **self._relay_scope_params(),
+            **self._relay_caller_params(),
         }
         for key, value in (
             ("in_reply_to", in_reply_to),
@@ -650,8 +658,12 @@ class PalliumMcpClient:
             "max_chars": 0,
             "max_response_chars": max_response_chars,
             "max_messages": 1,
-            **self._relay_scope_params(),
+            **self._relay_caller_params(),
         }
+        if "session_namespace" in payload:
+            payload["register_session"] = False  # Its hooks open the mailbox; a tool only reads it.
+            if runtime == "claude-code":
+                payload["claude_turn_admission"] = "none"  # Its hooks also say when a turn starts and ends.
         return await self._post_or_error("/relay/turn", payload)
 
     async def relay_mcp_ack(self, delivery_id: str, receipt: str) -> dict[str, Any]:

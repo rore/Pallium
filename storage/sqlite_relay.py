@@ -151,6 +151,22 @@ def _expiry_iso(value: datetime) -> str | None:
     return None if _now(value) == _DURABLE_EXPIRY else _iso(value)
 
 
+def _session_identity(
+    runtime: str, session_ref: str, container_ref: str, session_namespace: str | None,
+) -> tuple[Any, ...]:
+    """One session, by who it is. A caller that names no profile sees only unbound rows, by project."""
+    return (
+        RelaySessionRecord.runtime == runtime,
+        RelaySessionRecord.session_ref == session_ref,
+        *((
+            RelaySessionRecord.session_namespace.is_(None),
+            RelaySessionRecord.container_ref == container_ref,
+        ) if session_namespace is None else (
+            RelaySessionRecord.session_namespace == session_namespace,
+        )),
+    )
+
+
 def _session_view(row: RelaySessionRecord, now: datetime, recent_seconds: int, scope_generation: int = 0) -> dict[str, Any]:
     if row.state == "closed":
         lifecycle = "closed"
@@ -1605,11 +1621,11 @@ class SQLiteRelayMixin:
 
     def relay_mark_unreachable(
         self, *, runtime: str, session_ref: str, container_ref: str,
-        attempt_started_at: datetime,
+        attempt_started_at: datetime, session_namespace: str | None = None,
     ) -> bool:
         attempted = _now(attempt_started_at)
         with self._begin_relay_immediate() as db:
-            row = self._relay_session(db, container_ref=container_ref, runtime=runtime, session_ref=session_ref)
+            row = self._relay_session(db, container_ref=container_ref, runtime=runtime, session_ref=session_ref, session_namespace=session_namespace)
             if row is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
             if row.state != "active" or not (_now(row.last_seen_at) < attempted):
@@ -1619,13 +1635,15 @@ class SQLiteRelayMixin:
 
     def relay_mark_active(
         self, *, runtime: str, session_ref: str, container_ref: str,
-        now: datetime | None = None,
+        now: datetime | None = None, session_namespace: str | None = None,
     ) -> bool:
         current = _now(now)
         with self._begin_relay_immediate() as db:
-            row = self._relay_session(db, container_ref=container_ref, runtime=runtime, session_ref=session_ref)
+            row = self._relay_session(db, container_ref=container_ref, runtime=runtime, session_ref=session_ref, session_namespace=session_namespace)
             if row is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
+            if row.state == "closed" and session_namespace is not None:
+                return False  # Only a new host turn reopens a closed mailbox.
             changed = row.state != "active"
             row.state = "active"
             row.closed_at = None
@@ -1640,12 +1658,11 @@ class SQLiteRelayMixin:
         container_ref: str,
         runtime: str,
         session_ref: str,
+        session_namespace: str | None = None,
     ) -> RelaySessionRecord | None:
         return db.execute(
             select(RelaySessionRecord).where(
-                RelaySessionRecord.container_ref == container_ref,
-                RelaySessionRecord.runtime == runtime,
-                RelaySessionRecord.session_ref == session_ref,
+                *_session_identity(runtime, session_ref, container_ref, session_namespace)
             )
         ).scalar_one_or_none()
 
@@ -1735,6 +1752,7 @@ class SQLiteRelayMixin:
         previous_endpoint_id: str | None = None,
         previous_scope_generation: int | None = None,
         now: datetime | None = None,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         if not register_session and any(
             value is not None
@@ -1826,7 +1844,7 @@ class SQLiteRelayMixin:
                     )
                 )
                 # Authenticated project moves keep endpoint custody and historical delivery scope.
-                if runtime in {"claude-code", "codex"}:
+                if runtime in {"claude-code", "codex"} or session_namespace is not None:
                     return query
                 return query.where(RelayDeliveryRecord.recipient_container_ref == container_ref)
 
@@ -1889,11 +1907,7 @@ class SQLiteRelayMixin:
                     RelayEndpointGenerationRecord,
                     RelayEndpointGenerationRecord.endpoint_id == RelaySessionRecord.id,
                 )
-                .where(
-                    RelaySessionRecord.container_ref == container_ref,
-                    RelaySessionRecord.runtime == runtime,
-                    RelaySessionRecord.session_ref == session_ref,
-                )
+                .where(*_session_identity(runtime, session_ref, container_ref, session_namespace))
             ).one_or_none()
             registered, generation_row = current_scope if current_scope is not None else (None, None)
             generation = int(generation_row.generation) if generation_row is not None else 0
@@ -1904,7 +1918,19 @@ class SQLiteRelayMixin:
                     self._defer_unresolved_opencode_custody(db.get(RelayOpenCodeWakeRecord, previous_endpoint_id))
                 generation_row = db.get(RelayEndpointGenerationRecord, previous_endpoint_id)
                 generation = int(generation_row.generation) if generation_row is not None else 0
-                source = self._relay_session(db, container_ref=previous_container_ref, runtime=runtime, session_ref=session_ref)
+                if session_namespace is None:
+                    source = self._relay_session(db, container_ref=previous_container_ref, runtime=runtime, session_ref=session_ref)
+                else:
+                    # The same checks, but only on the one bound mailbox. An unbound address is never used here.
+                    if registered is None:
+                        raise RelayConflictError("this session has no mailbox recorded for its profile, so none can move")
+                    source = registered if registered.container_ref == previous_container_ref else None
+                    if registered.container_ref != container_ref:
+                        registered = None
+                        if self._relay_session(
+                            db, container_ref=container_ref, runtime=runtime, session_ref=session_ref,
+                        ) is not None:
+                            raise RelayConflictError("Relay scope destination is occupied or stale")
                 if container_ref == previous_container_ref:
                     if registered is None or registered.state not in {"active", "unreachable"} or registered.id != previous_endpoint_id or generation != previous_scope_generation:
                         raise RelayConflictError("stale or invalid Relay scope transition")
@@ -1936,10 +1962,26 @@ class SQLiteRelayMixin:
                     "remaining_count": 0,
                 })
             if registered is None:
+                other = db.execute(
+                    select(RelaySessionRecord.id).where(
+                        RelaySessionRecord.runtime == runtime,
+                        RelaySessionRecord.session_ref == session_ref,
+                        RelaySessionRecord.session_namespace.is_not(None) if session_namespace is None
+                        else RelaySessionRecord.session_namespace.is_(None),
+                    ).limit(1)
+                ).scalar_one_or_none()
+                if other is not None:
+                    raise RelayConflictError(
+                        "this session has a mailbox of its own; update the Pallium integration of this caller"
+                        if session_namespace is None else
+                        "this session has a Relay address from before profiles were recorded; "
+                        "add it to the approved list with relay_session_bind, then retry"
+                    )
                 registered = RelaySessionRecord(
                     id=f"relay-session-{uuid.uuid4().hex}",
                     runtime=runtime,
                     session_ref=session_ref,
+                    session_namespace=session_namespace,
                     container_ref=container_ref,
                     title=title,
                     state="active",
@@ -1956,6 +1998,8 @@ class SQLiteRelayMixin:
                         "has_more": False,
                         "remaining_count": 0,
                     })
+                if not register_session and session_namespace is not None:
+                    registered.last_seen_at = current  # A session that works on wakes alone stays recent.
                 if register_session:
                     registered.state = "active"
                     registered.closed_at = None
@@ -2223,14 +2267,17 @@ class SQLiteRelayMixin:
         session_ref: str,
         container_ref: str,
         work_refs: list[dict[str, str]],
+        endpoint_id: str | None = None,
         now: datetime | None = None,
+        session_namespace: str | None = None,
     ) -> list[dict[str, Any]]:
         current = _now(now)
         with self._begin_relay_immediate() as db:
             session = self._relay_session(
-                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref
+                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref,
+                session_namespace=session_namespace,
             )
-            if session is None or session.state != "active":
+            if session is None or session.state != "active" or endpoint_id not in (None, session.id):
                 raise RelayNotFoundError("relay entity not found in the requested scope")
             existing = db.execute(
                 select(RelaySessionWorkRefRecord).where(
@@ -2278,10 +2325,12 @@ class SQLiteRelayMixin:
         runtime: str,
         session_ref: str,
         container_ref: str,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         with self._relay_session_factory() as db:
             session = self._relay_session(
-                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref
+                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref,
+                session_namespace=session_namespace,
             )
             if session is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
@@ -2299,11 +2348,13 @@ class SQLiteRelayMixin:
         work_ref: dict[str, str],
         now: datetime | None = None,
         allow_closed: bool = False,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         current = _now(now)
         with self._begin_relay_immediate() as db:
             session = self._relay_session(
-                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref
+                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref,
+                session_namespace=session_namespace,
             )
             if session is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
@@ -2354,10 +2405,12 @@ class SQLiteRelayMixin:
         container_ref: str,
         work_ref: str,
         allow_closed: bool = False,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         with self._begin_relay_immediate() as db:
             session = self._relay_session(
-                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref
+                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref,
+                session_namespace=session_namespace,
             )
             if session is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
@@ -2388,6 +2441,7 @@ class SQLiteRelayMixin:
                 "runtime": session.runtime,
                 "session_ref": session.session_ref,
                 "container_ref": session.container_ref,
+                **({} if session.session_namespace is None else {"session_namespace": session.session_namespace}),
             }
 
     def relay_session_view_by_endpoint(
@@ -2405,10 +2459,12 @@ class SQLiteRelayMixin:
             if current is None:
                 raise RelayNotFoundError("relay endpoint not found")
             session, generation = current
-            return _session_view(
+            view = _session_view(
                 session, _now(now), recent_seconds,
                 int(generation.generation) if generation is not None else 0,
             )
+            # For the service itself; no public response carries it.
+            return view if session.session_namespace is None else {**view, "session_namespace": session.session_namespace}
 
     def relay_work_ref_participant_counts(
         self, *, work_refs: list[str], now: datetime, recent_seconds: int
@@ -2518,17 +2574,60 @@ class SQLiteRelayMixin:
                 })
             return result
 
+    def relay_bind_sessions(self, entries: list[dict[str, Any]], *, check_only: bool = False) -> int:
+        """Record the host profile on exact old rows: all of them or none. Returns how many changed.
+
+        Nothing else about a row changes. The caller proved the profile; this checks only that
+        each row is still the one the proof was made for. An entry already in place is fine.
+        """
+        fields = {"endpoint_id", "runtime", "session_ref", "scope_generation", "session_namespace"}
+        if not entries or any(
+            not isinstance(entry, dict) or set(entry) != fields
+            or type(entry["scope_generation"]) is not int
+            or not isinstance(entry["session_namespace"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", entry["session_namespace"]) is None
+            or not all(isinstance(entry[name], str) for name in ("endpoint_id", "runtime", "session_ref"))
+            for entry in entries
+        ) or len({entry["endpoint_id"] for entry in entries}) != len(entries):
+            raise ValueError(f"each entry needs exactly {', '.join(sorted(fields))}, each endpoint once")
+        changed = 0
+        with self._begin_relay_immediate() as db, db.begin_nested() as writes:
+            for entry in entries:
+                row = db.get(RelaySessionRecord, entry["endpoint_id"])
+                if row is None or (row.runtime, row.session_ref) != (entry["runtime"], entry["session_ref"]):
+                    raise RelayConflictError(f"{entry['endpoint_id']} is not this session")
+                if row.session_namespace not in (None, entry["session_namespace"]):
+                    raise RelayConflictError(f"{row.id} belongs to another profile")
+                saved = db.get(RelayEndpointGenerationRecord, row.id)
+                if (int(saved.generation) if saved is not None else 0) != entry["scope_generation"]:
+                    raise RelayConflictError(f"{row.id} moved since the list was made")
+                if row.session_namespace is not None:
+                    continue
+                if self._relay_session(
+                    db, container_ref=row.container_ref, runtime=row.runtime, session_ref=row.session_ref,
+                    session_namespace=entry["session_namespace"],
+                ) is not None:
+                    raise RelayConflictError(f"the session of {row.id} already has a mailbox")
+                row.session_namespace = entry["session_namespace"]
+                db.flush()
+                changed += 1
+            if check_only:
+                writes.rollback()
+        return changed
+
     def relay_close_session(
         self,
         *,
         runtime: str,
         session_ref: str,
         container_ref: str,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         current = _now()
         with self._begin_relay_immediate() as db:
             row = self._relay_session(
-                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref
+                db, container_ref=container_ref, runtime=runtime, session_ref=session_ref,
+                session_namespace=session_namespace,
             )
             if row is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
@@ -2558,6 +2657,7 @@ class SQLiteRelayMixin:
         recent_seconds: int,
         native_location: str | None = None,
         now: datetime | None = None,
+        session_namespace: str | None = None,
     ) -> list[dict[str, Any]]:
         current = _now(now)
         cutoff = current - timedelta(seconds=recent_seconds)
@@ -2566,15 +2666,16 @@ class SQLiteRelayMixin:
             if session_ref is not None:
                 if runtime is None:
                     raise ValueError("runtime is required when session_ref is supplied")
-                row = self._relay_session(
-                    db,
-                    container_ref=container_ref,
-                    runtime=runtime,
-                    session_ref=session_ref,
-                )
-                if row is None:
-                    return []
-                return [self._relay_session_view(db, row, current, recent_seconds)]
+                # A caller naming its profile asks for itself. Any other looks up an address here.
+                rows = db.execute(select(RelaySessionRecord).where(*(
+                    (
+                        RelaySessionRecord.runtime == runtime,
+                        RelaySessionRecord.session_ref == session_ref,
+                        RelaySessionRecord.container_ref == container_ref,
+                    ) if session_namespace is None
+                    else _session_identity(runtime, session_ref, container_ref, session_namespace)
+                )).order_by(RelaySessionRecord.last_seen_at.desc())).scalars().all()
+                return [self._relay_session_view(db, row, current, recent_seconds) for row in rows]
             statement = select(RelaySessionRecord).where(
                 RelaySessionRecord.container_ref == container_ref,
             )
@@ -2605,12 +2706,14 @@ class SQLiteRelayMixin:
         container_ref: str,
         alias: str | None,
         replace_existing: bool,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         current = _now()
         try:
             with self._begin_relay_immediate() as db:
                 row = self._relay_session(
-                    db, container_ref=container_ref, runtime=runtime, session_ref=session_ref
+                    db, container_ref=container_ref, runtime=runtime, session_ref=session_ref,
+                    session_namespace=session_namespace,
                 )
                 if row is None:
                     raise RelayNotFoundError("relay entity not found in the requested scope")
@@ -2680,6 +2783,7 @@ class SQLiteRelayMixin:
         in_reply_to: str | None,
         expiry_supplied: bool = True,
         now: datetime | None = None,
+        session_namespace: str | None = None,
     ) -> dict[str, Any]:
         current = _now(now)
         with self._begin_relay_immediate() as db:
@@ -2688,6 +2792,7 @@ class SQLiteRelayMixin:
                 container_ref=container_ref,
                 runtime=sender_runtime,
                 session_ref=sender_session_ref,
+                session_namespace=session_namespace,
             )
             if sender is None:
                 raise RelayNotFoundError("relay entity not found in the requested scope")
@@ -2931,6 +3036,7 @@ class SQLiteRelayMixin:
         delivery_id: str | None = None,
         now: datetime | None = None,
         scope_generation: int | None = None,
+        session_namespace: str | None = None,
     ) -> dict[str, Any] | None:
         """Read exact-scope Relay state without claiming, ACKing, or admitting a turn."""
         current = _now(now)
@@ -2940,12 +3046,13 @@ class SQLiteRelayMixin:
                 .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
                 .order_by(RelayMessageRecord.created_at, RelayDeliveryRecord.id)
             )
-            if scope_generation is None:
+            if delivery_id is None:
                 session = self._relay_session(
                     db,
                     container_ref=container_ref,
                     runtime=runtime,
                     session_ref=session_ref,
+                    session_namespace=session_namespace,
                 )
                 if session is None:
                     return None
@@ -2953,6 +3060,7 @@ class SQLiteRelayMixin:
             else:
                 # This SELECT decides a wake. It is the only read, so it sees every close
                 # committed before it, together with scope, endpoint, D and generation.
+                # D names its own endpoint, so another profile's session is never read here.
                 statement = (
                     statement
                     .join(RelaySessionRecord, RelaySessionRecord.id == RelayDeliveryRecord.recipient_endpoint_id)
@@ -2964,8 +3072,10 @@ class SQLiteRelayMixin:
                         RelaySessionRecord.container_ref == container_ref,
                         RelaySessionRecord.runtime == runtime,
                         RelaySessionRecord.session_ref == session_ref,
-                        RelaySessionRecord.state != "closed",
-                        func.coalesce(RelayEndpointGenerationRecord.generation, 0) == scope_generation,
+                        *(() if scope_generation is None else (
+                            RelaySessionRecord.state != "closed",
+                            func.coalesce(RelayEndpointGenerationRecord.generation, 0) == scope_generation,
+                        )),
                     )
                 )
             if delivery_id is not None:

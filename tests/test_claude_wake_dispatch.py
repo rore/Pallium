@@ -33,6 +33,18 @@ PAYLOAD = {
 
 
 
+def _own_registration(hook, session: str, idle: bool) -> dict[str, object] | None:
+    """What the real hook registers: this process, bound to the mailbox it saved. None before it knows one."""
+    common = vars(hook) if hasattr(hook, "SESSION_NAMESPACE") else hook.relay_turn.__globals__
+    mailbox = common["session_mailbox"](session)
+    return None if mailbox is None else {
+        **PAYLOAD, "session_ref": session, "container_ref": mailbox[0], "idle": idle,
+        "session_namespace": common["SESSION_NAMESPACE"],
+        "bound_endpoint_id": mailbox[1], "bound_scope_generation": mailbox[2],
+        "intent_id": "test",
+    }
+
+
 def _join(worker: threading.Thread | None) -> None:
     assert worker is not None
     worker.join(timeout=1)
@@ -1371,13 +1383,11 @@ def test_persisted_claude_d1_d2_d3_actual_hooks(
         assert sqlite_queue.time is native_queue_time
         relay_calls.append((method, path, response.status_code))
         return response.json() if response.content else None
-    def register(session, container, **kwargs):
-        response = http.post("/internal/claude-wake/register", json={
-            **PAYLOAD,
-            "session_ref": session,
-            "container_ref": container,
-            "idle": kwargs.get("idle", False),
-        })
+    def register(session, **kwargs):
+        body = _own_registration(start, session, kwargs.get("idle", False))
+        if body is None:
+            return False
+        response = http.post("/internal/claude-wake/register", json=body)
         registration_statuses.append(response.status_code)
         return response.status_code == 204
 
@@ -1589,6 +1599,8 @@ def test_restart_and_claim_recovery_deliver_once_on_user_prompt(
         ))
         return TestClient(app, client=("127.0.0.1", 50000))
 
+    prompt = _load_claude_hook("user_prompt_submit", monkeypatch)
+    profile = {"session_namespace": prompt.relay_turn.__globals__["SESSION_NAMESPACE"]}
     original_registry = ClaudeWakeRegistry()
     before_restart = router(original_registry)
     from itertools import count
@@ -1606,7 +1618,7 @@ def test_restart_and_claim_recovery_deliver_once_on_user_prompt(
             **PAYLOAD, "session_ref": "target", "idle": True,
         }).status_code == 204
         assert before_restart.post("/relay/turn", json={
-            "runtime": "claude-code", "session_ref": "target", **scope,
+            "runtime": "claude-code", "session_ref": "target", **scope, **profile,
         }).status_code == 200
     assert sqlite_queue.time is native_storage_time
     assert sqlite_queue.time.monotonic is native_monotonic
@@ -1639,7 +1651,6 @@ def test_restart_and_claim_recovery_deliver_once_on_user_prompt(
     assert delivery(restart_message)["state"] == "pending"
     transport.assert_not_called()
 
-    prompt = _load_claude_hook("user_prompt_submit", monkeypatch)
     session_dir = tmp_path / "hook-sessions"
     session_dir.mkdir()
     (session_dir / "target.lock").write_bytes(b"0")
@@ -1656,11 +1667,9 @@ def test_restart_and_claim_recovery_deliver_once_on_user_prompt(
     def relay(method, path, body, timeout=0.75):
         response = http.request(method, path, json=body)
         return response.json() if response.content else None
-    def register(session, container, **kwargs):
-        response = http.post("/internal/claude-wake/register", json={
-            **PAYLOAD, "session_ref": session, "container_ref": container, "idle": kwargs.get("idle", False),
-        })
-        return response.status_code == 204
+    def register(session, **kwargs):
+        body = _own_registration(prompt, session, kwargs.get("idle", False))
+        return body is not None and http.post("/internal/claude-wake/register", json=body).status_code == 204
 
     def acknowledge(deliveries, **_kwargs):
         for item in deliveries:
@@ -1684,7 +1693,7 @@ def test_restart_and_claim_recovery_deliver_once_on_user_prompt(
     claimed_message = send("after claim", "claim-recovery")
     assert send("after claim", "claim-recovery")["message_id"] == claimed_message["message_id"]
     claimed = http.post("/relay/turn", json={
-        "runtime": "claude-code", "session_ref": "target", **scope,
+        "runtime": "claude-code", "session_ref": "target", **scope, **profile,
     }).json()["deliveries"]
     assert len(claimed) == 1 and claimed[0]["delivery_id"] == delivery(claimed_message)["delivery_id"]
     assert delivery(claimed_message)["state"] == "claimed"
@@ -1707,6 +1716,7 @@ def test_empty_stop_rearms_claude_wake_after_turn_admission(client, monkeypatch,
     from app.dependencies import build_router
     import app.claude_wake as wake
     from tests.test_claude_code_integration import _load_claude_hook
+    from tests.test_claude_wake_registration import _open_mailbox
 
     registry = ClaudeWakeRegistry()
     app = FastAPI()
@@ -1750,18 +1760,18 @@ def test_empty_stop_rearms_claude_wake_after_turn_admission(client, monkeypatch,
             lock_events.append(("release", True))
         return result
 
+    monkeypatch.setitem(stop.relay_turn.__globals__, "SESSIONS_DIR", tmp_path / "hook-sessions")
+    _open_mailbox(http, common, "empty-stop", scope["container_ref"])
     monkeypatch.setattr(common, "_acquire_session_lock", scoped_acquire)
     monkeypatch.setattr(common, "_release_session_lock", observe_release)
-    monkeypatch.setitem(stop.relay_turn.__globals__, "SESSIONS_DIR", tmp_path / "hook-sessions")
     monkeypatch.setattr(stop, "resolve_container_ref", lambda *_: scope["container_ref"])
     monkeypatch.setattr(stop, "derive_actor_ref", lambda *_: "local")
     registration_events = []
     turn_events = []
 
-    def register(session, container, **kwargs):
-        response = http.post("/internal/claude-wake/register", json={
-            **PAYLOAD, "session_ref": session, "container_ref": container, "idle": kwargs.get("idle", False),
-        })
+    def register(session, **kwargs):
+        response = http.post("/internal/claude-wake/register", json=_own_registration(
+            stop, session, kwargs.get("idle", False)))
         registration_events.append({"session": session, "idle": kwargs.get("idle", False), "status": response.status_code})
         turn_events.append("register")
         return response.status_code == 204
@@ -1808,7 +1818,7 @@ def test_empty_stop_rearms_claude_wake_after_turn_admission(client, monkeypatch,
         assert registration_events[1]["status"] == 204, "post-turn idle rearm registration must be accepted"
         assert registration_events[0]["status"] == 204
         assert registry.state_for(recipient_endpoint_id=target_turn["endpoint_id"], session_ref="empty-stop",
-                                  container_ref=scope["container_ref"]) == "idle"
+                                  container_ref=scope["container_ref"], scope_generation=0) == "idle"
         assert http.post("/relay/turn", json={
             "runtime": "codex", "session_ref": "sender", **scope,
         }).status_code == 200
@@ -1844,6 +1854,7 @@ def test_post_start_lost_http_idle_stays_unconfirmed_without_wake(
     from storage.vector_index import VectorIndexConfig
     from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
     from tests.test_claude_code_integration import _load_claude_hook
+    from tests.test_claude_wake_registration import _open_mailbox
 
     import app.claude_wake as wake
 
@@ -1851,7 +1862,8 @@ def test_post_start_lost_http_idle_stays_unconfirmed_without_wake(
     transport_called = threading.Event()
     http_opened = threading.Event()
     transport_calls: list[tuple[str, str]] = []
-    key = ("claude-code", "lost-http", scope["container_ref"])
+    common = _load_claude_hook("common", monkeypatch)
+    key = ("claude-code", "lost-http", scope["container_ref"], common.SESSION_NAMESPACE)
     armed = threading.Event()
     replayed_pass = threading.Event()
     original_recover = wake.recover_claude_relay_wakes
@@ -1883,12 +1895,9 @@ def test_post_start_lost_http_idle_stays_unconfirmed_without_wake(
             assert http.post("/relay/turn", json={
                 "runtime": "codex", "session_ref": "sender", **scope,
             }).status_code == 200
-            assert http.post("/relay/turn", json={
-                "runtime": "claude-code", "session_ref": "lost-http", **scope,
-            }).status_code == 200
+            _open_mailbox(http, common, "lost-http", scope["container_ref"])
         assert sqlite_queue.time is native_time
         assert storage._begin_relay_immediate == native_begin
-        common = _load_claude_hook("common", monkeypatch)
         monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", PAYLOAD["socket_path"])
         monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", PAYLOAD["token"])
         def lose_http_response(*_args, **_kwargs):
@@ -1900,7 +1909,7 @@ def test_post_start_lost_http_idle_stays_unconfirmed_without_wake(
             "build_opener",
             lambda *_: SimpleNamespace(open=lose_http_response),
         )
-        accepted = common.register_claude_wake("lost-http", scope["container_ref"], idle=True)
+        accepted = common.register_claude_wake("lost-http", idle=True)
         assert not accepted
         assert http_opened.is_set(), "registration false must follow the intended HTTP opener failure"
 
@@ -1952,6 +1961,7 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
     from storage.vector_index import VectorIndexConfig
     from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
     from tests.test_claude_code_integration import _load_claude_hook
+    from tests.test_claude_wake_registration import _open_mailbox
     import sys
     import time
 
@@ -2003,7 +2013,7 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
         registry_time.monotonic = count(step=.001).__next__
         monkeypatch.setattr(wake_registry_module, "time", registry_time)
         hook_time = SimpleNamespace(**vars(common.time))
-        hook_time.monotonic = count(step=.001).__next__
+        hook_time.monotonic = count(native_monotonic(), .001).__next__
         monkeypatch.setattr(common, "time", hook_time)
         common.CLAUDE_WAKE_DIR = wake_dir
         common.CLAUDE_WAKE_INTENTS_DIR = wake_dir / "intents"
@@ -2056,21 +2066,22 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
                                     source, destination))
         monkeypatch.setattr(common, "_write_wake_intent", publish)
 
-        session = "overlap-\u2713"
+        session = "overlap"
+        profile = {"session_namespace": common.SESSION_NAMESPACE}
+        binding = {}
 
         def turn(session: str) -> None:
-            assert http.post("/relay/turn", json={
-                "runtime": "claude-code", "session_ref": session, **scope,
-            }).status_code == 200
+            endpoint = _open_mailbox(http, common, session, scope["container_ref"])
+            binding.update(bound_endpoint_id=endpoint, bound_scope_generation=0)
 
         def intent(state: str, intent_id: str) -> dict[str, object]:
             payload = {
                 **PAYLOAD, "session_ref": session, "idle": state == "idle",
-                "intent_id": intent_id,
+                "intent_id": intent_id, **binding, **profile,
             }
             if state == "closed":
                 payload = {key: payload[key] for key in (
-                    "runtime", "session_ref", "container_ref", "intent_id",
+                    "runtime", "session_ref", "container_ref", "intent_id", "session_namespace",
                 )}
                 payload["closed"] = True
             return payload
@@ -2082,7 +2093,7 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
             if payload.get("closed"):
                 path = "/internal/claude-wake/close"
                 payload = {key: payload[key] for key in (
-                    "runtime", "session_ref", "container_ref", "intent_id",
+                    "runtime", "session_ref", "container_ref", "intent_id", "session_namespace",
                 )}
             return http.post(path, json=payload)
 
@@ -2155,8 +2166,8 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
             assert storage._begin_relay_immediate == native_sqlite_begin
             publisher_thread.append(threading.get_ident())
             if new_state == "closed":
-                return common.close_claude_wake(session, scope["container_ref"])
-            return common.register_claude_wake(session, scope["container_ref"], idle=new_state == "idle")
+                return common.close_claude_wake(session)
+            return common.register_claude_wake(session, idle=new_state == "idle")
 
         try:
             with ThreadPoolExecutor(max_workers=2) as workers:
@@ -2301,6 +2312,7 @@ def test_expired_claim_rewakes_once_after_real_app_restart(
     from storage.vector_index import VectorIndexConfig
     from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
     from tests.test_claude_code_integration import _load_claude_hook
+    from tests.test_claude_wake_registration import _open_mailbox
 
     real_time = wake_registry_module.time
     real_monotonic = real_time.monotonic
@@ -2339,18 +2351,20 @@ def test_expired_claim_rewakes_once_after_real_app_restart(
         monkeypatch.setattr(common, "time", hook_time)
         monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", tmp_path / "wake")
         monkeypatch.setattr(common, "CLAUDE_WAKE_INTENTS_DIR", tmp_path / "wake" / "intents")
-        registration = {**PAYLOAD, "session_ref": "restart-target", "idle": True, "intent_id": "app-a"}
+        monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "hook-sessions")
+        profile = {"session_namespace": common.SESSION_NAMESPACE}
+        _open_mailbox(http_a, common, "restart-target", scope["container_ref"])
+        registration = {**_own_registration(common, "restart-target", True), "intent_id": "app-a"}
         assert common._write_wake_intent(registration)
         assert http_a.post("/internal/claude-wake/register", json=registration).status_code == 204
         relay = RelayService(http_a.app.state.pallium_service._storage)
         relay.turn(runtime="codex", session_ref="sender", **scope)
-        relay.turn(runtime="claude-code", session_ref="restart-target", **scope)
         sent = relay.send(
             sender_runtime="codex", sender_session_ref="sender",
             recipient="claude-code:restart-target", payload="persisted wake", **scope,
         )
         claimed = relay.turn(
-            runtime="claude-code", session_ref="restart-target", **scope,
+            runtime="claude-code", session_ref="restart-target", **scope, **profile,
         )["deliveries"][0]
         delivery = relay.message_status(message_id=sent["message_id"], **scope)["deliveries"][0]
         assert claimed["delivery_id"] == delivery["delivery_id"]
@@ -2399,10 +2413,9 @@ def test_expired_claim_rewakes_once_after_real_app_restart(
         states_before_ack: list[str] = []
         acknowledged_ids: list[str] = []
 
-        def register(session: object, container: object, *, idle: bool = False) -> bool:
+        def register(session: str, *, idle: bool = False) -> bool:
             registration = {
-                **PAYLOAD, "session_ref": session, "container_ref": container,
- "idle": idle, "intent_id": f"stop-{len(registrations)}",
+                **_own_registration(stop, session, idle), "intent_id": f"stop-{len(registrations)}",
             }
             registrations.append(registration)
             published = common._write_wake_intent(registration)
@@ -2625,6 +2638,7 @@ def test_rw007_stop_batches_recursive_stop_and_deterministic_recovery(
     from app.dependencies import build_router
     from core.relay import RelayService
     from tests.test_claude_code_integration import _load_claude_hook
+    from tests.test_claude_wake_registration import _open_mailbox
 
     scope = {
         "container_ref": PAYLOAD["container_ref"],
@@ -2640,14 +2654,9 @@ def test_rw007_stop_batches_recursive_stop_and_deterministic_recovery(
     relay = RelayService(client.app.state.pallium_service._storage)
     stop = _load_claude_hook("stop", monkeypatch)
     monkeypatch.setitem(stop.relay_turn.__globals__, "SESSIONS_DIR", tmp_path / "hook-sessions")
-    def register(session, container, **kwargs):
-        response = http.post("/internal/claude-wake/register", json={
-            **PAYLOAD,
-            "session_ref": session,
-            "container_ref": container,
-            "idle": kwargs.get("idle", False),
-        })
-        return response.status_code == 204
+    def register(session, **kwargs):
+        body = _own_registration(stop, session, kwargs.get("idle", False))
+        return http.post("/internal/claude-wake/register", json=body).status_code == 204
 
     def request(method, path, body, **_kwargs):
         response = http.request(method, path, json=body)
@@ -2743,7 +2752,7 @@ def test_rw007_stop_batches_recursive_stop_and_deterministic_recovery(
     monkeypatch.setattr(stop, "read_hook_input", lambda: normal)
 
     relay.turn(runtime="codex", session_ref="sender", **scope)
-    relay.turn(runtime="claude-code", session_ref="rw007", **scope)
+    _open_mailbox(http, sys.modules[stop.relay_turn.__module__], "rw007", scope["container_ref"])
     sent = [
         relay.send(
             sender_runtime="codex",
@@ -2818,7 +2827,7 @@ def test_rw007_stop_batches_recursive_stop_and_deterministic_recovery(
     ] == ["delivered"] * 5
     combined = first_output + final_output
     assert all(combined.count(payload) == 1 for payload in ("one", "two", "three", "four", "five"))
-    registration = registry._registrations[("claude-code", "rw007", scope["container_ref"])]
+    registration, = registry._registrations.values()
     assert registration.state == "idle" and registration.delivery_id is None
 
 
@@ -2838,6 +2847,7 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
     from app.dependencies import build_router, recover_expired_relay_wakes
     from core.relay import RelayService
     from tests.test_claude_code_integration import _load_claude_hook
+    from tests.test_claude_wake_registration import _open_mailbox
 
     clock = [datetime(2030, 9, 5, tzinfo=timezone.utc)]
 
@@ -2848,7 +2858,10 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
     monkeypatch.setattr(sqlite_relay, "_now", controlled_now)
     scope = {"container_ref": PAYLOAD["container_ref"]}
     registry = ClaudeWakeRegistry()
-    assert registry.register(**PAYLOAD, idle=False)
+    stop = _load_claude_hook("stop", monkeypatch)
+    hook_common = sys.modules[stop.relay_turn.__module__]
+    monkeypatch.setattr(hook_common, "SESSIONS_DIR", tmp_path / "hook-sessions")
+    profile = {"session_namespace": hook_common.SESSION_NAMESPACE}
     app = FastAPI()
     app.include_router(build_router(
         client.app.state.pallium_service,
@@ -2860,7 +2873,7 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
     relay = RelayService(store)
     with relay_admission_clock(store, expected_admissions=2):
         relay.turn(runtime="codex", session_ref="sender", **scope)
-        relay.turn(runtime="claude-code", session_ref=PAYLOAD["session_ref"], **scope)
+        _open_mailbox(http, hook_common, PAYLOAD["session_ref"], scope["container_ref"])
     sent = relay.send(
         sender_runtime="codex",
         sender_session_ref="sender",
@@ -2869,17 +2882,12 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
         **scope,
     )
     claimed = relay.turn(
-        runtime="claude-code", session_ref=PAYLOAD["session_ref"], **scope
+        runtime="claude-code", session_ref=PAYLOAD["session_ref"], **scope, **profile
     )["deliveries"][0]
     assert claimed["delivery_id"] == sent["deliveries"][0]["delivery_id"]
-    def register(session, container, **kwargs):
-        response = http.post("/internal/claude-wake/register", json={
-            **PAYLOAD,
-            "session_ref": session,
-            "container_ref": container,
-            "idle": kwargs.get("idle", False),
-        })
-        return response.status_code == 204
+    def register(session, **kwargs):
+        body = _own_registration(stop, session, kwargs.get("idle", False))
+        return http.post("/internal/claude-wake/register", json=body).status_code == 204
 
     phase, hook_requests, refusals, acknowledged_ids = ["initial-stop"], [], [], []
 
@@ -2909,8 +2917,6 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
             acknowledged_ids.append(delivery["delivery_id"])
         return acknowledged
 
-    stop = _load_claude_hook("stop", monkeypatch)
-    monkeypatch.setattr(sys.modules[stop.relay_turn.__module__], "SESSIONS_DIR", tmp_path / "hook-sessions")
     monkeypatch.setattr(sys.modules[stop.relay_turn.__module__], "STATE_DIR", tmp_path / "hook-state")
     monkeypatch.setattr(stop, "resolve_container_ref", lambda *_: scope["container_ref"])
     monkeypatch.setattr(stop, "derive_actor_ref", lambda *_: "local")
@@ -2986,7 +2992,7 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
             claimed["delivery_id"], claimed["state"], claimed["attempts"],
         )
         assert relay.pending_candidate(runtime="claude-code", session_ref=PAYLOAD["session_ref"],
-                                       delivery_id=claimed["delivery_id"], **scope) == {
+                                       delivery_id=claimed["delivery_id"], **scope, **profile) == {
             "delivery_id": claimed["delivery_id"], "recipient_endpoint_id": claimed["recipient_endpoint_id"],
             "state": "pending",
         }
@@ -3043,7 +3049,7 @@ def test_crash_after_claim_idle_stop_rewakes_actual_claude_hook_once(
     recover_expired_relay_wakes(relay, registry)
     assert transport_calls == []
     assert relay.turn(
-        runtime="claude-code", session_ref=PAYLOAD["session_ref"], **scope
+        runtime="claude-code", session_ref=PAYLOAD["session_ref"], **scope, **profile
     )["deliveries"] == []
 
     # An overtaken notice is still coordination, even with no remaining delivery.
@@ -3092,10 +3098,11 @@ def test_claude_empty_wake_notice_and_near_match_memory_boundaries(client, monke
         })
         relay_calls, memory_calls = [], []
 
-        def register(session, container, **kwargs):
-            response = http.post("/internal/claude-wake/register", json={
-                **PAYLOAD, "session_ref": session, "container_ref": container, "idle": kwargs.get("idle", False),
-            })
+        def register(session, **kwargs):
+            body = _own_registration(hook, session, kwargs.get("idle", False))
+            if body is None:
+                return False
+            response = http.post("/internal/claude-wake/register", json=body)
             assert response.status_code == 204
             return True
 
@@ -3472,6 +3479,7 @@ def test_ambiguous_stop_busy_leaves_lease_custody_until_newer_idle(
     from storage.vector_index import VectorIndexConfig
     from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
     from tests.test_claude_code_integration import _load_claude_hook
+    from tests.test_claude_wake_registration import _open_mailbox
 
     registry_time = SimpleNamespace(**vars(wake_registry_module.time))
     registry_time.monotonic = count(step=.001).__next__
@@ -3497,14 +3505,15 @@ def test_ambiguous_stop_busy_leaves_lease_custody_until_newer_idle(
         registry = http.app.state.claude_wake_registry
         relay = RelayService(http.app.state.pallium_service._storage)
         relay.turn(runtime="codex", session_ref="sender", **scope)
-        relay.turn(runtime="claude-code", session_ref=session, **scope)
+        stop = _load_claude_hook("stop", monkeypatch)
+        common = sys.modules["common"]
+        monkeypatch.setattr(common, "SESSIONS_DIR", tmp_path / "hook-sessions")
+        _open_mailbox(http, common, session, scope["container_ref"])
         sent = relay.send(
             sender_runtime="codex", sender_session_ref="sender",
             recipient=f"claude-code:{session}", payload="held busy", **scope,
         )
 
-        stop = _load_claude_hook("stop", monkeypatch)
-        common = sys.modules["common"]
         monkeypatch.setattr(common, "CLAUDE_WAKE_DIR", tmp_path / "wake")
         monkeypatch.setattr(common, "CLAUDE_WAKE_INTENTS_DIR", tmp_path / "wake" / "intents")
         monkeypatch.setitem(stop.relay_turn.__globals__, "SESSIONS_DIR", tmp_path / "hook-sessions")
@@ -3522,11 +3531,8 @@ def test_ambiguous_stop_busy_leaves_lease_custody_until_newer_idle(
             responses.append((registration["intent_id"], response.status_code))
             return response.status_code == 204
 
-        def register(session_ref, container, *, idle=False):
-            registration = {
-                **PAYLOAD, "session_ref": session_ref, "container_ref": container,
-                "idle": idle, "intent_id": f"stop-{len(intents)}",
-            }
+        def register(session_ref, *, idle=False):
+            registration = {**_own_registration(stop, session_ref, idle), "intent_id": f"stop-{len(intents)}"}
             intents.append(registration)
             assert common._write_wake_intent(registration)
             if not idle:
@@ -3550,7 +3556,7 @@ def test_ambiguous_stop_busy_leaves_lease_custody_until_newer_idle(
         assert [item["idle"] for item in intents] == [False, False]
         assert emitted == [] and acknowledged == []
         assert responses == []
-        scope_key = ("claude-code", session, scope["container_ref"])
+        scope_key = ("claude-code", session, scope["container_ref"], common.SESSION_NAMESPACE)
         assert registry._registrations.get(scope_key) is None
 
         # A later host-confirmed Stop is allowed to arm idle.
@@ -3569,6 +3575,7 @@ def test_ambiguous_stop_busy_leaves_lease_custody_until_newer_idle(
         delivery = relay.message_status(message_id=sent["message_id"], **scope)["deliveries"][0]
         assert (delivery["state"], delivery["attempts"]) == ("claimed", 1)
         clock[0] += timedelta(seconds=61)
-        recovered = relay.turn(runtime="claude-code", session_ref=session, **scope)["deliveries"]
+        recovered = relay.turn(runtime="claude-code", session_ref=session, **scope,
+                               session_namespace=common.SESSION_NAMESPACE)["deliveries"]
         assert [item["delivery_id"] for item in recovered] == [delivery["delivery_id"]]
         assert recovered[0]["attempts"] == 2

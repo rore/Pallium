@@ -886,7 +886,21 @@ class RelayPendingCandidateResponse(BaseModel):
     recipient_endpoint_id: str
 
 
-class RelayTurnRequest(BaseModel):
+class RelayCaller(BaseModel):
+    session_namespace: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        description="Hash of the host profile the session runs in, set by the integration. The session is then found by identity, whatever project it works in.",
+    )
+
+    @model_serializer(mode="wrap")
+    def serialize_caller(self, serialize):
+        data = serialize(self)
+        if self.session_namespace is None:
+            data.pop("session_namespace", None)
+        return data
+
+
+class RelayTurnRequest(RelayCaller):
     runtime: RelayRuntime
     session_ref: str = Field(min_length=1, max_length=255)
     container_ref: str = Field(min_length=1, max_length=512)
@@ -912,7 +926,7 @@ class RelayTurnRequest(BaseModel):
     previous_scope_generation: int | None = Field(default=None, ge=0)
     claude_turn_admission: Literal["none"] | None = Field(
         default=None,
-        description="Claude Stop hooks with a confirmed idle registration opt out of the post-turn busy stamp.",
+        description="Claude Stop hooks with a confirmed idle registration, and tools, opt out of the post-turn busy stamp.",
     )
 
     @model_validator(mode="before")
@@ -949,7 +963,7 @@ class RelayTurnRequest(BaseModel):
         return self
 
 
-class RelaySessionMutationRequest(BaseModel):
+class RelaySessionMutationRequest(RelayCaller):
     runtime: RelayRuntime
     session_ref: str = Field(min_length=1, max_length=255)
     container_ref: str = Field(min_length=1, max_length=512)
@@ -1019,7 +1033,7 @@ class RelaySessionNameRequest(RelaySessionMutationRequest):
     replace_existing: bool = False
 
 
-class RelaySendRequest(BaseModel):
+class RelaySendRequest(RelayCaller):
     sender_runtime: RelayRuntime
     sender_session_ref: str = Field(min_length=1, max_length=255)
     recipient: str = Field(min_length=1, max_length=320)

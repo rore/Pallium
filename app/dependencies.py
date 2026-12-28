@@ -693,19 +693,23 @@ def dispatch_relay_wake(
     target_scope = {"container_ref": container_ref}
     target_result = {**result, "recipient": f"{runtime}:{session_ref}"}
     if runtime == "claude-code":
-        if not registry.consumer_enrolled(session_ref, container_ref):
+        endpoint_id = delivery.get("recipient_endpoint_id")
+
+        def on_unreachable(attempt_started_at):
+            try:
+                scope = relay_service.session_scope_by_endpoint(endpoint_id)
+            except (RelayNotFoundError, ValueError):
+                return
+            relay_service.mark_unreachable(**scope, attempt_started_at=attempt_started_at)
+
+        if not registry.consumer_enrolled(session_ref, container_ref, endpoint_id):
             registry.signal_reconcile()  # Reads mail for every idle session: never for a direct signal.
         schedule_claude_relay_wake(
             target_result,
             target_scope,
             registry=registry,
             relay_service=relay_service,
-            on_unreachable=lambda attempt_started_at: relay_service.mark_unreachable(
-                runtime="claude-code",
-                session_ref=session_ref,
-                container_ref=container_ref,
-                attempt_started_at=attempt_started_at,
-            ),
+            on_unreachable=on_unreachable,
             trace_callback=trace_callback,
         )
     elif runtime == "codex":
@@ -752,7 +756,7 @@ def recover_expired_relay_wakes(
     for candidate in relay_service.wake_candidates(include_coalesced=True):
         try:
             enrolled = candidate["recipient_runtime"] == "claude-code" and registry.consumer_enrolled(
-                candidate["recipient_session_ref"], candidate["container_ref"],
+                candidate["recipient_session_ref"], candidate["container_ref"], candidate["recipient_endpoint_id"],
             )
             if enrolled and candidate["recipient_endpoint_id"] in signaled:
                 continue  # One hint covers everything due for this session.
@@ -867,11 +871,7 @@ def build_router(
             runtime, session_ref, container_ref,
         )):
             return
-        candidate = relay_service.pending_candidate(
-            runtime=runtime,
-            session_ref=live_scope["session_ref"],
-            container_ref=live_scope["container_ref"],
-        )
+        candidate = relay_service.pending_candidate(**live_scope)
         if candidate is not None:
             _relay_wake_dispatch(
                 {
@@ -926,13 +926,12 @@ def build_router(
             return None
         delivery_id = request.get("wake_delivery_id")
         session_ref = request.get("session_ref")
-        container_ref = request.get("container_ref")
+        # The mail names its mailbox. The request names the project the session works in.
         return next(
             (
                 reservation for reservation in codex_registry.reservations_if_usable()
                 if reservation.delivery_id == delivery_id
                 and reservation.session_ref == session_ref
-                and reservation.container_ref == container_ref
             ),
             None,
         )
@@ -945,6 +944,9 @@ def build_router(
         session_ref = request.get("session_ref")
         if not isinstance(session_ref, str) or not session_ref:
             return
+        session = result.get("session") if isinstance(result, dict) else None
+        session = session if isinstance(session, dict) else {}
+        container_ref = session.get("container_ref") or request.get("container_ref", "")
         if request.get("runtime") == "codex":
             wake_delivery_id = request.get("wake_delivery_id")
             # Persistent exact claims already commit their generation with the delivery.
@@ -952,7 +954,7 @@ def build_router(
                 correlate_codex_relay_wake_claim(
                     wake_delivery_id,
                     session_ref,
-                    request.get("container_ref", ""),
+                    container_ref,
                     result,
                     reservation,
                     registry=codex_registry,
@@ -965,7 +967,8 @@ def build_router(
             registry.mark_busy(
                 runtime="claude-code",
                 session_ref=session_ref,
-                container_ref=request.get("container_ref", ""),
+                container_ref=container_ref,
+                endpoint_id=session.get("endpoint_id"),
             )
 
     return create_router(
