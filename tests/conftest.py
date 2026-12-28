@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+import gc
 from itertools import count
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -16,6 +18,31 @@ from fastapi.testclient import TestClient
 from app.config import AppConfig, SemanticPackageConfig
 from app.main import create_app
 from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
+
+
+class _FullCollectionsBetweenTests:
+    """A full collection walks every live object of the worker: seconds, late in a hosted run.
+
+    Started inside a test it stops a Relay request past its deadline, so none starts there.
+    """
+
+    def __init__(self):
+        self.started = count(1)
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(self):
+        if next(self.started) % 50 == 0:  # Bounds what waits to be freed at what 50 tests leave behind.
+            gc.collect()
+        return (yield)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Only the hosted suites run long enough to need this, and only these versions were measured.
+    if os.environ.get("GITHUB_ACTIONS") == "true" and sys.version_info[:2] in ((3, 12), (3, 13)):
+        native = gc.get_threshold()
+        gc.set_threshold(*native[:2], 2**31 - 1)
+        config.add_cleanup(lambda: gc.set_threshold(*native))
+        config.pluginmanager.register(_FullCollectionsBetweenTests())
 
 
 @pytest.fixture()
