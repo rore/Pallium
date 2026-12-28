@@ -11,7 +11,7 @@ The reservation the service keeps for a wake it granted to a Claude chat.
 The consumer path of attempt in core/claude_wake.py, take_claude_consumer_wake in app/claude_wake.py, tests in tests/test_claude_wake_consumer.py, and this Work Record.
 
 **Constraints:**
-A wake whose mail is unread or claimed keeps blocking, and so does a wake that belongs to another window. The same request never gets different mail. No new timer, retry, poll, stored field, hook change or change inside Claude Code.
+A wake whose mail is unread or claimed keeps blocking, and so does a wake that belongs to another window. The same request never gets different mail. No new timer, retry, poll, hook change or change inside Claude Code. One new stored field: the enrollment that a reservation belongs to.
 
 **Completion criteria:**
 Once the mail of an unconfirmed wake is delivered or expired, the next request from the same window gets the next mail exactly once, also after a service restart, and the required checks pass.
@@ -20,7 +20,7 @@ Once the mail of an unconfirmed wake is delivered or expired, the next request f
 {"source": "roadmap/features/harden-relay-wake-reliability.md", "outcome": "An idle Claude chat still wakes for new mail after an earlier wake whose turn no hook confirmed.", "scope": "The consumer path of attempt in core/claude_wake.py, take_claude_consumer_wake in app/claude_wake.py, tests in tests/test_claude_wake_consumer.py, and this Work Record.", "constraints": "A wake whose mail is unread or claimed keeps blocking, and so does a wake that belongs to another window. The same request never gets different mail. No new timer, retry, poll, stored field, hook change or change inside Claude Code.", "completion_criteria": "Once the mail of an unconfirmed wake is delivered or expired, the next request from the same window gets the next mail exactly once, also after a service restart, and the required checks pass."}
 
 **Behavior changes:**
-[]
+[{"target": "task-context.constraints", "classification": "requirement-change", "before": "A wake whose mail is unread or claimed keeps blocking, and so does a wake that belongs to another window. The same request never gets different mail. No new timer, retry, poll, stored field, hook change or change inside Claude Code.", "after": "A wake whose mail is unread or claimed keeps blocking, and so does a wake that belongs to another window. The same request never gets different mail. No new timer, retry, poll, hook change or change inside Claude Code. One new stored field: the enrollment that a reservation belongs to.", "reason": "Review showed that a repeated request must be tied to the enrollment that got the wake. Two versions derived this from existing fields, and each could give a wake to the wrong window or lose a valid repeat.", "impact": "The state file gets one more top-level key. Earlier versions ignore it, so a rollback still loads. A wake that was reserved before the update has no saved enrollment, so its exact request is not answered again. It stays reserved and its mail stays unread, never given to another window.", "alternatives": "Encoding the enrollment in the saved order was tried twice and rejected in review.", "authority": {"scope": "task", "name": "task-owner"}, "approval": {"by": "user", "reference": "Owner's answer on 2026-12-28 to the question whether to add this field", "verbatim": "i approve whatever is needed for fixing reliability issues, no need to ask again and again"}}]
 
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:harden-relay-wake-reliability"}],"pull_requests":[]}
@@ -50,15 +50,23 @@ When the same window asks for newer mail, look up the message of the reserved wa
 - Other behaviour → all consumer and mailbox move tests.
 
 **Plan review:**
-The first version was held in review: a delayed request of a copy from before a reload could take the next mail and block the reloaded copy. The second version was held too: after a contact, a newer window could be given the grant of the window before it. The third version read the saved order for this check, which was wrong for the highest possible wake number. This version saves the enrollment with the reservation instead, and still needs review.
+Agent technical review: independent architect, 2026-12-28. The first version was held: a delayed request of a copy from before a reload could take the next mail and block the reloaded copy. The second version was held too: after a contact, a newer window could be given the grant of the window before it. The third version read the saved order for this check, which was wrong for the highest possible wake number. This version saves the enrollment with the reservation instead, and passed.
 
 **Approvals:**
 No High-risk approval required.
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: independent architect, PASS on 2026-12-28 for wakes granted by this version (11 of 11 cases). They include the highest possible wake number, reloads, and a newer window on the same connection.
+
+Reviewed revision: 9094af4b04e45e1793c9fd14993d5162baa0f599. After it, only this record changed and main was merged.
+
+Verification adequacy: the tests drive the real wake code of the service and of Claude, with service restarts and damaged state files.
 
 ## Changed expectation
 
@@ -72,6 +80,10 @@ No High-risk approval required.
 - The six reload cases fail on the first version of this change and pass now.
 - The newer-window cases fail on the second version and pass now.
 - The consumer and mailbox move tests pass (480 passed).
+
+## Rollout
+
+Update only when no wake is reserved. A wake reserved by an earlier version has no saved enrollment, so a repeat of its request is refused. Nothing is migrated or released by force.
 
 ## Not covered
 
