@@ -5,7 +5,7 @@ import itertools
 import sys
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import anyio
@@ -14,6 +14,7 @@ import pytest
 
 from app.config import AppConfig
 from app.main import create_app
+from storage.sqlite_schema import RelayMessageRecord
 from storage.vector_index import VectorIndexConfig
 from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
 
@@ -1252,6 +1253,12 @@ def test_activation_projection_uses_tracked_relay_runner_after_admission(
                 runner_calls.append(operation)
                 return await codex_runner(operation)
             kwargs["relay_wake_runner"] = observed_codex_runner
+        read_runner = kwargs["relay_read_runner"]
+
+        async def observed_read_runner(operation):
+            runner_calls.append(operation)
+            return await read_runner(operation)
+        kwargs["relay_read_runner"] = observed_read_runner
 
         def observed_admission(*args):
             events.append("admission")
@@ -2069,6 +2076,85 @@ def test_closed_loop_cleanup_drains_before_storage_close_on_callback_entry_asser
     assert drain_entry_worker_finished == [False]
     assert close_observations
     assert all(drained and finished for drained, finished in close_observations)
+
+
+@pytest.mark.parametrize("blocked", ["turns", "expired status"])
+def test_reads_finish_while_writes_wait_for_a_stuck_writer(tmp_path, monkeypatch, blocked) -> None:
+    """Writes that wait for the lock must not take every worker from requests that only read."""
+    monkeypatch.setattr("app.mcp.server.create_server", lambda **_: (_ for _ in ()).throw(ImportError()))
+    app = create_app(AppConfig(
+        storage_backend="sqlite",
+        sqlite_url=f"sqlite:///{tmp_path / 'main.db'}",
+        relay_sqlite_url=f"sqlite:///{tmp_path / 'relay.db'}",
+        default_use_case="demo_agent_memory",
+        semantic_packages=DEMO_SEMANTIC_PACKAGES,
+        vector_index=VectorIndexConfig(enabled=False),
+    ))
+    storage = app.state.pallium_service._storage
+    # The writers then wait until the test lets go, instead of giving up first.
+    monkeypatch.setattr(type(storage), "_RELAY_IMMEDIATE_ACQUISITION_SECONDS", 30)
+    scope = {"container_ref": "git:example.test/reads-beside-a-writer"}
+    waiting, all_waiting = [], threading.Event()
+    begin = type(storage)._begin_relay_immediate
+
+    def counted(self):
+        waiting.append(True)
+        if len(waiting) >= (4 if blocked == "turns" else 2):
+            all_waiting.set()
+        return begin(self)
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=app)
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=transport, base_url="http://test",
+        ) as client:
+            async def turn(session_ref):
+                response = await client.post(
+                    "/relay/turn", json={"runtime": "opencode", "session_ref": session_ref, **scope})
+                assert response.status_code == 200, response.text
+
+            async def send(payload):
+                sent = await client.post("/relay/messages", json={
+                    "sender_runtime": "opencode", "sender_session_ref": "a",
+                    "recipient": "opencode:b", "payload": payload, **scope})
+                assert sent.status_code == 200, sent.text
+                return sent.json()["message_id"]
+
+            async def expired_status():
+                response = await client.get(f"/relay/messages/{expired}", params=scope)
+                assert response.status_code == 200, response.text
+                assert [item["state"] for item in response.json()["deliveries"]] == ["expired"]
+
+            await turn("a")
+            await turn("b")
+            message, expired = f"/relay/messages/{await send('hello')}", await send("old")
+            with storage._relay_session_factory.begin() as db:
+                db.get(RelayMessageRecord, expired).expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            session = {"runtime": "opencode", "session_ref": "b", **scope}
+            reference = {"scope_ref": "example:work", "local_ref": "item-1"}
+            monkeypatch.setattr(type(storage), "_begin_relay_immediate", counted)
+            storage._relay_writer_lock.acquire()
+            writes = []
+            try:
+                writes = [asyncio.create_task(turn("a") if blocked == "turns" else expired_status())
+                          for _ in range(8 if blocked == "turns" else 2)]
+                assert await asyncio.to_thread(all_waiting.wait, 10)
+                for url, params in (
+                    ("/relay/sessions", scope), (message, scope), (f"{message}/trace", {}),
+                    ("/relay/pending-candidate", session), ("/relay/sessions/work-refs", session),
+                    ("/relay/work-refs/participants", reference),
+                ):
+                    read = await asyncio.wait_for(client.get(url, params=params), 10)
+                    assert read.status_code == 200, read.text
+                counts = await asyncio.wait_for(client.post(
+                    "/relay/work-refs/participant-counts", json={"references": [reference]}), 10)
+                assert counts.status_code == 200, counts.text
+                assert not any(write.done() for write in writes)
+            finally:
+                storage._relay_writer_lock.release()
+                await asyncio.gather(*writes)
+
+    asyncio.run(exercise())
 
 
 def test_capacity_limiter_reserves_released_token_for_waiting_borrower() -> None:

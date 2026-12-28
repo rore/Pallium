@@ -233,6 +233,8 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                 close_resources()
             raise
     relay_limiter = anyio.CapacityLimiter(4)
+    # Reads need no write lock. Writes that wait for it must not take their workers.
+    relay_read_limiter = anyio.CapacityLimiter(2)
     wake_admission_limiter = anyio.CapacityLimiter(3)
     diagnostic_limiter = anyio.CapacityLimiter(2)
     operations = threading.Condition()
@@ -292,6 +294,9 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                         admission_limiter.release_on_behalf_of(borrower)
     async def run_relay_operation(operation):
         return await run_operation(operation, relay_limiter)
+
+    async def run_relay_read_operation(operation):
+        return await run_operation(operation, relay_read_limiter)
 
     async def run_wake_relay_operation(operation):
         return await run_operation(operation, relay_limiter, wake_admission_limiter)
@@ -878,6 +883,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             codex_wake_registry=codex_wake_registry,
             relay_runner=run_relay_operation,
             relay_wake_runner=run_wake_relay_operation,
+            relay_read_runner=run_relay_read_operation,
             diagnostic_runner=run_diagnostic_operation,
             relay_trace_enqueue=(
                 (lambda writer, event: relay_trace_writer.enqueue(writer, event))
