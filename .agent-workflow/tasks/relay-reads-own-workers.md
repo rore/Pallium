@@ -8,16 +8,16 @@ Relay requests that only read are answered at once while a Relay write is stuck.
 The worker threads that serve Relay requests.
 
 **Scope:**
-The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.
+The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, a read-only option for message status in core/relay.py and storage/sqlite_relay.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.
 
 **Constraints:**
-No change to the write lock, its time limits, claims, acknowledgements, wake admission, storage or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.
+No change to the write lock, its time limits, claims, acknowledgements, wake admission, stored data or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.
 
 **Completion criteria:**
 All seven read-only Relay routes answer while every ordinary Relay worker waits for the write lock, and the required checks pass.
 
 **Requirement baseline:**
-{"source": "roadmap/features/harden-relay-wake-reliability.md", "outcome": "Relay requests that only read are answered at once while a Relay write is stuck.", "scope": "The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.", "constraints": "No change to the write lock, its time limits, claims, acknowledgements, wake admission, storage or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.", "completion_criteria": "All seven read-only Relay routes answer while every ordinary Relay worker waits for the write lock, and the required checks pass."}
+{"source": "roadmap/features/harden-relay-wake-reliability.md", "outcome": "Relay requests that only read are answered at once while a Relay write is stuck.", "scope": "The worker limits in app/main.py, one parameter in app/dependencies.py, the read-only Relay routes in api/routes.py, a read-only option for message status in core/relay.py and storage/sqlite_relay.py, tests in tests/test_relay_capacity_isolation.py, and this Work Record.", "constraints": "No change to the write lock, its time limits, claims, acknowledgements, wake admission, stored data or response contents. Work that follows a write keeps its current workers. No existing assertion is relaxed.", "completion_criteria": "All seven read-only Relay routes answer while every ordinary Relay worker waits for the write lock, and the required checks pass."}
 
 **Behavior changes:**
 []
@@ -36,13 +36,13 @@ A small change, but it decides which worker serves each Relay read.
 Relay reads and writes share four workers. Reads use a database snapshot and do not need the write lock. When one write is stuck, up to four other writes wait for the lock, and each keeps its worker while it waits. A read then waits for a free worker, although nothing blocks the read itself.
 
 **Material assumptions:**
-Two workers are enough for reads. In the measurement below a read took about 5 ms. A status request for an expired message also tidies up that message. That part still needs the write lock and can hold a read worker for its usual limit of 0.45 s.
+Two workers are enough for reads. In the measurement below a read took about 5 ms. Together with the four ordinary workers, up to six Relay operations can now run at once.
 
 **Plan:**
-Give read-only Relay routes, and the activation lookup that completes their answer, a separate limit of two workers. Leave all other work where it is.
+Give read-only Relay routes, and the activation lookup that completes their answer, a separate limit of two workers. Leave all other work where it is. A status request for an expired message must also settle that message, which needs the write lock. The read worker only finds that out. The settling then runs on the ordinary workers, as before.
 
 **Verification plan:**
-- Reads during a stuck write → a test holds the lock, fills the ordinary workers with waiting writes, and calls all seven routes.
+- Reads during a stuck write → a test holds the lock, fills the ordinary workers with waiting writes, and calls all seven routes. A second case does the same while two status requests for an expired message wait to settle it.
 - Effect under load → compare read times with and without the change on a private service with one stuck write.
 - Other behavior → the Relay and worker tests, then the normal hosted checks.
 
@@ -66,7 +66,7 @@ A private service with six sessions that send, take and acknowledge messages, an
 | Before | 467 ms | 984 ms |
 | After | 5 ms | 13 ms |
 
-The new test fails without the route change. One existing test counts the operations given to each worker group. It now also counts the new group, and its expected numbers are unchanged.
+The new test fails without the route change. Its second case also fails on the first version of this change, where two expired status requests could take both read workers. One existing test counts the operations given to each worker group. It now also counts the new group, and its expected numbers are unchanged.
 
 ## Not covered
 

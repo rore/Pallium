@@ -3251,7 +3251,9 @@ class SQLiteRelayMixin:
         offset: int | None = None,
         page_size: int | None = None,
         now: datetime | None = None,
-    ) -> dict[str, Any]:
+        read_only: bool = False,
+    ) -> dict[str, Any] | None:
+        """With `read_only`, None means the message has expired and the writer must settle it."""
         current = _now(now)
         with self._relay_session_factory() as db:
             # Pin message, delivery and endpoint reads to one WAL snapshot.
@@ -3265,6 +3267,8 @@ class SQLiteRelayMixin:
                     payload_offset=offset or 0,
                     payload_limit=page_size,
                 )
+        if read_only:
+            return None
         # Expiry cleanup needs a fresh writer transaction and identity map.
         with self._begin_relay_immediate() as db:
             message = db.get(RelayMessageRecord, message_id)

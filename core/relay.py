@@ -985,7 +985,8 @@ class RelayService:
         container_ref: str,
         offset: int | None = None,
         page_size: int | None = None,
-    ) -> dict[str, Any]:
+        read_only: bool = False,
+    ) -> dict[str, Any] | None:
         container = self._scope(container_ref)
         if offset is not None and offset < 0:
             raise ValueError("offset must be >= 0")
@@ -998,6 +999,7 @@ class RelayService:
             offset=(offset or 0) if paged else None,
             page_size=(page_size or RELAY_MESSAGE_PAGE_DEFAULT_CHARS) if paged else None,
             now=datetime.now(timezone.utc),
+            **({"read_only": True} if read_only else {}),
         )
 
     def acknowledge(

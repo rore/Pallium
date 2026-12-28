@@ -1279,16 +1279,20 @@ def create_router(
         offset: int | None = Query(default=None, ge=0),
         page_size: int | None = Query(default=None, ge=1, le=RELAY_MESSAGE_MAX_CHARS),
     ):
-        return await _with_relay_activation(await _relay_call(
-            "message_status",
-            lambda: _relay().message_status(
+        def status(**options):
+            return lambda: _relay().message_status(
                 message_id=message_id,
                 container_ref=container_ref,
                 offset=offset,
                 page_size=page_size,
-            ),
-            read=True,  # An expired message is also tidied up here, with the usual bounded lock wait.
-        ), read=True)
+                **options,
+            )
+
+        result = await _relay_call("message_status", status(read_only=True), read=True)
+        if result is None:  # Expired: settling it needs the write lock, so it leaves the read workers.
+            result = await _relay_call("message_status", status())
+        return await _with_relay_activation(result, read=True)
+
     @router.get(
         "/relay/messages/{message_id:path}/trace",
         response_model=RelayDeliveryTraceResponse,
