@@ -1443,6 +1443,11 @@ class ClaudeWakeRegistry:
         if frames:
             # Older strict readers ignore unknown top-level keys, so rollback still loads.
             payload["frame_ids"] = frames
+            # Kept while an enrollment is only interrupted, so it can ask again once it is back.
+            takers = {item.delivery_id: item.frame_consumer for item in registrations.values()
+                      if item.delivery_id in frames and item.frame_consumer is not None}
+            if takers:
+                payload["frame_consumers"] = takers
         live = self._consumers if consumers is None else consumers
         if live:
             names = {(item.session_ref, item.socket_path): name for name, item in live.items()}
@@ -1454,11 +1459,6 @@ class ClaudeWakeRegistry:
             live = {name: item for name, item in live.items() if name in matched}
         if live:
             payload["consumers"] = {name: asdict(item) for name, item in live.items()}
-            # Only an enrollment that still exists can ask again. The mailbox repair tool refuses keys it does not know.
-            takers = {item.delivery_id: item.frame_consumer for item in registrations.values()
-                      if item.delivery_id in frames and item.frame_consumer in live}
-            if takers:
-                payload["frame_consumers"] = takers
         if not self._atomic_write(self._canonical, payload):
             return False
         gone = self._consumers.keys() - live.keys()

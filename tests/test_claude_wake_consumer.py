@@ -850,8 +850,7 @@ def repairable(h):
     """The mailbox repair tool can read the saved state."""
     from app.tools.relay_endpoint_repair import _claude_store
 
-    saved = json.loads(h.registry._canonical.read_text(encoding="utf-8"))
-    return set(saved) == {"version", "registrations", "frame_ids"} and _claude_store(h.registry._canonical)[1] is not None
+    return _claude_store(h.registry._canonical)[1] is not None
 
 
 @pytest.mark.parametrize("reopened", [False, True])
@@ -862,7 +861,7 @@ def test_leave_returns_to_the_peer_path_and_keeps_an_outstanding_frame(h, reopen
     assert h.leave().status_code == 200
     assert not h.signal().parent.exists() and h.row().frame_id == FRAME
     assert h.take(OTHER).status_code == 409 and h.registry._consumers == {}
-    assert repairable(h)
+    assert repairable(h) and "frame_consumers" not in json.loads(h.registry._canonical.read_text(encoding="utf-8"))
     if reopened:
         reopen(h)
     h.session_start()
@@ -870,13 +869,26 @@ def test_leave_returns_to_the_peer_path_and_keeps_an_outstanding_frame(h, reopen
     assert h.taken() is None and h.taken(OTHER) is None and h.row().frame_id == FRAME, "the fence stays"
 
 
-def test_a_window_that_runs_on_without_the_mod_leaves_a_file_that_the_repair_tool_reads(h, monkeypatch):
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("cause", ["no signal file", "another enrollment"])
+def test_an_enrollment_that_was_only_interrupted_can_still_repeat_its_wake(h, monkeypatch, cause, reopened):
     h.session_start()
-    h.send()
-    assert h.taken()
-    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", CRED["socket_path"] + "-second")
-    h.session_start(marker=None)
-    assert h.registry._consumers == {} and h.row().frame_id == FRAME and repairable(h)
+    delivery, frame = h.send(), ordered(1, 1)
+    assert h.taken(frame) == delivery
+    if cause == "no signal file":
+        with monkeypatch.context() as patch:
+            patch.setattr(h.registry, "_create_signal", lambda _name: False)
+            h.session_start()
+        assert h.registry._consumers == {} and repairable(h)
+    else:
+        h.session_start(key=NEWER)
+        assert h.taken(frame, NEWER) is None and h.taken(ordered(1, 2), NEWER) is None
+    assert consumer_id(KEY) not in h.registry._consumers
+    if reopened:
+        reopen(h)
+    h.session_start()
+    assert h.taken(ordered(1, 2)) is None and h.taken(frame) == delivery, "the same wake, never other mail"
+    assert h.row().frame_id == frame and h.woken_prompt(frame).count(delivery) == 1
 
 
 @pytest.mark.parametrize("reopened", [False, True])
