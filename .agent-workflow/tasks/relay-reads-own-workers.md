@@ -68,7 +68,18 @@ A private service with six sessions that send, take and acknowledge messages, an
 
 The new test fails without the route change. Its second case also fails on the first version of this change, where two expired status requests could take both read workers. One existing test counts the operations given to each worker group. It now also counts the new group, and its expected numbers are unchanged.
 
+## Proposed requirement change
+
+Not approved yet. It must be settled before this is published.
+
+- **Before:** At most four Relay storage operations run at once (`docs/context/operations.md`).
+- **After:** At most four ordinary Relay operations and two read-only ones run at once. At most three of the ordinary ones are wake work, as before.
+- **Impact:** Up to six Relay operations can run at once. The two extra ones never wait for the write lock.
+- **Alternative:** Keep four in total and reserve one or two of them for reads. That leaves fewer workers for writes and wake work.
+
 ## Not covered
+
+- The number of read requests that can queue for a worker is not limited.
 
 - Other writes are still refused after 0.45 s while a write is stuck. This change does not affect that.
 - Why a write or the whole service gets stuck is a separate question.
