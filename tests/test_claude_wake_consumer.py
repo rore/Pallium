@@ -445,6 +445,9 @@ def test_an_uncertain_wake_keeps_its_fence_against_every_newer_frame(h, held):
     delivery = h.send()
     assert h.taken(held) == delivery
     reopen(h)
+    reserved = h.row()
+    refused(h, ordered(1, 2), OTHER)
+    assert h.taken(ordered(2, 1)) is None and h.row() == reserved, "its first contact is saved, the wake stays"
     refused(h, ordered(1, 2), ordered(2, 1), OTHER)
     assert h.taken(held) == delivery and h.row().frame_id == held, "an exact repeat still gets its answer"
 
@@ -1998,8 +2001,9 @@ def test_a_contact_leaves_a_live_reservation_alone_and_counts_once_it_is_settled
     assert reloaded.post(reloaded.stale) == first
     if reopened:
         reopen(h)
+    reserved = h.row()
+    assert reloaded.contact() == [] and h.row() == reserved, "the old copy may still have submitted it"
     before = saved(h)
-    assert reloaded.contact() == [] and saved(h) == before, "the old copy may still have submitted it"
     assert reloaded.post(reloaded.stale) == first and saved(h) == before, "an exact repeat keeps its answer"
     assert h.woken_prompt(reloaded.stale["frame_id"]).count(first) == 1
     [again] = reloaded.requests(reloaded.changed(h.signal(reloaded.key)))
@@ -2009,6 +2013,63 @@ def test_a_contact_leaves_a_live_reservation_alone_and_counts_once_it_is_settled
     [again] = reloaded.requests(reloaded.changed(h.signal(reloaded.key)))
     [text] = reloaded.contact()
     assert h.woken_prompt(text[-33:-1]).count(second) == 1 and h.deliveries() == [("delivered", 1, A)] * 2
+
+
+def read_by_tool(h):
+    """The mail is read and confirmed, but no hook says which wake it was."""
+    scope = {"runtime": "claude-code", "session_ref": SID, "container_ref": A, "session_namespace": h.common["SESSION_NAMESPACE"]}
+    [item] = h.http.post("/relay/turn", json={**scope, "max_chars": 4000, "max_messages": 1}).json()["deliveries"]
+    assert h.http.post("/relay/deliveries/ack", json={
+        "delivery_id": item["delivery_id"], "claim_token": item["claim_token"], "container_ref": A}).status_code == 200
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("contact", ["before_read", "after_read", "during_older_take"])
+def test_an_older_copy_never_takes_the_place_of_a_read_wake_after_the_newer_ones_contact(h, monkeypatch, contact, reopened):
+    h.session_start()
+    h.send()
+    assert h.taken(ordered(1, 1)), "granted to the old copy, and no hook confirms it"
+    if contact == "before_read":
+        assert h.taken(ordered(2, 1)) is None
+    read_by_tool(h)
+    if contact == "after_read":
+        assert h.taken(ordered(2, 1)) is None
+    if contact == "during_older_take":
+        real, sent = h.registry.authenticate_consumer, []
+
+        def overtaken(*args):
+            owner = real(*args)
+            monkeypatch.setattr(h.registry, "authenticate_consumer", real)
+            assert h.taken(ordered(2, 1)) is None
+            sent.append(h.send())
+            return owner
+
+        monkeypatch.setattr(h.registry, "authenticate_consumer", overtaken)
+    else:
+        sent = [h.send()]
+    if reopened and contact != "during_older_take":
+        reopen(h)
+    assert h.taken(ordered(1, 2)) is None and h.row().frame_id == ordered(1, 1)
+    if reopened:
+        reopen(h)
+    assert h.taken(ordered(2, 1)) == sent[0] and h.woken_prompt(ordered(2, 1)).count(sent[0]) == 1
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_a_late_prompt_of_a_read_wake_costs_one_empty_turn_and_no_mail(h, reopened):
+    h.session_start()
+    h.send()
+    assert h.taken(ordered(1, 1))
+    read_by_tool(h)
+    second = h.send()
+    if reopened:
+        reopen(h)
+    assert h.taken(ordered(1, 2)) == second
+    assert h.woken_prompt(ordered(1, 1)).count(second) == 1 and h.row().frame_id == ordered(1, 2)
+    assert h.woken_prompt(ordered(1, 2)).count(second) == 0 and h.row().frame_id is None
+    third = h.send()
+    assert h.taken(ordered(1, 3)) == third and h.woken_prompt(ordered(1, 3)).count(third) == 1
+    assert h.deliveries() == [("delivered", 1, A)] * 3
 
 
 def test_an_older_take_overtaken_by_the_first_contact_reserves_nothing(h, reloaded, monkeypatch):

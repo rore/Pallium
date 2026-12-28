@@ -631,7 +631,8 @@ class ClaudeWakeRegistry:
             ):
                 return ActivationAttemptResult("deferred", "not_eligible")
             # Only the take response was lost: the enrollment that got this frame asks again.
-            repeated = consumer is not None and self._consumers[consumer[0]].frame_id == consumer[1] and registration.state == "wake_inflight" and (
+            # A newer copy's contact can have raised the enrollment's order since, so the row decides.
+            repeated = consumer is not None and self._consumers[consumer[0]].frame_id is not None and registration.state == "wake_inflight" and (
                 registration.delivery_id, registration.frame_id, registration.frame_socket,
                 registration.frame_endpoint, registration.frame_generation,
             ) == (delivery_id, consumer[1], registration.socket_path, recipient_endpoint_id, recipient_scope_generation)
@@ -849,7 +850,7 @@ class ClaudeWakeRegistry:
 
         Each scope comes with the delivery it already holds under this frame, if any.
         The first take from a reloaded copy also rules out every frame of the copies before
-        it, even when there is no mail yet. A live reservation keeps its frame instead.
+        it, even when there is no mail yet. A live reservation keeps its frame, which only repeats.
         """
         with self._lock:
             consumer = self._consumers.get(name)
@@ -858,13 +859,11 @@ class ClaudeWakeRegistry:
             ):
                 return None
             scopes: dict[tuple[str, ...], str | None] = {}
-            reserved = False
             for row in self._registrations.values():
                 if row.session_ref == consumer.session_ref and self._consumer_of(row) == name:
-                    held = row.state == "wake_inflight"
-                    reserved = reserved or held
-                    scopes[_key_of(row)] = row.delivery_id if held and frame_id and row.frame_id == frame_id else None
-            if op == "take" and not reserved and _ORDERED_FRAME_RE.fullmatch(frame_id) and int(frame_id[:4], 16) > 1:
+                    held = row.state == "wake_inflight" and frame_id and row.frame_id == frame_id
+                    scopes[_key_of(row)] = row.delivery_id if held else None
+            if op == "take" and _ORDERED_FRAME_RE.fullmatch(frame_id) and int(frame_id[:4], 16) > 1:
                 before = f"{int(frame_id[:4], 16) - 1:04x}ffffffff8{'0' * 19}"  # The highest order of the copy before.
                 if not _spent(before, consumer.frame_id) and not self._write_canonical_locked(
                     self._registrations, {**self._consumers, name: replace(consumer, frame_id=before)},

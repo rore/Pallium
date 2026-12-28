@@ -39,15 +39,17 @@ The service reserves each wake until a hook of the woken turn confirms it. If no
 The part inside Claude asks only while no turn is running, and only after its previous prompt was handed over.
 
 **Plan:**
-When the same window asks for newer mail, look up the message of the reserved wake. If it is delivered or expired, that wake has nothing left to announce, so grant the newer mail in its place. This costs one read, and only when a reservation is in the way.
+When the same window asks for newer mail, look up the message of the reserved wake. If it is delivered or expired, that wake has nothing left to announce, so grant the newer mail in its place. This costs one read, and only when a reservation is in the way. The first contact of a reloaded copy also rules out every older copy while a wake is reserved. Otherwise a delayed request of an old copy could take the place of the finished wake and block the new copy. A repeated request is recognised by the reservation itself, so it keeps its answer.
 
 **Verification plan:**
 - Blocked wake → reserve a wake, let no hook confirm it, settle its mail by reading or by expiry, and ask again, with and without a service restart. Before the mail is settled, the request must still be refused.
+- Reloaded copy → the new copy makes contact before the read, after it, or during a delayed request of the old copy. The old copy must get nothing and the new one the next mail.
+- Late prompt → the prompt of the finished wake arrives after the next grant. The new mail is read once, and later wakes still work.
 - Other window → a reservation of another window keeps blocking even after its mail was read.
 - Other behaviour → all consumer and mailbox move tests.
 
 **Plan review:**
-Not reviewed yet.
+The first version was held in review: a delayed request of a copy from before a reload could take the next mail and block the reloaded copy. This version changes that and still needs review.
 
 **Approvals:**
 No High-risk approval required.
@@ -61,12 +63,15 @@ No High-risk approval required.
 
 `test_a_repeated_take_ignores_older_mail_that_became_due_since` expected that a wake keeps blocking after its own mail was delivered. That is the bug. The test now expects the other waiting mail to be granted in that case. It still checks that the first request never gets other mail, and that an unread wake keeps blocking.
 
+`test_a_contact_leaves_a_live_reservation_alone_and_counts_once_it_is_settled` and `test_an_uncertain_wake_keeps_its_fence_against_every_newer_frame` expected that a newer copy's contact saves nothing while a wake is reserved. It now saves the order of the copies. Both tests still check that the reservation itself does not change and that a repeated request gets the same answer.
+
 ## Evidence
 
 - The four new cases fail on main and pass with the change. The other-window test fails when the window check is removed.
+- The six reload cases fail on the first version of this change and pass now.
 - The consumer and mailbox move tests pass.
 
 ## Not covered
 
 - If no hook confirms the wake and its mail is still unread, the reservation still blocks until a person types.
-- If the prompt of the earlier wake is still queued in Claude, it later runs as one turn without mail.
+- If the prompt of the earlier wake is still queued in Claude, there is one turn without mail. When it runs before the newer prompt, it reads the newer mail and the newer prompt runs empty.
