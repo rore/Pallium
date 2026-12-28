@@ -49,9 +49,9 @@ def test_stock_recovers_mixed_enrollment(client, tmp_path):
             client.portal = None
 
 
-@pytest.mark.parametrize("late", ["picked", "model"])
+@pytest.mark.parametrize("late", ["issue", "context", "model"])
 def test_stock_wakes_for_newer_mail_after_an_expired_legacy_wake(client, tmp_path, late):
-    """The old input arrives after Relay picked the newer mail, or while that newer wake runs."""
+    """The old input arrives while the newer wake's grant or context is on its way back, or while the model answers it."""
     with start_blocking_portal(**client.async_backend) as portal:
         client.portal = portal
         try:
@@ -126,7 +126,8 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False, late_legacy
                     legacy["polls"] += 1
                 elif picked["delivery_id"] and legacy["newer"] is None:
                     legacy["newer"] = picked
-                    pause_at("picked")
+            if late_legacy and legacy["newer"] and body.get("delivery_id") == legacy["newer"]["delivery_id"] and status == 200:
+                pause_at(body.get("operation"))  # Relay answered, but the plugin has not heard yet.
             if waiting is not None:
                 waiting["status"] = status
             elif body:
@@ -155,9 +156,10 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False, late_legacy
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.dumps(json.loads(body), ensure_ascii=False)
             if mixed_enrollment or late_legacy:
-                provider_payloads.append(json.dumps(json.loads(body), ensure_ascii=False))
-            if late_legacy:
+                provider_payloads.append(request)
+            if late_legacy and "NEWER_界" in request:  # Not OpenCode's own request for a chat title.
                 pause_at("model")
             chunks = [
                 {"id": "l", "object": "chat.completion.chunk", "created": 1, "model": "mock-model",
@@ -391,6 +393,11 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False, late_legacy
                 return start is not None and next((row for row in rows[start + 1:] if row["type"] == "idle"), None)
 
             assert eventually(old_input_idle)["outcome"] == "succeeded"
+            if late_legacy == "model":
+                rows = history()
+                newer_input = next(i for i, row in enumerate(rows) if row.get("id") == legacy["newer"]["native_input_id"])
+                answer = next(i for i, row in enumerate(rows) if i > newer_input and row["type"] == "assistant")
+                assert answer < next(i for i, row in enumerate(rows) if row.get("id") == old_input)
             last = send("LATER_ü")
             woke_once(last, "LATER_ü")
             # The old input got no mail and changed nothing.
