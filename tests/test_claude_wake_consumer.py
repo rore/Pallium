@@ -13,6 +13,7 @@ import subprocess
 import threading
 import urllib.error
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -434,6 +435,40 @@ def ordered(generation, wake, fill="e"):
 
 
 UUID_FRAME, ZEROS_FRAME = "f" * 12 + "4" + "a" * 19, "0" * 12 + "4" + "b" * 19  # As earlier mods sent them.
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+@pytest.mark.parametrize("failing", [None, "capabilities.json", "intents"])
+def test_an_interrupted_enrollment_that_leaves_cannot_repeat_its_wake(h, monkeypatch, failing, reopened):
+    h.session_start()
+    delivery, frame = h.send(), ordered(1, 1)
+    assert h.taken(frame) == delivery
+    with monkeypatch.context() as patch:
+        patch.setattr(h.registry, "_create_signal", lambda _name: False)
+        h.session_start()
+    endpoint = "relay-session-" + "9" * 32
+    other = replace(h.row(), session_ref="other", delivery_id="relay-delivery-" + "9" * 32, bound_endpoint_id=endpoint,
+                    recipient_endpoint_id=endpoint, frame_endpoint=endpoint, frame_consumer=consumer_id(NEWER))
+    h.registry._registrations[core.claude_wake._key_of(other)] = other
+    assert h.registry._write_canonical_locked(h.registry._registrations)
+    if failing:
+        with monkeypatch.context() as patch:
+            write = h.registry._atomic_write
+            patch.setattr(h.registry, "_atomic_write",
+                          lambda path, data: failing not in (path.name, path.parent.name) and write(path, data))
+            assert h.leave().status_code != 200
+        if reopened:
+            reopen(h)
+    assert h.leave().status_code == 200, "a failed leave can be repeated"
+    assert h.row().frame_consumer is None and repairable(h)
+    saved = json.loads(h.registry._canonical.read_text(encoding="utf-8"))
+    assert saved["frame_consumers"] == {"relay-delivery-" + "9" * 32: consumer_id(NEWER)}, "another owner stays"
+    if reopened:
+        reopen(h)
+    h.session_start()
+    assert h.registry.consumer_enrolled(SID, A, h.row().bound_endpoint_id)
+    assert h.taken(frame) is None and h.taken(ordered(1, 2)) is None and h.row().frame_id == frame, "the fence stays"
+    assert h.deliveries()[0][:2] == ("pending", 0)
 
 
 def reopen(h):

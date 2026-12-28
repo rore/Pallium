@@ -904,6 +904,13 @@ class ClaudeWakeRegistry:
             except OSError:
                 return False
             left = owner is not None
+            kept = {key: replace(row, frame_consumer=None) if row.frame_consumer == name else row
+                    for key, row in self._registrations.items()}  # The fence stays, but nobody can repeat it.
+            if owner is None and scopes and kept != self._registrations:
+                # Only the saved copy proves this leave, so its key goes last.
+                if not self._write_canonical_locked(kept):
+                    return False
+                self._registrations = kept
             for scope in sorted(scopes):
                 with self._scoped_intent_lock(*scope) as acquired:
                     if not acquired:
@@ -918,8 +925,6 @@ class ClaudeWakeRegistry:
                         left = True
             if owner is None:
                 return left
-            kept = {key: replace(row, frame_consumer=None) if row.frame_consumer == name else row
-                    for key, row in self._registrations.items()}  # The fence stays, but nobody can repeat it.
             if not self._write_canonical_locked(
                 kept, {other: item for other, item in self._consumers.items() if other != name},
             ):
