@@ -950,8 +950,8 @@ def test_an_older_reader_keeps_the_fence_and_drops_only_the_enrollment(h):
     h.send()
     assert h.taken()
     raw = json.loads(h.registry._canonical.read_text())
-    assert set(raw) == {"version", "registrations", "frame_ids", "consumers"}
-    raw.pop("consumers")
+    assert set(raw) == {"version", "registrations", "frame_ids", "frame_consumers", "consumers"}
+    raw.pop("consumers"), raw.pop("frame_consumers")
     h.registry._canonical.write_text(json.dumps(raw))
     after = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
     assert not after.consumer_enrolled(SID, A, h.row().bound_endpoint_id) and not h.signal().exists()
