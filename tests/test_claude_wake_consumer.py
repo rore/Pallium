@@ -508,6 +508,33 @@ def test_a_newer_enrollment_never_gets_an_older_ones_frame(h, restart):
     assert h.natural_prompt().count("D-payload") == 1, "a typed prompt still reads the mail"
 
 
+@pytest.mark.parametrize("contacts", [1, 2])
+@pytest.mark.parametrize("frame", [FRAME, ordered(1, 1), ordered(2, 1)])
+def test_a_contact_never_gives_a_newer_enrollment_an_older_ones_frame(h, frame, contacts):
+    h.session_start()
+    delivery = h.send()
+    assert h.taken(frame) == delivery
+    h.session_start(key=NEWER)
+    for generation in range(3, 3 + contacts):
+        assert h.taken(ordered(generation, 1), NEWER) is None
+        reopen(h)
+    assert h.taken(frame, NEWER) is None
+    assert h.row().state == "wake_inflight" and h.row().frame_id == frame
+
+
+@pytest.mark.parametrize("contacts", [1, 2, 3])
+@pytest.mark.parametrize("frame", [FRAME, ordered(1, 1)])
+def test_an_enrollment_can_repeat_its_own_frame_after_any_number_of_contacts(h, frame, contacts):
+    h.session_start()
+    delivery = h.send()
+    assert h.taken(frame) == delivery
+    for generation in range(3, 3 + contacts):
+        assert h.taken(ordered(generation, 1)) is None
+        reopen(h)
+    assert h.taken(frame) == delivery
+    assert h.taken(ordered(1, 9)) is None and h.taken(OTHER) is None
+
+
 def test_a_repeat_after_the_mailbox_moved_grants_nothing(h):
     h.session_start()
     h.send()

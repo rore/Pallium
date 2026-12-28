@@ -41,6 +41,27 @@ def _spent(frame_id: str, last: str | None) -> bool:
     if last is None or not _ORDERED_FRAME_RE.fullmatch(last):
         return frame_id == last
     return not _ORDERED_FRAME_RE.fullmatch(frame_id) or frame_id[:12] <= last[:12]
+
+
+def _proof(frame_id: str) -> str:
+    return hashlib.sha256(frame_id.encode("ascii")).hexdigest()[:19]
+
+
+def _raised(last: str) -> bool:
+    return bool(_ORDERED_FRAME_RE.fullmatch(last)) and last[4:12] == "f" * 8
+
+
+def _floor(generation: int, last: str | None) -> str:
+    """The highest order of the copies before this one. Its tail still proves the last granted frame."""
+    proof = "0" * 19 if last is None else last[13:] if _raised(last) else _proof(last)
+    return f"{generation - 1:04x}{'f' * 8}8{proof}"
+
+
+def _granted(frame_id: str, last: str | None) -> bool:
+    """Whether this is the last frame granted to this very enrollment."""
+    return last is not None and (last == frame_id or _raised(last) and last[13:] == _proof(frame_id))
+
+
 # Reader-first rollout: this stage reads and enforces tagged frames but never creates them,
 # so a later tag-writing stage can always roll back to a reader that keeps their fences.
 _WRITE_FRAME_TAGS = True
@@ -631,8 +652,7 @@ class ClaudeWakeRegistry:
             ):
                 return ActivationAttemptResult("deferred", "not_eligible")
             # Only the take response was lost: the enrollment that got this frame asks again.
-            # A newer copy's contact can have raised the enrollment's order since, so the row decides.
-            repeated = consumer is not None and self._consumers[consumer[0]].frame_id is not None and registration.state == "wake_inflight" and (
+            repeated = consumer is not None and _granted(consumer[1], self._consumers[consumer[0]].frame_id) and registration.state == "wake_inflight" and (
                 registration.delivery_id, registration.frame_id, registration.frame_socket,
                 registration.frame_endpoint, registration.frame_generation,
             ) == (delivery_id, consumer[1], registration.socket_path, recipient_endpoint_id, recipient_scope_generation)
@@ -647,7 +667,8 @@ class ClaudeWakeRegistry:
                 same_endpoint = recipient_endpoint_id is not None and current.recipient_endpoint_id == recipient_endpoint_id
                 legacy_same_session = current.recipient_endpoint_id is None and current.runtime == runtime and current.session_ref == session_ref
                 if same_endpoint or legacy_same_session:
-                    # No hook confirmed that wake. If its prompt is still queued, it runs as one empty notice.
+                    # No hook confirmed that wake. If its prompt is still queued, it reads the newer mail
+                    # and the newer notice is the empty one, or the other way round.
                     try:
                         if (
                             consumer is not None and mail_settled is not None and current is registration
@@ -864,7 +885,7 @@ class ClaudeWakeRegistry:
                     held = row.state == "wake_inflight" and frame_id and row.frame_id == frame_id
                     scopes[_key_of(row)] = row.delivery_id if held else None
             if op == "take" and _ORDERED_FRAME_RE.fullmatch(frame_id) and int(frame_id[:4], 16) > 1:
-                before = f"{int(frame_id[:4], 16) - 1:04x}ffffffff8{'0' * 19}"  # The highest order of the copy before.
+                before = _floor(int(frame_id[:4], 16), consumer.frame_id)
                 if not _spent(before, consumer.frame_id) and not self._write_canonical_locked(
                     self._registrations, {**self._consumers, name: replace(consumer, frame_id=before)},
                 ):
