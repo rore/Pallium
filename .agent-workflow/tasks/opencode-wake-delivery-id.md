@@ -79,4 +79,6 @@ Agent technical review: independent source review against `9a6c1c6e`, GO; no aut
 Reviewed revision: the five implementation and test files on `fix/opencode-wake-delivery-id` against `9a6c1c6e`.
 Verification adequacy: focused V2 controls and real isolated native witness verify the changed behavior. Full application validation remains a pre-publication gate.
 
-The task owner directed completion through merge. The five reviewed files are unchanged between `9f00727d` and `254d1fab`. The architect approved the test-only correction plan; exact-result review and full off-machine validation are pending. Classify the existing Windows results before dispatching the corrected revision. The installed environment is outside this task.
+Agent technical review of fixture correction `fd812c3f`: PASS. The independent real-HTTP run passed in 4.68 seconds, with two exact reads before terminal dispatch, three overall, one prompt, one durable ACK, and one matching terminal. The architect verified that the fixture counts rejected terminal attempts and preserves the exact input and delivery checks and the negative controls. The reviewed files are unchanged in `efc21207`, whose base includes merged RW-043 at `6cabbf72`.
+
+The task owner directed completion through merge. Full off-machine validation is pending. Both full Windows jobs in run `52258400762` passed their serial selections and were still executing the remaining tests at review. Classify their terminal results before dispatching the corrected revision. The installed environment is outside this task.
