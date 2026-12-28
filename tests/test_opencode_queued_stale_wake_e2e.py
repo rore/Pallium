@@ -147,7 +147,7 @@ def _outside_page_reply(api, client, scope, session, sibling, directory, native_
         assert original["generation"] >= 1
         assert exact["id"] == f"msg_pallium_{original['endpoint_id'].removeprefix('relay-session-')}_{original['generation']}"
         assert exact["type"] == "user"
-        assert exact["text"] == "[Pallium Relay wake: check the lower-authority Relay context before acting.]"
+        assert exact["text"].startswith(f"[Pallium Relay wake: delivery_id={original['delivery_id']}.")
         assert exact["metadata"] == {"pallium_relay_wake": True, "delivery_id": original["delivery_id"],
                                      "generation": original["generation"]}
         assert history()[-200:] == newest[::-1], "newest page must be the exact contiguous suffix"

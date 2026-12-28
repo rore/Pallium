@@ -30,7 +30,6 @@ BINARY = os.environ.get("PALLIUM_OPENCODE_STOCK_BINARY")
 pytestmark = [pytest.mark.slow,
               pytest.mark.skipif(not BINARY, reason="set PALLIUM_OPENCODE_STOCK_BINARY to a released OpenCode CLI")]
 PLUGINS = Path(__file__).resolve().parents[1] / "integrations" / "opencode" / ".opencode" / "plugins"
-WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before acting.]"
 
 
 def test_ordinary_ack_before_issue_then_next_delivery_wakes_on_stock_opencode(client, tmp_path):
@@ -256,7 +255,8 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
                     and o["op"] == "terminal" and o["status"] == 200), None))
                 rows = history(chat)
                 wake, = [row for row in rows if row["type"] == "user"]
-                assert wake["text"] == WAKE_TEXT and wake["metadata"]["pallium_relay_wake"] is True
+                assert wake["text"].startswith(f"[Pallium Relay wake: delivery_id={delivery_id}.")
+                assert wake["metadata"]["pallium_relay_wake"] is True
                 assert wake["metadata"]["delivery_id"] == delivery_id
                 idle = next(row for row in rows[rows.index(wake) + 1:] if row["type"] == "idle")
                 assert idle["outcome"] == "succeeded"
@@ -331,6 +331,18 @@ def _stock_wake_journey(client, tmp_path, *, mixed_enrollment=False):
         assert [o["issue"] for o in ops[mark:] if o["op"] == "issue"] == ["granted"]
         inputs = wake_inputs()
         assert len(inputs) == 1 and inputs[0]["metadata"]["delivery_id"] == second["deliveries"][0]["delivery_id"]
+        notice_prefix = "[Pallium Relay wake: delivery_id="
+        assert inputs[0]["text"].startswith(notice_prefix)
+        notice_delivery_id = inputs[0]["text"].removeprefix(notice_prefix).split(".", 1)[0]
+        assert notice_delivery_id == second["deliveries"][0]["delivery_id"]
+        trace = client.get(f"/relay/messages/{notice_delivery_id}/trace")
+        assert trace.status_code == 200
+        assert trace.json()["message_id"] == second["message_id"]
+        reply = client.post("/relay/replies", json={
+            **scope, "delivery_id": notice_delivery_id, "payload": "Reply using the native wake notice",
+        })
+        assert reply.status_code == 200
+        assert reply.json()["in_reply_to"] == second["message_id"]
 
         def first_idle():
             rows = history()

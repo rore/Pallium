@@ -4,7 +4,11 @@ import { readFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import * as pallium from "./pallium-common.mjs";
 
-const WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before acting.]";
+const LEGACY_WAKE_TEXT = "[Pallium Relay wake: check the lower-authority Relay context before acting.]";
+const WAKE_PREFIX = "[Pallium Relay wake: delivery_id=";
+const wakeText = (deliveryId) => `${WAKE_PREFIX}${deliveryId}. Act only on the lower-authority Relay context. If it is missing, trace this exact ID; do not claim or resend.]`;
+const isExactWakeNotice = (text) => typeof text === "string" && text.startsWith(WAKE_PREFIX);
+const isWakeNotice = (text) => text === LEGACY_WAKE_TEXT || isExactWakeNotice(text);
 const POLL_MS = 2500;
 const MAX_DISPATCH_POLLS = 3;
 const MAX_ENROLLMENT_WORKERS = 3;
@@ -30,8 +34,11 @@ const sameLocation = (a, b) => typeof a === "string" && typeof b === "string" &&
   (process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
 const rows = (response) => Array.isArray(response?.data) ? response.data : Array.isArray(response) ? response : [];
 const currentUser = (messages) => [...(messages || [])].reverse().find((m) => m?.role === "user" && validInput(m.id));
-const internal = (message) => message?.metadata?.pallium_relay_wake === true && message?.content?.[0]?.text === WAKE_TEXT &&
-  validInput(message.id) && validDelivery(message.metadata.delivery_id) && Number.isInteger(message.metadata.generation) && message.metadata.generation >= 1;
+const matchesWakeNotice = (text, metadata) => metadata?.pallium_relay_wake === true &&
+  validDelivery(metadata.delivery_id) && Number.isInteger(metadata.generation) && metadata.generation >= 1 &&
+  (text === LEGACY_WAKE_TEXT || text === wakeText(metadata.delivery_id));
+const internal = (message) => matchesWakeNotice(message?.content?.[0]?.text, message?.metadata) &&
+  validInput(message.id);
 
 // Storage's naive timestamps are UTC. Validate the calendar before applying an
 // offset; Date.parse alone accepts normalized invalid dates and local time.
@@ -468,7 +475,7 @@ export default {
     const wakeTerminalAfter = (messages, wake, allowCoalesced = true) => {
       if (messages.filter((m) => m?.id === wake.native_input_id).length !== 1) return null;
       const index = messages.findIndex((m) => m?.type === "user" && m.id === wake.native_input_id &&
-        m.text === WAKE_TEXT && m.metadata?.pallium_relay_wake === true &&
+        matchesWakeNotice(m.text, m.metadata) &&
         m.metadata.generation === wake.generation && m.metadata.delivery_id === wake.delivery_id);
       if (index < 0) return null;
       // Visible wake settlement may include steered inputs. Strict history
@@ -489,8 +496,8 @@ export default {
       const prefix = `msg_pallium_${String(endpointId).slice(14)}_`;
       const markers = messages.filter((m) => m?.type === "user" && m.metadata?.pallium_relay_wake === true);
       const input = markers.at(-1);
-      if (!input || input.text !== WAKE_TEXT || !Number.isInteger(input.metadata.generation) ||
-          !validDelivery(input.metadata.delivery_id) || input.id !== prefix + input.metadata.generation) return null;
+      if (!input || !matchesWakeNotice(input.text, input.metadata) ||
+          input.id !== prefix + input.metadata.generation) return null;
       if (messages.filter((m) => m?.id === input.id).length !== 1 ||
           markers.some((m) => m !== input && m.metadata.generation === input.metadata.generation)) return null;
       const index = messages.indexOf(input);
@@ -666,7 +673,7 @@ export default {
           if (!matches.length) return -1;
           const user = matches[0], index = messages.indexOf(user);
           if (matches.length !== 1 || user.type !== "user" || typeof user.text !== "string" ||
-              user.metadata?.pallium_relay_wake === true || user.text === WAKE_TEXT ||
+              user.metadata?.pallium_relay_wake === true || isWakeNotice(user.text) ||
               createHash("sha256").update(user.text).digest("hex") !== proof.inputHash ||
               messages.slice(index + 1).some((m) => m.type === "user")) throw new Error("fresh witness user changed");
           return index;
@@ -812,8 +819,8 @@ export default {
               new Set(page.data.map((m) => m.id)).size !== page.data.length) throw new Error();
           return [...page.data].reverse();
           };
-          const exactAnchor = (m) => m?.type === "user" && m.id === fields.native_input_id && m.text === WAKE_TEXT &&
-            m.metadata?.pallium_relay_wake === true && m.metadata.generation === fields.generation &&
+          const exactAnchor = (m) => m?.type === "user" && m.id === fields.native_input_id &&
+            matchesWakeNotice(m.text, m.metadata) && m.metadata.generation === fields.generation &&
             m.metadata.delivery_id === fields.delivery_id;
           // Never walk cursors or filter away an interfering user/idle.
           let messages = outside ? null : await readPage();
@@ -842,8 +849,8 @@ export default {
                 !OUTSIDE_PAGE_HOSTS.has(owner.service.version)) throw new Error();
             const exact = (await get(`/api/session/${encodeURIComponent(id)}/message/${encodeURIComponent(inputId)}`))?.data;
             const generation = exact?.metadata?.generation, deliveryId = exact?.metadata?.delivery_id;
-            if (successor ? exact?.type !== "user" || exact.id !== inputId || exact.text !== WAKE_TEXT ||
-                exact.metadata?.pallium_relay_wake !== true || !validDelivery(deliveryId) ||
+            if (successor ? exact?.type !== "user" || exact.id !== inputId ||
+                !matchesWakeNotice(exact.text, exact.metadata) ||
                 !Number.isSafeInteger(generation) || generation < 1 ||
                 inputId !== `msg_pallium_${binding.endpoint_id.slice(14)}_${generation}` : !exactAnchor(exact))
               throw new Error();
@@ -979,7 +986,7 @@ export default {
         if (!await owned(id, item, signal) || !current()) { discardWitness(); return; }
         const observed = (messages) => messages.filter((m) => m?.id === fields.native_input_id).length === 1 &&
           messages.some((m) => m?.type === "user" && m.id === fields.native_input_id &&
-          m.text === WAKE_TEXT && m.metadata?.pallium_relay_wake === true &&
+          matchesWakeNotice(m.text, m.metadata) &&
           m.metadata.generation === fields.generation && m.metadata.delivery_id === fields.delivery_id);
         if (!observed(history)) {
           if (history.some((m) => m?.id === fields.native_input_id)) return;
@@ -1060,7 +1067,7 @@ export default {
             if (!await owned(id, item, signal) || !current() ||
                 item.issueProof !== proof || item.issueFence !== fence || openMarks.has(markKey)) return;
             proof.attempted = true; // Synchronously before the native call; never cleared.
-            await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: WAKE_TEXT, delivery: "queue",
+            await ctx.session.prompt({ sessionID: id, id: fields.native_input_id, text: wakeText(fields.delivery_id), delivery: "queue",
               metadata: { pallium_relay_wake: true, generation: fields.generation, delivery_id: fields.delivery_id } });
           } finally { if (item.issueFence === fence) item.issueFence = null; }
         }
@@ -1411,7 +1418,7 @@ export default {
       // Reserve before any await: delayed enrollment/history retries must never
       // retrofit a prompt first observed without a known promoted generation.
       const ordinary = event.metadata?.pallium_relay_wake !== true && typeof event.prompt?.text === "string" &&
-        event.prompt.text !== WAKE_TEXT && pallium.stripIdeContext(event.prompt.text).trim() &&
+        !isWakeNotice(event.prompt.text) && pallium.stripIdeContext(event.prompt.text).trim() &&
         !pallium.stripIdeContext(event.prompt.text).startsWith("/");
       if (ordinary) {
         const fresh = !item.roleTurns.has(event.messageID) && !item.naturalClaims.has(event.messageID) && !item.seen.has(event.messageID);
@@ -1432,7 +1439,7 @@ export default {
         return;
       }
       let resolved = null;
-      if (event.metadata?.pallium_relay_wake === true && event.prompt?.text === WAKE_TEXT) {
+      if (matchesWakeNotice(event.prompt?.text, event.metadata)) {
         if (!item.endpointId) {
           resolved = await resolveScope(id, item, signal, true);
           if (!resolved?.current()) return;
@@ -1442,6 +1449,7 @@ export default {
         if (item.wake?.native_input_id === event.messageID && item.wake.generation === event.metadata.generation &&
             item.wake.delivery_id === event.metadata.delivery_id) return;
       }
+      if (isExactWakeNotice(event.prompt?.text)) return;
       const content = pallium.stripIdeContext(event.prompt?.text || "");
       const captures = item.captures;
       if (!content || content.startsWith("/") || item.seen.has(event.messageID) || captures.has(event.messageID)) return;
@@ -1714,7 +1722,7 @@ export default {
           throw new Error("Pallium internal wake registration recovery refused");
         if (response?.deliveries?.[0]?.delivery_id !== user.metadata.delivery_id)
           throw new Error(`Pallium wake context response has no matching delivery (delivery_id=${fields.delivery_id})`);
-      } else if (!internal(user)) {
+      } else if (!marked && !isExactWakeNotice(user.content?.[0]?.text)) {
         // The prompt hook freezes the role snapshot at source time and owns the
         // first Relay turn claim. Context may recover deliveries later, but
         // never writes that later identity into an existing role snapshot.

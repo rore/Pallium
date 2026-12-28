@@ -2449,7 +2449,7 @@ export default {...production,setup:async ctx=>{
             ordinary = next(i for i, row in enumerate(context) if row.get("id") == "msg_coalesced_ordinary")
             end = next(i for i in range(start + 1, len(context)) if context[i].get("type") == "idle")
             wake_user = context[start]
-            assert wake_user["text"] == "[Pallium Relay wake: check the lower-authority Relay context before acting.]"
+            assert wake_user["text"].startswith(f"[Pallium Relay wake: delivery_id={original_delivery}.")
             assert wake_user["metadata"] == {"pallium_relay_wake": True, "generation": terminal["generation"],
                                               "delivery_id": original_delivery}
             assert start < ordinary < end, "ordinary input was not coalesced before the wake's outcome-idle"
