@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import socket
 import sys
 import threading
 from pathlib import Path
@@ -349,3 +350,40 @@ def test_claude_user_prompt_outer_timeout_preserves_process_startup_slack(
     assert len(managed) == 1
     active_budget = started[0][0][0] - started[0][1]["host_reserve"]
     assert managed[0]["timeout"] - active_budget == 5
+
+
+@pytest.mark.parametrize("relative", COMMONS)
+def test_requests_reach_the_ipv4_service_without_resolving_localhost(relative, monkeypatch):
+    """Where localhost means IPv6 first, Windows spends 2 s on an address nothing listens on."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Service(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+
+        def log_message(self, *_args):
+            pass
+
+    resolve = socket.getaddrinfo
+
+    def getaddrinfo(host, *args, **kwargs):
+        assert host != "localhost"
+        return resolve(host, *args, **kwargs)
+
+    with HTTPServer(("127.0.0.1", 0), Service) as server:
+        monkeypatch.setenv("PALLIUM_PORT", str(server.server_port))
+        monkeypatch.setenv("USERPROFILE", str(ROOT / "no-such-profile"))
+        monkeypatch.setenv("HOME", str(ROOT / "no-such-profile"))
+        common = _load("service_address_" + relative.replace("/", "_"), relative)
+        monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+        answering = threading.Thread(target=server.handle_request)
+        answering.start()
+        try:
+            assert common.pallium_request("GET", "/status") == {"ok": True}
+        finally:
+            server.timeout = 0
+            if answering.is_alive():
+                socket.create_connection(server.server_address, 1).close()
+            answering.join(5)
