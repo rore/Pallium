@@ -536,6 +536,7 @@ export async function relayRequest(method, reqPath, payload, timeoutMs, signal, 
   const controller = new AbortController();
   const cancel = () => controller.abort();
   signal?.addEventListener("abort", cancel, { once: true });
+  const now = Date.now();  // Before the wait starts, so the expiry below is never later than its end.
   let timer = deadline === undefined ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   let fetching = false;
   try {
@@ -544,16 +545,18 @@ export async function relayRequest(method, reqPath, payload, timeoutMs, signal, 
     const init = {
       method,
       signal: controller.signal,
-      ...(isGet ? {} : {
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      }),
+      ...(isGet ? {} : { headers: { "Content-Type": "application/json" } }),
     };
+    let wait = timeoutMs;
     if (deadline !== undefined) {
       const remaining = deadline - performance.now();
       if (!(remaining > 0) || signal?.aborted) return null;
-      timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, remaining));
+      wait = Math.min(timeoutMs, remaining);
+      timer = setTimeout(() => controller.abort(), wait);
     }
+    // Mail claimed after this turn stops waiting would be hidden until its lease ends. Leave it pending.
+    if (!isGet) init.body = JSON.stringify(reqPath === "/relay/turn"
+      ? { ...payload, claim_expires_at_ms: Math.floor(now + wait) } : payload);
     fetching = true;
     const resp = await fetch(`${PALLIUM_BASE_URL}${reqPath}${query}`, init);
     fetching = false;
