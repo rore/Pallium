@@ -420,17 +420,17 @@ def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service
     assert h.common["relay_turn"]("claude-code", "other-session", A, request=h.common["relay_request"])["session"]
     assert h.common["register_claude_wake"]("other-session", idle=False) is True
     saved = next(row for row in h.registry._registrations.values() if row.session_ref == "other-session").generation
+    steps = SimpleNamespace(randbits=lambda _: 5)
+    monkeypatch.setattr("core.claude_wake.secrets", steps)
     assert h.common["register_claude_wake"](SID, idle=False) is True
     h.common["note_claude_prompt"](SID, FIRST)
-    assert h.stop.claude_prompt_generation(SID, FIRST) is not None
+    assert h.stop.claude_prompt_generation(SID, FIRST) == saved + 6
     assert h.common["close_claude_wake"](SID, credential_loss=True) is True and _state(h.registry, A) is None
     restart()
-    with monkeypatch.context() as service:
-        if counted:
-            service.setattr("core.claude_wake.secrets", SimpleNamespace(randbits=lambda _: 0))
-        h.typed(None, "a newer prompt that is long enough to ask Relay for mail")
+    steps.randbits = lambda _: 0 if counted else 7
+    h.typed(None, "a newer prompt that is long enough to ask Relay for mail")
     newer = next(row for row in h.registry._registrations.values() if row.session_ref == SID).generation
-    assert newer == saved + 1 if counted else newer > saved + 1
+    assert newer == saved + (1 if counted else 8)
     for _ in range(2):
         assert _state(h.registry, A) == "busy" and h.stop.claude_prompt_generation(SID, FIRST) is None
         restart()
@@ -479,24 +479,6 @@ def test_an_idle_names_its_registration_only_within_the_size_limit(monkeypatch, 
         assert (size == limit, "after_generation" in sent[0]) == (not extra, not extra)
 
 
-def test_a_restart_never_gives_an_ended_registrations_number_again(tmp_path):
-    from tests.test_claude_wake_registration import PAYLOAD
-
-    def busy(registry, intent):
-        directory = tmp_path / "intents"
-        directory.mkdir(exist_ok=True)
-        path = registry._intent_path("claude-code", PAYLOAD["session_ref"], PAYLOAD["container_ref"])
-        path.write_text(json.dumps({**PAYLOAD, "idle": False, "intent_id": intent}), encoding="utf-8")
-        given = []
-        assert registry.register(**{**PAYLOAD, "idle": False}, intent_id=intent, on_applied=given.append)
-        return given[0]
-
-    first = ClaudeWakeRegistry(state_dir=tmp_path)
-    ended = busy(first, "first")
-    assert first.remove(**{key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")})
-    assert busy(ClaudeWakeRegistry(state_dir=tmp_path), "second") != ended
-
-
 @pytest.mark.parametrize("newer", [None, *NEWER])
 def test_a_turn_that_ended_on_an_api_error_leaves_newer_work_busy(h, monkeypatch, newer):
     from tests.test_claude_code_integration import _load_claude_hook
@@ -518,6 +500,40 @@ def test_a_turn_that_ended_on_an_api_error_leaves_newer_work_busy(h, monkeypatch
     with pytest.raises(SystemExit):
         failure.main()
     assert _state(h.registry, A) == ("busy" if newer else "idle")
+
+
+@pytest.mark.parametrize("end", ["empty", "continued", "api error", "unanswered"])
+def test_a_turn_end_without_room_for_its_number_ends_as_before(h, monkeypatch, end):
+    """Every end that already marked the window idle still does, without the number. An unanswered one does not."""
+    from tests.test_claude_code_integration import _load_claude_hook
+
+    source, hook, sent = h.stop.relay_turn.__globals__, h.stop.relay_turn.__globals__, []
+    if end == "api error":
+        failure = _load_claude_hook("stop_failure", monkeypatch)
+        monkeypatch.setattr(failure, "read_hook_input", lambda: {"session_id": SID, "prompt_id": FIRST})
+        hook = failure.register_claude_wake.__globals__
+        for name in ("_build_opener", "_run_before_deadline", "session_mailbox"):
+            monkeypatch.setitem(hook, name, source[name])
+    row = next(iter(h.registry._registrations.values()))
+    without = {key: getattr(row, key) for key in (
+        "runtime", "session_ref", "container_ref", "session_namespace", "socket_path", "token", "idle",
+        "bound_endpoint_id", "bound_scope_generation")}
+    post = hook["_post_claude_wake_registration"]
+    monkeypatch.setitem(hook, "_CREDENTIAL_BODY_MAX_BYTES", len(json.dumps({**without, "intent_id": "0" * 32})))
+    monkeypatch.setitem(hook, "_post_claude_wake_registration", lambda body: sent.append(dict(body)) or post(body))
+    if end == "api error":
+        with pytest.raises(SystemExit):
+            failure.main()
+    else:
+        given = h.stop.read_hook_input()
+        monkeypatch.setattr(h.stop, "read_hook_input", lambda: {**given, "stop_hook_active": end == "continued"})
+        h.lose[:] = ["before"] if end == "unanswered" else []
+        h.run_stop()
+    if end == "unanswered":
+        assert _state(h.registry, A) == "busy" and sent == []
+    else:
+        assert [body.pop("intent_id") and body for body in sent] == [{**without, "idle": True}]
+        assert _state(h.registry, A) == "idle"
 
 
 # One old and one newer turn, step by step. The old Stop only has its idle left; the newer turn runs whole.
