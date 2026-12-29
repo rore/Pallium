@@ -6,7 +6,7 @@ import pytest
 
 import app.dependencies as dependencies
 from app.claude_wake import drain_claude_relay_wakes
-from tests.test_claude_wake_scope_move import A, SID, _state, harness  # noqa: F401
+from tests.test_claude_wake_scope_move import A, CRED, SID, _state, harness  # noqa: F401
 
 
 @pytest.mark.parametrize("unread", [1, 8])
@@ -19,6 +19,25 @@ def test_a_busy_window_is_asked_once_a_pass_however_much_mail_waits(harness, mon
     monkeypatch.setattr(h.relay, "wake_candidates", lambda **kw: reads.append(kw) or read(**kw))
     dependencies.recover_expired_relay_wakes(h.relay, h.registry)
     assert len(asked) == 1 and len(reads) == 1
+
+
+@pytest.mark.parametrize("unread", [1, 8])
+def test_a_healthy_window_is_woken_beside_a_busy_one(harness, monkeypatch, unread):  # noqa: F811
+    h, other, healthy = harness, "healthy-session", CRED["socket_path"] + "-healthy"
+    monkeypatch.setattr(h.registry, "signal_reconcile", lambda: None)
+    for _ in range(unread):
+        h.send()
+    assert h.common["relay_turn"]("claude-code", other, A, request=h.common["relay_request"])["session"]
+    with monkeypatch.context() as window:
+        window.setenv("CLAUDE_CODE_MESSAGING_SOCKET", healthy)
+        assert h.common["register_claude_wake"](other, idle=False) is True
+        h.send(recipient="claude-code:" + other)
+        assert h.common["register_claude_wake"](other, idle=True) is True
+    drain_claude_relay_wakes(h.registry)
+    assert h.transport == []
+    dependencies.recover_expired_relay_wakes(h.relay, h.registry)
+    drain_claude_relay_wakes(h.registry)
+    assert [sent[0] for sent in h.transport] == [healthy] and _state(h.registry, A) == "busy"
 
 
 def test_a_stale_first_message_does_not_hold_back_the_next_one(harness, monkeypatch):  # noqa: F811

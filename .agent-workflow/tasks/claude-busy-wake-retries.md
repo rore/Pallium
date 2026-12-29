@@ -63,7 +63,7 @@ No High-risk approval required.
 
 Agent technical review: independent architect, PASS on 2026-12-29 with 4 separate checks: one and eight messages for a busy window beside a healthy one.
 
-Reviewed revision: 7d90116fb0da109a206edd697cd23af2ceff4588. Only this record changed after that.
+Reviewed revision: 7d90116fb0da109a206edd697cd23af2ceff4588. After that only this record changed, and the check beside a healthy window was added to the tests.
 
 Verification adequacy: the tests drive the real recovery pass, wake registry and Relay store. Only the connection to the window is simulated.
 
