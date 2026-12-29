@@ -266,6 +266,10 @@ assert.equal(abConnection.backward, 3);
 assert.deepEqual(abConnection.forwardStates, { pending: 1, delivered: 1 });
 assert.deepEqual(abConnection.backwardStates, { delivered: 3 });
 assert.doesNotMatch(relayEdgeGeometry({ x: 50, y: 50 }, { x: 50, y: 50 }, false).path, /NaN/);
+const across=relayEdgeGeometry({x:90,y:44},{x:570,y:44},false);
+assert.ok(Math.abs(across.label.y-44)>34,'a long horizontal line must bypass the middle session');
+const down=relayEdgeGeometry({x:90,y:44},{x:90,y:324},false);
+assert.ok(Math.abs(down.label.x-90)>78,'a long vertical line must bypass the middle session');
 const twoNodeLayout = relayLayout(['a', 'b'], []);
 assert.equal(twoNodeLayout.positions.a.y, twoNodeLayout.height / 2);
 assert.equal(twoNodeLayout.positions.b.y, twoNodeLayout.height / 2);
@@ -381,6 +385,7 @@ const sourceFlowStart = html.indexOf('function sourceParams()');
 const sourceFlowEnd = html.indexOf('function relayLifecycle()', sourceFlowStart);
 assert.ok(sourceFlowStart >= 0 && sourceFlowEnd > sourceFlowStart);
 const sourceFlow = new Function('document', 'fetch', `
+${html.slice(html.indexOf('async function dashboardRead('), html.indexOf('async function fetchRelaySummary()'))}
 let _sourceOffset=0,_sourceSelected=null,_sourceSelectedScope=null,_sourceFacets={containers:[],actors:[]},_sourceGeneration=0,_sourceDetailGeneration=0;const _sourcePage=25;
 function scoped(id){return(document.getElementById(id)||{}).value||''}
 function escapeHtml(value){return String(value == null ? '' : value)}
@@ -406,10 +411,11 @@ sourceFlow.setOffset(25);
 const secondPageRead = sourceFlow.fetchSources();
 pendingSourceReads[3].answer({ items: [], total: 30 });
 await secondPageRead;
-assert.equal(sourceRaceElements['source-page'].textContent, '26–25 of 30');
-pendingSourceReads[2].answer({ items: [], total: 30 });
+assert.equal(sourceRaceElements['source-page'].textContent, 'No more results');
+pendingSourceReads[2].answer({ items: [{id:'stale'}], total: 30 });
 await firstPageRead;
-assert.equal(sourceRaceElements['source-page'].textContent, '26–25 of 30');
+assert.equal(sourceRaceElements['source-page'].textContent, 'No more results');
+assert.doesNotMatch(sourceRaceElements['source-rows'].innerHTML,/stale/);
 
 const firstDetailRead = sourceFlow.sourceDetail('first');
 const secondDetailRead = sourceFlow.sourceDetail('second');

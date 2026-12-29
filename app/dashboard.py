@@ -3,16 +3,24 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache, wraps
 from pathlib import Path
+from time import monotonic
 from typing import Awaitable, Callable, Literal
 
-from fastapi import Body, FastAPI, HTTPException, Query
+import anyio
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import and_, case, func, or_, select, tuple_
+from sqlalchemy import and_, case, create_engine, func, or_, select, true, tuple_
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import aliased
+from sqlalchemy.pool import NullPool
 
 from storage.metrics import MetricsStore
 from storage.sqlite import SQLiteStorageProvider, _extract_display_text
@@ -36,7 +44,7 @@ from storage.sqlite_schema import (
     HistoricalLookupReuseEventRecord, HistoricalLookupReuseLabelRecord,
     MemoryFeedbackRecord, MemoryFlagRecord, MemoryObjectRecord,
     RelayCodexWakeReservationRecord, RelayDeliveryRecord, RelayDeliveryTraceRecord, RelayEndpointGenerationRecord,
-    RelayMessageRecord, RelaySessionRecord,
+    RelayMessageRecord, RelayOpenCodeWakeRecord, RelaySessionRecord,
     SourceItemRecord,
 )
 
@@ -138,6 +146,23 @@ def _dashboard_relay_operational_item(row, traces, observed_at: datetime) -> dic
     }
 
 
+def _dashboard_page(session, model, matches, *, limit, offset=0, before=None):
+    """Count and page one set of (id, timestamp) keys. Fetch bodies only for the page."""
+    keys = matches.cte("matching_keys").prefix_with("MATERIALIZED")
+    counts = select(func.count().label("total")).select_from(keys).subquery()
+    page = select(keys)
+    if before is not None:
+        page = page.where(tuple_(keys.c.at, keys.c.id) < before)
+    page = page.order_by(keys.c.at.desc(), keys.c.id.desc()).offset(offset).limit(limit).subquery()
+    # Preserve the total even when the cursor or offset is past the last row.
+    rows = session.execute(
+        select(counts.c.total, model).select_from(counts)
+        .outerjoin(page, true()).outerjoin(model, model.id == page.c.id)
+        .order_by(page.c.at.desc(), page.c.id.desc())
+    ).all()
+    return rows[0].total, [record for _, record in rows if record is not None]
+
+
 def _dashboard_relay_session(
     record: RelaySessionRecord,
     cutoff: datetime,
@@ -182,29 +207,42 @@ def _dashboard_relay_identity_collisions(
         connection.exec_driver_sql("BEGIN")
     as_of = _dashboard_utc(as_of)
     cutoff = as_of - timedelta(hours=24)
+    # Filter the aggregates, not the join: SQLite otherwise builds a Bloom
+    # filter by reading the message table even for a single endpoint.
+    live = and_(RelayMessageRecord.created_at <= as_of, RelayMessageRecord.expires_at > as_of)
+    live_count = func.count().filter(live)
+    claimable = select(
+        RelayDeliveryRecord.recipient_endpoint_id.label("endpoint_id"),
+        live_count.label("delivery_count"),
+        func.min(RelayMessageRecord.created_at).filter(live).label("oldest_created_at"),
+    ).select_from(RelayDeliveryRecord).outerjoin(
+        RelayMessageRecord,
+        RelayMessageRecord.id == RelayDeliveryRecord.message_id,
+    ).where(
+        RelayDeliveryRecord.recipient_endpoint_id.isnot(None),
+        or_(
+            RelayDeliveryRecord.state == "pending",
+            and_(RelayDeliveryRecord.state == "claimed", RelayDeliveryRecord.lease_expires_at <= as_of),
+        ),
+    )
+    if endpoint_ids and not (include_summary or include_details):
+        page_identities = select(RelaySessionRecord.runtime, RelaySessionRecord.session_ref).where(
+            RelaySessionRecord.id.in_(endpoint_ids)
+        )
+        siblings = select(RelaySessionRecord.id).where(
+            tuple_(RelaySessionRecord.runtime, RelaySessionRecord.session_ref).in_(page_identities)
+        )
+        claimable = claimable.where(RelayDeliveryRecord.recipient_endpoint_id.in_(siblings))
     claimable = (
-        select(
-            RelayDeliveryRecord.recipient_endpoint_id.label("endpoint_id"),
-            func.count(RelayDeliveryRecord.id).label("delivery_count"),
-            func.min(RelayMessageRecord.created_at).label("oldest_created_at"),
-        )
-        .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
-        .where(
-            RelayDeliveryRecord.recipient_endpoint_id.isnot(None),
-            RelayMessageRecord.created_at <= as_of,
-            RelayMessageRecord.expires_at > as_of,
-            or_(
-                RelayDeliveryRecord.state == "pending",
-                and_(
-                    RelayDeliveryRecord.state == "claimed",
-                    RelayDeliveryRecord.lease_expires_at.isnot(None),
-                    RelayDeliveryRecord.lease_expires_at <= as_of,
-                ),
-            ),
-        )
-        .group_by(RelayDeliveryRecord.recipient_endpoint_id)
+        claimable.group_by(RelayDeliveryRecord.recipient_endpoint_id)
+        .having(live_count > 0)
         .cte("dashboard_relay_claimable")
     )
+    # Only identities with claimable work can collide. Count all siblings of
+    # those identities, even when a sibling is outside the requested page.
+    claimable_identities = select(
+        RelaySessionRecord.runtime, RelaySessionRecord.session_ref,
+    ).join(claimable, claimable.c.endpoint_id == RelaySessionRecord.id)
     identities = (
         select(
             RelaySessionRecord.runtime.label("runtime"),
@@ -212,6 +250,7 @@ def _dashboard_relay_identity_collisions(
             func.count(RelaySessionRecord.id).label("endpoint_count"),
             func.max(RelaySessionRecord.last_seen_at).label("latest_seen_at"),
         )
+        .where(tuple_(RelaySessionRecord.runtime, RelaySessionRecord.session_ref).in_(claimable_identities))
         .group_by(RelaySessionRecord.runtime, RelaySessionRecord.session_ref)
         .having(func.count(RelaySessionRecord.id) > 1)
         .cte("dashboard_relay_identities")
@@ -494,17 +533,122 @@ def mount_dashboard(
         dashboard_codex_registry = get_codex_wake_registry()
     app.mount("/static", StaticFiles(directory=str(assets_dir)), name="static")
 
-    def relay_activation(
-        row: dict[str, object], endpoint: dict[str, object] | None = None,
-    ) -> dict[str, object]:
-        endpoint_id = row.get("endpoint_id") or row.get("recipient_endpoint_id") or row.get("id")
-        projection = row
-        if "recipient_endpoint_id" in row and "endpoint_id" not in row:
-            projection = (
-                dict(endpoint)
-                if endpoint is not None and (endpoint.get("endpoint_id") or endpoint.get("id")) == endpoint_id
-                else {}
-            )
+    browser_reads = anyio.CapacityLimiter(1)
+    browser_worker = threading.Lock()
+
+    def busy():
+        return HTTPException(503, "Dashboard read deferred", headers={"Retry-After": "1"})
+
+    def diagnostic(handler):
+        runner = diagnostic_runner or run_in_threadpool
+
+        @wraps(handler)
+        async def read(request, **kwargs):
+            storage = getattr(getattr(app.state, "pallium_service", None), "_storage", None)
+            if (request.headers.get("X-Pallium-Dashboard") != "background"
+                    or not isinstance(storage, SQLiteStorageProvider)):
+                return await runner(lambda: handler(request=request, **kwargs))
+
+            cancelled = threading.Event()
+
+            def interrupted():
+                return storage._relay_writer_lock.locked() or cancelled.is_set() or monotonic() >= deadline
+
+            def run():
+                # A cancelled HTTP task can leave its worker running. Keep the
+                # single-reader bound until that worker has closed its connection.
+                if interrupted() or not browser_worker.acquire(blocking=False):
+                    raise busy()
+                try:
+                    return handler(request=request, **kwargs)
+                finally:
+                    browser_worker.release()
+
+            # Queue outside diagnostic capacity so health checks can still run.
+            try:
+                with anyio.fail_after(1):
+                    await browser_reads.acquire()
+            except TimeoutError:
+                raise busy()
+            try:
+                if storage._relay_writer_lock.locked():
+                    raise busy()
+                deadline = monotonic() + 3
+                request.state.dashboard_interrupted = interrupted
+                return await runner(run)
+            finally:
+                cancelled.set()
+                browser_reads.release()
+
+        return read
+
+    @lru_cache(maxsize=2)
+    def reader_engine(path):
+        # Never install a progress handler on a connection that can return to a writer.
+        uri = path.as_uri() + "?mode=ro"
+        return create_engine("sqlite://", poolclass=NullPool,
+                             creator=lambda: sqlite3.connect(uri, uri=True, timeout=0.025))
+
+    @contextmanager
+    def reader(request, factory):
+        with factory() as session:
+            interrupted = getattr(request.state, "dashboard_interrupted", None)
+            if interrupted is None:
+                yield session
+                return
+            if interrupted():
+                raise busy()
+            url = session.get_bind().url
+            if not url.database or url.database == ":memory:" or url.query.get("uri") == "true":
+                yield session
+                return
+            session.bind = reader_engine(Path(url.database).resolve())
+            try:
+                db = session.connection().connection.driver_connection
+                db.set_progress_handler(interrupted, 1000)
+                yield session
+            except OperationalError as exc:
+                # The low byte also covers extended codes such as SQLITE_BUSY_SNAPSHOT.
+                if (getattr(exc.orig, "sqlite_errorcode", 0) & 255) in (
+                    sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                ):
+                    raise busy() from exc
+                raise
+
+    def page_activation(request, records, cutoff, factory):
+        interrupted = getattr(request.state, "dashboard_interrupted", None)
+        if interrupted and interrupted():
+            raise busy()
+        # Use one read-only observation, outside the page transaction. The
+        # native-action registry's usable/snapshot accessors take its lock.
+        reserved = {
+            item.recipient_endpoint_id for item in dashboard_codex_registry.reservations_if_usable()
+        } if any(record.runtime == "codex" and record.state != "closed"
+                 and _dashboard_utc(record.last_seen_at) >= cutoff for record, _ in records) else set()
+        recent = [record.id for record, _ in records if record.runtime == "opencode"
+                  and record.state == "active" and _dashboard_utc(record.last_seen_at) >= cutoff]
+        registered = set()
+        if recent and relay_service is not None:
+            # Batch the same owner, scope and active-session checks as relay_opencode_wake_active.
+            wake = RelayOpenCodeWakeRecord
+            generation = RelayEndpointGenerationRecord
+            with reader(request, factory) as session:
+                owners = session.execute(
+                    select(wake.endpoint_id, wake.owner_id, wake.owner_expires_at)
+                    .join(RelaySessionRecord, RelaySessionRecord.id == wake.endpoint_id)
+                    .outerjoin(generation, generation.endpoint_id == wake.endpoint_id)
+                    .where(wake.endpoint_id.in_(recent), RelaySessionRecord.state == "active",
+                           RelaySessionRecord.runtime == "opencode",
+                           wake.scope_generation == func.coalesce(generation.generation, 0))
+                ).all()
+            now = datetime.now(timezone.utc)
+            registered = {endpoint for endpoint, owner, expiry in owners if owner and (
+                _dashboard_utc(expiry) > now or relay_service.opencode_wake_hub.live(owner)
+            )}
+        return lambda row: relay_activation(row, reserved, registered)
+
+    def relay_activation(projection: dict[str, object], reserved: set[str], registered: set[str]) -> dict[str, object]:
+        endpoint_id = projection.get("id")
         session_ref = projection.get("session_ref", projection.get("recipient_session_ref"))
         container_ref = projection.get("container_ref", projection.get("recipient_container_ref"))
         runtime = projection.get("runtime", projection.get("recipient_runtime"))
@@ -513,8 +657,8 @@ def mount_dashboard(
             recipient_endpoint_id=endpoint_id, session_ref=session_ref, container_ref=container_ref,
             scope_generation=projection.get("scope_generation"),
         ) if runtime == "claude-code" and registry is not None and all(isinstance(value, str) for value in (endpoint_id, session_ref, container_ref)) else None
-        codex_reserved = dashboard_codex_registry.usable and isinstance(endpoint_id, str) and dashboard_codex_registry.snapshot(endpoint_id) is not None
-        opencode_registered = runtime == "opencode" and isinstance(endpoint_id, str) and relay_service is not None and relay_service.opencode_wake_active(endpoint_id)
+        codex_reserved = runtime == "codex" and endpoint_id in reserved
+        opencode_registered = endpoint_id in registered
         return retained_activation_snapshot(relay_activation_snapshot(projection, platform=current_platform(), claude_state=claude_state, codex_reserved=codex_reserved, opencode_registered=opencode_registered))
 
     @app.get("/dashboard", response_class=HTMLResponse)
@@ -540,32 +684,35 @@ def mount_dashboard(
         return JSONResponse(content={"reports": reports})
 
     @app.get("/dashboard/api/containers")
-    def dashboard_containers() -> JSONResponse:
+    @diagnostic
+    def dashboard_containers(request: Request) -> JSONResponse:
         storage = app.state.pallium_service._storage
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             values = set(session.scalars(select(MemoryObjectRecord.container_ref).where(MemoryObjectRecord.container_ref.isnot(None)).distinct()))
             values.update(session.scalars(select(SourceItemRecord.container_ref).where(SourceItemRecord.container_ref.isnot(None)).distinct()))
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
-        with factory() as session:
+        with reader(request, factory) as session:
             values.update(session.scalars(select(RelaySessionRecord.container_ref).where(RelaySessionRecord.container_ref.isnot(None)).distinct()))
         return JSONResponse(content={"containers": sorted(values)})
     @app.get("/dashboard/api/actors")
-    def dashboard_actors() -> JSONResponse:
+    @diagnostic
+    def dashboard_actors(request: Request) -> JSONResponse:
         storage = app.state.pallium_service._storage
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             values = set(session.scalars(select(MemoryObjectRecord.actor_ref).where(MemoryObjectRecord.actor_ref.isnot(None)).distinct()))
             values.update(session.scalars(select(SourceItemRecord.actor_ref).where(SourceItemRecord.actor_ref.isnot(None)).distinct()))
         return JSONResponse(content={"actors": sorted(values)})
     @app.get("/dashboard/api/activity")
-    def dashboard_activity(limit: int = Query(10, ge=1, le=50)) -> JSONResponse:
+    @diagnostic
+    def dashboard_activity(request: Request, limit: int = Query(10, ge=1, le=50)) -> JSONResponse:
         storage = app.state.pallium_service._storage
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             memories = session.scalars(select(MemoryObjectRecord).order_by(MemoryObjectRecord.created_at.desc()).limit(limit)).all()
             sources = session.scalars(select(SourceItemRecord).order_by(SourceItemRecord.created_at.desc()).limit(limit)).all()
         items = []
@@ -578,7 +725,7 @@ def mount_dashboard(
                           "display_text": record.artifact_kind or record.content_type,
                           "container_ref": record.container_ref, "created_at": _dashboard_time(record.created_at), "_at": record.created_at})
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
-        with factory() as session:
+        with reader(request, factory) as session:
             messages = session.scalars(select(RelayMessageRecord).order_by(RelayMessageRecord.created_at.desc()).limit(limit)).all()
         for record in messages:
             items.append({"event": "relay_sent", "type": record.sender_runtime, "display_text": None,
@@ -587,7 +734,9 @@ def mount_dashboard(
         for item in items:
             item.pop("_at")
         return JSONResponse(content={"items": items[:limit]})
-    def dashboard_relay_summary_body() -> JSONResponse:
+    @app.get("/dashboard/api/relay/summary")
+    @diagnostic
+    def dashboard_relay_summary(request: Request) -> JSONResponse:
         service = app.state.pallium_service
         storage = service._storage
         if not isinstance(storage, SQLiteStorageProvider):
@@ -597,153 +746,87 @@ def mount_dashboard(
         cutoff = now - timedelta(hours=24)
         active_states = ("pending", "claimed")
 
-        def utc(value):
-            if value is None:
-                return None
-            return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-
         def percentile(values, fraction):
             if not values:
                 return None
-            ordered = sorted(values)
-            index = max(0, math.ceil(len(ordered) * fraction) - 1)
-            return round(ordered[index], 3)
+            index = max(0, math.ceil(len(values) * fraction) - 1)
+            return round(values[index], 3)
 
+        readiness = codex_readiness.read()
         relay_session_factory = getattr(storage, "_relay_session_factory", storage._session_factory)
-        with relay_session_factory() as session:
-            messages_total = session.scalar(select(func.count()).select_from(RelayMessageRecord)) or 0
-            messages_24h = session.scalar(
-                select(func.count()).select_from(RelayMessageRecord).where(
-                    RelayMessageRecord.created_at >= cutoff
-                )
-            ) or 0
-            replies_24h = session.scalar(
-                select(func.count()).select_from(RelayMessageRecord).where(
-                    RelayMessageRecord.created_at >= cutoff,
-                    RelayMessageRecord.in_reply_to.isnot(None),
-                )
-            ) or 0
-            deliveries_total = session.scalar(select(func.count()).select_from(RelayDeliveryRecord)) or 0
-            delivered_total = session.scalar(
-                select(func.count()).select_from(RelayDeliveryRecord).where(
-                    RelayDeliveryRecord.state == "delivered"
-                )
-            ) or 0
-            delivered_24h = session.scalar(
-                select(func.count()).select_from(RelayDeliveryRecord).where(
-                    RelayDeliveryRecord.state == "delivered",
-                    RelayDeliveryRecord.delivered_at >= cutoff,
-                )
-            ) or 0
-            pending_now = session.scalar(
-                select(func.count())
-                .select_from(RelayDeliveryRecord)
-                .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
-                .where(
-                    RelayDeliveryRecord.state.in_(active_states),
-                    or_(
-                    RelayMessageRecord.expires_at.is_(None),
-                    RelayMessageRecord.expires_at > now,
-                ),
-                )
-            ) or 0
-            live_unacknowledged = and_(
-                RelayDeliveryRecord.state.in_(active_states),
-                RelayMessageRecord.expires_at > now,
-            )
+        with reader(request, relay_session_factory) as session:
+            recent = RelayMessageRecord.created_at >= cutoff
+            messages_total, messages_24h, replies_24h = session.execute(select(
+                func.count(), func.count().filter(recent),
+                func.count(RelayMessageRecord.in_reply_to).filter(recent),
+            ).select_from(RelayMessageRecord)).one()
+            state = RelayDeliveryRecord.state
+            delivered = state == "delivered"
+            deliveries_total, delivered_total, delivered_24h = session.execute(select(
+                func.count(), func.count().filter(delivered),
+                func.count().filter(delivered, RelayDeliveryRecord.delivered_at >= cutoff),
+            ).select_from(RelayDeliveryRecord)).one()
+            # Start from deliveries so SQLite doesn't scan all message bodies
+            # twice more. Exclude missing parents from both sets as before.
+            message_count = func.count(RelayMessageRecord.id)
+            expiry = RelayMessageRecord.expires_at
+            created = RelayMessageRecord.created_at
+            active = state.in_(active_states)
+            pending = and_(active, or_(expiry.is_(None), expiry > now))
+            live_unacknowledged = and_(active, expiry > now)
             durable_expiry = datetime.max.replace(tzinfo=timezone.utc)
             (
+                pending_now, oldest_pending, expired_total, expired_24h,
                 live_unacknowledged_total,
                 durable_unacknowledged_total,
                 unacknowledged_over_24h,
                 unacknowledged_over_7d,
             ) = session.execute(
                 select(
-                    func.coalesce(func.sum(case((live_unacknowledged, 1), else_=0)), 0),
-                    func.coalesce(func.sum(case((and_(live_unacknowledged, RelayMessageRecord.expires_at == durable_expiry), 1), else_=0)), 0),
-                    func.coalesce(func.sum(case((and_(live_unacknowledged, RelayMessageRecord.created_at < cutoff), 1), else_=0)), 0),
-                    func.coalesce(func.sum(case((and_(live_unacknowledged, RelayMessageRecord.created_at < now - timedelta(days=7)), 1), else_=0)), 0),
+                    message_count.filter(pending), func.min(created).filter(pending),
+                    message_count.filter(or_(state == "expired", and_(active, expiry <= now))),
+                    func.count().filter(expiry.between(cutoff, now)),
+                    func.count().filter(live_unacknowledged),
+                    func.count().filter(live_unacknowledged, expiry == durable_expiry),
+                    func.count().filter(live_unacknowledged, created < cutoff),
+                    func.count().filter(live_unacknowledged, created < now - timedelta(days=7)),
                 )
                 .select_from(RelayDeliveryRecord)
-                .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
+                .outerjoin(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
+                .where(state.notin_(("delivered", "suppressed")))
             ).one()
-            expired_total = session.scalar(
-                select(func.count())
-                .select_from(RelayDeliveryRecord)
-                .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
-                .where(or_(
-                    RelayDeliveryRecord.state == "expired",
-                    and_(
-                        RelayDeliveryRecord.state.in_(active_states),
-                        RelayMessageRecord.expires_at <= now,
-                    ),
-                ))
-            ) or 0
-            expired_24h = session.scalar(
-                select(func.count())
-                .select_from(RelayDeliveryRecord)
-                .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
-                .where(
-                    RelayMessageRecord.expires_at >= cutoff,
-                    RelayMessageRecord.expires_at <= now,
-                    RelayDeliveryRecord.state.notin_(("delivered", "suppressed")),
-                )
-            ) or 0
-            oldest_pending = session.scalar(
-                select(func.min(RelayMessageRecord.created_at))
-                .select_from(RelayDeliveryRecord)
-                .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
-                .where(
-                    RelayDeliveryRecord.state.in_(active_states),
-                    or_(
-                    RelayMessageRecord.expires_at.is_(None),
-                    RelayMessageRecord.expires_at > now,
-                ),
-                )
-            )
             latency_rows = session.execute(
-                select(
-                    RelayMessageRecord.created_at,
-                    RelayDeliveryRecord.claimed_at,
-                    RelayDeliveryRecord.delivered_at,
-                    RelayDeliveryRecord.attempts,
-                )
-                .join(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
-                .where(
-                    RelayDeliveryRecord.state == "delivered",
-                    RelayDeliveryRecord.delivered_at >= cutoff,
-                )
+                select(created, RelayDeliveryRecord.claimed_at, RelayDeliveryRecord.delivered_at, RelayDeliveryRecord.attempts)
+                .select_from(RelayDeliveryRecord)
+                .outerjoin(RelayMessageRecord, RelayMessageRecord.id == RelayDeliveryRecord.message_id)
+                .where(delivered, RelayDeliveryRecord.delivered_at >= cutoff)
             ).all()
 
-            runtimes = {}
-            for runtime in ("claude-code", "codex", "opencode"):
-                recent = session.scalar(
-                    select(func.count()).select_from(RelaySessionRecord).where(
-                        RelaySessionRecord.runtime == runtime,
-                        RelaySessionRecord.state != "closed",
-                        RelaySessionRecord.last_seen_at >= cutoff,
-                    )
-                ) or 0
-                dormant = session.scalar(
-                    select(func.count()).select_from(RelaySessionRecord).where(
-                        RelaySessionRecord.runtime == runtime,
-                        RelaySessionRecord.state != "closed",
-                        RelaySessionRecord.last_seen_at < cutoff,
-                    )
-                ) or 0
-                closed = session.scalar(
-                    select(func.count()).select_from(RelaySessionRecord).where(
-                        RelaySessionRecord.runtime == runtime,
-                        RelaySessionRecord.state == "closed",
-                    )
-                ) or 0
+            runtimes = {runtime: {"recent": 0, "dormant": 0, "closed": 0}
+                        for runtime in ("claude-code", "codex", "opencode")}
+            closed_session = RelaySessionRecord.state == "closed"
+            for runtime, recent, dormant, closed in session.execute(select(
+                RelaySessionRecord.runtime,
+                func.count().filter(~closed_session, RelaySessionRecord.last_seen_at >= cutoff),
+                func.count().filter(~closed_session, RelaySessionRecord.last_seen_at < cutoff),
+                func.count().filter(closed_session),
+            ).where(RelaySessionRecord.runtime.in_(tuple(runtimes))).group_by(RelaySessionRecord.runtime)):
                 runtimes[runtime] = {"recent": recent, "dormant": dormant, "closed": closed}
             latest_relevant_trace = (
                 select(
                     RelayDeliveryTraceRecord.delivery_id.label("delivery_id"),
                     func.max(RelayDeliveryTraceRecord.recorded_sequence).label("sequence"),
                 )
-                .where(RelayDeliveryTraceRecord.stage.in_(("prepared", "completed")))
+                .where(
+                    RelayDeliveryTraceRecord.stage.in_(("prepared", "completed")),
+                    RelayDeliveryTraceRecord.delivery_id.in_(
+                        select(RelayDeliveryRecord.id).where(
+                            RelayDeliveryRecord.recipient_runtime == "codex",
+                            RelayDeliveryRecord.state == "pending",
+                            RelayDeliveryRecord.attempts == 0,
+                        )
+                    ),
+                )
                 .group_by(RelayDeliveryTraceRecord.delivery_id)
                 .subquery()
             )
@@ -837,7 +920,6 @@ def mount_dashboard(
                     ),
                 )
             ) or 0
-            readiness = codex_readiness.read()
             awaiting_actionable = bool(awaiting_count) and (
                 readiness["state"] == "review_required"
                 or bool(awaiting_failure_count)
@@ -857,7 +939,7 @@ def mount_dashboard(
                 "unknown_count": unknown_count,
                 "failure_count": awaiting_failure_count,
                 "oldest_age_seconds": (
-                    max(0, int((now - utc(awaiting_oldest)).total_seconds()))
+                    max(0, int((now - _dashboard_utc(awaiting_oldest)).total_seconds()))
                     if awaiting_oldest is not None
                     else None
                 ),
@@ -896,16 +978,22 @@ def mount_dashboard(
                     + (["incomplete_trace"] if unknown_count else [])
                 ),
             }
+
             collisions, _ = _dashboard_relay_identity_collisions(session, now, include_details=True)
 
         queue_wait = []
         acknowledgement = []
         total_latency = []
         redeliveries = 0
-        for created_at, claimed_at, delivered_at, attempts in latency_rows:
-            created = utc(created_at)
-            claimed = utc(claimed_at)
-            delivered = utc(delivered_at)
+        interrupted = getattr(request.state, "dashboard_interrupted", None)
+        for i, (created_at, claimed_at, delivered_at, attempts) in enumerate(latency_rows):
+            if interrupted and i % 256 == 0 and interrupted():
+                raise busy()
+            if created_at is None:
+                continue
+            created = _dashboard_utc(created_at)
+            claimed = _dashboard_utc(claimed_at)
+            delivered = _dashboard_utc(delivered_at)
             if created and delivered:
                 total_latency.append((delivered - created).total_seconds())
             if created and claimed:
@@ -915,9 +1003,13 @@ def mount_dashboard(
             if (attempts or 0) > 1:
                 redeliveries += 1
 
+        for values in (queue_wait, acknowledgement, total_latency):
+            values.sort()
+        if interrupted and interrupted():
+            raise busy()
         oldest_pending_age = None
         if oldest_pending is not None:
-            oldest_pending_age = max(0, int((now - utc(oldest_pending)).total_seconds()))
+            oldest_pending_age = max(0, int((now - _dashboard_utc(oldest_pending)).total_seconds()))
 
         return JSONResponse(content={
             "status": "attention" if expired_24h or collisions["claimable_delivery_count"] or awaiting_actionable or readiness["state"] == "review_required" else ("active" if deliveries_total else "idle"),
@@ -953,14 +1045,12 @@ def mount_dashboard(
             ),
         })
 
-    @app.get("/dashboard/api/relay/summary")
-    async def dashboard_relay_summary() -> JSONResponse:
-        runner = diagnostic_runner or run_in_threadpool
-        return await runner(dashboard_relay_summary_body)
-
     @app.get("/dashboard/api/relay/overview")
+    @diagnostic
     def dashboard_relay_overview(
+        request: Request,
         container_search: str | None = Query(None),
+        include_summary: bool = Query(True),
         limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0),
     ) -> JSONResponse:
         """Bounded service-global Relay summary and ranked container facets."""
@@ -985,11 +1075,17 @@ def mount_dashboard(
             )
 
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
-        with factory() as session:
-            summary = session.execute(select(*aggregates())).one()
-            message_count, last_message_at = session.execute(select(
-                func.count(RelayMessageRecord.id), func.max(RelayMessageRecord.created_at),
-            )).one()
+        result = {"as_of": _dashboard_time(as_of)}
+        with reader(request, factory) as session:
+            if include_summary:
+                summary = dict(session.execute(select(*aggregates())).mappings().one())
+                message_count, last_message_at = session.execute(select(
+                    func.count(RelayMessageRecord.id), func.max(RelayMessageRecord.created_at),
+                )).one()
+                result["summary"] = {
+                    **summary, "last_seen_at": _dashboard_time(summary["last_seen_at"]),
+                    "message_count": message_count, "last_message_at": _dashboard_time(last_message_at),
+                }
             facets = select(RelaySessionRecord.container_ref, *aggregates())
             if container_search and container_search.strip():
                 facets = facets.where(RelaySessionRecord.container_ref.ilike(f"%{container_search.strip()}%"))
@@ -1000,12 +1096,7 @@ def mount_dashboard(
             ).offset(offset).limit(limit + 1)).all()
 
         has_more, rows = len(rows) > limit, rows[:limit]
-        return JSONResponse(content={"as_of": _dashboard_time(as_of),
-            "summary": {"session_count": summary.session_count, "message_count": message_count,
-                "last_seen_at": _dashboard_time(summary.last_seen_at), "last_message_at": _dashboard_time(last_message_at),
-                "active_session_count": summary.active_session_count, "recent_session_count": summary.recent_session_count,
-                "dormant_session_count": summary.dormant_session_count, "closed_session_count": summary.closed_session_count,
-                "unreachable_session_count": summary.unreachable_session_count},
+        return JSONResponse(content={**result,
             "containers": [{"container_ref": row.container_ref, "session_count": row.session_count,
                 "last_seen_at": _dashboard_time(row.last_seen_at), "active_session_count": row.active_session_count,
                 "recent_session_count": row.recent_session_count, "dormant_session_count": row.dormant_session_count,
@@ -1014,7 +1105,9 @@ def mount_dashboard(
             "offset": offset, "limit": limit, "has_more": has_more,
             "next_offset": offset + limit if has_more else None})
     @app.get("/dashboard/api/sources")
+    @diagnostic
     def dashboard_sources(
+        request: Request,
         container_ref: str = Query(..., min_length=1), actor_ref: str | None = Query(None, min_length=1),
         query_visibility: Literal["public", "container", "private", "global"] = Query(...),
         source_type: str | None = Query(None), role: str | None = Query(None),
@@ -1029,21 +1122,19 @@ def mount_dashboard(
                                role=role, artifact_kind=artifact_kind, thread_ref=thread_ref)
         clause = _dashboard_source_scope_clause(container_ref=container_ref, actor_ref=actor_ref,
                                                 query_visibility=query_visibility)
-        with storage._session_factory() as session:
-            stmt = select(SourceItemRecord).where(clause)
-            count_stmt = select(func.count()).select_from(SourceItemRecord).where(clause)
+        with reader(request, storage._session_factory) as session:
+            effective_at = func.coalesce(SourceItemRecord.occurred_at, SourceItemRecord.created_at)
+            stmt = select(SourceItemRecord.id, effective_at.label("at")).where(clause)
             for column, value in ((SourceItemRecord.source_type, source_type), (SourceItemRecord.role, role),
                                   (SourceItemRecord.artifact_kind, artifact_kind), (SourceItemRecord.thread_ref, thread_ref),
                                   (SourceItemRecord.agent_ref, agent_ref)):
                 if value is not None:
-                    stmt, count_stmt = stmt.where(column == value), count_stmt.where(column == value)
+                    stmt = stmt.where(column == value)
             if search and search.strip():
                 match = f"%{search.strip()}%"
                 predicate = or_(SourceItemRecord.content.ilike(match), SourceItemRecord.metadata_json.ilike(match))
-                stmt, count_stmt = stmt.where(predicate), count_stmt.where(predicate)
-            total = session.scalar(count_stmt) or 0
-            effective_at = func.coalesce(SourceItemRecord.occurred_at, SourceItemRecord.created_at)
-            records = session.scalars(stmt.order_by(effective_at.desc(), SourceItemRecord.id.desc()).offset(offset).limit(limit)).all()
+                stmt = stmt.where(predicate)
+            total, records = _dashboard_page(session, SourceItemRecord, stmt, offset=offset, limit=limit)
         visible = [record for record in records if (agent_ref is None or record.agent_ref == agent_ref) and _dashboard_source_visible(
             record, container_ref=container_ref, actor_ref=actor_ref, query_visibility=query_visibility, filters=filters,
         )]
@@ -1051,7 +1142,9 @@ def mount_dashboard(
                                      "total": total, "offset": offset, "limit": limit})
 
     @app.get("/dashboard/api/sources/{source_item_id}")
+    @diagnostic
     def dashboard_source_detail(
+        request: Request,
         source_item_id: str, container_ref: str = Query(..., min_length=1), actor_ref: str | None = Query(None, min_length=1),
         query_visibility: Literal["public", "container", "private", "global"] = Query(...),
     ) -> JSONResponse:
@@ -1059,7 +1152,7 @@ def mount_dashboard(
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
         filters = QueryFilters(container_ref=container_ref, actor_ref=actor_ref)
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             record = session.get(SourceItemRecord, source_item_id)
         if record is None or not _dashboard_source_visible(record, container_ref=container_ref, actor_ref=actor_ref,
                                                             query_visibility=query_visibility, filters=filters):
@@ -1067,7 +1160,9 @@ def mount_dashboard(
         return JSONResponse(content={"source": _dashboard_source_view(record)})
 
     @app.get("/dashboard/api/history/reuse-events")
+    @diagnostic
     def dashboard_reuse_events(
+        request: Request,
         container_ref: str = Query(..., min_length=1), actor_ref: str | None = Query(None, min_length=1),
         query_visibility: Literal["public", "container", "private", "global"] = Query(...),
         limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
@@ -1093,7 +1188,7 @@ def mount_dashboard(
             clause = or_(public, global_same_actor, local)
         if actor_ref is not None:
             clause = and_(clause, HistoricalLookupReuseEventRecord.actor_ref == actor_ref)
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             total = session.scalar(select(func.count()).select_from(HistoricalLookupReuseEventRecord).where(clause)) or 0
             events = session.scalars(select(HistoricalLookupReuseEventRecord).where(clause).order_by(
                 HistoricalLookupReuseEventRecord.created_at.desc(), HistoricalLookupReuseEventRecord.id.desc()).offset(offset).limit(limit)).all()
@@ -1147,7 +1242,9 @@ def mount_dashboard(
         return JSONResponse(content={"events": items, "total": total, "offset": offset, "limit": limit})
 
     @app.get("/dashboard/api/relay/sessions")
+    @diagnostic
     def dashboard_relay_sessions(
+        request: Request,
         runtime: str | None = Query(None, max_length=32),
         session_ref: str | None = Query(None, max_length=255),
         container_ref: str | None = Query(None),
@@ -1188,24 +1285,28 @@ def mount_dashboard(
         elif lifecycle == "dormant":
             clause = and_(clause, RelaySessionRecord.state != "closed", RelaySessionRecord.last_seen_at < cutoff)
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
-        with factory() as session:
+        with reader(request, factory) as session:
             connection = session.connection()
             if not connection.connection.driver_connection.in_transaction:
                 connection.exec_driver_sql("BEGIN")
             total = session.scalar(select(func.count()).select_from(RelaySessionRecord).where(clause)) or 0
+            page_ids = select(RelaySessionRecord.id).where(clause).order_by(
+                RelaySessionRecord.last_seen_at.desc(), RelaySessionRecord.id.desc(),
+            ).offset(offset).limit(limit)
             records = session.execute(select(
                 RelaySessionRecord, func.coalesce(RelayEndpointGenerationRecord.generation, 0),
             ).outerjoin(RelayEndpointGenerationRecord, RelayEndpointGenerationRecord.endpoint_id == RelaySessionRecord.id
-            ).where(clause).order_by(
-                RelaySessionRecord.last_seen_at.desc(), RelaySessionRecord.id.desc()).offset(offset).limit(limit)).all()
+            ).where(RelaySessionRecord.id.in_(page_ids)).order_by(
+                RelaySessionRecord.last_seen_at.desc(), RelaySessionRecord.id.desc())).all()
             collision_by_endpoint = {}
             if not compact:
                 _, collision_by_endpoint = _dashboard_relay_identity_collisions(
                     session, as_of, endpoint_ids={record.id for record, _ in records},
                     include_summary=False,
                 )
+        activation = None if compact else page_activation(request, records, cutoff, factory)
         sessions = [_dashboard_relay_session(
-            record, cutoff, None if compact else relay_activation,
+            record, cutoff, activation,
             None if compact else collision_by_endpoint.get(record.id),
             scope_generation=generation,
         ) for record, generation in records]
@@ -1246,7 +1347,9 @@ def mount_dashboard(
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         return JSONResponse(content=result)
     @app.get("/dashboard/api/relay/messages/{message_id:path}/trace")
+    @diagnostic
     def dashboard_relay_message_trace(
+        request: Request,
         message_id: str,
         limit: int = Query(50, ge=1, le=100),
         after_sequence: int = Query(0, ge=0),
@@ -1273,7 +1376,9 @@ def mount_dashboard(
         return JSONResponse(content=result)
 
     @app.get("/dashboard/api/relay/operational-preview")
+    @diagnostic
     def dashboard_relay_operational_preview(
+        request: Request,
         limit: int = Query(50, ge=1, le=200),
         until: datetime | None = Query(None),
         before_created_at: datetime | None = Query(None),
@@ -1295,7 +1400,7 @@ def mount_dashboard(
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
-        with factory() as session:
+        with reader(request, factory) as session:
             # SQLite's legacy driver does not start a read snapshot for Session's implicit BEGIN.
             session.connection().exec_driver_sql("BEGIN")
             observed_at = datetime.now(timezone.utc)
@@ -1380,7 +1485,9 @@ def mount_dashboard(
         }, headers={"Cache-Control": "no-store"})
 
     @app.get("/dashboard/api/relay/messages")
+    @diagnostic
     def dashboard_relay_messages(
+        request: Request,
         limit: int = Query(50, ge=1, le=200),
         until: datetime | None = Query(None), before_created_at: datetime | None = Query(None), before_id: str | None = Query(None),
         since: datetime | None = Query(None), runtime: str | None = Query(None), container_ref: str | None = Query(None),
@@ -1425,33 +1532,13 @@ def mount_dashboard(
                 )
             )
             clause = and_(clause, delivery_filter.where(effective_delivery_state).exists())
-        if before_created_at is not None:
-            clause = and_(clause, or_(RelayMessageRecord.created_at < before_created_at,
-                                      and_(RelayMessageRecord.created_at == before_created_at, RelayMessageRecord.id < before_id)))
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
-        with factory() as session:
-            total_clause = RelayMessageRecord.created_at <= as_of
-            if since is not None:
-                total_clause = and_(total_clause, RelayMessageRecord.created_at >= since)
-            if runtime is not None:
-                total_clause = and_(total_clause, RelayMessageRecord.sender_runtime == runtime)
-            if container_ref is not None:
-                total_clause = and_(total_clause, RelayMessageRecord.container_ref == container_ref)
-            if endpoint_id is not None:
-                endpoint_match = or_(RelayMessageRecord.sender_endpoint_id == endpoint_id,
-                                     delivery_filter.where(RelayDeliveryRecord.recipient_endpoint_id == endpoint_id).exists())
-                total_clause = and_(total_clause, endpoint_match)
-                if peer_endpoint_id is not None:
-                    pair_match = or_(and_(RelayMessageRecord.sender_endpoint_id == endpoint_id,
-                                          delivery_filter.where(RelayDeliveryRecord.recipient_endpoint_id == peer_endpoint_id).exists()),
-                                     and_(RelayMessageRecord.sender_endpoint_id == peer_endpoint_id,
-                                          delivery_filter.where(RelayDeliveryRecord.recipient_endpoint_id == endpoint_id).exists()))
-                    total_clause = and_(total_clause, pair_match)
-            if delivery_state is not None:
-                total_clause = and_(total_clause, delivery_filter.where(effective_delivery_state).exists())
-            total = session.scalar(select(func.count()).select_from(RelayMessageRecord).where(total_clause)) or 0
-            page = session.scalars(select(RelayMessageRecord).where(clause).order_by(
-                RelayMessageRecord.created_at.desc(), RelayMessageRecord.id.desc()).limit(limit + 1)).all()
+        with reader(request, factory) as session:
+            total, page = _dashboard_page(
+                session, RelayMessageRecord,
+                select(RelayMessageRecord.id, RelayMessageRecord.created_at.label("at")).where(clause),
+                limit=limit + 1, before=(before_created_at, before_id) if before_created_at is not None else None,
+            )
             has_more, messages = len(page) > limit, page[:limit]
             message_ids = [message.id for message in messages]
             delivery_query = select(RelayDeliveryRecord).where(RelayDeliveryRecord.message_id.in_(message_ids)).order_by(RelayDeliveryRecord.id)
@@ -1466,10 +1553,11 @@ def mount_dashboard(
                 session, as_of, endpoint_ids=endpoint_ids,
                 include_summary=False,
             )
-        endpoint_views = {record.id: {**_dashboard_relay_session(
-            record, as_of - timedelta(hours=24),
-            possible_identity_collision=collision_by_endpoint.get(record.id),
-        ), "scope_generation": generation} for record, generation in endpoint_records}
+        activation = page_activation(request, endpoint_records, as_of - timedelta(hours=24), factory)
+        endpoint_views = {record.id: _dashboard_relay_session(
+            record, as_of - timedelta(hours=24), activation, collision_by_endpoint.get(record.id),
+            scope_generation=generation,
+        ) for record, generation in endpoint_records}
         deliveries_by_message: dict[str, list[dict]] = {}
         message_by_id = {message.id: message for message in messages}
         for delivery in deliveries:
@@ -1483,9 +1571,8 @@ def mount_dashboard(
                 "state": effective_state, "claimed_at": _dashboard_time(delivery.claimed_at),
                 "lease_expires_at": _dashboard_time(delivery.lease_expires_at), "delivered_at": _dashboard_time(delivery.delivered_at),
                 "attempts": delivery.attempts}
-            delivery_view["activation"] = relay_activation(
-                delivery_view, endpoint_views.get(delivery.recipient_endpoint_id),
-            )
+            endpoint = endpoint_views.get(delivery.recipient_endpoint_id)
+            delivery_view["activation"] = endpoint["activation"] if endpoint else activation({})
             deliveries_by_message.setdefault(delivery.message_id, []).append(delivery_view)
         items = []
         for message in messages:
@@ -1498,17 +1585,15 @@ def mount_dashboard(
                 "in_reply_to": message.in_reply_to, "created_at": _dashboard_time(message.created_at),
                 "expires_at": None if durable else _dashboard_time(expires), "effective_expired": not durable and expires <= as_of,
                 "deliveries": deliveries_by_message.get(message.id, [])})
-        endpoint_sessions = [_dashboard_relay_session(
-            record, as_of - timedelta(hours=24), relay_activation, collision_by_endpoint.get(record.id),
-            scope_generation=generation,
-        ) for record, generation in endpoint_records]
-        return JSONResponse(content={"messages": items, "endpoint_sessions": endpoint_sessions,
+        return JSONResponse(content={"messages": items, "endpoint_sessions": list(endpoint_views.values()),
                                      "total": total, "limit": limit, "until": _dashboard_time(as_of),
                                      "as_of": _dashboard_time(as_of), "has_more": has_more,
                                      "next_before_created_at": _dashboard_time(messages[-1].created_at) if has_more else None,
                                      "next_before_id": messages[-1].id if has_more else None})
     @app.get("/dashboard/api/memories")
+    @diagnostic
     def dashboard_memories(
+        request: Request,
         type: str | None = Query(None),
         lifecycle: str | None = Query(None),
         container_ref: str | None = Query(None),
@@ -1525,7 +1610,7 @@ def mount_dashboard(
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
 
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             stmt = select(MemoryObjectRecord)
             count_stmt = select(func.count()).select_from(MemoryObjectRecord)
 
@@ -1567,11 +1652,8 @@ def mount_dashboard(
                 stmt = stmt.where(MemoryObjectRecord.is_soft_deleted == 0)
                 count_stmt = count_stmt.where(MemoryObjectRecord.is_soft_deleted == 0)
 
-            total = session.scalar(count_stmt) or 0
-
             if sort == "most_negative":
                 # Left-join feedback counts so we can order by not_relevant count descending
-                from sqlalchemy import Integer, case, literal_column, outerjoin
                 neg_count = (
                     select(
                         MemoryFeedbackRecord.memory_object_id,
@@ -1582,38 +1664,17 @@ def mount_dashboard(
                     .subquery()
                 )
                 stmt = (
-                    select(MemoryObjectRecord)
-                    .outerjoin(neg_count, MemoryObjectRecord.id == neg_count.c.memory_object_id)
+                    stmt.outerjoin(neg_count, MemoryObjectRecord.id == neg_count.c.memory_object_id)
                     .order_by(func.coalesce(neg_count.c.cnt, 0).desc(), MemoryObjectRecord.created_at.desc())
                 )
-                if type is not None:
-                    stmt = stmt.where(MemoryObjectRecord.type == type)
-                if lifecycle == "flagged":
-                    flagged_ids = select(MemoryFlagRecord.memory_object_id).distinct().scalar_subquery()
-                    stmt = stmt.where(MemoryObjectRecord.id.in_(flagged_ids))
-                elif lifecycle is not None:
-                    stmt = stmt.where(MemoryObjectRecord.lifecycle == lifecycle)
-                elif not include_candidates:
-                    stmt = stmt.where(
-                        MemoryObjectRecord.lifecycle.in_(_DASHBOARD_VISIBLE_LIFECYCLES)
-                    )
-                if container_ref is not None:
-                    stmt = stmt.where(MemoryObjectRecord.container_ref == container_ref)
-                if search is not None and search.strip():
-                    like_pattern = f"%{search.strip()}%"
-                    stmt = stmt.where(MemoryObjectRecord.payload_json.ilike(like_pattern))
-                if not include_soft_deleted:
-                    # Pre-PR-3 bug: the ``most_negative`` sort branch
-                    # rebuilt ``stmt`` from scratch but forgot to
-                    # re-apply the is_soft_deleted filter, leaking
-                    # tombstoned rows to this view. Fixed as part of
-                    # PR 3's dashboard audit.
-                    stmt = stmt.where(MemoryObjectRecord.is_soft_deleted == 0)
+            if search and search.strip() and sort != "most_negative":
+                keys = stmt.with_only_columns(MemoryObjectRecord.id, MemoryObjectRecord.created_at.label("at"))
+                total, records = _dashboard_page(session, MemoryObjectRecord, keys, offset=offset, limit=limit)
             else:
-                stmt = stmt.order_by(MemoryObjectRecord.created_at.desc())
-
-            stmt = stmt.offset(offset).limit(limit)
-            records = session.scalars(stmt).all()
+                total = session.scalar(count_stmt) or 0
+                if sort != "most_negative":
+                    stmt = stmt.order_by(MemoryObjectRecord.created_at.desc())
+                records = session.scalars(stmt.offset(offset).limit(limit)).all()
 
             memory_ids = [r.id for r in records]
 
@@ -1677,13 +1738,14 @@ def mount_dashboard(
         })
 
     @app.get("/dashboard/api/memories/{memory_object_id}/feedback")
-    def dashboard_memory_feedback(memory_object_id: str) -> JSONResponse:
+    @diagnostic
+    def dashboard_memory_feedback(request: Request, memory_object_id: str) -> JSONResponse:
         service = app.state.pallium_service
         storage = service._storage
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
 
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             rows = session.scalars(
                 select(MemoryFeedbackRecord)
                 .where(MemoryFeedbackRecord.memory_object_id == memory_object_id)
@@ -1707,13 +1769,14 @@ def mount_dashboard(
         return JSONResponse(content={"items": items})
 
     @app.get("/dashboard/api/memories/{memory_object_id}/flags")
-    def dashboard_memory_flags(memory_object_id: str) -> JSONResponse:
+    @diagnostic
+    def dashboard_memory_flags(request: Request, memory_object_id: str) -> JSONResponse:
         service = app.state.pallium_service
         storage = service._storage
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
 
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             rows = session.scalars(
                 select(MemoryFlagRecord)
                 .where(MemoryFlagRecord.memory_object_id == memory_object_id)
@@ -1734,11 +1797,16 @@ def mount_dashboard(
 
         return JSONResponse(content={"items": items})
 
-    def _get_metrics_store() -> MetricsStore | None:
-        return getattr(app.state, "metrics_store", None)
+    def _get_metrics_store(request: Request) -> MetricsStore | None:
+        store = getattr(app.state, "metrics_store", None)
+        if isinstance(store, MetricsStore) and getattr(request.state, "dashboard_interrupted", None):
+            return MetricsStore(lambda: reader(request, store._session_factory))
+        return store
 
     @app.get("/dashboard/api/metrics/query")
+    @diagnostic
     def dashboard_metrics_query(
+        request: Request,
         category: str | None = Query(None),
         event_type: str | None = Query(None),
         container_ref: str | None = Query(None),
@@ -1747,7 +1815,7 @@ def mount_dashboard(
         until: str | None = Query(None),
         limit: int = Query(100, ge=1),
     ) -> JSONResponse:
-        metrics_store = _get_metrics_store()
+        metrics_store = _get_metrics_store(request)
         if metrics_store is None:
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
 
@@ -1800,7 +1868,9 @@ def mount_dashboard(
         return JSONResponse(content={"metrics": metrics, "count": len(metrics)})
 
     @app.get("/dashboard/api/metrics/aggregate")
+    @diagnostic
     def dashboard_metrics_aggregate(
+        request: Request,
         category: str = Query(...),
         event_type: str | None = Query(None),
         container_ref: str | None = Query(None),
@@ -1808,7 +1878,7 @@ def mount_dashboard(
         until: str | None = Query(None),
         group_by: str | None = Query(None),
     ) -> JSONResponse:
-        metrics_store = _get_metrics_store()
+        metrics_store = _get_metrics_store(request)
         if metrics_store is None:
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
 
@@ -1859,7 +1929,9 @@ def mount_dashboard(
         })
 
     @app.get("/dashboard/api/metrics/totals")
+    @diagnostic
     def dashboard_metrics_totals(
+        request: Request,
         category: str = Query(...),
         container_ref: str | None = Query(None),
         window_hours: int = Query(24, ge=1, le=720),
@@ -1872,7 +1944,7 @@ def mount_dashboard(
         SUM(value) — useful for events whose `value` carries a count
         (e.g. injection.value = blocks_injected).
         """
-        metrics_store = _get_metrics_store()
+        metrics_store = _get_metrics_store(request)
         if metrics_store is None:
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
 
@@ -1909,7 +1981,8 @@ def mount_dashboard(
         })
 
     @app.get("/dashboard/api/feedback/stats")
-    def dashboard_feedback_stats() -> JSONResponse:
+    @diagnostic
+    def dashboard_feedback_stats(request: Request) -> JSONResponse:
         service = app.state.pallium_service
         storage = service._storage
         if not isinstance(storage, SQLiteStorageProvider):
@@ -1917,7 +1990,7 @@ def mount_dashboard(
 
         cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=24)
 
-        with storage._session_factory() as session:
+        with reader(request, storage._session_factory) as session:
             rows = session.execute(
                 select(MemoryFeedbackRecord.rating, func.count())
                 .group_by(MemoryFeedbackRecord.rating)
