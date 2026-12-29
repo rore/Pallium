@@ -218,9 +218,12 @@ def test_first_context_guard_requires_literal_true(client, guard):
     assert _wake(client, base, "poll", require_unclaimed=True).status_code == 422
 
 
-@pytest.mark.parametrize("boundary", ["message", "owner", "residual-lease", "terminal", "stale"])
+@pytest.mark.parametrize(("boundary", "guarded"), [
+    ("message", True), ("owner", True), ("residual-lease", True), ("terminal", True), ("stale", True),
+    ("message", False), ("owner", False),
+])
 @pytest.mark.parametrize("relay_admission_clock", ["semantic"], indirect=True)
-def test_first_context_guard_checks_written_state_at_acquisition(client, monkeypatch, relay_admission_clock, boundary):
+def test_first_context_checks_written_state_at_acquisition(client, monkeypatch, relay_admission_clock, boundary, guarded):
     from contextlib import contextmanager
     from storage import sqlite_relay
     from storage.sqlite_schema import RelayDeliveryRecord
@@ -259,16 +262,23 @@ def test_first_context_guard_checks_written_state_at_acquisition(client, monkeyp
 
     before = client.get(path, params=SCOPE).json()["deliveries"]
     monkeypatch.setattr(store, "_begin_relay_immediate", decide_at_boundary)
-    retry = _wake(client, base, "context", **exact, max_messages=3, require_unclaimed=True)
-    assert retry.status_code == 409
+    guard = {"require_unclaimed": True} if guarded else {}
+    result = _wake(client, base, "context", **exact, max_messages=3, **guard)
     expected = {
         "owner": "OpenCode registration is missing or stale",
         "stale": "OpenCode native wake snapshot is stale",
     }.get(boundary, "OpenCode wake anchor is not unclaimed")
-    assert retry.json() == {"detail": expected}
+    expired = boundary == "message" and not guarded
+    if expired:
+        assert result.status_code == 200
+        assert result.json()["deliveries"] == []
+    else:
+        assert result.status_code == 409
+        assert result.json() == {"detail": expected}
     with store._relay_session_factory() as db:
         row = db.get(RelayDeliveryRecord, wake["delivery_id"])
-        assert row.state == "pending" and row.attempts == 0 and row.claim_token is None
+        assert row.state == ("expired" if expired else "pending")
+        assert row.attempts == 0 and row.claim_token is None
         if boundary == "residual-lease":
             assert real_now(row.lease_expires_at) == clock[0] + timedelta(seconds=30)
     if boundary == "residual-lease":
