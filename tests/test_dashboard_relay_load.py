@@ -93,17 +93,29 @@ def traffic_report(spans, expected):
     return dict(outcomes=outcomes, overlaps=overlaps, concurrent=concurrent)
 
 
-async def block(http, browsers, active, rounds):
+def send_tags(index):
+    return [f"{index}:{i}" for i in range(2 * ROUNDS)]
+
+
+async def block(http, browsers, active, rounds, index=None):
     samples = defaultdict(list)
     gets = []
+    sends = []
+    tags = iter(send_tags(index)) if index is not None else None
     phase = "burst"
 
     async def request(operation, method, path, **kwargs):
+        tag = None
+        if tags is not None and phase == "burst" and operation == "send":
+            tag = next(tags)
+            kwargs["headers"] = {"x-pallium-performance": tag}
         start = time.perf_counter()
         response = await http.request(method, path, **kwargs)
         end = time.perf_counter()
         assert response.status_code == 200, (phase, operation, response.status_code)
         samples[f"{phase}_{operation}"].append((end - start) * 1000)
+        if tag is not None:
+            sends.append((tag, start, end))
         if method == "GET" and phase != "burst":
             gets.append((operation, start, end))
         return response.json()
@@ -172,7 +184,7 @@ async def block(http, browsers, active, rounds):
         await probe
     return dict(active=active, bounds=[began, burst_end, mixed_end, time.perf_counter()],
                 cpu=time.process_time() - cpu, elapsed=elapsed, mixed_elapsed=mixed_elapsed,
-                samples=samples, gets=gets)
+                samples=samples, gets=gets, sends=sends)
 
 
 def options(port):
@@ -191,7 +203,7 @@ async def clients(port):
         for path in (*OPERATIONS, *RELAY):
             assert await read_dashboard(ops, path) == "ok"
         await block(http, (ops, relay), False, 2)
-        return [await block(http, (ops, relay), active, ROUNDS) for active in BLOCKS]
+        return [await block(http, (ops, relay), active, ROUNDS, i) for i, active in enumerate(BLOCKS)]
 
 
 def run_clients(port):
@@ -210,8 +222,13 @@ def run_clients(port):
         blocks = json.loads(result.stdout)
         if len(blocks) != len(BLOCKS):
             raise ValueError
-        for data, active in zip(blocks, BLOCKS, strict=True):
+        for index, (data, active) in enumerate(zip(blocks, BLOCKS, strict=True)):
             if data["active"] is not active:
+                raise ValueError
+            sends = data["sends"]
+            if Counter(tag for tag, _, _ in sends) != Counter(send_tags(index)):
+                raise ValueError
+            if not all(data["bounds"][0] <= a < b <= data["bounds"][1] for _, a, b in sends):
                 raise ValueError
             expected = {f"{phase}_{op}": count for phase, count in (("burst", 2 * ROUNDS), ("mixed", 4))
                         for op in ("send", "turn", "ack", "read", "journey")}
@@ -222,7 +239,7 @@ def run_clients(port):
                            *data["samples"].values()]:
                 if not all(math.isfinite(v) and v >= 0 for v in values):
                     raise ValueError
-    except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
+    except (AttributeError, IndexError, KeyError, ValueError, TypeError, OverflowError):
         pytest.fail("Invalid or incomplete HTTP measurements", pytrace=False)
     return blocks
 
@@ -248,7 +265,41 @@ def lookup_samples(gets, spans, phase):
     return samples
 
 
-def report(data, spans, checkouts, cpu_samples):
+def burst_sends(index, data, server_sends, window):
+    # Both clients send concurrently. Pair by synthetic tag, never by completion order.
+    left, right = data["bounds"][:2]
+    server = [(tag, a, b) for tag, a, b in server_sends if left <= a < b <= right]
+    clients = data["sends"]
+    expected = Counter(send_tags(index))
+    assert Counter(tag for tag, _, _ in server) == Counter(tag for tag, _, _ in clients) == expected
+    intervals = {tag: (a, b) for tag, a, b in server}
+    browser = [(a, b, f"{path} {status}") for a, b, path, status in window if not path.startswith("/relay/")]
+
+    def overlap(start, end):
+        return sorted(route for a, b, route in browser if a < end and start < b) or ["none"]
+
+    pairs = []
+    for tag, start, end in clients:
+        a, b = intervals[tag]
+        assert left <= start <= a < b <= end <= right
+        pairs.append(dict(client_ms=(end - start) * 1000, server_ms=(b - a) * 1000,
+                          client_overlap=overlap(start, end), server_overlap=overlap(a, b)))
+    samples = data["samples"]
+    assert sorted(row["client_ms"] for row in pairs) == sorted(samples["burst_send"])
+    samples["burst_send_server"] = [row["server_ms"] for row in pairs]
+    # For 32 sends the two longest durations are p95 and p99, in that order.
+    result = {}
+    for side in ("client", "server"):
+        slowest = sorted(pairs, key=lambda row: row[side + "_ms"])[-2:]
+        result[side + "_p95_p99"] = [
+            {key: round(value, 2) if key.endswith("_ms") else value for key, value in row.items()}
+            for row in slowest
+        ]
+        result[side + "_overlaps"] = Counter(route for row in pairs for route in row[side + "_overlap"])
+    return result
+
+
+def report(data, spans, checkouts, cpu_samples, index, server_sends):
     began, burst_end, mixed_end, end = data["bounds"]
     assert began < burst_end < mixed_end < end
     active = data["active"]
@@ -267,7 +318,9 @@ def report(data, spans, checkouts, cpu_samples):
             path.split("?")[0] for path in paths if active
         )
         phases[phase] = traffic_report(window, count)
-        if phase != "burst":
+        if phase == "burst":
+            phases[phase]["sends"] = burst_sends(index, data, server_sends, window)
+        else:
             intervals = gets[:-ROUNDS] if phase == "mixed" else gets[-ROUNDS:]
             assert all(left <= a < b <= right for _, a, b in intervals)
             samples.update(lookup_samples(intervals, window, phase))
@@ -294,6 +347,7 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
     checkout_ms = []
     spans = []
+    server_sends = []
     cpu_samples = []
     errors = []
     pool = storage._relay_engine.pool
@@ -323,6 +377,11 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
                 end = time.perf_counter()
                 cpu_samples.append((end, time.process_time()))
                 spans.append((start, end, scope["path"], status))
+                if scope["path"] == "/relay/messages" and scope["method"] == "POST":
+                    for name, value in scope["headers"]:
+                        if name == b"x-pallium-performance":
+                            assert status == 200
+                            server_sends.append((value.decode("ascii"), start, end))
             await send(message)
 
         try:
@@ -383,9 +442,10 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
                   before, wal.stat().st_size if wal.exists() else 0)
             reports = []
             previous = 0
-            for data in blocks:
+            assert len(server_sends) == len(BLOCKS) * 2 * ROUNDS
+            for index, data in enumerate(blocks):
                 assert previous <= data["bounds"][0]
-                reports.append(report(data, spans, checkout_ms, cpu_samples))
+                reports.append(report(data, spans, checkout_ms, cpu_samples, index, server_sends))
                 previous = data["bounds"][-1]
             asyncio.run(asyncio.wait_for(disconnect(port), 45))
             assert any(r["burst"]["overlaps"] for r in reports), "no dashboard overlap in foreground bursts"
@@ -403,6 +463,39 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
                 event.remove(Engine, "after_cursor_execute", hold_page)
             if errors:
                 raise ExceptionGroup("server errors during dashboard traffic", errors)
+
+
+def test_burst_send_pairing():
+    tags = send_tags(2)
+    clients = [(tags[0], 1, 11), (tags[1], 2, 10)]
+    server = [(tags[0], 4, 6), (tags[1], 3, 9)]
+    for i, tag in enumerate(tags[2:], 2):
+        clients.append((tag, 10 * i, 10 * i + 5))
+        server.append((tag, 10 * i + 1, 10 * i + 4))
+    window = [(0, 1, "/status", 200), (1, 3, "/status", 200), (3, 4, "/debug/queue/health", 200),
+              (3, 6, "/dashboard/timeline", 503), (6, 9, "/dashboard/directory", 200)]
+    data = {"bounds": [0, 320], "sends": clients[::-1],
+            "samples": {"burst_send": [(b - a) * 1000 for _, a, b in clients]}}
+    result = burst_sends(2, data, server, window)
+    client, maximum = result["client_p95_p99"]
+    assert (maximum["client_ms"], maximum["server_ms"]) == (10000, 2000)
+    assert maximum["server_overlap"] == ["/dashboard/timeline 503"]
+    assert maximum["client_overlap"] == [
+        "/dashboard/directory 200", "/dashboard/timeline 503", "/debug/queue/health 200", "/status 200",
+    ]
+    assert result["server_p95_p99"][1] == client
+    assert client["server_ms"] == 6000 and client["server_overlap"] == maximum["client_overlap"][:-1]
+    assert result["server_p95_p99"][0]["server_overlap"] == ["none"]
+    assert result["client_overlaps"]["none"] == result["server_overlaps"]["none"] == 30
+    for side in ("client", "server"):
+        rows = clients if side == "client" else server
+        for first in ([], [rows[1]], [("3:0", 4, 6)], [(tags[0], 0, 2)], [(tags[0], 320, 321)]):
+            broken = first + rows[1:]
+            with pytest.raises(AssertionError):
+                if side == "client":
+                    burst_sends(2, dict(data, sends=broken), server, window)
+                else:
+                    burst_sends(2, data, broken, window)
 
 
 def test_lookup_intervals():
