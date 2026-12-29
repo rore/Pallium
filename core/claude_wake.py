@@ -844,16 +844,13 @@ class ClaudeWakeRegistry:
         except OSError:
             return False
 
-    def consumer_enrolled(self, session_ref: str, container_ref: str, endpoint_id: str | None = None) -> bool:
+    def consumer_enrolled(self, session_ref: str, container_ref: str, endpoint_id: str | None = None) -> bool | None:
+        """Whether the mod takes this window's mail. None: it does not, and the window is busy or unknown."""
         with self._lock:
             item = self._row_locked(RUNTIME, session_ref, container_ref, endpoint_id)
-            return item is not None and self._consumer_of(item) is not None
-
-    def refuses_every_wake(self, session_ref: str, container_ref: str, endpoint_id: str) -> bool:
-        """Whether ``attempt`` refuses this window whatever the delivery is. Its next idle signals recovery."""
-        with self._lock:
-            item = self._row_locked(RUNTIME, session_ref, container_ref, endpoint_id)
-            return item is None or not item.idle and self._consumer_of(item) is None
+            if item is not None and self._consumer_of(item) is not None:
+                return True
+            return False if item is not None and item.idle else None
 
     def authenticate_consumer(self, op: str, name: str, frame_id: str, mac: str) -> tuple[str, str, dict[tuple[str, ...], str | None]] | None:
         """(session, key, scopes) for a request signed by this live enrollment.

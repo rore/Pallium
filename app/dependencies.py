@@ -753,22 +753,13 @@ def recover_expired_relay_wakes(
         trace_callback=trace_callback,
     )
     signaled: set[str] = set()
-    refused: set[tuple[str, str]] = set()  # Busy Claude windows, asked once a pass. Their next idle starts another.
     for candidate in relay_service.wake_candidates(include_coalesced=True):
         try:
-            window = candidate["container_ref"], candidate["recipient_endpoint_id"]
-            if window in refused:
-                continue
             enrolled = candidate["recipient_runtime"] == "claude-code" and registry.consumer_enrolled(
                 candidate["recipient_session_ref"], candidate["container_ref"], candidate["recipient_endpoint_id"],
             )
-            if enrolled and candidate["recipient_endpoint_id"] in signaled:
-                continue  # One hint covers everything due for this session.
-            if candidate["recipient_runtime"] == "claude-code" and not enrolled and registry.refuses_every_wake(
-                candidate["recipient_session_ref"], candidate["container_ref"], candidate["recipient_endpoint_id"],
-            ):
-                refused.add(window)
-                continue
+            if enrolled is None or enrolled and candidate["recipient_endpoint_id"] in signaled:
+                continue  # Its next idle starts another pass. One hint covers everything due for this session.
             current = relay_service.wake_candidates(
                 delivery_id=candidate["delivery_id"]
             )

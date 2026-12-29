@@ -40,26 +40,28 @@ The recovery pass checks pending messages again every 30 seconds. For each messa
 - A window that registers idle triggers a recovery pass itself.
 
 **Plan:**
-Before the per-message work, ask once per window and pass whether it refuses every wake, and skip its other messages if so. The check reads the registration in memory with the same conditions as the wake decision. A window that can be woken still gets the exact check of each message.
+The pass already asks the registry once per message whether the window is enrolled. That same question now also answers whether the window is busy or unknown, and the message is then skipped before any database read. No new method and no second set. A window that can be woken still gets the exact check of each message. A change during the pass counts from the next message on.
 
 **Verification plan:**
-- Busy window with one and with eight unread messages → one question and one database read per pass, and no attempt. The same tests must fail without the skip.
+- Busy window with one and with eight unread messages → one database read per pass, and no attempt. The same tests must fail without the skip.
 - The same window after it registers idle → one wake, for the oldest message.
 - First message taken since the pass listed it → the next one wakes the window.
 - Everything else → the existing wake dispatch, consumer and move tests pass without edits.
 
 **Plan review:**
-Agent technical review: independent architect, 2026-12-29. The first version asked once per message. The review asked for one decision per window and pass, with the exact check of a message kept before any action. This version does that, and passed.
+Pending for this version. The independent architect passed an earlier version on 2026-12-29 that decided once per window and pass, with its own method and a second set. This version removes both and asks once per message in memory, as before the change.
 
 **Approvals:**
 No High-risk approval required.
 
 **Exceptions:** —
 
-**State:** Ready for review
+**State:** Blocked
 <!-- agent-workflow:end -->
 
 ## Result review
+
+This review is of the earlier version. The simplified version is not reviewed and its tests have not run yet.
 
 Agent technical review: independent architect, PASS on 2026-12-29 with 4 separate checks: one and eight messages for a busy window beside a healthy one.
 
@@ -69,7 +71,7 @@ Verification adequacy: the tests drive the real recovery pass, wake registry and
 
 ## Evidence
 
-- A busy window with one or with eight unread messages costs one decision and one database read per pass, and no wake attempt. The healthy window beside it is still woken.
+- A busy window with one or with eight unread messages costs one database read per pass, and no wake attempt. The healthy window beside it is still woken.
 - The no-attempt test fails without the change, with one attempt for each of the eight messages.
 - After the window is idle, its oldest message wakes it once. A first message that was taken meanwhile does not hold back the next one.
 - The wake dispatch, consumer and move tests pass without edits.

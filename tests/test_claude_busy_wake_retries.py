@@ -10,15 +10,13 @@ from tests.test_claude_wake_scope_move import A, CRED, SID, _state, harness  # n
 
 
 @pytest.mark.parametrize("unread", [1, 8])
-def test_a_busy_window_is_asked_once_a_pass_however_much_mail_waits(harness, monkeypatch, unread):  # noqa: F811
-    h, asked, reads = harness, [], []
-    refuses, read = h.registry.refuses_every_wake, h.relay.wake_candidates
+def test_a_busy_window_costs_no_mail_read_however_much_mail_waits(harness, monkeypatch, unread):  # noqa: F811
+    h, reads, read = harness, [], harness.relay.wake_candidates
     for _ in range(unread):
         h.send()
-    monkeypatch.setattr(h.registry, "refuses_every_wake", lambda *a: asked.append(a) or refuses(*a))
     monkeypatch.setattr(h.relay, "wake_candidates", lambda **kw: reads.append(kw) or read(**kw))
     dependencies.recover_expired_relay_wakes(h.relay, h.registry)
-    assert len(asked) == 1 and len(reads) == 1
+    assert len(reads) == 1  # Only the pass's own list.
 
 
 @pytest.mark.parametrize("unread", [1, 8])
