@@ -62,7 +62,8 @@ def test_mail_that_the_stop_took_first_leaves_the_window_wakeable(harness, monke
         given = h.prompt.read_hook_input()
         monkeypatch.setattr(h.prompt, "read_hook_input", lambda: {
             **given, "prompt": f"Pallium Relay wake notice: new messages available. [pallium-wake:v1:{frames[0]}]"})
-    assert "D-payload" not in h.natural_prompt()
+    h.natural_prompt()
+    assert h.deliveries() == [("delivered", 1, A)], "handed over once"
     assert _state(h.registry, A) == "busy"
     h.send()
     _recover(h)
