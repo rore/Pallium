@@ -760,6 +760,10 @@ def recover_expired_relay_wakes(
             )
             if enrolled and candidate["recipient_endpoint_id"] in signaled:
                 continue  # One hint covers everything due for this session.
+            if candidate["recipient_runtime"] == "claude-code" and registry.refuses_every_wake(
+                candidate["recipient_session_ref"], candidate["container_ref"], candidate["recipient_endpoint_id"],
+            ):
+                continue  # A busy window costs nothing per unread message.
             current = relay_service.wake_candidates(
                 delivery_id=candidate["delivery_id"]
             )
