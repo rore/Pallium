@@ -73,11 +73,10 @@ async def read_dashboard(http, path):
     return "ok"
 
 
-async def block(http, browsers, wal, active, rounds, checkout_ms):
+async def block(http, browsers, wal, active, rounds, checkout_ms, spans):
     samples = defaultdict(list)
     outcomes = Counter()
-    spans = []
-    completed = []
+    spans.clear()
 
     async def request(phase, method, path, **kwargs):
         start = time.perf_counter()
@@ -85,7 +84,6 @@ async def block(http, browsers, wal, active, rounds, checkout_ms):
         end = time.perf_counter()
         assert response.status_code == 200, (phase, response.status_code)
         samples[phase].append((end - start) * 1000)
-        completed.append(end)
         return response.json()
 
     async def journeys(peer):
@@ -115,9 +113,7 @@ async def block(http, browsers, wal, active, rounds, checkout_ms):
 
     async def browse(browser, paths):
         for path in paths:
-            start = time.perf_counter()
             outcome = await read_dashboard(browser, path)
-            spans.append((start, time.perf_counter(), path, outcome))
             outcomes[path + " " + outcome] += 1
 
     checkout_ms.clear()
@@ -128,17 +124,22 @@ async def block(http, browsers, wal, active, rounds, checkout_ms):
     first, _ = await asyncio.gather(journeys("first"), journeys("second"))
     elapsed = time.perf_counter() - began
     await asyncio.gather(*traffic)
+    burst = len(spans)
     # Also exercise a normal read-only interval between bursts. The writer
     # signal cannot protect these requests from competing scans.
-    probe = asyncio.create_task(browse(browsers[1], (TIMELINE,))) if active else None
+    probe = asyncio.create_task(browse(browsers[1], (TIMELINE, DIRECTORY, SUMMARY))) if active else None
     for _ in range(rounds):
         result = await request("lookup", "GET", "/relay/messages/" + first, params=SCOPE)
         assert result["deliveries"][0]["state"] == "delivered"
     if probe:
         await probe
     cpu = time.process_time() - cpu
-    successful = [path for start, end, path, outcome in spans if outcome == "ok"
-                  and path.startswith("/dashboard/") and any(start < t < end for t in completed)]
+    foreground = [(start, end) for start, end, path, _ in spans if path.startswith("/relay/")]
+    assert len(foreground) == rounds * 9
+    successful = [path for start, end, path, status in spans if status == 200
+                  and path.startswith("/dashboard/") and any(start < t < end for _, t in foreground)]
+    overlaps = sum(any(a < end and start < b for a, b in foreground)
+                   for start, end, path, _ in spans[:burst] if path.startswith("/dashboard/"))
     samples["pool_checkout"] = checkout_ms.copy()
     tails = {}
     for phase, values in samples.items():
@@ -147,9 +148,9 @@ async def block(http, browsers, wal, active, rounds, checkout_ms):
     print("dashboard-load", json.dumps(dict(
         active=active, journeys=2 * rounds, journeys_per_second=round(2 * rounds / elapsed, 2),
         cpu_seconds=round(cpu, 3), wal_bytes=wal.stat().st_size if wal.exists() else 0,
-        p50_p95_p99_ms=tails, dashboard=outcomes, concurrent_success=successful,
+        p50_p95_p99_ms=tails, dashboard=outcomes, burst_overlaps=overlaps, concurrent_success=successful,
     )), flush=True)
-    return successful
+    return overlaps, successful
 
 
 def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatch):
@@ -159,6 +160,7 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
     wal = Path(storage._relay_engine.url.database + "-wal")
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
     checkout_ms = []
+    spans = []
     pool = storage._relay_engine.pool
     connect = pool.connect
 
@@ -169,6 +171,22 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
         return connection
 
     monkeypatch.setattr(pool, "connect", timed_checkout)
+
+    async def observed(scope, receive, send):
+        # A client can still be receiving a response after the app is done.
+        # Measure application overlap at the server's final ASGI body send.
+        start = time.perf_counter()
+        status = None
+
+        async def observe_send(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                spans.append((start, time.perf_counter(), scope["path"], status))
+            await send(message)
+
+        await app(scope, receive, observe_send)
 
     def hold_page(conn, cursor, sql, *args):
         if isinstance(conn.engine.pool, NullPool) and "matching_keys" in sql and not entered.is_set():
@@ -187,11 +205,14 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
                 assert response.status_code == 200
             for path in (*OPERATIONS, *RELAY):
                 assert await read_dashboard(ops, path) == "ok"
-            await block(http, (ops, relay), wal, False, 2, checkout_ms)
-            concurrent = []
+            await block(http, (ops, relay), wal, False, 2, checkout_ms, spans)
+            concurrent, burst_overlaps = [], 0
             for active in (False, True, True, False, False, True, True, False):
-                concurrent.extend(await block(http, (ops, relay), wal, active, 16, checkout_ms))
-            assert TIMELINE in concurrent, "no useful timeline overlapped foreground progress"
+                overlaps, successful = await block(http, (ops, relay), wal, active, 16, checkout_ms, spans)
+                burst_overlaps += overlaps
+                concurrent.extend(successful)
+            assert burst_overlaps, "no dashboard request overlapped a foreground burst"
+            assert TIMELINE.split("?")[0] in concurrent, "no useful timeline overlapped foreground progress"
 
             # Disconnect after SQLite starts, then prove a real turn can finish
             # while the abandoned reader still owns its worker and snapshot.
@@ -218,9 +239,11 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
             assert await read_dashboard(ops, SUMMARY) == "ok"
 
     with socket.socket() as listener:
+        # Match asyncio's TCP defaults on a pre-bound loopback socket.
+        listener.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        server = uvicorn.Server(uvicorn.Config(app, log_level="error", access_log=False, lifespan="off"))
+        server = uvicorn.Server(uvicorn.Config(observed, log_level="error", access_log=False, lifespan="off"))
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
         try:
