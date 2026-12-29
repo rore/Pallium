@@ -58,14 +58,14 @@ Projection cost and safety → instrument SQL and pool holds on a disposable pai
 Hosted comparison → warm synthetic data, alternate baseline and active blocks, check each send, claim, ACK and readback, report latency distributions and throughput, verify deferrals and recovery. Keep timing interpretation separate from deterministic lifecycle assertions. Investigate reproducible regressions before merge.
 
 **Plan review:**
-Agent technical review: see independent dashboard review under Result review for the application corrections. Hosted workflow review pending, separately gated.
+Agent technical review: independent architecture review of the hosted plan for `ff276e6c` and the Work Record amendment, 2026-12-29. Approved the two-file GRAY/Elevated scope. The reviewer verified the schedule-only smoke and split-file constraint. Use one bounded loopback HTTP test with matched warmed blocks, a real disconnect, successful reads under load and post-burst recovery. Compare aggregate latency and throughput manually. Leave required CI unchanged. See Result review for the separate application corrections.
 Self-review against docs/designs/dashboard-operations-relay-ux.md and the existing dashboard tests. Keep reachability, delivery and task completion distinct. The added dashboard projection and test paths are blue. Use the read accessor already used by Relay, no cross-request cache, no changes to native action ownership or writer transactions.
 
 **Approvals:** Not required at this risk level.
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready to implement
 <!-- agent-workflow:end -->
 
 ## Implementation
@@ -126,7 +126,7 @@ A separate client process repeated the same bounded HTTP comparison with the rev
 
 Independent dashboard review of `ff276e6c` application blobs: hold. The reviewer found a possible inconsistent timeline during an ACK, stale wake qualification after a move, incomplete health shown as healthy and unnecessary timeline queries on directory changes. The reviewer found the dedicated file reader and cancellation ownership sound. Require regression checks and delta review. Task cancellation does not prove disconnect handling. Include successful reads, recovery, shared diagnostics and foreground tails in the hosted comparison.
 
-The release owner accepted coordination and retains merge and installation after the exact reviewed head is green. Two earlier deliveries precede this rollout. The release owner confirmed the need for matched hosted comparison if the existing job cannot run the candidate. Redline preflight for the proposed job returned GRAY with no boundary violations. No workflow edit until the plan is reviewed.
+The release owner accepted coordination and retains merge and installation after the exact reviewed head is green. Two earlier deliveries precede this rollout. The release owner confirmed the need for matched hosted comparison if the existing job cannot run the candidate. Redline preflight for the approved job returned GRAY with no boundary violations.
 
 Draft [PR #529](https://github.com/rore/Pallium/pull/529) at `ff276e6c`, based on `8ddbf184`. The base update left the dashboard blobs unchanged. The split-store activation, reservation batching and HTTP interruption tests passed after the update. Redline BLUE, workflow clean, no import violations. The developer owns review fixes, CI follow-up and coordination with the release owner before merge.
 
