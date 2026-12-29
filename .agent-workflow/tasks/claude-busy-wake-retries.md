@@ -49,12 +49,27 @@ Before the per-message work, ask once per window and pass whether it refuses eve
 - Everything else → the existing wake dispatch, consumer and move tests pass without edits.
 
 **Plan review:**
-Agent technical review: pending with the independent architect.
+Agent technical review: independent architect, 2026-12-29. The first version asked once per message. The review asked for one decision per window and pass, with the exact check of a message kept before any action. This version does that, and passed.
 
 **Approvals:**
 No High-risk approval required.
 
 **Exceptions:** —
 
-**State:** Blocked
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Result review
+
+Agent technical review: independent architect, PASS on 2026-12-29 with 4 separate checks: one and eight messages for a busy window beside a healthy one.
+
+Reviewed revision: 7d90116fb0da109a206edd697cd23af2ceff4588. Only this record changed after that.
+
+Verification adequacy: the tests drive the real recovery pass, wake registry and Relay store. Only the connection to the window is simulated.
+
+## Evidence
+
+- A busy window with one or with eight unread messages costs one decision and one database read per pass, and no wake attempt. The healthy window beside it is still woken.
+- The no-attempt test fails without the change, with one attempt for each of the eight messages.
+- After the window is idle, its oldest message wakes it once. A first message that was taken meanwhile does not hold back the next one.
+- The wake dispatch, consumer and move tests pass without edits.
