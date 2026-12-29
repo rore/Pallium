@@ -149,14 +149,18 @@ try {
   assert.equal(await page.locator('[data-rsession]').count(), 4);
   await capture('relay');
   responses['/relay/sessions']=null;
+  await page.locator('#relay-window-note').evaluate(el=>el.textContent='Previous timeline retained.');
   await page.click('#relay-session-discovery');
   await page.getByText(/Directory unavailable/).waitFor();
+  assert.equal(await text('#relay-window-note'),'Previous timeline retained.');
   assert.equal(await page.locator('[data-rsession]').count(),4);
   assert.deepEqual(reads.splice(0),['/relay/sessions']);
   responses['/relay/sessions']={sessions,total:sessions.length};
   await page.click('#relay-session-discovery');
   await page.locator('[data-rsession]').nth(4).waitFor();
   assert.equal(await page.locator('[data-rsession]').count(), 5);
+  assert.equal(await page.isVisible('#relay-directory-error'),false);
+  assert.equal(await text('#relay-window-note'),'Previous timeline retained.');
   assert.deepEqual(reads.splice(0),['/relay/sessions']);
   await page.fill('#relay-session-search', '@Records');
   await page.locator('[data-rsession]').click();

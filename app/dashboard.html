@@ -1291,6 +1291,7 @@
         <label class="sr-only" for="relay-session-search">Search loaded sessions</label>
         <input id="relay-session-search" type="search" placeholder="Search loaded sessions" autocomplete="off">
         <div class="relay-session-tools"><button id="relay-session-discovery" class="btn" type="button">Browse directory</button></div>
+        <div id="relay-directory-error" class="relay-note" role="status" hidden></div>
         <label id="relay-directory" hidden>Directory filter<select id="relay-lifecycle-filter"><option value="recent">Seen in last 24h</option><option value="dormant">Dormant</option><option value="closed">Closed</option><option value="all">All history</option></select></label>
         <div id="relay-sessions" class="relay-sessions" aria-live="polite">Loading sessions…</div>
         <button id="relay-sessions-more" class="btn" type="button" hidden onclick="loadMoreRelaySessions()">Load more sessions</button>
@@ -3157,6 +3158,7 @@ function resetRelayData(note){
   document.getElementById('relay-snapshot').textContent='';
   document.getElementById('relay-window-note').textContent=note||'Loading Relay activity…';
   document.getElementById('relay-sessions').textContent='Loading sessions…';
+  document.getElementById('relay-directory-error').hidden=true;
   document.getElementById('relay-map').textContent='Loading messages…';
   document.getElementById('relay-connections').textContent='';
   _relay.preferList=null;
@@ -3378,6 +3380,7 @@ async function fetchRelay(reset=true,generation=null,deepHash=null){
 }async function loadMoreRelaySessions(){
   if((_relay.sessionTotal!=null&&_relay.sessionOffset>=_relay.sessionTotal)||_relay.sessionLoadKey)return;
   const generation=_relay.generation,offset=_relay.sessionOffset,key=Symbol();
+  const errorNote=document.getElementById('relay-directory-error');
   _relay.sessionLoadKey=key;
   const current=()=>generation===_relay.generation&&_relay.sessionLoadKey===key;
   try{
@@ -3388,14 +3391,17 @@ async function fetchRelay(reset=true,generation=null,deepHash=null){
     _relay.sessions.push(...rows.filter(item=>!ids.has(rf(item,['endpoint_id','id','session_id']))));
     _relay.sessionOffset=offset+rows.length;
     _relay.sessionTotal=data.total??_relay.sessionTotal;
+    errorNote.hidden=true;
+    errorNote.textContent='';
     renderRelaySessions();
   }
   catch(error){
     if(current()){
+      errorNote.hidden=false;
       if(!offset){
         _relay.showAllSessions=false;renderRelaySessions();
-        document.getElementById('relay-window-note').textContent='Directory unavailable. Browse the session directory to retry.';
-      }else document.getElementById('relay-window-note').textContent='Could not load more sessions: '+error.message;
+        errorNote.textContent='Directory unavailable. Browse the session directory to retry.';
+      }else errorNote.textContent='Could not load more sessions: '+error.message;
     }
   }
   finally{if(_relay.sessionLoadKey===key){_relay.sessionLoadKey=null;scheduleRefresh()}}

@@ -65,10 +65,12 @@ Self-review against docs/designs/dashboard-operations-relay-ux.md and the existi
 
 **Exceptions:** —
 
-**State:** Ready to implement
+**State:** Blocked
 <!-- agent-workflow:end -->
 
 ## Implementation
+
+Second review corrections: give directory failures their own status and clear it after a successful retry. Preserve timeline notices. Split the hosted measurement into peak writes, mixed exchanges with intervening lookups, and lookups only. Require successful timelines overlapping foreground completions in both mixed and read-only traffic. Release the disconnect gate in cleanup, remove the SQL listener only after the server and operations drain, and surface abandoned-request exceptions on the test thread.
 
 Review corrections: one timeline transaction covers page, deliveries, endpoint generations and collision evidence. The later OpenCode owner check requires the page generation. Unknown scheduling and interrupted checks no longer report healthy. Directory lifecycle changes keep the timeline and inspector intact. The hosted slow test uses a temporary HTTP server, the existing test fixture without lifespan workers, synthetic split stores, two foreground callers, two browser clients and a real TCP disconnect. Its small sample tails are descriptive. Pool checkout includes connection setup and waiting.
 
@@ -95,6 +97,8 @@ Combined the duplicate processing and recent-failure refreshes. Added compact in
 Performance changes: keep loaded snapshots on tab switches. Check health serially, with a 30-second opt-in timer after completion only while Operations is visible. Open optional panels to request their data. Use the existing newest-first skip query once for both windows. A populated timeline only reads 25 messages and their participants. Fetch directory, workspace counts, work references and traces on demand. Updated the deep-link harness to assert stale requests stop before the next read. No service or database changes.
 
 ## Evidence
+
+The [second comparison](https://github.com/rore/Pallium/actions/runs/52505908037) at `1b5f515c` reported a pass, but its server log contained `RuntimeError: deque mutated during iteration` during disconnect cleanup. Reject that pass. All 16 peak dashboard queries deferred. Successful timeline overlaps came from later lookups. Send p95 was 19.80–25.79 ms active versus 15.85–18.29 ms off. One active journey p95 reached 107.93 ms. These are short samples with possible contention. The updated directory retry journey and deep-link harness passed. The revised hosted test collected locally. No local load run.
 
 Hosted [first comparison](https://github.com/rore/Pallium/actions/runs/52505278209) at `123cd895`: 256 measured journeys completed. All targeted dashboard queries deferred during write bursts. Each of the four timeline probes succeeded during read-only traffic. The assertion requiring a foreground completion inside a successful timeline interval failed at the HTTP client. Readback latencies clustered near 45 ms. Disconnect coverage did not run. Move interval measurement to the service at ASGI body send, enable TCP_NODELAY on the pre-bound test socket, distinguish burst overlap from successful concurrent responses, and include directory and summary probes between bursts. Keep the successful timeline requirement.
 
@@ -129,6 +133,10 @@ A separate client process repeated the same bounded HTTP comparison with the rev
 `tests/test_dashboard.py` and `tests/test_dashboard_flags.py` passed all 63 cases using temporary databases and an in-process client. One dependency deprecation warning. Workflow check clean, Redline blue, no import boundary violations.
 
 ## Result review
+
+Agent technical review: independent architecture delta review of PR #529 on 2026-12-29.
+Reviewed revision: `123cd895` and measurement update `1b5f515c`.
+Verification adequacy: hold. The reviewer confirmed the original application corrections and accepted the separate hosted workflow. Directory recovery could leave a stale error. The disconnect listener could be removed during dispatch, and peak deferrals could be masked by successful read-only probes. Corrected those issues above. Pending delta review, hosted comparison and exact-head CI. No release clearance.
 
 Independent dashboard review of `ff276e6c` application blobs: hold. The reviewer found a possible inconsistent timeline during an ACK, stale wake qualification after a move, incomplete health shown as healthy and unnecessary timeline queries on directory changes. The reviewer found the dedicated file reader and cancellation ownership sound. Require regression checks and delta review. Task cancellation does not prove disconnect handling. Include successful reads, recovery, shared diagnostics and foreground tails in the hosted comparison.
 
