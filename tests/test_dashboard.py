@@ -141,6 +141,231 @@ class TestDashboardMemoriesEndpoint:
 _BACKGROUND = {"X-Pallium-Dashboard": "background"}
 
 
+@pytest.mark.asyncio
+async def test_dashboard_priority_waits_for_quiet_then_reads_fresh_data(client, monkeypatch):
+    import asyncio
+    import httpx
+    from app import main
+
+    # Complete a real write entirely between two observations, before the first read.
+    first, release = asyncio.Event(), asyncio.Event()
+    waits = []
+
+    async def pause(seconds):
+        waits.append(seconds)
+        first.set()
+        await release.wait()
+
+    monkeypatch.setattr(main, "_dashboard_sleep", pause)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as http:
+        path = "/dashboard/api/relay/sessions"
+        page = asyncio.create_task(http.get(path, headers=_BACKGROUND))
+        try:
+            await asyncio.wait_for(first.wait(), 2)
+            assert client.app.state._wait_for_operations(0)
+            async with asyncio.timeout(3):
+                assert (await http.get(path)).json()["total"] == 0
+                assert (await http.get(path, headers={"X-Pallium-Dashboard": "other"})).status_code == 200
+                assert (await http.get("/dashboard/api/actors", headers=_BACKGROUND)).status_code == 200
+                assert (await http.get("/health", headers=_BACKGROUND)).status_code in (200, 503)
+                turn = await http.post("/relay/turn", headers=_BACKGROUND, json={
+                    "runtime": "opencode", "session_ref": "東京", "container_ref": "workspace",
+                })
+            assert turn.status_code == 200 and not page.done()
+        finally:
+            release.set()
+        assert (await page).json()["total"] == 1
+        assert waits == [.015, .015]
+        for url in ("/status?include_relay_wake=false", "/debug/queue/health",
+                    "/dashboard/api/relay/summary", "/dashboard/api/relay/overview",
+                    "/dashboard/api/relay/messages?limit=0"):
+            waits.clear()
+            response = await http.get(url, headers=_BACKGROUND)
+            assert response.status_code == (422 if "limit=0" in url else 200)
+            assert waits == [.015]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_priority_tracks_queued_wakes_and_cancelled_workers(client, tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    import httpx
+    from app import main
+
+    runners = {}
+    build = main.build_router
+    limiter = main.anyio.CapacityLimiter
+    admission = limiter(3)
+
+    def capture(*args, **kwargs):
+        runners.update(kwargs)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(main, "build_router", capture)
+    with monkeypatch.context() as setup:
+        setup.setattr(main.anyio, "CapacityLimiter", lambda n: admission if n == 3 else limiter(n))
+        app = create_app(_test_config(tmp_path))
+    entered, release = threading.Barrier(4), threading.Event()
+    queued_started = threading.Event()
+
+    def hold():
+        entered.wait(5)
+        assert release.wait(8)
+
+    wake = runners["relay_wake_runner"]
+    workers = []
+    url = "/debug/queue/health"
+    try:
+        # Occupy only the admission gate. No worker is running yet.
+        borrowers = [object() for _ in range(3)]
+        for borrower in borrowers:
+            admission.acquire_on_behalf_of_nowait(borrower)
+        queued = asyncio.create_task(wake(queued_started.set))
+        workers.append(queued)
+        await asyncio.sleep(0)
+        assert admission.statistics().tasks_waiting == 1
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            with monkeypatch.context() as setup:
+                pauses = []
+
+                async def cancel_queued(seconds):
+                    pauses.append(seconds)
+                    if len(pauses) == 2:
+                        queued.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await queued
+                    assert len(pauses) <= 3
+
+                setup.setattr(main, "_dashboard_sleep", cancel_queued)
+                assert (await http.get(url, headers=_BACKGROUND)).status_code == 200
+                assert pauses == [.015] * 3
+        for borrower in borrowers:
+            admission.release_on_behalf_of(borrower)
+        workers.extend(asyncio.create_task(wake(hold)) for _ in range(3))
+        await asyncio.to_thread(entered.wait, 5)
+        assert not queued_started.is_set()
+        for task in workers:
+            task.cancel()
+        for task in workers:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not app.state._wait_for_operations(0)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            # The cancelled callers' workers are still running. The cap lets
+            # fresh health data through even when wake work never goes idle.
+            start = asyncio.get_running_loop().time()
+            reading = asyncio.create_task(http.get(url, headers=_BACKGROUND))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as other:
+                assert (await other.get(url, headers=_BACKGROUND)).status_code == 200
+            assert (await http.get(url)).status_code == 200
+            assert not reading.done()
+            assert (await asyncio.wait_for(reading, 3)).status_code == 200
+            assert asyncio.get_running_loop().time() - start >= 1
+            assert not queued_started.is_set()
+            release.set()
+            assert await asyncio.to_thread(app.state._wait_for_operations, 3)
+            # A held read-only operation does not extend the quiet interval.
+            release.clear()
+            started = threading.Event()
+            read = asyncio.create_task(runners["relay_read_runner"](lambda: (started.set(), release.wait(5))))
+            workers.append(read)
+            assert await asyncio.to_thread(started.wait, 2)
+            pauses = []
+
+            async def once(seconds):
+                pauses.append(seconds)
+                assert len(pauses) == 1
+
+            monkeypatch.setattr(main, "_dashboard_sleep", once)
+            assert (await http.get(url, headers=_BACKGROUND)).status_code == 200
+            assert pauses == [.015]
+    finally:
+        release.set()
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await asyncio.to_thread(app.state._wait_for_operations)
+        app.state._close_constructed()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_priority_disconnect_and_cancel_before_dispatch(client, monkeypatch):
+    import asyncio
+    import httpx
+    from app import main
+
+    app = client.app
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(seconds):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(main, "_dashboard_sleep", pause)
+    monkeypatch.setattr(app.state.pallium_service, "get_queue_health", lambda: pytest.fail("dispatched"))
+    path = "/debug/queue/health"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        task = asyncio.create_task(http.get(path, headers=_BACKGROUND))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    started.clear()
+    incoming = asyncio.Queue()
+    outgoing = asyncio.Queue()
+    incoming.put_nowait({"type": "http.request", "body": b""})
+    scope = {"type": "http", "method": "GET", "path": path, "query_string": b"",
+             "headers": [(b"x-pallium-dashboard", b"background")]}
+    task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+    await asyncio.wait_for(started.wait(), 2)
+    incoming.put_nowait({"type": "http.disconnect"})
+    release.set()
+    await asyncio.wait_for(task, 2)
+    assert outgoing.get_nowait()["status"] == 503
+    assert app.state._wait_for_operations(0)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_priority_production_status_shutdown(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+    from app import main
+    from tests.test_health import _prebuilt_production_inner, _wait_for_health
+
+    started, release = asyncio.Event(), asyncio.Event()
+    waits = []
+
+    async def pause(seconds):
+        waits.append(seconds)
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(main, "_dashboard_sleep", pause)
+    url = "/status?include_relay_wake=false"
+    async with _prebuilt_production_inner(monkeypatch, lambda: create_app(_test_config(tmp_path))) as inner:
+        production = main.app()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=production), base_url="http://test") as http:
+            unavailable = await http.get(url, headers=_BACKGROUND)
+            assert unavailable.status_code == 503 and unavailable.json()["initialized"] is False
+            assert not waits
+            async with production.router.lifespan_context(production):
+                await _wait_for_health(http, lambda body: body.get("initialized") is True)
+                release.set()
+                body = (await http.get(url, headers=_BACKGROUND)).json()
+                assert body["initialized"] and "ready" in body and body["relay_wake"] is None
+                assert waits == [.015]
+                release.clear()
+                started.clear()
+                monkeypatch.setattr(inner.state, "_status_response", lambda *_: pytest.fail("late dispatch"))
+                pending = asyncio.create_task(http.get(url, headers=_BACKGROUND))
+                await asyncio.wait_for(started.wait(), 2)
+                assert inner.state._wait_for_operations(0)
+            release.set()
+            response = await asyncio.wait_for(pending, 2)
+            assert response.status_code == 503 and response.json() == unavailable.json()
+            assert waits == [.015, .015]
+
+
 def test_browser_reader_yields_to_relay_and_recovers(client):
     import sqlite3
     import threading

@@ -62,7 +62,7 @@ assert.match(element.textContent, /durable authority could not be read/);
 api.renderRelayWakeHealth(null);
 assert.match(element.textContent, /Codex scheduling: unknown/);
 assert.doesNotMatch(element.className, /green/);
-assert.match(html, /fetch\('\/status\?include_relay_wake=false'\)/);
+assert.match(html, /dashboardRead\('\/status\?include_relay_wake=false'\)/);
 assert.doesNotMatch(html.slice(start, fetchEnd), /setInterval\(|setTimeout\(/);
 
 const statusStart = html.indexOf('async function fetchStatus()');

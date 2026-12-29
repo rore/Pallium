@@ -72,7 +72,7 @@ try {
     if (path === '/dashboard') return route.fulfill({ contentType: 'text/html', body: evaluation ?
       html.replace('<body data-roi-enabled="false">','<body data-roi-enabled="true">') : html });
     reads.push(path);
-    if (url.pathname.startsWith('/dashboard/api/') && path !== '/effectiveness/reports') {
+    if (health.includes(path) || (url.pathname.startsWith('/dashboard/api/') && path !== '/effectiveness/reports')) {
       assert.equal(route.request().headers()['x-pallium-dashboard'], 'background', path);
     }
     if (path === '/status' && holdStatus) return holdStatus(route);
@@ -374,6 +374,9 @@ try {
   await page.locator('#refresh-health:disabled').waitFor();
   const held=await delayed;
   holdStatus=null;
+  assert.equal(await text('#health-badge'),'Checking health');
+  assert.equal(await text('#ops-title'),'Checking Pallium…');
+  assert.equal(await page.locator('#operational-summary.ok').count(),0);
   await page.clock.runFor(90000);
   assert.ok(await page.isDisabled('#refresh-health'));
   assert.deepEqual(reads,['/status']);

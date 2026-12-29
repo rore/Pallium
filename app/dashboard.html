@@ -1443,7 +1443,7 @@ function shortContainer(ref) {
 // ──────────────────────────────────────────────────
 async function fetchStatus() {
   try {
-    const r = await fetch('/status?include_relay_wake=false');
+    const r = await dashboardRead('/status?include_relay_wake=false');
     if (!r.ok) throw new Error('status ' + r.status);
     const data = await r.json();
     _statusData = data;
@@ -1688,7 +1688,7 @@ function renderExtractionFailures(data) {
 
 async function fetchExtractionFailuresAndQueueHealth() {
   try {
-    const r = await fetch('/debug/queue/health');
+    const r = await dashboardRead('/debug/queue/health');
     if (!r.ok) throw new Error('queue ' + r.status);
     const data = await r.json();
     _queueData = data;
@@ -3903,6 +3903,14 @@ async function refreshHealth(automatic=false){
     renderOperationalSummary(true);
     return false;
   };
+  const summary=document.getElementById('operational-summary');
+  if(summary.classList.contains('ok')){
+    summary.classList.remove('ok');
+    document.getElementById('ops-title').textContent='Checking Pallium…';
+    const badge=document.getElementById('health-badge');
+    badge.className='health-badge init';
+    badge.textContent='Checking health';
+  }
   document.getElementById('ops-updated').textContent='Checking health…';
   try {
     await readStatus();

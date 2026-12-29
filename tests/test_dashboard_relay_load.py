@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -58,10 +59,9 @@ def seed(storage):
 
 
 async def read_dashboard(http, path):
-    headers = BACKGROUND if path.startswith("/dashboard/") else {}
-    response = await http.get(path, headers=headers)
+    response = await http.get(path, headers=BACKGROUND)
     if response.status_code == 503:
-        assert headers and response.headers.get("Retry-After") == "1"
+        assert path.startswith("/dashboard/") and response.headers.get("Retry-After") == "1"
         assert response.json()["detail"] == "Dashboard read deferred"
         return "deferred"
     assert response.status_code == 200, (path, response.status_code)
@@ -82,15 +82,21 @@ def traffic_report(spans, expected):
     assert len(foreground) == expected
     outcomes, concurrent = Counter(), Counter()
     overlaps = 0
+    browser_ms = defaultdict(list)
+    last = max(end for _, end in foreground)
+    after = 0
     for start, end, path, status in spans:
         if path.startswith("/relay/"):
             continue
         outcomes[f"{path} {status}"] += 1
+        browser_ms[path].append(round((end - start) * 1000, 2))
+        after += end > last
         if path.startswith("/dashboard/"):
             overlaps += any(a < end and start < b for a, b in foreground)
             if status == 200 and any(start < t < end for _, t in foreground):
                 concurrent[path] += 1
-    return dict(outcomes=outcomes, overlaps=overlaps, concurrent=concurrent)
+    return dict(outcomes=outcomes, overlaps=overlaps, concurrent=concurrent,
+                browser_ms=browser_ms, responses_after_foreground=after)
 
 
 def send_tags(index):
@@ -244,7 +250,7 @@ def run_clients(port):
     return blocks
 
 
-def lookup_samples(gets, spans, phase):
+def lookup_samples(gets, spans, phase, timeline_sql=None):
     # Mixed traffic is serial on the foreground client. Pair *all* message
     # GETs, then exclude the readback that finishes each delivery journey.
     server = sorted((a, b) for a, b, path, _ in spans if path.startswith("/relay/messages/"))
@@ -258,6 +264,10 @@ def lookup_samples(gets, spans, phase):
         if operation == "read":
             continue
         assert operation == "lookup"
+        # The request can be waiting for priority. Count progress only after
+        # its own SQL starts and before its successful final body.
+        if timeline_sql and any(sql < b < body for sql, body in timeline_sql):
+            samples[f"{phase}_server:during_timeline_work"].append((b - a) * 1000)
         routes = {path for left, right, path in dashboard if left < b and a < right}
         for suffix in ["all", *(routes or {"no_overlap"})]:
             samples[f"{phase}_client:{suffix}"].append((end - start) * 1000)
@@ -299,7 +309,7 @@ def burst_sends(index, data, server_sends, window):
     return result
 
 
-def report(data, spans, checkouts, cpu_samples, index, server_sends):
+def report(data, spans, checkouts, cpu_samples, index, server_sends, timeline_sql, waits):
     began, burst_end, mixed_end, end = data["bounds"]
     assert began < burst_end < mixed_end < end
     active = data["active"]
@@ -318,12 +328,23 @@ def report(data, spans, checkouts, cpu_samples, index, server_sends):
             path.split("?")[0] for path in paths if active
         )
         phases[phase] = traffic_report(window, count)
+        by_route = defaultdict(list)
+        for at, path, ms in waits:
+            if left <= at < right:
+                by_route[path].append(round(ms, 2))
+        assert {p: len(v) for p, v in by_route.items()} == {
+            p: len(v) for p, v in phases[phase]["browser_ms"].items()
+        }
+        phases[phase]["priority_sleep_ms"] = by_route
         if phase == "burst":
             phases[phase]["sends"] = burst_sends(index, data, server_sends, window)
         else:
             intervals = gets[:-ROUNDS] if phase == "mixed" else gets[-ROUNDS:]
             assert all(left <= a < b <= right for _, a, b in intervals)
-            samples.update(lookup_samples(intervals, window, phase))
+            work = [(sql, body) for sql, body in timeline_sql if left <= sql < body <= right]
+            lookups = lookup_samples(intervals, window, phase, work)
+            phases[phase]["lookups_during_timeline_work"] = len(lookups.get(f"{phase}_server:during_timeline_work", ()))
+            samples.update(lookups)
     samples["pool_checkout"] = [ms for at, ms in checkouts if began <= at <= end]
     cpu = [value for at, value in cpu_samples if began <= at <= end]
     tails = {}
@@ -340,6 +361,8 @@ def report(data, spans, checkouts, cpu_samples, index, server_sends):
 
 
 def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatch):
+    from app import main
+
     app = client.app
     storage = app.state.pallium_service._storage
     seed(storage)
@@ -348,6 +371,18 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
     checkout_ms = []
     spans = []
     server_sends = []
+    timeline_sql = []
+    current_timeline = ContextVar("current_timeline", default=None)
+    waits = []
+    current_waits = ContextVar("current_waits")
+    sleep = main._dashboard_sleep
+
+    async def timed_sleep(seconds):
+        start = time.perf_counter()
+        await sleep(seconds)
+        current_waits.get().append(time.perf_counter() - start)
+
+    monkeypatch.setattr(main, "_dashboard_sleep", timed_sleep)
     cpu_samples = []
     errors = []
     pool = storage._relay_engine.pool
@@ -362,12 +397,21 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
 
     monkeypatch.setattr(pool, "connect", timed_checkout)
 
+    def observe_sql(conn, cursor, sql, *args):
+        times = current_timeline.get()
+        if times is not None and "matching_keys" in sql:
+            times.append(time.perf_counter())
+
     async def observed(scope, receive, send):
         # A client can still be receiving a response after the app is done.
         # Measure application overlap at the server's final ASGI body send.
         start = time.perf_counter()
         cpu_samples.append((start, time.process_time()))
         status = None
+        delays = [] if not scope["path"].startswith("/relay/") else None
+        wait_token = current_waits.set(delays) if delays is not None else None
+        times = [] if scope["path"] == TIMELINE.split("?")[0] else None
+        token = current_timeline.set(times) if times is not None else None
 
         async def observe_send(message):
             nonlocal status
@@ -377,6 +421,13 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
                 end = time.perf_counter()
                 cpu_samples.append((end, time.process_time()))
                 spans.append((start, end, scope["path"], status))
+                if delays is not None:
+                    assert delays
+                    waits.append((start, scope["path"], sum(delays) * 1000))
+                if times is not None and status == 200:
+                    sql, = times
+                    assert start < sql < end
+                    timeline_sql.append((sql, end))
                 if scope["path"] == "/relay/messages" and scope["method"] == "POST":
                     for name, value in scope["headers"]:
                         if name == b"x-pallium-performance":
@@ -389,6 +440,11 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
         except Exception as error:
             errors.append(error)
             raise
+        finally:
+            if wait_token is not None:
+                current_waits.reset(wait_token)
+            if token is not None:
+                current_timeline.reset(token)
 
     def hold_page(conn, cursor, sql, *args):
         if isinstance(conn.engine.pool, NullPool) and "matching_keys" in sql and not entered.is_set():
@@ -437,6 +493,7 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
             assert server.started
             port = listener.getsockname()[1]
             before = wal.stat().st_size if wal.exists() else 0
+            event.listen(Engine, "before_cursor_execute", observe_sql)
             blocks = run_clients(port)
             print("dashboard-wal-bytes-before-and-after-client-including-warmup",
                   before, wal.stat().st_size if wal.exists() else 0)
@@ -445,13 +502,16 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
             assert len(server_sends) == len(BLOCKS) * 2 * ROUNDS
             for index, data in enumerate(blocks):
                 assert previous <= data["bounds"][0]
-                reports.append(report(data, spans, checkout_ms, cpu_samples, index, server_sends))
+                reports.append(report(data, spans, checkout_ms, cpu_samples, index, server_sends, timeline_sql, waits))
                 previous = data["bounds"][-1]
             asyncio.run(asyncio.wait_for(disconnect(port), 45))
             assert any(r["burst"]["overlaps"] for r in reports), "no dashboard overlap in foreground bursts"
             for phase in ("mixed", "read_only"):
                 assert any(TIMELINE.split("?")[0] in r[phase]["concurrent"] for r in reports), (
                     f"no useful timeline during {phase} traffic"
+                )
+                assert any(r[phase]["lookups_during_timeline_work"] for r in reports), (
+                    f"no independent lookup completed during timeline work in {phase}"
                 )
         finally:
             release.set()
@@ -461,6 +521,8 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
             assert app.state._wait_for_operations(5)
             if event.contains(Engine, "after_cursor_execute", hold_page):
                 event.remove(Engine, "after_cursor_execute", hold_page)
+            if event.contains(Engine, "before_cursor_execute", observe_sql):
+                event.remove(Engine, "before_cursor_execute", observe_sql)
             if errors:
                 raise ExceptionGroup("server errors during dashboard traffic", errors)
 
@@ -507,9 +569,27 @@ def test_lookup_intervals():
     assert samples["test_client:" + TIMELINE] == [5000]
     assert samples["test_server:no_overlap"] == [2000]
     assert len(samples) == 6
+    # Only the 9s lookup finishes during SQL-to-body work. Exclude the
+    # journey readback, time waiting before SQL, and both touching boundaries.
+    key = "test_server:during_timeline_work"
+    assert key not in lookup_samples(gets, spans, "test", [(1, 4), (9, 12), (12, 14)])
+    assert lookup_samples(gets, spans, "test", [(8, 10)])[key] == [3000]
     for broken in (spans[1:], spans + [spans[0]], [spans[0], spans[0], *spans[2:]]):
         with pytest.raises(AssertionError):
             lookup_samples(gets, broken, "test")
+
+
+@pytest.mark.asyncio
+async def test_health_probes_must_succeed_even_with_background_header():
+    def deferred(request):
+        assert request.headers["X-Pallium-Dashboard"] == "background"
+        return httpx.Response(503, headers={"Retry-After": "1"}, json={"detail": "Dashboard read deferred"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(deferred), base_url="http://test") as http:
+        for path in OPERATIONS[:2]:
+            with pytest.raises(AssertionError):
+                await read_dashboard(http, path)
+        assert await read_dashboard(http, TIMELINE) == "deferred"
 
 
 def test_client_failures_are_bounded_and_private(monkeypatch):

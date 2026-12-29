@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 import time
+from asyncio import sleep as _dashboard_sleep
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
 from functools import partial, wraps
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 
@@ -67,6 +68,23 @@ logger = logging.getLogger(__name__)
 _apply_accept_patch()
 
 RECONCILE_INTERVAL_SECONDS = 2.0
+
+_DASHBOARD_READS = {
+    "/status", "/debug/queue/health", "/dashboard/api/relay/summary",
+    "/dashboard/api/relay/messages", "/dashboard/api/relay/sessions", "/dashboard/api/relay/overview",
+}
+
+
+def _dashboard_priority(app, *, wait):
+    # Pure ASGI: no extra task, body buffering or scheduling point on Relay requests.
+    async def handle(scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "GET" and scope["path"] in _DASHBOARD_READS:
+            if not await wait(Request(scope, receive)):
+                await JSONResponse({"error": "request interrupted"}, status_code=503)(scope, receive, send)
+                return
+        await app(scope, receive, send)
+
+    return handle
 
 
 def _write_launch_token() -> Path | None:
@@ -239,19 +257,55 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
     diagnostic_limiter = anyio.CapacityLimiter(2)
     operations = threading.Condition()
     active_operations = 0
+    relay_submitted = relay_finished = 0
+    closing = False
+
+    async def wait_for_relay_gap(request: Request) -> bool:
+        if request.headers.get("X-Pallium-Dashboard") != "background":
+            return True
+        # Give simultaneous sends a head start without occupying a diagnostic
+        # worker or the dashboard reader. At the cap use normal admission.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 1
+        if await request.is_disconnected():
+            return False
+        while (remaining := deadline - loop.time()) > 0:
+            with operations:
+                finished = relay_finished
+            await _dashboard_sleep(min(.015, remaining))
+            if await request.is_disconnected():
+                return False
+            with operations:
+                if closing or resources_closed:
+                    return False
+                # Equality requires idle at both ends and no intervening submission.
+                if finished == relay_submitted:
+                    break
+        return True
 
     async def run_operation(operation, limiter, admission_limiter=None):
-        nonlocal active_operations
+        nonlocal active_operations, relay_submitted
         worker_started = False
         released_before_start = False
         admission_acquired = False
         borrower = object()
         loop = asyncio.get_running_loop()
         with operations:
+            if limiter is diagnostic_limiter and (closing or resources_closed):
+                raise HTTPException(503, "Service shutting down")
             active_operations += 1
+            if limiter is relay_limiter:
+                relay_submitted += 1
+
+        def finish_locked():
+            nonlocal active_operations, relay_finished
+            active_operations -= 1
+            if limiter is relay_limiter:
+                relay_finished += 1
+            operations.notify_all()
 
         def tracked_operation():
-            nonlocal active_operations, worker_started
+            nonlocal worker_started
             with operations:
                 if released_before_start:
                     return None
@@ -270,8 +324,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
                                 raise
                 finally:
                     with operations:
-                        active_operations -= 1
-                        operations.notify_all()
+                        finish_locked()
 
         try:
             # Wake work must leave a worker available for durable operations.
@@ -288,8 +341,7 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             with operations:
                 if not worker_started:
                     released_before_start = True
-                    active_operations -= 1
-                    operations.notify_all()
+                    finish_locked()
                     if admission_acquired:
                         admission_limiter.release_on_behalf_of(borrower)
     async def run_relay_operation(operation):
@@ -340,10 +392,12 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
         cleaned = False
 
         def cleanup() -> None:
-            nonlocal cleaned
+            nonlocal cleaned, closing
             if cleaned:
                 return
             cleaned = True
+            with operations:
+                closing = True
             app_instance.state._lifespan_complete = False
             stop_claude_relay_wake_admission(claude_wake_registry)
             codex_wake.stop_codex_relay_wake_admission(codex_wake_registry)
@@ -557,6 +611,8 @@ def create_app(config: AppConfig | None = None, routing_overrides: RoutingOverri
             await anyio.to_thread.run_sync(cleanup, abandon_on_cancel=False)
 
     app = FastAPI(title="Pallium", version="0.1.0", lifespan=app_lifespan)
+    app.add_middleware(_dashboard_priority, wait=wait_for_relay_gap)
+    app.state._wait_for_relay_gap = wait_for_relay_gap
     app.state.pallium_service = service
     app.state.metrics_store = metrics_store
     app.state._lifespan_complete = False
@@ -1022,8 +1078,15 @@ def app(*, on_retained_terminal: Callable[[], None] | None = None,
     startup.state._mcp_serving = False
     startup.add_middleware(_StartupGate, state=startup.state)
 
-    async def startup_response(kind: str, include_relay_wake: bool = True):
+    async def startup_response(kind: str, include_relay_wake: bool = True, request: Request | None = None):
         built = startup.state._initialized_app
+        # Production status calls the handler directly, bypassing inner middleware.
+        if request is not None and built is not None and not startup.state._closing:
+            admitted = await built.state._wait_for_relay_gap(request)
+            if startup.state._closing or built is not startup.state._initialized_app:
+                built = None
+            elif not admitted:
+                return JSONResponse({"error": "request interrupted"}, status_code=503)
         if built is None or startup.state._closing:
             error = startup.state._initialization_error
             body = {
@@ -1072,8 +1135,8 @@ def app(*, on_retained_terminal: Callable[[], None] | None = None,
         return response
 
     @startup.get("/status")
-    async def status(include_relay_wake: bool = True):
-        return await startup_response("status", include_relay_wake)
+    async def status(request: Request, include_relay_wake: bool = True):
+        return await startup_response("status", include_relay_wake, request)
 
     @startup.post("/shutdown")
     def shutdown(request: Request):
