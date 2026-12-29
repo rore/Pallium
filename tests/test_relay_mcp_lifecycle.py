@@ -520,6 +520,76 @@ def test_atomic_reply_from_claimed_state(client: TestClient):
     assert _mcp_ack(client, d["delivery_id"], d["receipt"]).status_code == 200  # idempotent
 
 
+@pytest.mark.parametrize("runtime", ["opencode", "hermes"])
+@pytest.mark.parametrize("settlement", ["token", "receipt", "reply"])
+@pytest.mark.parametrize("backlog", [False, True], ids=["empty", "backlog"])
+def test_settlement_skips_unused_wake_candidate(client, monkeypatch, runtime, settlement, backlog):
+    from core.relay import RelayService
+
+    reads = []
+    signaled = []
+    pending_candidate = RelayService.pending_candidate
+
+    def observe_candidate(service, **kwargs):
+        reads.append((kwargs["runtime"], kwargs["session_ref"]))
+        return pending_candidate(service, **kwargs)
+
+    def observe_reply(result, *_args, **_kwargs):
+        signaled.append(result["deliveries"][0]["delivery_id"])
+
+    monkeypatch.setattr(RelayService, "pending_candidate", observe_candidate)
+    monkeypatch.setattr("app.dependencies.schedule_claude_relay_wake", observe_reply)
+    sender = _register(client)["session"]
+    recipient = _register(client, runtime, "target")["session"]
+
+    def send(payload):
+        response = client.post("/relay/messages", json={
+            "sender_runtime": sender["runtime"], "sender_session_ref": sender["session_ref"],
+            "recipient": recipient["endpoint_id"], "payload": payload, **SCOPE,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    original = send("original")
+    first, = _turn(client, runtime, "target")["deliveries"]
+    assert first["delivery_id"] == original["deliveries"][0]["delivery_id"]
+    successors = [send(payload) for payload in ("next 東京", "last")] if backlog else []
+    if settlement == "token":
+        response = client.post("/relay/deliveries/ack", json={
+            "delivery_id": first["delivery_id"], "claim_token": first["claim_token"], **SCOPE,
+        })
+    elif settlement == "receipt":
+        response = _mcp_ack(client, first["delivery_id"], first["receipt"])
+    else:
+        response = _reply(client, first["delivery_id"], first["receipt"], "reply 東京")
+    assert response.status_code == 200, response.text
+    # TestClient returns after response-owned background callbacks have run.
+    assert reads == []
+    stored, = client.get(f"/relay/messages/{original['message_id']}", params=SCOPE).json()["deliveries"]
+    assert (stored["delivery_id"], stored["state"], stored["attempts"]) == (
+        first["delivery_id"], "delivered", 1,
+    )
+    if settlement == "reply":
+        returned, = _turn(client)["deliveries"]
+        assert signaled == [returned["delivery_id"]]
+        assert returned["delivery_id"] == response.json()["deliveries"][0]["delivery_id"]
+        assert returned["payload"] == "reply 東京"
+        retried = _reply(client, first["delivery_id"], first["receipt"], "reply 東京")
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["message_id"] == response.json()["message_id"]
+        assert _turn(client)["deliveries"] == []
+    else:
+        assert signaled == []
+    picked = _turn(client, runtime, "target")["deliveries"]
+    assert [(item["delivery_id"], item["attempts"]) for item in picked] == [
+        (message["deliveries"][0]["delivery_id"], 1) for message in successors
+    ]
+    for item in picked:
+        assert _mcp_ack(client, item["delivery_id"], item["receipt"]).status_code == 200
+    assert _turn(client, runtime, "target")["deliveries"] == []
+    assert reads == []
+
+
 @pytest.mark.parametrize("lease_delta_seconds", [30, 0], ids=["live-claim", "also-expired"])
 def test_reply_rejects_message_expired_at_boundary(
     client: TestClient,
