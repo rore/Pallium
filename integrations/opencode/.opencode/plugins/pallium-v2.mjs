@@ -360,7 +360,7 @@ export default {
           } else {
             enrollmentRepairs.delete(item);
             return enroll(entry.id, item, null, {
-              previous: entry, nativeGuard: enrollmentGuard(item, entry.current),
+              previous: entry, exactNativeId: entry.exactNativeId, nativeGuard: enrollmentGuard(item, entry.current),
             });
           }
         }).catch((error) => {
@@ -372,16 +372,18 @@ export default {
       }, Math.max(0, Math.ceil(due - performance.now())));
       enrollmentTimer.unref?.();
     };
-    const queueEnrollmentRepair = (id, item, current, transient, previous) => {
+    const queueEnrollmentRepair = (id, item, current, transient, previous, exactNativeId = false) => {
       const queued = enrollmentRepairs.get(item);
       if (queued?.current() && queued !== previous) {
         // A reconnect can queue a one-shot while the timed attempt runs.
         // Keep its schedule, but carry forward an authoritative retryable refusal.
         if (previous && transient) queued.transient = true;
+        exactNativeId ||= queued.exactNativeId;
+        queued.exactNativeId = exactNativeId;
         if (previous || queued.transient || !transient) return;
       }
       const delay = previous?.transient ? Math.min(previous.delay * 2, ENROLL_RETRY_CAP_MS) : ENROLL_RETRY_MS;
-      enrollmentRepairs.set(item, { id, current, transient, due: performance.now() + delay, delay });
+      enrollmentRepairs.set(item, { id, current, transient, exactNativeId, due: performance.now() + delay, delay });
       scheduleEnrollmentRepairs();
     };
     const enroll = async (id, item, recovery = null, { initial = false, previous = null, exactNativeId = false, nativeGuard } = {}) => {
@@ -407,8 +409,8 @@ export default {
         if (!available() || recovery && !recovery.current()) return;
         if (!ownership) {
           if (ownership === null && !item.custodyDeferred && item.enrollSuccess === successBeforeLookup &&
-              (previous?.transient || initial))
-            queueEnrollmentRepair(id, item, current, previous?.transient === true, previous);
+              (previous?.transient || initial || exactNativeId && !previous))
+            queueEnrollmentRepair(id, item, current, previous?.transient === true, previous, exactNativeId);
           return;
         }
         const request = wakeResponseContext(id, item);
@@ -442,7 +444,7 @@ export default {
         if (!response && record()) {
           item.enrollResult = order;
           if (!item.custodyDeferred && (transient || initial)) {
-            queueEnrollmentRepair(id, item, current, transient, previous);
+            queueEnrollmentRepair(id, item, current, transient, previous, exactNativeId);
           } else if (item.custodyDeferred) {
             enrollmentRepairs.delete(item);
           }
@@ -463,7 +465,12 @@ export default {
       } catch (error) { if (current()) log(`V2 enrollment deferred: ${String(error)}`); }
       finally {
         if (recovery) flights.guarded--;
-        else flights.plain = false;
+        else {
+          // A reconnect may queue a weaker repair while this exact lookup is in flight.
+          const queued = enrollmentRepairs.get(item);
+          if (exactNativeId && current() && queued?.current()) queued.exactNativeId = true;
+          flights.plain = false;
+        }
         if (enrollmentRepairs.size === 0 && enrollmentTimer !== null) {
           clearTimeout(enrollmentTimer);
           enrollmentTimer = null;

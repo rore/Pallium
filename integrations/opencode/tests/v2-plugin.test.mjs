@@ -1899,7 +1899,8 @@ test("synchronized due repairs share three enrollment workers without blocking a
   }
 });
 
-test("typed due repair survives an overlapping 401 pass and a later lookup timeout", async (t) => {
+for (const exact of [false, true])
+test(`typed due repair survives an overlapping 401 pass and a later lookup timeout: ${exact ? "exact" : "ordinary"}`, async (t) => {
   const sibling = { ...relaySession, session_ref: "ses_overlap_repair", endpoint_id: "relay-session-" + "c".repeat(32) };
   const firstLookup = barrier();
   const timedOutLookup = barrier();
@@ -1909,15 +1910,28 @@ test("typed due repair survives an overlapping 401 pass and a later lookup timeo
   let otherTimers;
   let healthyEnrollments = 0;
   let siblingEnrollments = 0;
+  let initialLookup = true;
+  let wrongNativeId = false;
+  let observedWrongId = false;
   const busy = () => outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
   const f = await callerFixture({
-    list: [[relaySession, sibling]],
+    list: [[relaySession, sibling], [sibling]],
     waitStatus: (index) => {
       waitTimer = [...clock.timers.keys()].at(-1);
       return index === 2 ? 401 : 0;
     },
     get: async ({ sessionID: id }) => {
-      if (id === sibling.session_ref && hold) await hold.wait();
+      if (id === sibling.session_ref) {
+        if (exact && initialLookup) {
+          initialLookup = false;
+          throw new Error("temporary native lookup failure");
+        }
+        if (hold) await hold.wait();
+        if (wrongNativeId) {
+          observedWrongId = true;
+          return { id: sessionID, location: { directory: location } };
+        }
+      }
       return { id, location: { directory: location } };
     },
     fetch: (route, body) => {
@@ -1961,7 +1975,15 @@ test("typed due repair survives an overlapping 401 pass and a later lookup timeo
 
     const retry = nextRepair();
     assert.ok(retry, "a current typed refusal must survive the overlapping one-shot and its lookup timeout");
+    wrongNativeId = exact;
     await clock.fire(retry[0]);
+    if (exact) {
+      await until(() => observedWrongId, "the retained repair checks native identity");
+      await outageFlush();
+      assert.equal(siblingEnrollments, 2, "a weaker queued repair cannot authorize B with A's native ID");
+      assert.equal(f.waits.at(-1).wait_token, "healthy-2");
+      return;
+    }
     await until(() => siblingEnrollments === 3,
       "the sibling enrolls without another 401, hint or native event");
     f.releaseWait();
@@ -2012,9 +2034,78 @@ test("a replacement binding enrolls before the previous binding's lookup returns
   } finally { oldLookup.release(); newEnrollment.release(); await f.close(); }
 });
 
+for (const ordering of ["replacement by restore", "mismatch during reconnect", "successful repair"]) {
+  test(`exact discovery keeps one repair through ${ordering}`, async (t) => {
+    const sibling = { ...relaySession, session_ref: "ses_exact_repair", endpoint_id: "relay-session-" + "c".repeat(32) };
+    const clock = enrollmentClock(t), lastLookup = barrier();
+    const reconnect = ordering === "mismatch during reconnect";
+    const recovers = ordering === "successful repair";
+    const repairs = () => [...clock.timers].filter(([, entry]) =>
+      String(entry.fn).includes("repairingEnrollments"));
+    let lookups = 0, healthyEnrollments = 0, wrongId = false;
+    const posts = [];
+    const f = await callerFixture({
+      list: [[relaySession, sibling], [sibling], [sibling]],
+      waitStatus: (index) => index === 2 && reconnect ? 401 : 0,
+      get: async ({ sessionID: id }) => {
+        if (id !== sibling.session_ref) return { id, location: { directory: location } };
+        lookups++;
+        if (lookups === 1 || lookups === 3 && !reconnect) throw new Error("temporary native lookup failure");
+        if (lookups === 3) {
+          await lastLookup.wait();
+          return { id: sessionID, location: { directory: location } };
+        }
+        return { id: wrongId ? sessionID : id, location: { directory: location } };
+      },
+      fetch: (_path, body) => {
+        if (body.operation !== "enroll") return;
+        if (body.session_ref === sessionID) return jsonResponse({
+          session: relaySession, wake: null, wait_token: `healthy-${++healthyEnrollments}`,
+        });
+        posts.push(body.endpoint_id);
+        return recovers ? jsonResponse({ session: sibling, wake: null, wait_token: "repaired" }) :
+          outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+      },
+    });
+    try {
+      await until(() => lookups === 3 && f.waits.length === 1, "sibling reaches its final exact lookup");
+      await outageFlush();
+      if (reconnect) {
+        f.releaseWait();
+        await until(() => healthyEnrollments === 2 && repairs().length === 1, "a reconnect queues a weaker repair");
+      } else if (!recovers) {
+        assert.equal(repairs().length, 1);
+        await f.emit({ type: "session.created", data: { sessionID: sibling.session_ref }, location: { directory: location } });
+        await until(() => posts.length === 1 && repairs().length === 1, "restore replaces the exact one-shot");
+      }
+      lastLookup.release();
+      await outageFlush();
+      assert.equal(repairs().length, 1);
+      const [[timer, entry]] = repairs();
+      assert.equal(entry.due, 30000);
+      const before = lookups;
+      wrongId = !recovers;
+      await clock.fire(timer);
+      await until(() => lookups > before, "queued repair performs one native lookup");
+      await outageFlush();
+      assert.equal(lookups, before + 1);
+      assert.deepEqual(posts, reconnect ? [] : [sibling.endpoint_id]);
+      assert.equal(repairs().length, 0);
+      if (recovers) {
+        f.releaseWait();
+        await until(() => f.waits.at(-1)?.wait_token === "repaired", "successful repair publishes its token");
+        f.hint([sibling.endpoint_id]);
+        await until(() => f.calls.some(({ body }) => body.operation === "poll"), "addressed hint polls the repaired chat");
+        assert.deepEqual(f.calls.filter(({ body }) => body.operation === "poll").map(({ body }) => body.endpoint_id),
+          [sibling.endpoint_id]);
+      }
+    } finally { lastLookup.release(); await f.close(); }
+  });
+}
+
 for (const outcome of ["recovers", "stale listing", "second rejection", "observed move", "newer enrollment", "wrong final native ID"])
 test(`discovery revalidates one exact candidate after an initial native lookup rejection: ${outcome}`, async () => {
-  const second = { ...relaySession, session_ref: "ses_discovery_miss", endpoint_id: "relay-session-" + "b".repeat(32) };
+  const second = { ...relaySession, session_ref: "ses_discovery_miss", endpoint_id: "relay-session-" + "c".repeat(32) };
   const held = barrier();
   let lookups = 0;
   const f = await callerFixture({
@@ -2065,10 +2156,14 @@ test(`discovery revalidates one exact candidate after an initial native lookup r
   } finally { held.release(); await f.close(); }
 });
 
-for (const outcome of ["success", "untyped 503", "malformed 503", "custody", "retired", "disposed", "inner lookup miss"])
+for (const outcome of ["success", "untyped 503", "malformed 503", "custody", "retired", "disposed", "inner lookup miss",
+  "exact final lookup miss", "exact busy wrong ID", "exact untyped failure"])
 test(`a healthy wait does not hide another chat's missed enrollment: ${outcome}`, async () => {
-  const second = { ...relaySession, session_ref: "ses_second", endpoint_id: "relay-session-" + "b".repeat(32) };
-  const innerMiss = outcome === "inner lookup miss";
+  const second = { ...relaySession, session_ref: "ses_second", endpoint_id: "relay-session-" + "c".repeat(32) };
+  const exact = outcome.startsWith("exact ");
+  const innerMiss = outcome === "inner lookup miss" || outcome === "exact final lookup miss";
+  const wrongId = outcome === "exact busy wrong ID";
+  const noRepair = outcome === "exact untyped failure";
   const repairs = new Map();
   const previousTimeout = globalThis.setTimeout;
   const previousClear = globalThis.clearTimeout;
@@ -2085,9 +2180,13 @@ test(`a healthy wait does not hide another chat's missed enrollment: ${outcome}`
   const unrelated = new Set();
   const held = barrier();
   try {
-    f = await callerFixture({ list: [[relaySession, second]], get: ({ sessionID: id }) => {
-      if (id === second.session_ref && ++secondLookups === 2 && innerMiss)
-        throw new Error("temporary native lookup failure");
+    f = await callerFixture({ list: [[relaySession, second], [second]], get: ({ sessionID: id }) => {
+      if (id === second.session_ref) {
+        secondLookups++;
+        if ((exact && secondLookups === 1) || (innerMiss && secondLookups === (exact ? 3 : 2)))
+          throw new Error("temporary native lookup failure");
+        if (wrongId && secondLookups === 4) return { id: sessionID, location: { directory: location } };
+      }
       return { id, location: { directory: location } };
     }, waitStatus: () => {
       unrelated.add([...repairs.keys()].at(-1)); // A's held-wait HTTP deadline.
@@ -2099,7 +2198,7 @@ test(`a healthy wait does not hide another chat's missed enrollment: ${outcome}`
       }
       if (body.session_ref !== second.session_ref) return;
       attempts++;
-      if (innerMiss) return { ok: false, status: 503, text: async () => '{"detail":"unavailable"}' };
+      if (innerMiss || noRepair) return { ok: false, status: 503, text: async () => '{"detail":"unavailable"}' };
       if (attempts === 2 && outcome !== "success") {
         if (outcome === "untyped 503") return { ok: false, status: 503, text: async () => '{"detail":"unavailable"}' };
         if (outcome === "malformed 503") return { ok: false, status: 503, text: async () => "{" };
@@ -2112,9 +2211,9 @@ test(`a healthy wait does not hide another chat's missed enrollment: ${outcome}`
       return jsonResponse({ session: second, wake: null, wait_token: "fixture-wait-token" });
     } });
     const initialAttempts = innerMiss ? 0 : 1;
-    await until(() => secondLookups === 2 && f.waits.length === 1 && attempts === initialAttempts,
+    await until(() => secondLookups === (exact ? 3 : 2) && f.waits.length === 1 && attempts === initialAttempts,
       "A waits while B's initial enrollment is missed");
-    const schedule = outcome === "success" ? [30, 60, 120, 240, 300, 300, 300] : [30];
+    const schedule = noRepair ? [] : outcome === "success" ? [30, 60, 120, 240, 300, 300, 300] : [30];
     for (const [index, delay] of schedule.entries()) {
       const pending = () => [...repairs].filter(([timer, entry]) => !unrelated.has(timer) &&
         Math.abs(entry.ms - delay * 1000) < 50);
@@ -2122,7 +2221,13 @@ test(`a healthy wait does not hide another chat's missed enrollment: ${outcome}`
       const [[timer, entry]] = pending();
       repairs.delete(timer);
       entry.fn();
-      await until(() => attempts === initialAttempts + index + 1, "the scheduled retry attempts B once");
+      if (wrongId) {
+        await until(() => secondLookups === 4, "the scheduled retry validates B's native identity");
+        await pause();
+        assert.equal(attempts, 1, "A's ID is not authority to enroll B");
+      } else {
+        await until(() => attempts === initialAttempts + index + 1, "the scheduled retry attempts B once");
+      }
     }
     if (outcome === "retired" || outcome === "disposed") {
       await held.entered;
@@ -2136,7 +2241,7 @@ test(`a healthy wait does not hide another chat's missed enrollment: ${outcome}`
     await f.timer();
     assert.equal(f.waits.length, 1, "the original wait stayed held, without a 401");
     assert.deepEqual(f.calls.filter(({ body }) => body.operation === "enroll").map(({ body }) => body.session_ref),
-      [sessionID, ...Array(initialAttempts + schedule.length).fill(second.session_ref)]);
+      [sessionID, ...Array(initialAttempts + schedule.length - Number(wrongId)).fill(second.session_ref)]);
     assert.equal(f.calls.some(({ body }) => body.operation === "poll"), false);
     assert.deepEqual([...repairs.keys()].filter((timer) => !unrelated.has(timer)), [],
       "the binding leaves no repair after its terminal outcome");
