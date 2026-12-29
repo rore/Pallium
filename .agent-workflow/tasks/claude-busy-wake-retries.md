@@ -40,11 +40,12 @@ The recovery pass checks pending messages again every 30 seconds. For each messa
 - A window that registers idle triggers a recovery pass itself.
 
 **Plan:**
-Before the per-message work, skip a Claude message whose window refuses every wake. The check reads the registration in memory with the same conditions as the wake decision.
+Before the per-message work, ask once per window and pass whether it refuses every wake, and skip its other messages if so. The check reads the registration in memory with the same conditions as the wake decision. A window that can be woken still gets the exact check of each message.
 
 **Verification plan:**
-- Busy window with eight unread messages → a recovery pass makes no attempt. The same test must fail without the skip.
+- Busy window with one and with eight unread messages → one question and one database read per pass, and no attempt. The same tests must fail without the skip.
 - The same window after it registers idle → one wake, for the oldest message.
+- First message taken since the pass listed it → the next one wakes the window.
 - Everything else → the existing wake dispatch, consumer and move tests pass without edits.
 
 **Plan review:**
