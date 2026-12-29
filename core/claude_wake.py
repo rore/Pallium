@@ -845,7 +845,8 @@ class ClaudeWakeRegistry:
             return False
 
     def consumer_enrolled(self, session_ref: str, container_ref: str, endpoint_id: str | None = None) -> bool | None:
-        """Whether the mod takes this window's mail. None: it does not, and the window is busy or unknown."""
+        """Whether the mod takes this window's mail. None: it does not, and the window is not idle
+        (busy, already being woken, unreachable or unknown), so no wake can reach it now."""
         with self._lock:
             item = self._row_locked(RUNTIME, session_ref, container_ref, endpoint_id)
             if item is not None and self._consumer_of(item) is not None:
