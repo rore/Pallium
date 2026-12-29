@@ -333,6 +333,22 @@ def test_an_old_stop_leaves_a_finished_newer_window_alone(h, monkeypatch, wake):
     assert [sent[0] for sent in h.transport] == [newer]
 
 
+def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service_restarted(h):
+    """Same inbox, token and mailbox. Only the number tells the newer registration from the old one."""
+    assert h.common["close_claude_wake"](SID, credential_loss=True) is True and _state(h.registry, A) is None
+    fresh = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
+    h.registry._registrations, h.registry._generation = fresh._registrations, fresh._generation
+    for _ in range(8):  # A counter that starts over reaches the old number within these.
+        assert h.common["register_claude_wake"](SID, idle=False) is True
+        h.typed(None, "a newer prompt that is long enough to ask Relay for mail")
+        assert h.stop.claude_prompt_generation(SID, FIRST) is None
+    h.lose[:] = ["before"]
+    h.run_stop()
+    h.send()
+    _recover(h)
+    assert _state(h.registry, A) == "busy" and h.transport == []
+
+
 def test_a_restart_never_gives_an_ended_registrations_number_again(tmp_path):
     from tests.test_claude_wake_registration import PAYLOAD
 
