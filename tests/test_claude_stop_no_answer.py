@@ -471,6 +471,10 @@ def test_an_idle_names_its_registration_only_within_the_size_limit(monkeypatch, 
         assert done is False and not sent and waiting is None
     else:
         assert done is True and waiting == sent[0] and size <= limit
+        if extra:  # The hook's own check is the only one left, so it needs the saved row.
+            monkeypatch.setattr(hook, "_saved_wake_row", lambda *_: None)
+            assert idle(os.environ["CLAUDE_CODE_MESSAGING_TOKEN"]) == (False, 0)
+            return
         assert (size == limit, "after_generation" in sent[0]) == (not extra, not extra)
 
 

@@ -1558,8 +1558,8 @@ def _idle_allowed(payload: dict[str, object], target: Path, *, after: int, unans
     keys = ("socket_path", "token", "bound_endpoint_id", "bound_scope_generation")
     current = saved is not None and (saved[0]["state"], saved[0]["generation"]) == (
         "busy", after) and all(saved[0].get(key) == payload[key] for key in keys)
-    if saved is not None and not current:
-        return False
+    if not current and (saved is not None or "after_generation" not in payload):
+        return False  # Without the number in the request, the service cannot decide it.
     if target.exists():
         waiting = _read_wake_intent(target) or {}
         own = all(waiting.get(key) == payload[key] for key in keys)
