@@ -64,7 +64,7 @@ No High-risk approval required.
 
 Agent technical review: independent architect, PASS on 2026-12-29. A static review of both callers and of the transition, healthy-neighbour, taken-first and after-idle tests.
 
-Reviewed revision: bc19697042c57da0b04fe2c5f54ef94b9697c0e1. After that only this record and one docstring changed. The docstring names every state the third answer covers, as the reviewer asked.
+Reviewed revision: bc19697042c57da0b04fe2c5f54ef94b9697c0e1. After that only this record, one docstring and two tests changed. The docstring names every state the third answer covers, as the reviewer asked. Two tests now wait for the wake attempts of their own sends before the window turns idle. With those attempts slowed down, both tests failed before this change and pass after it.
 
 Verification adequacy: the tests drive the real recovery pass, wake registry and Relay store. Only the connection to the window is simulated. Eight focused cases pass on the reviewed revision. The full suite runs in hosted CI.
 

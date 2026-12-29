@@ -30,8 +30,8 @@ def test_a_healthy_window_is_woken_beside_a_busy_one(harness, monkeypatch, unrea
         window.setenv("CLAUDE_CODE_MESSAGING_SOCKET", healthy)
         assert h.common["register_claude_wake"](other, idle=False) is True
         h.send(recipient="claude-code:" + other)
+        drain_claude_relay_wakes(h.registry)  # The sends' own attempts end while both are busy.
         assert h.common["register_claude_wake"](other, idle=True) is True
-    drain_claude_relay_wakes(h.registry)
     assert h.transport == []
     dependencies.recover_expired_relay_wakes(h.relay, h.registry)
     drain_claude_relay_wakes(h.registry)
@@ -42,6 +42,7 @@ def test_a_stale_first_message_does_not_hold_back_the_next_one(harness, monkeypa
     h = harness
     monkeypatch.setattr(h.registry, "signal_reconcile", lambda: None)
     first, second = h.send(), h.send()
+    drain_claude_relay_wakes(h.registry)  # The sends' own attempts end while it is busy.
     assert h.common["register_claude_wake"](SID, idle=True) is True
     read = h.relay.wake_candidates
     monkeypatch.setattr(h.relay, "wake_candidates", lambda **kw: (
