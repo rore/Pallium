@@ -625,7 +625,7 @@ class ClaudeWakeRegistry:
                     "deferred", "consumer_signaled" if self._touch_signal(registration) else "consumer_signal_failed",
                     native_retry_safe=True,
                 )
-            elif not registration.idle:
+            elif registration.state == "unreachable":
                 return ActivationAttemptResult("deferred", "not_eligible")
             if registration.bound_endpoint_id is not None and (
                 registration.bound_endpoint_id != recipient_endpoint_id
@@ -1018,7 +1018,7 @@ class ClaudeWakeRegistry:
                     "attempted_at": registration.attempted_at,
                 }
                 for registration in self._registrations.values()
-                if registration.state in {"idle", "wake_inflight"} and self._consumer_of(registration) is None
+                if registration.state != "unreachable" and self._consumer_of(registration) is None
             ]
     def recover_intents(
         self, *, complete_registration: Callable[..., bool | None] | None = None,
