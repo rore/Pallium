@@ -129,6 +129,37 @@ try {
   assert.equal(await text('#health-badge'),'Warning');
   summary.relay_wake = usable;
   summary.status = 'attention';
+  summary.awaiting_recipient_checkin={status:'actionable'};
+  summary.possible_identity_collisions={claimable_delivery_count:2};
+  summary.relay_wake={...usable,unresolved_uncertain_count:1};
+  evaluation=true;
+  await page.reload();
+  await page.locator('#refresh-health:enabled').waitFor();
+  await page.check('#auto-health');
+  const warnings=page.locator('#ops-issues button');
+  assert.equal(await warnings.count(),3);
+  for(const [width,height] of [[2000,996],[1490,728],[1366,720],[1280,720],[1100,720],[900,844],[390,844],[320,844]]){
+    await page.setViewportSize({width,height});
+    await checkWidth();
+    assert.ok(await warnings.evaluateAll(items=>items.every(b=>b.scrollWidth<=b.clientWidth&&b.scrollHeight<=b.clientHeight)));
+    if(width>=1100){
+      const stats=page.locator('#relay-health-panel .relay-grid>div');
+      assert.equal(await stats.count(),5);
+      assert.ok(await stats.evaluateAll(items=>items.every(el=>{
+        const box=el.getBoundingClientRect();
+        return box.height>0&&box.top>=0&&box.bottom<=innerHeight&&el.scrollWidth<=el.clientWidth;
+      })),`All Relay statistics fit at ${width} × ${height}`);
+    }
+  }
+  await page.setViewportSize({width:1490,height:728});
+  await capture('operations-compact');
+  await warnings.last().click();
+  assert.ok(await page.locator('#relay-diagnostics').evaluate(el=>el.open));
+  await page.setViewportSize({width:1440,height:920});
+  evaluation=false;
+  delete summary.awaiting_recipient_checkin;
+  delete summary.possible_identity_collisions;
+  summary.relay_wake=usable;
   summary.codex_readiness = { state: 'review_required' };
   await page.reload();
   await page.locator('[data-ops-target="relay-diagnostics"]').click();
@@ -363,11 +394,48 @@ try {
   await page.clock.install();
   await page.setViewportSize({width:1440,height:920});
   responses['/status'].derived_memory.enabled=true;
+  const service=responses['/status'];
+  service.uptime_seconds=1222;
   reads.length=0;
   await page.goto('http://dashboard.test/dashboard?performance');
   await page.getByText('Pallium is operating normally').waitFor();
+  const uptime=()=>text('#header-uptime');
   await page.clock.runFor(90000);
+  assert.equal(await uptime(),'uptime at check: 20m 22s');
   assert.deepEqual(reads.splice(0),health,'no background reads even with derivation enabled');
+  await page.click('#refresh-health');
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),health);
+  await page.check('#auto-health');
+  await page.clock.runFor(11000);
+  assert.equal(await text('#health-timer'),'Next in 19s');
+  assert.equal(await uptime(),'est. uptime: 20m 33s');
+  assert.deepEqual(reads,[],'uptime ticks do not poll the server');
+  service.uptime_seconds=0;
+  await page.clock.runFor(19000);
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.equal(await uptime(),'est. uptime: 0s','a restart replaces the estimate');
+  assert.deepEqual(reads.splice(0),health);
+  await page.clock.runFor(1000);
+  assert.equal(await uptime(),'est. uptime: 1s');
+  for(const sample of [null, {...service,uptime_seconds:undefined}, {...service,uptime_seconds:-1}, {...service,uptime_seconds:'10'}]){
+    responses['/status']=sample;
+    await page.clock.runFor(30000);
+    await page.locator('#refresh-health:enabled').waitFor();
+    assert.equal(await uptime(),'uptime: —');
+    assert.deepEqual(reads.splice(0),health);
+  }
+  responses['/status']=service;
+  service.uptime_seconds=3599.5;
+  await page.clock.runFor(30000);
+  await page.locator('#refresh-health:enabled').waitFor();
+  await page.clock.runFor(1000);
+  assert.equal(await uptime(),'est. uptime: 1h 0m 0s');
+  assert.deepEqual(reads.splice(0),health);
+  await page.uncheck('#auto-health');
+  await page.clock.runFor(90000);
+  assert.equal(await uptime(),'uptime at check: 59m 59s');
+  assert.deepEqual(reads,[],'turning off the estimate also stops polling');
   assert.equal(await text('#health-timer'),'30s');
   responses['/relay/summary']='deferred';
   await page.check('#auto-health');
@@ -419,10 +487,13 @@ try {
   },focused);
   await focus(false);
   assert.match(await text('#health-timer'),/Paused.*focus this window/);
+  const pausedUptime=await uptime();
   await page.clock.runFor(90000);
+  assert.equal(await uptime(),pausedUptime);
   assert.deepEqual(reads,[],'a visible but unfocused window stays quiet');
   await focus(true);
   assert.equal(await text('#health-timer'),'Next in 30s');
+  assert.notEqual(await uptime(),pausedUptime);
   const interrupt=new Promise(resolve=>{holdStatus=resolve});
   await page.clock.runFor(30000);
   const interrupted=await interrupt;
@@ -432,6 +503,7 @@ try {
   await page.locator('#refresh-health:enabled').waitFor();
   await page.clock.runFor(90000);
   assert.deepEqual(reads.splice(0),['/status'],'blur stops the rest of the automatic health check');
+  assert.equal(await uptime(),'uptime: —');
   assert.match(await text('#ops-updated'),/Last attempt .*interrupted/);
   assert.equal(await text('#health-badge'),'Health unknown');
   assert.equal(await text('#ops-title'),'Health check incomplete');

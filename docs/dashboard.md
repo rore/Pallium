@@ -15,6 +15,8 @@ Start with the health summary. Select a warning to see the affected service, pro
 
 **Operations** checks health once when first opened. Check the timestamp before acting. Choose **Refresh health** for a new reading, or **Check health** from another view.
 
+**Uptime at check** is the service's last reported running time. While the Operations countdown runs, **Est. uptime** advances locally each second. The next status reading corrects the estimate, including after a restart. A failed status request or missing uptime shows **—**.
+
 **Auto-refresh** is opt-in separately for Operations and Relay. Only the active view refreshes. Switching browser tabs, minimizing the window or moving focus to another application pauses automatic checks. Returning starts a fresh 30-second wait. Missed checks are skipped. An in-flight request can finish.
 
 When **Auto-refresh** is enabled, the countdown changes to **Refreshing…** during a check or **Paused** when automatic checks stop. **Last attempt** records when an incomplete check ended. Previously displayed values can still be stale. Relay refreshes the latest messages. An Operations health check updates **Maintenance and recent failure detail** and **Delivery diagnostics & Codex scheduling**, even when they are open. The Derived Memory panels keep their data until reopened or reloaded.

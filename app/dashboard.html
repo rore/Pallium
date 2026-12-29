@@ -108,7 +108,7 @@
   .health-badge.ok     { color: var(--green);  border-color: var(--green);  background: rgba(0,255,51,0.08);  }
   .health-badge.init   { color: var(--yellow); border-color: var(--yellow); background: rgba(170,170,102,0.1); }
   .health-badge.error  { color: var(--red);    border-color: var(--red);    background: rgba(255,102,102,0.1); }
-  .header-uptime  { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .header-uptime  { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
   /* ── Error banner ────────────────────────────── */
   .error-banner {
@@ -667,6 +667,20 @@
   #relay-diagnostics .relay-note { white-space:pre-line; line-height:1.7; max-width:95ch }
   #relay-diagnostics .green { color:var(--muted) }
   #relay-health-panel .section-title .btn { margin-left:auto }
+  @media(min-width:1100px) and (max-height:900px) {
+    .ops-summary { margin-top:12px; padding:10px 16px }
+    .ops-systems,.ops-issues { margin-top:6px }
+    .ops-issues { grid-template-columns:repeat(auto-fit,minmax(310px,1fr)); gap:8px }
+    .ops-issue.btn { padding:6px 10px; overflow-wrap:anywhere }
+    .ops-overview .section-title { margin:10px 0 6px }
+    .ops-overview .card,#relay-health-panel .card { padding-block:10px }
+    .sh-row .queue-section-header { margin-bottom:6px }
+    .sh-row .health-fact { padding-block:5px }
+    .sh-row .health-foot { padding-top:6px }
+    #relay-health-panel { margin-top:10px }
+    #relay-health-panel .section-title { margin-bottom:6px }
+    .ops-overview .health-details,#relay-health-panel :is(.relay-runtime-row,.health-details) { margin-top:6px; padding-top:6px }
+  }
   @media(min-width:1100px) {
     .ops-overview { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2.5fr); column-gap:14px }
     .ops-summary { grid-column:1/-1; margin-bottom:0 }
@@ -861,7 +875,7 @@
     <button id="health-badge" type="button" class="health-badge init" title="View system health" onclick="document.getElementById('operational-summary').scrollIntoView()">Checking health</button>
     <button id="check-health" type="button" class="btn" onclick="switchView('operational');refreshHealth()">Check health</button>
     <span id="funnel-pill" class="funnel-pill off roi-only" title="Historical-lookup reuse funnel — is effectiveness measurement armed?">funnel: —</span>
-    <span id="header-uptime" class="header-uptime">uptime: —</span>
+    <span id="header-uptime" class="header-uptime" title="Service uptime is estimated between automatic checks and corrected by each status reading.">uptime: —</span>
   </div>
 </header>
 
@@ -1448,13 +1462,28 @@ async function fetchStatus() {
     if (!r.ok) throw new Error('status ' + r.status);
     const data = await r.json();
     _statusData = data;
+    uptimeSampledAt = performance.now();
     document.getElementById('error-banner').classList.remove('visible');
     renderStatus(data);
     renderSinceRestart(data);
   } catch (e) {
     _statusData = null;
     document.getElementById('error-banner').classList.add('visible');
+  } finally {
+    renderUptime();
   }
+}
+
+let uptimeSampledAt;
+function renderUptime(estimate=false) {
+  const header = document.getElementById('header-uptime');
+  const seconds = _statusData?.uptime_seconds;
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    header.textContent = 'uptime: —';
+    return;
+  }
+  const elapsed = estimate ? (performance.now() - uptimeSampledAt) / 1000 : 0;
+  header.textContent = (estimate ? 'est. uptime: ' : 'uptime at check: ') + formatUptime(seconds + elapsed);
 }
 
 // ──────────────────────────────────────────────────
@@ -2061,9 +2090,6 @@ function renderStatus(data) {
       : 'automatic injection: OFF · Pallium does not search derived memory automatically';
     derivedMode.style.color = injectionEnabled ? 'var(--green)' : 'var(--muted)';
   }
-
-  document.getElementById('header-uptime').textContent =
-    'uptime: ' + formatUptime(data.uptime_seconds);
 
   // Inventory: SourceItems are original records; memory objects are a separate stored/derived layer.
   document.getElementById('m-memory').textContent = fmtNum(data.total_memory_objects);
@@ -3898,7 +3924,11 @@ function scheduleRefresh(event){
     note.textContent=reason?'Auto-refresh paused. '+reason:'';
     if(reason){timer.textContent='Paused';return}
   }
-  if(!enabled){timer.textContent='30s';return}
+  if(!enabled){
+    if(!relay)renderUptime();
+    timer.textContent='30s';
+    return;
+  }
   if(event?.type==='blur'||!autoEnabled(view)){timer.textContent='Paused · focus this window';return}
   if(button.disabled){timer.textContent='Refreshing…';return}
   if(healthBusy||_relay.autoBusy){timer.textContent='Waiting for other check';return}
@@ -3908,6 +3938,7 @@ function scheduleRefresh(event){
   function tick(){
     const remaining=due-performance.now();
     if(remaining>0){
+      if(!relay)renderUptime(true);
       timer.textContent='Next in '+Math.ceil(remaining/1000)+'s';
       refreshTimer=setTimeout(tick,Math.min(1000,Math.ceil(remaining)));
     }else if(!autoEnabled(view)||button.disabled||(relay&&relayPauseReason()))scheduleRefresh();
