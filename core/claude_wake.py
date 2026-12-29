@@ -307,9 +307,9 @@ class ClaudeWakeRegistry:
         self._clock = clock
         self._wall_clock = wall_clock
         self._lock = threading.RLock()
-        # Starts at the wall clock, so a restart never gives a number again that an ended row had.
-        # ponytail: a clock set back across a restart could; an idle must match the inbox and binding too.
-        self._generation = int(self._wall_clock() * 1_000_000)
+        # Identifies a registration; the order means nothing. It starts at a new UUID, not after the
+        # saved rows: they do not show the numbers of ended ones, and an old turn may still name one.
+        self._generation = uuid.uuid4().int
         self._registrations: dict[tuple[str, ...], _Registration] = {}
         self._state_dir = state_dir
         self._canonical = state_dir / "capabilities.json" if state_dir else None
@@ -1305,7 +1305,6 @@ class ClaudeWakeRegistry:
                 inflight_deliveries.add(registration.delivery_id)
                 if registration.recipient_endpoint_id is not None:
                     inflight_endpoints.add(registration.recipient_endpoint_id)
-            self._generation = max(self._generation, registration.generation)
         frames, takers = raw.get("frame_ids", {}), raw.get("frame_consumers")
         if not isinstance(frames, dict) or any(
             not isinstance(delivery_id, str) or delivery_id not in inflight_deliveries

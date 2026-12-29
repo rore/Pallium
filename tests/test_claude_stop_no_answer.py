@@ -333,8 +333,85 @@ def test_an_old_stop_leaves_a_finished_newer_window_alone(h, monkeypatch, wake):
     assert [sent[0] for sent in h.transport] == [newer]
 
 
-def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service_restarted(h):
+@pytest.mark.parametrize("answer", [None, "empty"])
+def test_an_old_stop_leaves_the_waiting_idle_of_a_newer_window_alone(h, monkeypatch, answer):
+    """The newer window has finished and saved its idle, but its request is still on the way."""
+    hook, newer, waiting = h.prompt.relay_turn.__globals__, CRED["socket_path"] + "-newer", []
+    post = hook["_post_claude_wake_registration"]
+
+    def newer_window_finishes():
+        with monkeypatch.context() as window:
+            window.setenv("CLAUDE_CODE_MESSAGING_SOCKET", newer)
+            h.typed(SECOND, "a newer prompt that is long enough to ask Relay for mail")
+            window.setitem(hook, "_post_claude_wake_registration", lambda body: waiting.append(body))
+            own = hook["claude_prompt_generation"](SID, SECOND)
+            assert own is not None
+            hook["register_claude_wake"](SID, idle=True, after=own)
+
+    _during_stop(h, monkeypatch, newer_window_finishes, answer)
+    assert _state(h.registry, A) == "busy" and post(waiting[0]) is True
+    h.send()
+    _recover(h)
+    assert [sent[0] for sent in h.transport] == [newer]
+
+
+@pytest.mark.parametrize("answer", ["empty", "none"])
+def test_an_outdated_waiting_idle_does_not_block_the_current_turn(h, monkeypatch, answer):
+    hook = h.stop.relay_turn.__globals__
+    old = hook["claude_prompt_generation"](SID, FIRST)
+    saved = []
+    with monkeypatch.context() as service:
+        service.setitem(hook, "_post_claude_wake_registration", lambda body: saved.append(body))
+        hook["register_claude_wake"](SID, idle=True, after=old)
+    h.typed(SECOND, "a newer prompt that is long enough to ask Relay for mail")
+    target = hook["_wake_intent_path"]("claude-code", SID, A)
+    assert not target.exists() and saved[0]["after_generation"] == old
+    target.write_text(json.dumps(saved[0]), encoding="utf-8")
+    monkeypatch.setattr(h.stop, "read_hook_input", lambda: {
+        "session_id": SID, "cwd": ".", "transcript_path": "", "prompt_id": SECOND})
+    if answer == "none":
+        h.lose[:] = ["before"]
+    h.run_stop()
+    assert _state(h.registry, A) == "idle"
+    h.send()
+    _wake_and_emit_once(h)
+
+
+def test_an_old_stop_leaves_a_waiting_close_alone(h, monkeypatch):
+    hook = h.prompt.relay_turn.__globals__
+
+    def closed():
+        with monkeypatch.context() as service:
+            service.setitem(hook, "_build_opener", lambda *_: (_ for _ in ()).throw(TimeoutError()))
+            hook["close_claude_wake"](SID)
+
+    _during_stop(h, monkeypatch, closed)
+    h.registry.recover_intents(verify_binding=lambda **_: True)
+    assert _state(h.registry, A) is None
+
+
+def test_a_repeated_stop_replaces_its_own_waiting_idle(h, monkeypatch):
+    hook = h.stop.relay_turn.__globals__
+    with monkeypatch.context() as service:
+        service.setitem(hook, "_post_claude_wake_registration", lambda _: None)
+        h.lose[:] = ["before"]
+        h.run_stop()
+    assert _state(h.registry, A) == "busy"
+    h.lose[:] = ["before"]
+    h.run_stop()
+    h.send()
+    _wake_and_emit_once(h)
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside a saved window"])
+def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service_restarted(h, beside):
     """Same inbox, token and mailbox. Only the number tells the newer registration from the old one."""
+    if beside:  # The saved window has the number just before the ended registration's.
+        assert h.common["relay_turn"]("claude-code", "other-session", A, request=h.common["relay_request"])["session"]
+        assert h.common["register_claude_wake"]("other-session", idle=False) is True
+        assert h.common["register_claude_wake"](SID, idle=False) is True
+        h.common["note_claude_prompt"](SID, FIRST)
+        assert h.stop.claude_prompt_generation(SID, FIRST) is not None
     assert h.common["close_claude_wake"](SID, credential_loss=True) is True and _state(h.registry, A) is None
     fresh = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
     h.registry._registrations, h.registry._generation = fresh._registrations, fresh._generation
@@ -364,7 +441,7 @@ def test_a_restart_never_gives_an_ended_registrations_number_again(tmp_path):
     first = ClaudeWakeRegistry(state_dir=tmp_path)
     ended = busy(first, "first")
     assert first.remove(**{key: PAYLOAD[key] for key in ("runtime", "session_ref", "container_ref")})
-    assert busy(ClaudeWakeRegistry(state_dir=tmp_path), "second") > ended
+    assert busy(ClaudeWakeRegistry(state_dir=tmp_path), "second") != ended
 
 
 @pytest.mark.parametrize("newer", [None, *NEWER])
@@ -388,6 +465,86 @@ def test_a_turn_that_ended_on_an_api_error_leaves_newer_work_busy(h, monkeypatch
     with pytest.raises(SystemExit):
         failure.main()
     assert _state(h.registry, A) == ("busy" if newer else "idle")
+
+
+# One old and one newer turn, step by step. The old Stop only has its idle left; the newer turn runs whole.
+OLD, NEW = ("old saves idle", "old idle arrives"), (
+    "busy saved", "busy arrives", "turn marks busy", "stop starts", "idle saved", "idle arrives")
+
+
+def _orders():
+    from itertools import combinations
+
+    for places in combinations(range(len(OLD) + len(NEW)), len(OLD)):
+        old, new = iter(OLD), iter(NEW)
+        yield [next(old) if place in places else next(new) for place in range(len(OLD) + len(NEW))]
+
+
+@pytest.mark.parametrize("lost", [None, "old idle arrives", "busy saved", "busy arrives", "idle arrives"])
+@pytest.mark.parametrize("inbox", ["same inbox", "new inbox"])
+def test_no_order_of_an_old_and_a_newer_turn_loses_or_misplaces_the_window(monkeypatch, tmp_path, inbox, lost):
+    from tests.test_claude_code_integration import _load_claude_hook
+
+    monkeypatch.setattr("os.fsync", lambda _: None)  # Thousands of small writes, and no crash is simulated.
+    monkeypatch.setenv("PALLIUM_CLAUDE_WAKE_DIR", str(tmp_path / "start"))
+    hook = _load_claude_hook("common", monkeypatch)
+    sent: list[dict] = []
+    monkeypatch.setattr(hook, "_post_claude_wake_registration", lambda body: sent.append(dict(body)))
+    mailbox = (A, "relay-session-" + "a" * 32, 0)
+    window = {"old": CRED["socket_path"], "new": CRED["socket_path"] + ("" if inbox == "same inbox" else "-newer")}
+    failures = []
+    for number, order in enumerate(_orders()):
+        for recovery in (False, True):  # Whether a recovery pass runs before every step.
+            hook.CLAUDE_WAKE_DIR = tmp_path / f"{number}-{recovery}"
+            hook.CLAUDE_WAKE_INTENTS_DIR = hook.CLAUDE_WAKE_DIR / "intents"
+            registry = ClaudeWakeRegistry(state_dir=hook.CLAUDE_WAKE_DIR)
+
+            def save(who, **kwargs):
+                monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", window[who])
+                monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", CRED["token"])
+                sent.clear()
+                hook._register_claude_wake(SID, mailbox, **kwargs)
+                return sent[0] if sent else None
+
+            def arrive(body):
+                given = []
+                if body is not None:
+                    registry.register(**body, verify_binding=lambda **_: True, on_applied=given.append)
+                return given[0] if given else None
+
+            def row():
+                return next(iter(registry._registrations.values()))
+
+            old = arrive(save("old", idle=False))
+            bodies, new, working = {}, None, False
+            for place, step in enumerate(order):
+                if recovery:
+                    registry.recover_intents(verify_binding=lambda **_: True)
+                if step == "old saves idle":
+                    bodies["old"] = save("old", idle=True, after=old)
+                elif step == "old idle arrives" and step != lost:
+                    arrive(bodies["old"])
+                elif step == "busy saved" and step != lost:
+                    bodies["busy"] = save("new", idle=False)
+                elif step == "busy arrives" and step != lost:
+                    new = arrive(bodies.get("busy"))
+                    working = new is not None
+                elif step == "turn marks busy":
+                    working = registry.mark_busy(
+                        runtime="claude-code", session_ref=SID, container_ref=A, endpoint_id=mailbox[1], generation=new)
+                elif step == "stop starts" and (row().state, row().generation) != ("busy", new):
+                    new = arrive(save("new", idle=False))  # No proof: it registers its own busy first.
+                elif step == "idle saved":
+                    bodies["idle"] = save("new", idle=True, after=new)
+                elif step == "idle arrives":
+                    working = step == lost
+                    if step != lost:
+                        arrive(bodies["idle"])
+                if working and row().state == "idle":
+                    failures.append(("newer work marked idle", order[:place + 1], recovery))
+            if lost != "idle arrives" and (row().state, row().socket_path) != ("idle", window["new"]):
+                failures.append(("the finished window cannot be woken", order, recovery, row().state))
+    assert not failures, (len(failures), failures[:3])
 
 
 def _refusal(code):

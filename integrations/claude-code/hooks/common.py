@@ -1550,13 +1550,25 @@ def _keep_waiting_completion(payload: dict[str, object], waiting: dict[str, obje
 def _idle_allowed(payload: dict[str, object], target: Path, *, unanswered: bool) -> bool:
     """Whether this idle may be saved. Whether it is still the newest is the service's decision, on apply.
 
-    A waiting busy is newer work the service has not seen yet. Call it under the intent lock.
+    Only the current registration's idle may replace a waiting request, and only an idle of its own or one
+    that names an ended registration. Anything else waiting is newer work, its end or a close. Call it
+    under the intent lock.
     """
-    if (_read_wake_intent(target) or {}).get("idle") is False:
+    saved = _saved_wake_row(payload["session_ref"], payload["container_ref"])
+    keys = ("socket_path", "token", "bound_endpoint_id", "bound_scope_generation")
+    current = saved is not None and (saved[0]["state"], saved[0]["generation"]) == (
+        "busy", payload["after_generation"]) and all(saved[0].get(key) == payload[key] for key in keys)
+    if saved is not None and not current:
         return False
+    if target.exists():
+        waiting = _read_wake_intent(target) or {}
+        own = all(waiting.get(key) == payload[key] for key in keys)
+        if not current or waiting.get("idle") is not True or "frame_id" in waiting or not (
+            own or "after_generation" in waiting
+        ):
+            return False
     if not unanswered:
         return True
-    saved = _saved_wake_row(payload["session_ref"], payload["container_ref"])
     consumers = saved[1].get("consumers", {}) if saved else None
     return isinstance(consumers, dict) and not any(
         # An enrolled window needs no idle: the mod takes the mail.
@@ -1843,7 +1855,7 @@ _wake_generations: dict[str, int] = {}
 
 def _keep_generation(payload: dict[str, object], response: object) -> bool:
     value = getattr(response, "headers", None) and response.headers.get("X-Pallium-Wake-Generation")
-    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,39}", value):
         _wake_generations[payload["session_ref"]] = int(value)
     return True
 
