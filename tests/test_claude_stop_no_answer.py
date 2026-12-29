@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import urllib.error
 import uuid
 
@@ -403,27 +404,74 @@ def test_a_repeated_stop_replaces_its_own_waiting_idle(h, monkeypatch):
     _wake_and_emit_once(h)
 
 
-@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside a saved window"])
-def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service_restarted(h, beside):
-    """Same inbox, token and mailbox. Only the number tells the newer registration from the old one."""
-    if beside:  # The saved window has the number just before the ended registration's.
-        assert h.common["relay_turn"]("claude-code", "other-session", A, request=h.common["relay_request"])["session"]
-        assert h.common["register_claude_wake"]("other-session", idle=False) is True
-        assert h.common["register_claude_wake"](SID, idle=False) is True
-        h.common["note_claude_prompt"](SID, FIRST)
-        assert h.stop.claude_prompt_generation(SID, FIRST) is not None
+@pytest.mark.parametrize("newer", [None, "below the saved window", "one above the saved window"])
+def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service_restarted(h, monkeypatch, newer):
+    """Same inbox, token and mailbox. Only the number tells the newer registration from the old one.
+
+    One above the saved window is the number an earlier version gives after a rollback.
+    """
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    def restart():
+        fresh = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
+        h.registry._registrations, h.registry._generation = fresh._registrations, fresh._generation
+
+    assert h.common["relay_turn"]("claude-code", "other-session", A, request=h.common["relay_request"])["session"]
+    assert h.common["register_claude_wake"]("other-session", idle=False) is True
+    saved = next(row for row in h.registry._registrations.values() if row.session_ref == "other-session").generation
+    assert h.common["register_claude_wake"](SID, idle=False) is True
+    h.common["note_claude_prompt"](SID, FIRST)
+    assert h.stop.claude_prompt_generation(SID, FIRST) is not None
     assert h.common["close_claude_wake"](SID, credential_loss=True) is True and _state(h.registry, A) is None
-    fresh = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
-    h.registry._registrations, h.registry._generation = fresh._registrations, fresh._generation
-    for _ in range(8):  # A counter that starts over reaches the old number within these.
-        assert h.common["register_claude_wake"](SID, idle=False) is True
+    restart()
+    with monkeypatch.context() as service:
+        if newer is not None:
+            number = 1 if newer.startswith("below") else saved + 1
+            service.setattr("core.claude_wake.uuid", SimpleNamespace(uuid4=lambda: UUID(int=number)))
         h.typed(None, "a newer prompt that is long enough to ask Relay for mail")
-        assert h.stop.claude_prompt_generation(SID, FIRST) is None
+    for _ in range(2):
+        assert _state(h.registry, A) == "busy" and h.stop.claude_prompt_generation(SID, FIRST) is None
+        restart()
     h.lose[:] = ["before"]
     h.run_stop()
     h.send()
     _recover(h)
     assert _state(h.registry, A) == "busy" and h.transport == []
+
+
+@pytest.mark.parametrize("unanswered", [False, True])
+@pytest.mark.parametrize("extra", [0, 1], ids=["at the limit", "one byte over"])
+def test_an_idle_names_its_registration_only_within_the_size_limit(monkeypatch, tmp_path, extra, unanswered):
+    """Without room for the name, an unanswered end registers nothing and an empty one is sent as before."""
+    from tests.test_claude_code_integration import _load_claude_hook
+
+    monkeypatch.setenv("PALLIUM_CLAUDE_WAKE_DIR", str(tmp_path))
+    hook = _load_claude_hook("common", monkeypatch)
+    sent = []
+    monkeypatch.setattr(hook, "_post_claude_wake_registration", lambda body: sent.append(body) or True)
+    after, limit = 2**128 - 1, hook._CREDENTIAL_BODY_MAX_BYTES
+    monkeypatch.setattr(hook, "_saved_wake_row", lambda *_: ({
+        "state": "busy", "generation": after, "socket_path": "s", "token": os.environ["CLAUDE_CODE_MESSAGING_TOKEN"],
+        "bound_endpoint_id": "relay-session-" + "a" * 32, "bound_scope_generation": 0}, {}))
+    monkeypatch.setenv("CLAUDE_CODE_MESSAGING_SOCKET", "s")
+
+    def idle(token):
+        monkeypatch.setenv("CLAUDE_CODE_MESSAGING_TOKEN", token)
+        sent.clear()
+        hook._wake_intent_path("claude-code", SID, A).unlink(missing_ok=True)
+        done = hook._register_claude_wake(
+            SID, (A, "relay-session-" + "a" * 32, 0), idle=True, after=after, unanswered=unanswered)
+        return done, len(json.dumps(sent[0]).encode()) if sent else 0
+
+    room = limit - idle("x")[1] + 1 + extra  # Each backslash takes two bytes.
+    done, size = idle("\\" * (room // 2) + "x" * (room % 2))
+    waiting = hook._read_wake_intent(hook._wake_intent_path("claude-code", SID, A))
+    if extra and unanswered:
+        assert done is False and not sent and waiting is None
+    else:
+        assert done is True and waiting == sent[0] and size <= limit
+        assert (size == limit, "after_generation" in sent[0]) == (not extra, not extra)
 
 
 def test_a_restart_never_gives_an_ended_registrations_number_again(tmp_path):

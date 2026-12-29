@@ -48,7 +48,8 @@ Independent review found that an unconditional idle is unsafe. A newer prompt ca
 - A prompt saves its own generation and names it in its Relay turn. The service then marks the window busy again only if something replaced that registration, so the generation stays valid otherwise.
 - An idle at the end of that turn names this generation. The service applies the idle only while the window is still busy with exactly that registration: the same generation, inbox, token and mailbox binding. It compares and applies in one step under its own lock.
 - When the service finds the waiting idle first, it leaves a matching registration busy and unchanged, so the idle request itself can still confirm it.
-- Generations start at a random UUID, not at the clock or after the saved rows. A restart does not give out the number of an ended registration again.
+- Each registration gets its own random number. Neither a restart nor an earlier version that counts on from the saved rows gives out the number of an ended registration again. All readers compare the number only for equality.
+- The final size of an idle is checked before it replaces anything. Without room for the number, an unanswered end registers nothing, and an ordinary empty end is sent without it, as before this change. The hook still checks the saved registration first.
 - A hook's idle replaces a waiting request only while its own registration is still the current one. It then replaces its own earlier idle or an idle that names an ended registration. It leaves newer work, that work's idle, a close and a confirmed wake alone. This is checked under the file lock, which is not held during the request.
 - A Stop that got no answer registers idle only with that generation. A Stop with an ordinary empty answer, a continued Stop and a turn that ended on an API error use the same check.
 - The saved generation is only a claim that the service verifies. A stale one, or one that could not be written, only prevents the idle.
@@ -64,8 +65,9 @@ Independent review found that an unconditional idle is unsafe. A newer prompt ca
 - A recovery pass before the idle request, with and without a restart → busy until the request arrives, then idle and one wake.
 - A newer window that already finished, idle or with a wake on its way → keeps its inbox, and the wake goes there.
 - An old Stop finishes, with an empty or missing answer, while a newer window's idle request is on its way → the newer window becomes idle and is woken once. A waiting close still closes.
-- Every order of the steps of an old and a newer turn, with the same or another inbox, with each request of them lost once, and with recovery passes in between → newer work is never idle, and the finished newer window can be woken.
-- Restart after the registration ended, then newer work with the same inbox, token and mailbox, alone or beside a saved window → a different generation, so the old Stop has no proof. The test must fail when the counter starts over.
+- Every order of the steps of an old and a newer turn, with the same or another inbox, with each request of them lost once, and with recovery passes in between → newer work is never idle. The finished newer window can be woken, except that this is not checked when its own idle request is the lost one.
+- An idle at the size limit names its registration. One byte over, an unanswered end registers nothing and an empty one is sent as before.
+- Restart after the registration ended, then newer work with the same inbox, token and mailbox, also with a number below the saved window's, or the one an earlier version gives after a rollback → a different generation, so the old Stop has no proof. The test must fail when registrations are counted.
 - Newer work that only the service sees, between saving the idle and applying it → stays busy, for a delivered and for a recovered idle request.
 - A turn that ended on an API error → idle, but not over any of the same kinds of newer work.
 - Newer work whose registration the service could not save → stays busy, also after a restart.

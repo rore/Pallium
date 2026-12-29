@@ -307,9 +307,7 @@ class ClaudeWakeRegistry:
         self._clock = clock
         self._wall_clock = wall_clock
         self._lock = threading.RLock()
-        # Identifies a registration; the order means nothing. It starts at a new UUID, not after the
-        # saved rows: they do not show the numbers of ended ones, and an old turn may still name one.
-        self._generation = uuid.uuid4().int
+        self._generation = 0
         self._registrations: dict[tuple[str, ...], _Registration] = {}
         self._state_dir = state_dir
         self._canonical = state_dir / "capabilities.json" if state_dir else None
@@ -481,7 +479,8 @@ class ClaudeWakeRegistry:
                 # An unbound writer never strips a binding; dispatch still enforces it.
                 bound_endpoint_id = existing.bound_endpoint_id
                 bound_scope_generation = existing.bound_scope_generation
-            self._generation += 1
+            # Unique, not counted: an old turn may still name a registration that no saved row shows.
+            self._generation = uuid.uuid4().int
             # Native admission of this reservation's exact frame settles it to busy:
             # only a later Stop can make it idle again. Untagged/legacy frames stay fenced.
             admitted = (
@@ -1305,6 +1304,7 @@ class ClaudeWakeRegistry:
                 inflight_deliveries.add(registration.delivery_id)
                 if registration.recipient_endpoint_id is not None:
                     inflight_endpoints.add(registration.recipient_endpoint_id)
+            self._generation = max(self._generation, registration.generation)
         frames, takers = raw.get("frame_ids", {}), raw.get("frame_consumers")
         if not isinstance(frames, dict) or any(
             not isinstance(delivery_id, str) or delivery_id not in inflight_deliveries

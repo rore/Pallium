@@ -1547,7 +1547,7 @@ def _keep_waiting_completion(payload: dict[str, object], waiting: dict[str, obje
     return True
 
 
-def _idle_allowed(payload: dict[str, object], target: Path, *, unanswered: bool) -> bool:
+def _idle_allowed(payload: dict[str, object], target: Path, *, after: int, unanswered: bool) -> bool:
     """Whether this idle may be saved. Whether it is still the newest is the service's decision, on apply.
 
     Only the current registration's idle may replace a waiting request, and only an idle of its own or one
@@ -1557,7 +1557,7 @@ def _idle_allowed(payload: dict[str, object], target: Path, *, unanswered: bool)
     saved = _saved_wake_row(payload["session_ref"], payload["container_ref"])
     keys = ("socket_path", "token", "bound_endpoint_id", "bound_scope_generation")
     current = saved is not None and (saved[0]["state"], saved[0]["generation"]) == (
-        "busy", payload["after_generation"]) and all(saved[0].get(key) == payload[key] for key in keys)
+        "busy", after) and all(saved[0].get(key) == payload[key] for key in keys)
     if saved is not None and not current:
         return False
     if target.exists():
@@ -1800,8 +1800,12 @@ def _register_claude_wake(
         return False
     checked = {}
     if after is not None:
-        body_data["after_generation"] = after
-        checked["check"] = lambda target: _idle_allowed(body_data, target, unanswered=unanswered)
+        guarded = {**body_data, "after_generation": after}
+        if len(json.dumps(guarded).encode("utf-8")) <= _CREDENTIAL_BODY_MAX_BYTES:
+            body_data = guarded
+        elif unanswered:
+            return False  # No room for the only proof.
+        checked["check"] = lambda target: _idle_allowed(body_data, target, after=after, unanswered=unanswered)
     if not _write_wake_intent(body_data, **checked):
         return False
     return _post_claude_wake_registration(body_data)
