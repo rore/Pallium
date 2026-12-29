@@ -3,6 +3,8 @@ import asyncio
 import json
 import math
 import socket
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter, defaultdict
@@ -25,6 +27,8 @@ SUMMARY = "/dashboard/api/relay/summary"
 OPERATIONS = ("/status?include_relay_wake=false", "/debug/queue/health", SUMMARY)
 RELAY = (TIMELINE, DIRECTORY, "/dashboard/api/relay/overview?include_summary=false")
 BACKGROUND = {"X-Pallium-Dashboard": "background"}
+BLOCKS = (False, True, True, False, False, True, True, False)
+ROUNDS = 16
 
 
 def seed(storage):
@@ -89,9 +93,9 @@ def traffic_report(spans, expected):
     return dict(outcomes=outcomes, overlaps=overlaps, concurrent=concurrent)
 
 
-async def block(http, browsers, wal, active, rounds, checkout_ms, spans):
+async def block(http, browsers, active, rounds):
     samples = defaultdict(list)
-    spans.clear()
+    gets = []
     phase = "burst"
 
     async def request(operation, method, path, **kwargs):
@@ -100,6 +104,8 @@ async def block(http, browsers, wal, active, rounds, checkout_ms, spans):
         end = time.perf_counter()
         assert response.status_code == 200, (phase, operation, response.status_code)
         samples[f"{phase}_{operation}"].append((end - start) * 1000)
+        if method == "GET" and phase != "burst":
+            gets.append((operation, start, end))
         return response.json()
 
     async def journeys(peer, count):
@@ -136,7 +142,6 @@ async def block(http, browsers, wal, active, rounds, checkout_ms, spans):
             result = await request("lookup", "GET", "/relay/messages/" + message_id, params=SCOPE)
             assert result["deliveries"][0]["state"] == "delivered"
 
-    checkout_ms.clear()
     cpu = time.process_time()
     began = time.perf_counter()
     traffic = [asyncio.create_task(browse(browser, paths))
@@ -144,10 +149,9 @@ async def block(http, browsers, wal, active, rounds, checkout_ms, spans):
     first, _ = await asyncio.gather(journeys("first", rounds), journeys("second", rounds))
     elapsed = time.perf_counter() - began
     await asyncio.gather(*traffic)
-    burst = traffic_report(spans, rounds * 8)
+    burst_end = time.perf_counter()
     # Interleave exchanges and status lookups. Do not wait for the browser
     # before sending the next message or require SQL to run during a write.
-    spans.clear()
     phase = "mixed"
     mixed_start = time.perf_counter()
     browsing = []
@@ -159,28 +163,127 @@ async def block(http, browsers, wal, active, rounds, checkout_ms, spans):
     await journeys("second", 1)
     mixed_elapsed = time.perf_counter() - mixed_start
     await asyncio.gather(*browsing)
-    mixed = traffic_report(spans, 4 * 4 + 3 * 32)
+    mixed_end = time.perf_counter()
 
-    spans.clear()
     phase = "read_only"
     probe = asyncio.create_task(browse(browsers[1], (TIMELINE, DIRECTORY, SUMMARY))) if active else None
     await lookups(first, rounds)
     if probe:
         await probe
-    cpu = time.process_time() - cpu
-    read_only = traffic_report(spans, rounds)
-    samples["pool_checkout"] = checkout_ms.copy()
+    return dict(active=active, bounds=[began, burst_end, mixed_end, time.perf_counter()],
+                cpu=time.process_time() - cpu, elapsed=elapsed, mixed_elapsed=mixed_elapsed,
+                samples=samples, gets=gets)
+
+
+def options(port):
+    return dict(base_url=f"http://127.0.0.1:{port}", trust_env=False, follow_redirects=False, timeout=10)
+
+
+async def clients(port):
+    config = options(port)
+    async with httpx.AsyncClient(**config) as http, httpx.AsyncClient(**config) as ops, \
+            httpx.AsyncClient(**config) as relay:
+        for peer in ("sender", "first", "second"):
+            response = await http.post("/relay/turn", json={
+                **SCOPE, "runtime": "opencode", "session_ref": peer,
+            })
+            assert response.status_code == 200
+        for path in (*OPERATIONS, *RELAY):
+            assert await read_dashboard(ops, path) == "ok"
+        await block(http, (ops, relay), False, 2)
+        return [await block(http, (ops, relay), active, ROUNDS) for active in BLOCKS]
+
+
+def run_clients(port):
+    # Keep the server and test clients in separate interpreters. Never relay raw
+    # child output (including HTTP assertion failures) to the hosted job log.
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "tests.test_dashboard_relay_load", str(port)],
+            cwd=Path(__file__).resolve().parents[1], timeout=240, capture_output=True,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("HTTP client process timed out", pytrace=False)
+    if result.returncode:
+        pytest.fail(f"HTTP client process failed (exit {result.returncode})")
+    try:
+        blocks = json.loads(result.stdout)
+        if len(blocks) != len(BLOCKS):
+            raise ValueError
+        for data, active in zip(blocks, BLOCKS, strict=True):
+            if data["active"] is not active:
+                raise ValueError
+            expected = {f"{phase}_{op}": count for phase, count in (("burst", 2 * ROUNDS), ("mixed", 4))
+                        for op in ("send", "turn", "ack", "read", "journey")}
+            expected.update(mixed_lookup=96, read_only_lookup=ROUNDS)
+            if {key: len(values) for key, values in data["samples"].items()} != expected:
+                raise ValueError
+            for values in [data["bounds"], [data["cpu"], data["elapsed"], data["mixed_elapsed"]],
+                           *data["samples"].values()]:
+                if not all(math.isfinite(v) and v >= 0 for v in values):
+                    raise ValueError
+    except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
+        pytest.fail("Invalid or incomplete HTTP measurements", pytrace=False)
+    return blocks
+
+
+def lookup_samples(gets, spans, phase):
+    # Mixed traffic is serial on the foreground client. Pair *all* message
+    # GETs, then exclude the readback that finishes each delivery journey.
+    server = sorted((a, b) for a, b, path, _ in spans if path.startswith("/relay/messages/"))
+    dashboard = [(a, b, path) for a, b, path, _ in spans if path.startswith("/dashboard/")]
+    assert len(server) == len(gets)
+    samples = defaultdict(list)
+    previous = 0
+    for (operation, start, end), (a, b) in zip(gets, server, strict=True):
+        assert previous <= start <= a < b <= end
+        previous = end
+        if operation == "read":
+            continue
+        assert operation == "lookup"
+        routes = {path for left, right, path in dashboard if left < b and a < right}
+        for suffix in ["all", *(routes or {"no_overlap"})]:
+            samples[f"{phase}_client:{suffix}"].append((end - start) * 1000)
+            samples[f"{phase}_server:{suffix}"].append((b - a) * 1000)
+    return samples
+
+
+def report(data, spans, checkouts, cpu_samples):
+    began, burst_end, mixed_end, end = data["bounds"]
+    assert began < burst_end < mixed_end < end
+    active = data["active"]
+    samples = data["samples"]
+    gets = data["gets"]
+    expected = (["read"] + ["lookup"] * 32) * 3 + ["read"] + ["lookup"] * ROUNDS
+    assert [op for op, _, _ in gets] == expected
+    phases = {}
+    for phase, left, right, count, paths in (
+        ("burst", began, burst_end, ROUNDS * 8, OPERATIONS + RELAY),
+        ("mixed", burst_end, mixed_end, 112, (TIMELINE, DIRECTORY, TIMELINE)),
+        ("read_only", mixed_end, end, ROUNDS, (TIMELINE, DIRECTORY, SUMMARY)),
+    ):
+        window = [s for s in spans if left <= s[0] < s[1] <= right]
+        assert Counter(p for _, _, p, _ in window if not p.startswith("/relay/")) == Counter(
+            path.split("?")[0] for path in paths if active
+        )
+        phases[phase] = traffic_report(window, count)
+        if phase != "burst":
+            intervals = gets[:-ROUNDS] if phase == "mixed" else gets[-ROUNDS:]
+            assert all(left <= a < b <= right for _, a, b in intervals)
+            samples.update(lookup_samples(intervals, window, phase))
+    samples["pool_checkout"] = [ms for at, ms in checkouts if began <= at <= end]
+    cpu = [value for at, value in cpu_samples if began <= at <= end]
     tails = {}
-    for phase, values in samples.items():
+    for name, values in samples.items():
         values.sort()
-        tails[phase] = [round(values[math.ceil(len(values) * p) - 1], 2) for p in (.5, .95, .99)]
+        tails[name] = [round(values[math.ceil(len(values) * p) - 1], 2) for p in (.5, .95, .99)]
     print("dashboard-load", json.dumps(dict(
-        active=active, burst_journeys=2 * rounds, burst_per_second=round(2 * rounds / elapsed, 2),
-        mixed_journeys=4, mixed_requests_per_second=round(112 / mixed_elapsed, 2),
-        cpu_seconds=round(cpu, 3), wal_bytes=wal.stat().st_size if wal.exists() else 0,
-        p50_p95_p99_ms=tails, burst=burst, mixed=mixed, read_only=read_only,
+        active=active, burst_journeys=2 * ROUNDS, burst_per_second=round(2 * ROUNDS / data["elapsed"], 2),
+        mixed_journeys=4, mixed_requests_per_second=round(112 / data["mixed_elapsed"], 2),
+        server_cpu_first_entry_to_last_body=round(cpu[-1] - cpu[0], 3), client_cpu_seconds=round(data["cpu"], 3),
+        sample_counts={name: len(values) for name, values in samples.items()}, p50_p95_p99_ms=tails, **phases,
     )), flush=True)
-    return burst, mixed, read_only
+    return phases
 
 
 def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatch):
@@ -191,6 +294,7 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
     checkout_ms = []
     spans = []
+    cpu_samples = []
     errors = []
     pool = storage._relay_engine.pool
     connect = pool.connect
@@ -198,7 +302,8 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
     def timed_checkout():
         start = time.perf_counter()
         connection = connect()
-        checkout_ms.append((time.perf_counter() - start) * 1000)
+        end = time.perf_counter()
+        checkout_ms.append((end, (end - start) * 1000))
         return connection
 
     monkeypatch.setattr(pool, "connect", timed_checkout)
@@ -207,6 +312,7 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
         # A client can still be receiving a response after the app is done.
         # Measure application overlap at the server's final ASGI body send.
         start = time.perf_counter()
+        cpu_samples.append((start, time.process_time()))
         status = None
 
         async def observe_send(message):
@@ -214,7 +320,9 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
             if message["type"] == "http.response.start":
                 status = message["status"]
             if message["type"] == "http.response.body" and not message.get("more_body"):
-                spans.append((start, time.perf_counter(), scope["path"], status))
+                end = time.perf_counter()
+                cpu_samples.append((end, time.process_time()))
+                spans.append((start, end, scope["path"], status))
             await send(message)
 
         try:
@@ -230,25 +338,8 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
             if not release.wait(10):
                 errors.append(TimeoutError("disconnect gate was not released"))
 
-    async def exercise(port):
-        options = dict(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=10)
-        async with httpx.AsyncClient(**options) as http, httpx.AsyncClient(**options) as ops, \
-                httpx.AsyncClient(**options) as relay:
-            for peer in ("sender", "first", "second"):
-                response = await http.post("/relay/turn", json={
-                    **SCOPE, "runtime": "opencode", "session_ref": peer,
-                })
-                assert response.status_code == 200
-            for path in (*OPERATIONS, *RELAY):
-                assert await read_dashboard(ops, path) == "ok"
-            await block(http, (ops, relay), wal, False, 2, checkout_ms, spans)
-            mixed_reads, lookup_reads, burst_overlaps = Counter(), Counter(), 0
-            for active in (False, True, True, False, False, True, True, False):
-                burst, mixed, read_only = await block(http, (ops, relay), wal, active, 16, checkout_ms, spans)
-                burst_overlaps += burst["overlaps"]
-                mixed_reads.update(mixed["concurrent"])
-                lookup_reads.update(read_only["concurrent"])
-
+    async def disconnect(port):
+        async with httpx.AsyncClient(**options(port)) as http:
             # Disconnect after SQLite starts, then prove a real turn can finish
             # while the abandoned reader still owns its worker and snapshot.
             event.listen(Engine, "after_cursor_execute", hold_page)
@@ -269,11 +360,8 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
             finally:
                 release.set()
             assert await asyncio.to_thread(closed.wait, 5)
-            assert await read_dashboard(relay, TIMELINE) == "ok"
-            assert await read_dashboard(ops, SUMMARY) == "ok"
-            assert burst_overlaps, "no dashboard request overlapped a foreground burst"
-            assert TIMELINE.split("?")[0] in mixed_reads, "no useful timeline during mixed traffic"
-            assert TIMELINE.split("?")[0] in lookup_reads, "no useful timeline during read-only traffic"
+            assert await read_dashboard(http, TIMELINE) == "ok"
+            assert await read_dashboard(http, SUMMARY) == "ok"
 
     with socket.socket() as listener:
         # Match asyncio's TCP defaults on a pre-bound loopback socket.
@@ -288,7 +376,23 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
             while not server.started and thread.is_alive() and time.monotonic() < deadline:
                 time.sleep(.01)
             assert server.started
-            asyncio.run(asyncio.wait_for(exercise(listener.getsockname()[1]), 240))
+            port = listener.getsockname()[1]
+            before = wal.stat().st_size if wal.exists() else 0
+            blocks = run_clients(port)
+            print("dashboard-wal-bytes-before-and-after-client-including-warmup",
+                  before, wal.stat().st_size if wal.exists() else 0)
+            reports = []
+            previous = 0
+            for data in blocks:
+                assert previous <= data["bounds"][0]
+                reports.append(report(data, spans, checkout_ms, cpu_samples))
+                previous = data["bounds"][-1]
+            asyncio.run(asyncio.wait_for(disconnect(port), 45))
+            assert any(r["burst"]["overlaps"] for r in reports), "no dashboard overlap in foreground bursts"
+            for phase in ("mixed", "read_only"):
+                assert any(TIMELINE.split("?")[0] in r[phase]["concurrent"] for r in reports), (
+                    f"no useful timeline during {phase} traffic"
+                )
         finally:
             release.set()
             server.should_exit = True
@@ -299,3 +403,39 @@ def test_relay_progress_during_dashboard_reads_and_disconnect(client, monkeypatc
                 event.remove(Engine, "after_cursor_execute", hold_page)
             if errors:
                 raise ExceptionGroup("server errors during dashboard traffic", errors)
+
+
+def test_lookup_intervals():
+    gets = [("read", 1, 4), ("lookup", 5, 10), ("lookup", 11, 15)]
+    spans = [(a, b, "/relay/messages/test", 200) for a, b in [(2, 3), (6, 9), (12, 14)]]
+    spans += [(3, 6, DIRECTORY, 200), (8, 12, TIMELINE, 200), (14, 16, SUMMARY, 200)]
+    samples = lookup_samples(gets, spans, "test")
+    assert samples["test_server:all"] == [3000, 2000]
+    assert samples["test_client:" + TIMELINE] == [5000]
+    assert samples["test_server:no_overlap"] == [2000]
+    assert len(samples) == 6
+    for broken in (spans[1:], spans + [spans[0]], [spans[0], spans[0], *spans[2:]]):
+        with pytest.raises(AssertionError):
+            lookup_samples(gets, broken, "test")
+
+
+def test_client_failures_are_bounded_and_private(monkeypatch):
+    def child(command, *, cwd, timeout, capture_output):
+        assert command == [sys.executable, "-m", "tests.test_dashboard_relay_load", "12345"]
+        assert cwd == Path(__file__).resolve().parents[1] and timeout == 240 and capture_output
+        if code is None:
+            raise subprocess.TimeoutExpired(command, timeout, output=output)
+        return subprocess.CompletedProcess(command, code, output, b"private")
+
+    monkeypatch.setattr(subprocess, "run", child)
+    for code, output in ((None, b"private"), (1, b"private"), (0, b"private"), (0, b"[]"),
+                         (0, json.dumps([{"active": a} for a in BLOCKS]).encode())):
+        with pytest.raises(pytest.fail.Exception) as failure:
+            run_clients(12345)
+        assert "private" not in str(failure.value)
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Measurements require enabled assertions")
+    print(json.dumps(asyncio.run(clients(int(sys.argv[1]))), allow_nan=False))
