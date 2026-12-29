@@ -13,6 +13,7 @@ import math
 import os
 import re
 from pathlib import Path
+import secrets
 import sys
 import threading
 import time
@@ -479,8 +480,9 @@ class ClaudeWakeRegistry:
                 # An unbound writer never strips a binding; dispatch still enforces it.
                 bound_endpoint_id = existing.bound_endpoint_id
                 bound_scope_generation = existing.bound_scope_generation
-            # Unique, not counted: an old turn may still name a registration that no saved row shows.
-            self._generation = uuid.uuid4().int
+            # A random step: an old turn may still name a registration that no saved row shows, and
+            # counting on from the saved rows after a restart must not give its number again.
+            self._generation += 1 + secrets.randbits(64)
             # Native admission of this reservation's exact frame settles it to busy:
             # only a later Stop can make it idle again. Untagged/legacy frames stay fenced.
             admitted = (

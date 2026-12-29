@@ -404,14 +404,14 @@ def test_a_repeated_stop_replaces_its_own_waiting_idle(h, monkeypatch):
     _wake_and_emit_once(h)
 
 
-@pytest.mark.parametrize("newer", [None, "below the saved window", "one above the saved window"])
-def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service_restarted(h, monkeypatch, newer):
+@pytest.mark.parametrize("counted", [False, True])
+def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service_restarted(h, monkeypatch, counted):
     """Same inbox, token and mailbox. Only the number tells the newer registration from the old one.
 
-    One above the saved window is the number an earlier version gives after a rollback.
+    ``counted``: the newer one gets the next number after the saved window's, as an earlier version
+    gives it after a rollback.
     """
     from types import SimpleNamespace
-    from uuid import UUID
 
     def restart():
         fresh = ClaudeWakeRegistry(state_dir=h.registry._state_dir)
@@ -426,10 +426,11 @@ def test_an_old_note_proves_nothing_after_its_registration_ended_and_the_service
     assert h.common["close_claude_wake"](SID, credential_loss=True) is True and _state(h.registry, A) is None
     restart()
     with monkeypatch.context() as service:
-        if newer is not None:
-            number = 1 if newer.startswith("below") else saved + 1
-            service.setattr("core.claude_wake.uuid", SimpleNamespace(uuid4=lambda: UUID(int=number)))
+        if counted:
+            service.setattr("core.claude_wake.secrets", SimpleNamespace(randbits=lambda _: 0))
         h.typed(None, "a newer prompt that is long enough to ask Relay for mail")
+    newer = next(row for row in h.registry._registrations.values() if row.session_ref == SID).generation
+    assert newer == saved + 1 if counted else newer > saved + 1
     for _ in range(2):
         assert _state(h.registry, A) == "busy" and h.stop.claude_prompt_generation(SID, FIRST) is None
         restart()
