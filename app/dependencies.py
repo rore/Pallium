@@ -864,7 +864,8 @@ def build_router(
             registry.release_delivery(delivery_id)
         if runtime == "codex" or runtime not in {"claude-code", "codex", "opencode"}:
             release_codex_relay_wake(delivery_id, registry=codex_registry)
-        if live_scope is None:
+        # Neither adapter dispatches a successor from ACK completion.
+        if live_scope is None or runtime in {"opencode", "hermes"}:
             return
         session_ref = live_scope.get("session_ref")
         container_ref = live_scope.get("container_ref")

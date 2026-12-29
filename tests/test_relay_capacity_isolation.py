@@ -738,7 +738,7 @@ def test_exact_codex_turn_uses_one_admission_and_preserves_phase_failures(
         cleanup.close()
 
 
-@pytest.mark.parametrize("runtime", ["codex", "claude-code", "opencode"])
+@pytest.mark.parametrize("runtime", ["codex", "claude-code", "opencode", "hermes"])
 def test_ack_release_uses_durable_runtime_when_endpoint_scope_read_fails(
     client, monkeypatch, runtime,
 ) -> None:
@@ -786,7 +786,12 @@ def test_ack_release_uses_durable_runtime_when_endpoint_scope_read_fails(
     assert acknowledged.status_code == 200, acknowledged.text
     assert acknowledged.json()["delivery_id"] == delivery["delivery_id"]
     assert acknowledged.json()["state"] == "delivered"
-    assert calls == ([] if runtime == "opencode" else [runtime])
+    assert calls == {
+        "codex": ["codex"],
+        "claude-code": ["claude-code"],
+        "opencode": [],
+        "hermes": ["claude-code", "codex"],
+    }[runtime]
     monkeypatch.setattr(RelayService, "session_scope_by_endpoint", original_scope)
     readback = client.get(f"/relay/messages/{sent.json()['message_id']}", params=scope)
     assert readback.status_code == 200, readback.text
