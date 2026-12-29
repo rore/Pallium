@@ -1550,7 +1550,7 @@ export default {
         if (!marked) throw new Error("Pallium internal wake input changed");
         guard.bind(); // Same entry deadline; now freeze the restored exact binding.
       }
-      let response, recovery, pendingRestore, admissionReread = false;
+      let response, recovery, pendingRestore, admissionReread = false, unadmittedAtSend = false;
       if (wake) {
         if (maxChars === 1) throw new Error("Pallium internal wake has no Relay output budget");
         const binding = Object.freeze(base(id, item)), known = Object.freeze({ ...item.wake });
@@ -1613,6 +1613,7 @@ export default {
         for (;;) {
           if ((toolRestore || pendingRestore) && !canRestore()) throw new Error("Pallium internal wake continuation recovery refused");
           const pendingAtSend = !outage && !recovery && pendingAck() && item.wake.admitted === false;
+          unadmittedAtSend = !outage && !recovery && item.wake.admitted === false;
           const seen = observe();
           response = await wait(wakeRequest(id, item, "context", fields, seen.onHttpError, seen.request));
           const starting = seen.status === 503 && seen.error?.error === "service not initialized" &&
@@ -1679,6 +1680,7 @@ export default {
               if (!retryCurrent() || !await wait(owned(id, item, signal, undefined, guard)) || !retryCurrent())
                 throw new Error("Pallium first wake context retry refused");
             } while (performance.now() < due);
+            unadmittedAtSend = item.wake.admitted === false;
             response = await wait(wakeRequest(id, item, "context", { ...binding, ...fields, require_unclaimed: true },
               undefined, guard.request()));
             const anchor = response?.deliveries?.[0], admitted = response?.wake?.admitted;
@@ -1790,10 +1792,15 @@ export default {
       if (!text) return;
       if (guard) guard.remaining();
       user.content = [...(user.content || []), { type: "text", text: `\n\n<system-reminder>\n${text}\n</system-reminder>` }];
+      const anchor = deliveries[0];
+      // A poll may admit this same wake after Relay returned its claim snapshot.
+      const matchesClaim = () => wakeContextMatches(id, item, user, response) ||
+        unadmittedAtSend && wakeContextMatches(id, item, user, response, false) &&
+        (item.wake.admitted === false || anchor.state === "claimed" &&
+          typeof anchor.claim_token === "string" && anchor.claim_token.trim());
       const confirm = (delivery, fromAck = false) => {
-        if (!guard.valid || !current() || !(wakeContextMatches(id, item, user, response) ||
-            fromAck && item.wake?.admitted === false && response.restored === false &&
-            wakeContextMatches(id, item, user, response, false)) || delivery !== deliveries[0]) return;
+        if (!guard.valid || !current() || delivery !== anchor) return;
+        if (!(fromAck && response.restored === false ? matchesClaim() : wakeContextMatches(id, item, user, response))) return;
         // Only wake rotation may clear confirmation for a different identity.
         const previous = item.confirmedWake;
         if (previous && (!sameWakeIdentity(previous.wake, response.wake) ||
@@ -1805,11 +1812,9 @@ export default {
       };
       if (wake && response.restored === true && deliveries[0]?.state === "delivered") confirm(deliveries[0]);
       if (!continuation && rendered.deliveries.length) {
-        const anchor = rendered.deliveries[0];
-        if (wake && response.restored === false && anchor === deliveries[0] && anchor.state === "claimed" &&
+        if (wake && response.restored === false && anchor === rendered.deliveries[0] && anchor.state === "claimed" &&
             typeof anchor.claim_token === "string" && anchor.claim_token.trim() && !item.attachedWake &&
-            (wakeContextMatches(id, item, user, response) ||
-             item.wake.admitted === false && wakeContextMatches(id, item, user, response, false))) {
+            matchesClaim()) {
           item.attachedWake = { signal, binding: base(id, item), wake: response.wake, attempt: anchor.attempts };
         }
         const results = wake ? await pallium.acknowledgeRelay(rendered.deliveries, container, signal) :

@@ -2889,6 +2889,8 @@ async function contextOutageFixture(t, options = {}) {
     get: (input) => options.get?.(input, armed) ?? { id: input.sessionID, location: { directory: location } },
     fetch: async (route, body, init) => {
       if (route === "/relay/deliveries/ack") {
+        const outcome = await options.ack?.();
+        if (outcome) return outcome;
         if (options.confirm === "uncertain") throw new Error("ACK response lost");
         if (options.confirm === "ack-body-lost") return { ok: true, status: 200, text: async () => { throw new Error("ACK body lost"); } };
         return receiptSuccess(body);
@@ -2940,6 +2942,77 @@ async function contextOutageFixture(t, options = {}) {
 const firstClaim = () => outageResponse({
   session: relaySession, wake: snapshot(), deliveries: [{ ...delivery, state: "claimed" }], restored: false,
 });
+
+for (const ordering of ["before attachment", "during ACK", "after ACK", "no admission", "already admitted", "refused ACK"]) {
+  test(`first claim proof survives admission ${ordering}`, async (t) => {
+    const claim = barrier(), ack = barrier();
+    const admitted = snapshot({ admitted: true });
+    const refused = ordering === "refused ACK";
+    const overlapsClaim = ordering === "before attachment" || refused;
+    const f = await contextOutageFixture(t, {
+      admitted: ordering === "already admitted",
+      confirm: "admitted",
+      ack: ordering === "during ACK" ? () => ack.wait() : refused ? () => outageBusy() : undefined,
+      poll: () => outageResponse({ session: relaySession, wake: admitted }),
+      reply: async (attempt, _body, _init, restored) => {
+        if (attempt === 1) {
+          if (overlapsClaim) await claim.wait();
+          return outageResponse({
+            session: relaySession, wake: snapshot({ admitted: false }),
+            deliveries: [{ ...delivery, state: "claimed" }], restored: false,
+          });
+        }
+        if (refused) return firstClaim();
+        if (ordering === "no admission") return outageResponse(restored());
+        if (attempt === 2) return outageBusy();
+        return outageResponse({ ...restored(), wake: admitted });
+      },
+    });
+    const poll = async () => {
+      const count = () => f.calls.filter(({ body }) => body.operation === "poll").length;
+      const before = count(), tick = f.tick();
+      await outageUntil(() => count() > before);
+      await f.advance(20);
+      await tick;
+    };
+    const first = f.run();
+    let second;
+    try {
+      if (overlapsClaim) {
+        await claim.entered;
+        await poll();
+        claim.release();
+      }
+      if (ordering === "during ACK") {
+        await ack.entered;
+        await poll();
+        ack.release();
+      }
+      await first;
+      if (ordering === "after ACK") await poll();
+      const user = projectedWake();
+      second = f.hooks.context({ sessionID, messages: [user, {
+        role: "tool", content: [{ type: "tool-result", id: "tool-once", result: "completed" }],
+      }] }).then(() => null, (error) => error);
+      await outageUntil(() => f.attempts() >= 2);
+      await f.advance(2500);
+      const error = await second;
+      if (ordering === "already admitted") {
+        assert.match(error?.message, /lookup did not return/);
+        assert.equal(user.content.length, 1);
+      } else if (refused) {
+        assert.match(error?.message, /continuation recovery refused/);
+        assert.equal(user.content.length, 1);
+      } else {
+        assert.ifError(error);
+        assert.match(user.content.at(-1).text, /שלום wake payload/);
+      }
+      assert.equal(f.acks(), 1);
+      assert.equal(f.attempts(), refused || ["no admission", "already admitted"].includes(ordering) ? 2 : 3);
+      assert.equal(f.native.prompt.length, 0);
+    } finally { claim.release(); ack.release(); await f.close(); await first; await second; }
+  });
+}
 
 for (const generation of [0, 1]) {
   test(`guarded bootstrap publishes only an applied enrollment: generation ${generation}`, async () => {
