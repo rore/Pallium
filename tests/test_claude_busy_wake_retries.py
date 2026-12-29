@@ -1,4 +1,4 @@
-"""Unread mail for a busy Claude window costs nothing until the window is idle."""
+"""Unread mail for a busy Claude window causes no database read or wake attempt per message."""
 
 from __future__ import annotations
 
@@ -49,6 +49,25 @@ def test_a_stale_first_message_does_not_hold_back_the_next_one(harness, monkeypa
     dependencies.recover_expired_relay_wakes(h.relay, h.registry)
     drain_claude_relay_wakes(h.registry)
     assert len(h.transport) == 1
+    assert [row.delivery_id for row in h.registry._registrations.values()] == [second]
+
+
+def test_a_window_that_turns_idle_during_the_pass_is_woken_for_its_next_message(harness, monkeypatch):  # noqa: F811
+    h, answers, ask = harness, [], harness.registry.consumer_enrolled
+    monkeypatch.setattr(h.registry, "signal_reconcile", lambda: None)
+    _, second = h.send(), h.send()
+    drain_claude_relay_wakes(h.registry)
+
+    def idle_after_the_first(*window):
+        answers.append(ask(*window))
+        if len(answers) == 1:
+            assert h.common["register_claude_wake"](SID, idle=True) is True
+        return answers[-1]
+
+    monkeypatch.setattr(h.registry, "consumer_enrolled", idle_after_the_first)
+    dependencies.recover_expired_relay_wakes(h.relay, h.registry)
+    drain_claude_relay_wakes(h.registry)
+    assert answers[:2] == [None, False] and len(h.transport) == 1
     assert [row.delivery_id for row in h.registry._registrations.values()] == [second]
 
 

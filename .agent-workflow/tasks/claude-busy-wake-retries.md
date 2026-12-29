@@ -45,6 +45,7 @@ The pass already asks the registry once per message whether the window is enroll
 **Verification plan:**
 - Busy window with one and with eight unread messages → one database read per pass, and no attempt. The same tests must fail without the skip.
 - The same window after it registers idle → one wake, for the oldest message.
+- The window turns idle after its first message was skipped in the same pass → the next message wakes it.
 - First message taken since the pass listed it → the next one wakes the window.
 - Everything else → the existing wake dispatch, consumer and move tests pass without edits.
 
@@ -71,7 +72,7 @@ Verification adequacy: the tests drive the real recovery pass, wake registry and
 
 ## Evidence
 
-- A busy window with one or with eight unread messages costs one database read per pass, and no wake attempt. The healthy window beside it is still woken.
+- A busy window with one or with eight unread messages causes no database read and no wake attempt per message. The registry is still asked once per message, in memory. The healthy window beside it is still woken.
 - The no-attempt test fails without the change, with one attempt for each of the eight messages.
 - After the window is idle, its oldest message wakes it once. A first message that was taken meanwhile does not hold back the next one.
 - The wake dispatch, consumer and move tests pass without edits.
