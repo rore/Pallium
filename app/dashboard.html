@@ -8,27 +8,29 @@
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
   :root {
-    --bg:       #1a1a2e;
-    --card:     #16213e;
-    --border:   #2a2a4a;
-    --text:     #ccd6f6;
-    --muted:    #7a8ab2;
-    --green:    #00ff33;
-    --blue:     #66aaff;
-    --purple:   #aa66ff;
-    --yellow:   #aaaa66;
-    --red:      #ff6666;
+    color-scheme: dark;
+    --bg:       #0e131c;
+    --card:     #161e2b;
+    --border:   #303c50;
+    --text:     #ecf1f9;
+    --muted:    #a5b4cb;
+    --green:    #62dcbc;
+    --blue:     #86baff;
+    --purple:   #c1abff;
+    --yellow:   #f8c471;
+    --red:      #ff9297;
     --teal:     #66aa66;
     --orange:   #cc8844;
-    --radius:   8px;
-    --font:     "Consolas", "Menlo", "Monaco", "Courier New", monospace;
+    --radius:   12px;
+    --font:     "Segoe UI", system-ui, sans-serif;
   }
 
   body {
     background: var(--bg);
     color: var(--text);
     font-family: var(--font);
-    font-size: 13px;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
     line-height: 1.5;
     min-height: 100vh;
     overflow-x: hidden;
@@ -40,7 +42,7 @@
   /* ── Header ───────────────────────────────────── */
   .header {
     position: sticky; top: 0; z-index: 100;
-    background: #0f0f20;
+    background: var(--card);
     border-bottom: 1px solid var(--border);
     padding: 10px 20px;
   }
@@ -48,20 +50,18 @@
     max-width: 1400px; margin: 0 auto;
     display: flex; align-items: center; gap: 16px;
   }
-  .header-title { font-size: 18px; font-weight: 700; color: var(--blue); letter-spacing: 0.02em; }
+  .header-title { display:flex; align-items:center; gap:9px; font-size:20px; font-weight:650; letter-spacing:-.03em; }
 
   /* ── Top-level view tabs ─────────────────────── */
   .view-tabs { display: flex; gap: 6px; }
   .view-tab {
-    background: transparent; border: 1px solid var(--border);
-    color: var(--muted); font-family: var(--font); font-size: 12px;
-    padding: 4px 12px; border-radius: 14px; cursor: pointer;
-    text-transform: uppercase; letter-spacing: 0.04em;
+    background: transparent; border: 1px solid transparent;
+    color: var(--muted); font: 600 14px var(--font);
+    padding: 8px 14px; border-radius: 7px; cursor: pointer;
   }
   .view-tab:hover { border-color: var(--blue); color: var(--blue); }
   .view-tab.active {
-    color: var(--blue); border-color: var(--blue);
-    background: rgba(102,170,255,0.12); font-weight: bold;
+    color: #c9e2ff; background: #263b58;
   }
 
   /* ── Funnel-armed pill (measurement on/off) ──── */
@@ -109,7 +109,6 @@
   .health-badge.init   { color: var(--yellow); border-color: var(--yellow); background: rgba(170,170,102,0.1); }
   .health-badge.error  { color: var(--red);    border-color: var(--red);    background: rgba(255,102,102,0.1); }
   .header-uptime  { color: var(--muted); font-size: 11px; white-space: nowrap; }
-  .header-refresh { color: var(--muted); font-size: 11px; white-space: nowrap; }
 
   /* ── Error banner ────────────────────────────── */
   .error-banner {
@@ -467,14 +466,6 @@
 
   /* ── Query Debug ────────────────────────────── */
   .debug-section { margin-top: 8px; }
-  .debug-toggle {
-    font-size: 11px; color: var(--muted); cursor: pointer;
-    text-transform: uppercase; letter-spacing: 0.06em;
-    user-select: none; display: flex; align-items: center; gap: 6px;
-  }
-  .debug-toggle:hover { color: var(--blue); }
-  .debug-panel { display: none; margin-top: 12px; }
-  .debug-panel.visible { display: block; }
   .debug-controls {
     display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
     margin-bottom: 12px;
@@ -589,7 +580,7 @@
     .health-badge { grid-row: 3; justify-self: start; }
     .funnel-pill { grid-row: 4; justify-self: start; }
     .view-tab { flex: 1; }
-    .header-uptime, .header-refresh { display: none; }
+    .header-uptime { display: none; }
     .content-wrap { padding: 0 12px 32px; }
     .metrics-row { grid-template-columns: 1fr; }
     .ops-head { align-items: flex-start; flex-direction: column; }
@@ -613,52 +604,295 @@
   @media(max-width:520px){.relay-filter-bar,.source-controls{display:grid;grid-template-columns:1fr}.relay-filter-bar label,.source-controls label{width:100%}.relay-filter-bar select,.relay-filter-bar input,.source-controls select,.source-controls input{width:100%}.relay-sessions{grid-template-columns:1fr}.relay-detail-grid{grid-template-columns:1fr}.relay-workspace-head{display:grid}.relay-map{min-width:0}.table-scroll:after{content:'↔ scroll';display:block;color:var(--muted);font-size:10px;padding:3px}}  *{scrollbar-width:thin;scrollbar-color:#465274 #0d1124}
   *::-webkit-scrollbar{width:9px;height:9px}*::-webkit-scrollbar-track{background:#0d1124;border-radius:999px}*::-webkit-scrollbar-thumb{background:#465274;border:2px solid #0d1124;border-radius:999px}*::-webkit-scrollbar-thumb:hover{background:#60709a}
   body[data-roi-enabled="false"] .roi-only{display:none!important}
-  .metric-link{border:0;background:transparent;padding:0;font:inherit;cursor:pointer;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}</style>
+  .metric-link{border:0;background:transparent;padding:0;font:inherit;cursor:pointer;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px}
+
+  /* Dashboard navigation and reading hierarchy */
+  [hidden] { display:none!important }
+  :focus-visible { outline:2px solid var(--blue); outline-offset:2px }
+  :is(section,aside,details,.card) { scroll-margin-top:100px }
+  .header-inner { gap:20px; flex-wrap:wrap }
+  .health-badge { margin-left:auto; text-transform:none; letter-spacing:0; font:600 13px var(--font); border:0; cursor:pointer }
+  .health-badge:hover { text-decoration:underline }
+  .health-badge::before,.ops-system::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:currentColor; margin-right:7px }
+  .header-uptime { font-size:12px }
+  body:has(#view-operational.hidden) :is(#health-badge,#header-uptime,#error-banner),
+  body:has(#view-operational:not(.hidden)) #check-health,
+  body:has(#view-how-it-helps.hidden) #funnel-pill { display:none }
+  #check-health { margin-left:auto }
+  .health-controls { display:flex; gap:12px; flex-wrap:wrap; align-items:center }
+  .health-controls label { font-size:13px; color:var(--muted); cursor:pointer }
+  .health-controls input { accent-color:var(--blue); vertical-align:middle }
+  .btn,.copy-btn { background:var(--bg); border-radius:7px; padding:7px 12px; font:600 13px var(--font); color:var(--blue) }
+  .btn.primary { color:#081a2d; background:var(--blue); border-color:var(--blue) }
+  .btn.primary:hover { background:#b0d2ff; color:#081a2d }
+  .btn:disabled { opacity:.5; cursor:default }
+  .section-title,.queue-section-header,.metric-label,.tile-label,.capability>summary {
+    text-transform:none; letter-spacing:0; line-height:1.4
+  }
+  .section-title { color:var(--text); font-size:17px; font-weight:600; align-items:center; flex-wrap:wrap; margin:20px 0 10px }
+  .section-title .scope-tag,.metric-sub,.tile-sub,.health-foot,.relay-runtime,.relay-note,.source-intro,.source-status,
+  .relay-map-hint,.relay-detail label,.relay-alias-status,.relay-trace h4 { font-size:12px; line-height:1.5 }
+  .section-title .scope-tag { font-weight:400; margin:0 }
+  .capability,.ops-summary,.relay-workspace>*,.card { border:1px solid var(--border); border-radius:var(--radius); padding:16px; background:var(--card); min-width:0 }
+  .capability { padding:0 }
+  .capability>summary,.health-details summary { color:var(--blue); font-size:14px; font-weight:600; cursor:pointer }
+  .capability>summary { padding:12px 16px }
+  .health-details { margin-top:12px; padding-top:10px }
+  .queue-section-header,.relay-workspace h2,.relay-detail-pane h3 { color:var(--text); font-size:16px; font-weight:600; margin:0 0 12px }
+  .metric-label,.tile-label,.health-fact,.health-details summary { font-size:13px; font-weight:500 }
+  .metric-label,.tile-label { color:var(--muted); margin-bottom:5px }
+  .dual { flex-wrap:wrap; gap:5px }
+  .dual .v24 { font-size:25px; font-weight:600; letter-spacing:-.03em; overflow-wrap:anywhere }
+  .dual .sep,.dual .vall { font-size:13px }
+  .ops-summary,.relay-workspace-head { margin:22px 0 16px }
+  .ops-summary { padding:18px 20px; border-left-width:4px }
+  .ops-title,.relay-workspace-head h1 { font-size:24px; font-weight:620; letter-spacing:-.025em; line-height:1.25 }
+  .ops-updated,#relay-window-note,#relay-count,#relay-selection { color:var(--muted); font-size:13px; font-weight:400 }
+  .ops-systems { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); margin-top:14px }
+  .ops-system { font-size:14px; padding:0; border:none }
+  .ops-system.ok::before { background:var(--green) }
+  .ops-system.warn::before { background:var(--yellow) }
+  .ops-system.bad::before { background:var(--red) }
+  .ops-issues:empty { display:none }
+  .ops-issue.btn { white-space:normal; font-size:13px; color:var(--yellow); text-align:left }
+  .ops-issue.btn::after { content:" →" }
+  .metrics-row .card:nth-child(2) { order:-1 }
+  .metrics-row .card { gap:4px }
+  .sh-row { align-items:stretch }
+  .sh-row .health-foot { margin-top:auto; padding-top:12px }
+  .health-fact strong { font-size:13px }
+  .relay-grid>div,.iq-grid>div { min-width:0 }
+  .relay-runtime-row { gap:20px }
+  #relay-diagnostics .relay-note { white-space:pre-line; line-height:1.7; max-width:95ch }
+  #relay-diagnostics .green { color:var(--muted) }
+  #relay-health-panel .section-title .btn { margin-left:auto }
+  @media(min-width:1100px) {
+    .ops-overview { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2.5fr); column-gap:14px }
+    .ops-summary { grid-column:1/-1; margin-bottom:0 }
+    .ops-overview .metrics-row { grid-column:1; grid-row:3; grid-template-columns:1fr }
+    .ops-overview .sh-row { grid-template-columns:minmax(0,1fr) minmax(0,1.2fr); gap:14px }
+    .relay-grid { gap:0 }
+    .relay-grid>div+div { border-left:1px solid var(--border); padding-left:16px }
+  }
+  /* The directory and timeline stay in place while the inspector changes. */
+  .relay-workspace-head { align-items:center; flex-wrap:wrap }
+  #relay-window-note,#relay-snapshot { color:var(--muted); font-size:13px; overflow-wrap:anywhere }
+  #relay-snapshot { margin-top:4px }
+  #relay-filter-bar { display:grid; grid-template-columns:1.15fr 2fr 1fr 1fr; gap:10px }
+  .relay-filter-bar label,.source-controls label,#relay-directory { color:var(--muted); text-transform:none; font-size:13px; min-width:0 }
+  .relay-filter-bar :is(select,input),.relay-session-pane :is(input,select),.source-controls :is(input,select),.relay-alias input,#relay-map-center {
+    width:100%; min-width:0; max-width:100%; border-radius:7px; border:1px solid var(--border);
+    background:var(--card); color:var(--text); font:14px var(--font); padding:8px 10px
+  }
+  .relay-filter-bar input[type=checkbox] { width:auto; min-width:0 }
+  .relay-filter-bar label:has(input[type=checkbox]) { display:flex; align-items:center; gap:6px }
+  .relay-scope-help { grid-column:1/-1; font-size:12px }
+  .relay-scope-help:empty { display:none }
+  #relay-work-ref-panel { margin:0 0 12px; background:none; border:none }
+  #relay-work-ref-panel>summary { padding:3px 0; font-size:13px }
+  .relay-workspace {
+    --pane-height:clamp(560px,calc(100vh - 265px),900px);
+    grid-template-columns:minmax(225px,.78fr) minmax(330px,1.32fr) minmax(360px,1.2fr);
+    grid-template-rows:auto minmax(0,1fr); grid-template-areas:"sessions messages map" "sessions messages detail";
+    height:var(--pane-height); gap:14px
+  }
+  .relay-workspace>* { position:static; min-height:0; overflow-wrap:anywhere; max-height:none }
+  .relay-session-pane { grid-area:sessions }
+  .relay-message-pane { grid-area:messages }
+  .relay-map-pane { grid-area:map }
+  .relay-detail-pane { grid-area:detail; overflow:auto }
+  .relay-session-pane,.relay-message-pane { display:flex; flex-direction:column }
+  .relay-toolbar { flex-wrap:wrap; min-height:34px }
+  .relay-toolbar h2 { margin:0 }
+  .relay-toolbar .btn { padding:6px 9px }
+  .relay-sessions,.relay-messages { display:flex; flex-direction:column; gap:0; overflow:auto; min-height:0; max-height:none; margin-top:6px; padding:3px; flex:1 }
+  .relay-session,.relay-message { border:0; border-radius:0; border-top:1px solid var(--border); padding:12px 9px; flex:none; overflow-wrap:anywhere }
+  .relay-session:hover,.relay-message:hover { background:#1d2a3e }
+  :is(.relay-message,.relay-session)[aria-pressed=true] { background:#203651; box-shadow:inset 3px 0 var(--blue); border-radius:6px }
+  .relay-session strong,.route { font-size:14px; font-weight:600 }
+  .relay-session small,.relay-message .time,#relay-directory,.relay-map-hint { color:var(--muted); font-size:12px; font-weight:400 }
+  .relay-session small { margin-top:2px }
+  .relay-message .message-head,.status-line { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px }
+  .relay-message .route { margin:6px 0 3px }
+  .relay-message .preview { color:#bdcadd; font-size:13px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden }
+  .delivery-state { display:inline-block; color:var(--muted); background:#283346; padding:2px 8px; font:600 12px var(--font); border-radius:6px; text-transform:capitalize }
+  .delivery-state.delivered { color:var(--green); background:#153934 }
+  .delivery-state.pending { color:var(--blue); background:#203858 }
+  .delivery-state.claimed { color:var(--purple); background:#322d53 }
+  .delivery-state.expired { color:var(--yellow); background:#443524 }
+  .status-line { justify-content:start; margin:10px 0 }
+  .status-line small { color:var(--muted); flex:1; min-width:120px; font-size:13px }
+  .relay-detail .message-body { margin:10px 0; padding:12px; background:var(--bg); white-space:pre-wrap; border-radius:8px; overflow-wrap:anywhere }
+  .relay-detail details { margin:12px 0 }
+  .relay-detail summary { color:var(--blue); cursor:pointer; font-weight:600 }
+  .relay-detail-grid { margin:10px 0; font-size:13px }
+  .relay-detail .btn { margin-top:6px }
+  .relay-map-scroll { height:clamp(185px,24vh,260px); border-radius:8px; background:radial-gradient(#2a364a 1px,transparent 1px) 0 0/16px 16px,var(--bg) }
+  .relay-map,.relay-map svg { min-height:0 }
+  .relay-map { padding:12px; width:fit-content; margin:auto }
+  .relay-node rect { fill:#1d3048; stroke:#648bb9 }
+  .relay-node text { fill:var(--text); font-size:14px; font-weight:600 }
+  .relay-node .sub { fill:#b5c9e1; font-size:12px; font-weight:400 }
+  .relay-node.selected rect,.relay-edge.selected .edge-line { stroke:var(--green) }
+  .relay-edge:is(:hover,:focus) .edge-line { stroke:var(--yellow); stroke-width:4 }
+  .relay-map.dense .relay-edge :is(rect,text) { display:none }
+  .relay-map svg:has(.relay-edge:is(:hover,:focus)) .relay-edge:not(:hover,:focus) { opacity:.2 }
+  .relay-workspace.expanded { height:auto; grid-template-areas:"map map map" "sessions messages detail"; grid-template-rows:auto var(--pane-height) }
+  .expanded .relay-map-scroll { height:55vh; max-height:none }
+  .relay-jump { display:none }
+  #view-relay>.relay-jump { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px }
+  #relay-filters-toggle { overflow-wrap:anywhere; max-width:100% }
+  #relay-filter-bar:not(.show-filters) { display:none }
+  @media(min-width:1100px) {
+    #view-relay>.relay-jump .btn:not(#relay-filters-toggle,#relay-reset) { display:none }
+  }
+  .relay-detail-pane:focus { outline-offset:1px }
+  .relay-detail code { overflow-wrap:anywhere }
+  #relay-directory select { display:block; margin:4px 0 8px }
+  .relay-workspace .relay-detail h3 { margin:0 0 8px; font-size:16px }
+  .relay-detail .message-body { font-size:14px; line-height:1.6 }
+  .relay-detail .relay-note,.relay-detail-grid label { font-size:12px }
+  .relay-actions { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px }
+  .relay-map-pane:is(.pairs,.by-session) :is(#relay-map-wrap,.relay-map-hint,.relay-zoom .btn:not(#relay-expand,#relay-pairs,#relay-network)),
+  .relay-map-pane:not(.by-session) .map-center,
+  .relay-map-pane:not(.pairs,.by-session) #relay-connections { display:none }
+  #relay-connections { max-height:clamp(165px,24vh,260px); overflow:auto; margin-top:10px }
+  #relay-connections button { display:flex; gap:12px; justify-content:space-between; border:0; border-top:1px solid var(--border);
+    padding:9px 4px; width:100%; text-align:left; font:inherit; color:var(--text); background:none; cursor:pointer; overflow-wrap:anywhere }
+  #relay-connections button:is(:hover,[aria-pressed=true]) { background:#203651 }
+  #relay-connections small { color:var(--blue); white-space:nowrap; font-size:12px }
+  .expanded #relay-connections { max-height:55vh }
+  .map-center { display:block; color:var(--muted); font-size:13px; margin:10px auto 0; max-width:860px }
+  #relay-map-center { margin-top:5px; border-color:#648bb9; background:#1d3048; font-weight:600 }
+  .by-session #relay-connections { max-width:860px; margin:0 auto; padding:0 4px 4px 18px; font-size:14px }
+  #relay-connections>div { position:relative; padding:9px 0 0 22px }
+  #relay-connections>div::before,#relay-connections>div::after { content:""; position:absolute; top:0; left:0; height:100%; border-left:1px solid #648bb9 }
+  #relay-connections>div::after,#relay-connections>div:last-child::before { height:calc(50% + 4px) }
+  #relay-connections>div::after { width:21px; border-bottom:1px solid #648bb9 }
+  #relay-connections>div button { align-items:center; flex-wrap:wrap; gap:4px 14px; padding:10px; background:var(--bg); border:1px solid var(--border); border-radius:8px }
+  #relay-connections>div button:is(:hover,[aria-pressed=true]) { border-color:var(--blue); background:#203651 }
+  #relay-connections>div small { font-size:13px; white-space:normal }
+  .relay-map-pane .relay-zoom { flex-wrap:wrap }
+  @media(min-width:1100px) {
+    .relay-workspace:not(.expanded):has(.message-body,#relay-session-detail h3) .relay-map-pane :is(#relay-connections,.map-center,#relay-map-wrap,.relay-map-hint,.relay-zoom .btn:not(#relay-expand)) { display:none }
+  }
+  #relay-reset[hidden] { display:none }
+  .source-controls label:has(input) { flex:1 1 220px }
+  .source-controls input { width:100%; min-width:0 }
+  .source-list-scroll::after { display:none }
+  .source-table button { white-space:normal; overflow-wrap:anywhere; width:100% }
+  .source-table td:last-child { white-space:normal }
+  .source-detail-pane { top:70px }
+  .mem-row button { background:none; color:var(--blue); font:inherit; text-align:left; padding:0; border:none; cursor:pointer; max-width:100%; overflow:hidden; text-overflow:ellipsis }
+  .source-table tr:has([aria-pressed=true]),.history-turn.anchor { background:#203651 }
+  .history-turn { padding:10px; border-top:1px solid var(--border); color:var(--text); font-size:14px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere }
+  .history-turn strong { display:block; color:var(--blue); font-size:12px }
+  #source-detail .message-body { white-space:pre-wrap; overflow-wrap:anywhere; font-size:14px; margin:8px 0 }
+  #source-detail details { margin-top:10px }
+  #source-detail summary { cursor:pointer; color:var(--blue) }
+  #relay-workspace :is(.relay-message-pane,.relay-detail-pane,.relay-map-pane),#source-detail { scroll-margin-top:100px }
+  .relay-workspace .relay-detail form { margin-bottom:8px }
+  .relay-session-pane input::placeholder,.relay-filter-bar input::placeholder { color:var(--muted) }
+  .relay-map-pane .relay-toolbar { gap:4px }
+  .relay-map-pane .relay-zoom .btn { padding:6px 8px }
+  #relay-waiting-guidance { display:block; color:var(--muted); font-size:13px; margin-top:12px }
+  .ops-overview .card[data-stale]::before { content:"Update failed · values may be stale"; color:var(--yellow); margin-bottom:8px }
+  @media(max-width:1099px) {
+    .relay-workspace,.relay-workspace.expanded { height:auto; grid-template-columns:minmax(0,1fr) minmax(0,1fr); grid-template-areas:"messages detail" "sessions map"; grid-template-rows:auto auto; align-items:start }
+    .relay-workspace.expanded { grid-template-areas:"map map" "messages detail" "sessions sessions" }
+    .relay-workspace>*:not(.relay-map-pane) { max-height:570px }
+    .relay-sessions { max-height:340px; display:flex }
+    #relay-filter-bar { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    #relay-reset { justify-self:start }
+    .relay-jump { display:flex; gap:8px; flex-wrap:wrap }
+    .relay-detail-pane .relay-jump { display:none }
+    .relay-workspace-head { margin:16px 0 12px }
+    .relay-jump { align-items:center; margin-bottom:8px }
+    #relay-work-ref-panel { margin-bottom:8px }
+    .header-uptime { display:none }
+    .ops-systems { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  }
+  @media(max-width:760px) {
+    #source-browser .source-table { min-width:0; width:100% }
+    #source-browser .source-table td { white-space:normal }
+    #source-browser .source-table :is(td,th):is(:nth-child(2),:nth-child(3)) { display:none }
+    #source-browser .source-table th:first-child { width:90px }
+    #source-browser .source-table button { text-align:left; font-size:13px; min-height:30px; -webkit-line-clamp:3 }
+    #memory-browser .mem-table { display:block; min-width:0 }
+    #memory-browser :is(thead,tbody,.detail-row,.detail-row td) { display:block; width:100% }
+    #memory-browser :is(.mem-row,thead tr) { display:grid; grid-template-columns:24px 80px minmax(0,1fr) }
+    #memory-browser :is(.mem-row,thead tr) :is(td,th):is(:nth-child(2),:nth-child(4),:nth-child(5),:nth-child(6)) { display:none }
+    #memory-browser .mem-row button { white-space:normal; overflow-wrap:anywhere; font-size:13px }
+    #memory-browser .table-scroll:after { display:none }
+    #memory-browser .detail-inner { overflow-wrap:anywhere }
+    #memory-browser .detail-meta { display:block }
+    .header { padding:8px 12px }
+    .header-inner { display:flex; gap:6px 12px }
+    .view-tabs { order:4; width:100% }
+    .view-tab { flex:1; padding:7px 4px; font-size:13px }
+    .relay-workspace,.relay-workspace.expanded { grid-template-columns:minmax(0,1fr); grid-template-areas:"messages" "detail" "sessions" "map" }
+    .relay-workspace-head { display:flex; gap:10px }
+    .relay-map-pane .relay-toolbar { align-items:start }
+    .relay-detail-pane .relay-jump { display:flex; margin:0 0 12px }
+    .relay-workspace>*,.ops-summary,.card { padding:12px }
+    .relay-workspace>.relay-detail-pane { max-height:none }
+    .relay-toolbar h2 { font-size:15px }
+    .ops-title,.relay-workspace-head h1 { font-size:21px }
+    .ops-system { font-size:13px }
+    .ops-head { flex-wrap:wrap }
+    .sh-row { grid-template-columns:minmax(0,1fr) }
+    #relay-health-panel .section-title .btn { margin-left:0 }
+    .relay-runtime-row { gap:8px }
+  }
+</style>
 </head>
 <body data-roi-enabled="false">
 
 <!-- ── Header ──────────────────────────────────── -->
 <header class="header">
   <div class="header-inner">
-    <span class="header-title">Pallium</span>
-    <nav class="view-tabs">
+    <span class="header-title"><svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true" fill="none" stroke-width="3.4" stroke-linecap="round"><path d="M5 24V5h11a8 8 0 0 1 0 16h-3" stroke="var(--blue)"/><path d="M11 16v-5h5a2 2 0 1 1 0 4" stroke="var(--green)"/></svg>Pallium</span>
+    <nav class="view-tabs" aria-label="Dashboard">
       <button id="tab-operational" class="view-tab active" aria-selected="true" onclick="switchView('operational')">Operations</button>
       <button id="tab-relay" class="view-tab" aria-selected="false" onclick="switchView('relay')">Relay</button>
       <button id="tab-evaluation" class="view-tab roi-only" aria-selected="false" onclick="switchView('evaluation')">Evaluation</button>
     </nav>
-    <span id="health-badge" class="health-badge init">initializing</span>
+    <button id="health-badge" type="button" class="health-badge init" title="View system health" onclick="document.getElementById('operational-summary').scrollIntoView()">Checking health</button>
+    <button id="check-health" type="button" class="btn" onclick="switchView('operational');refreshHealth()">Check health</button>
     <span id="funnel-pill" class="funnel-pill off roi-only" title="Historical-lookup reuse funnel — is effectiveness measurement armed?">funnel: —</span>
     <span id="header-uptime" class="header-uptime">uptime: —</span>
-    <span id="header-refresh" class="header-refresh">refresh in 10s</span>
   </div>
 </header>
 
 <div class="content-wrap">
-  <div id="error-banner" class="error-banner">API unreachable — server may be down.</div>
+  <div id="error-banner" class="error-banner" role="alert">Service status unavailable. Previously loaded values may be out of date.</div>
 
   <!-- ══ VIEW A · OPERATIONAL (is Pallium healthy/working?) ══════ -->
   <div id="view-operational" class="view">
 
   <section id="operational-summary" class="ops-summary">
     <div class="ops-head">
-      <div id="ops-title" class="ops-title">Checking Pallium...</div>
-      <div id="ops-updated" class="ops-updated">waiting for live status</div>
+      <h1 id="ops-title" class="ops-title" role="status">Checking Pallium…</h1>
+      <div class="health-controls">
+        <span id="ops-updated" class="ops-updated">Checking health…</span>
+        <label title="Checks health only while this page is visible and focused"><input id="auto-health" type="checkbox" autocomplete="off"> Auto-refresh · 30s</label>
+        <button id="refresh-health" class="btn" type="button" onclick="refreshHealth()">Refresh health</button>
+      </div>
     </div>
     <div id="ops-systems" class="ops-systems"></div>
     <div id="ops-issues" class="ops-issues"></div>
   </section>
 
   <!-- ── Overview (4 dual-time tiles + 24h sparkline) ──────────── -->
-  <div class="section-title">Overview <span class="scope-tag">inventory and current operating state</span></div>
+  <div class="section-title">Overview</div>
   <div class="metrics-row">
 
     <div class="card">
-      <div class="metric-label">Memory objects</div>
+      <div class="metric-label">Stored memories</div>
       <div class="dual">
         <span id="m-memory" class="v24 purple">—</span><span class="sep">total ·</span><span id="m-memory-active" class="vall">—</span><span class="sep">active</span>
       </div>
-      <svg id="spark-memory" class="metric-spark" hidden viewBox="0 0 240 22" preserveAspectRatio="none"></svg>
-      <div id="memory-inventory-note" class="metric-sub">stored and generated knowledge, separate from original SourceItems <span id="m-created-24h" hidden>—</span></div>
+      <div id="memory-inventory-note" class="metric-sub">Checking Derived Memory…</div>
     </div>
 
     <div class="card">
@@ -666,8 +900,7 @@
       <div class="dual">
         <span id="m-source" class="v24 blue">—</span><span class="sep">total ·</span><span id="m-source-24h" class="vall">—</span><span class="sep">completed in 24h</span>
       </div>
-      <svg id="spark-source" class="metric-spark" hidden viewBox="0 0 240 22" preserveAspectRatio="none"></svg>
-      <div class="metric-sub">original prompts, responses, tool results, and notes · <span id="m-pending-mini" class="v" style="color:var(--text)">0</span> pending · <span id="m-processing-mini" class="v" style="color:var(--text)">0</span> processing</div>
+      <div class="metric-sub"><span id="m-pending-mini" class="v">—</span> waiting · <span id="m-processing-mini" class="v">—</span> processing</div>
     </div>
 
     <div class="card" hidden>
@@ -716,10 +949,10 @@
   </div>
 
   <!-- ── System Health: readiness + Session History processing ─── -->
-  <div class="section-title">System Health <span class="scope-tag">readiness, processing, and storage</span></div>
+  <div class="section-title">System Health</div>
   <div class="sh-row">
     <div class="card" id="storage-panel">
-      <div class="queue-section-header"><span>Service &amp; search</span><span id="system-search-state" class="scope-tag">checking</span></div>
+      <div class="queue-section-header"><span>Search &amp; storage</span><span id="system-search-state" class="scope-tag">checking</span></div>
       <div class="health-facts">
         <div class="health-fact"><span>Semantic search</span><strong id="s-vector-status">—</strong></div>
         <div class="health-fact"><span>Embedding configuration</span><strong id="s-embedding-status">—</strong></div>
@@ -727,15 +960,15 @@
         <div class="health-fact"><span>Relay database</span><strong id="s-relay">—</strong></div>
         <div class="health-fact"><span>Vector index</span><strong id="s-vector">—</strong></div>
       </div>
-      <div class="health-foot">Retention <span id="r-enabled">—</span> · absolute sizes are inventory, not capacity limits.</div>
+      <div class="health-foot">Automatic retention <span id="r-enabled">—</span></div>
     </div>
     <div class="card" id="history-processing-panel">
-      <div class="queue-section-header"><span>Session History processing</span><span style="text-transform:none;color:var(--muted);font-size:10px">current state + last 24h</span></div>
+      <div class="queue-section-header"><span>History processing</span></div>
       <div class="iq-grid">
-        <div><div class="tile-label">completed in 24h</div><div class="dual"><span id="qs-completed-24h" class="v24 green">—</span></div><div class="tile-sub">newly processed source items</div></div>
-        <div><div class="tile-label">waiting now</div><div class="dual"><span id="qs-pending" class="v24 yellow">—</span></div><div class="tile-sub"><span id="qs-processing" class="v">0</span> processing</div></div>
-        <div><div class="tile-label">failed in 24h</div><div class="dual"><span id="qs-failed-24h" class="v24 green">—</span></div><div id="qs-failed-detail" class="tile-sub">all clear</div></div>
-        <div><div class="tile-label">oldest wait</div><div class="dual"><span id="qs-oldest" class="v24 muted">—</span></div><div class="tile-sub">only meaningful while items are waiting</div></div>
+        <div><div class="tile-label">Completed · 24h</div><div class="dual"><span id="qs-completed-24h" class="v24 green">—</span></div><div class="tile-sub">source items</div></div>
+        <div><div class="tile-label">Waiting now</div><div class="dual"><span id="qs-pending" class="v24">—</span></div><div class="tile-sub"><span id="qs-processing" class="v">—</span> processing</div></div>
+        <div><div class="tile-label">Failed · 24h</div><div class="dual"><span id="qs-failed-24h" class="v24">—</span></div><div id="qs-failed-detail" class="tile-sub">Checking…</div></div>
+        <div><div class="tile-label">Oldest wait</div><div class="dual"><span id="qs-oldest" class="v24 muted">—</span></div></div>
       </div>
       <div id="queue-total-summary" class="health-foot">Loading all-time processing totals…</div>
       <details id="processing-diagnostics" class="health-details">
@@ -750,19 +983,25 @@
   <div class="section-title">Agent Relay <span id="relay-waiting-guidance" class="scope-tag">cross-agent delivery - waiting is usually normal until the recipient's next turn</span></div>
   <div class="card">
     <div class="relay-grid">
-      <div><div class="tile-label">messages · 24h</div><div class="dual"><span id="relay-messages-24h" class="v24 blue">&mdash;</span></div><div class="tile-sub">all-time <span id="relay-messages-total">&mdash;</span></div></div>
-      <div><div class="tile-label">deliveries completed · 24h</div><div class="dual"><span id="relay-delivered-24h" class="v24 green">&mdash;</span></div><div class="tile-sub">all-time <span id="relay-delivered-total">&mdash;</span></div></div>
-      <div><div class="tile-label">waiting now</div><div class="dual"><span id="relay-pending" class="v24">&mdash;</span></div><div id="relay-pending-sub" class="tile-sub">next recipient turn</div></div>
-      <div><div class="tile-label">expired · 24h</div><div class="dual"><button id="relay-expired-24h" class="v24 metric-link" type="button" onclick="openExpiredRelay()" aria-label="Open expired Relay messages">&mdash;</button></div><div class="tile-sub">all-time <span id="relay-expired-total">&mdash;</span></div></div>
-      <div><div class="tile-label">median delivery time · 24h</div><div class="dual"><span id="relay-latency" class="v24">&mdash;</span></div><div id="relay-latency-sub" class="tile-sub">p95 and sample size</div></div>
+      <div><div class="tile-label">Messages · 24h</div><div class="dual"><span id="relay-messages-24h" class="v24 blue">&mdash;</span></div><div class="tile-sub">all-time <span id="relay-messages-total">&mdash;</span></div></div>
+      <div><div class="tile-label">Delivered · 24h</div><div class="dual"><span id="relay-delivered-24h" class="v24 green">&mdash;</span></div><div class="tile-sub">all-time <span id="relay-delivered-total">&mdash;</span></div></div>
+      <div><div class="tile-label">Waiting now</div><div class="dual"><span id="relay-pending" class="v24">&mdash;</span></div><div id="relay-pending-sub" class="tile-sub">Checking…</div></div>
+      <div><div class="tile-label">Expired · 24h</div><div class="dual"><button id="relay-expired-24h" class="v24 metric-link" type="button" onclick="openExpiredRelay()" aria-label="Open expired Relay messages across all dates">&mdash;</button></div><div class="tile-sub">all-time <span id="relay-expired-total">&mdash;</span></div></div>
+      <div><div class="tile-label">Median delivery · 24h</div><div class="dual"><span id="relay-latency" class="v24">&mdash;</span></div><div id="relay-latency-sub" class="tile-sub">p95 and sample size</div></div>
     </div>
     <div id="relay-runtimes" class="relay-runtime-row"></div>
-    <div id="relay-note" class="relay-note">Loading Relay activity...</div>
-    <div id="relay-wake-health" class="relay-note" role="status">Codex scheduling: unknown. Loading evidence...</div>
+    <details class="health-details" id="relay-diagnostics">
+      <summary>Delivery diagnostics &amp; Codex scheduling</summary>
+      <div id="relay-note" class="relay-note">Loading Relay activity…</div>
+      <div id="relay-wake-health" class="relay-note" role="status">Codex scheduling: unknown. Loading evidence…</div>
+    </details>
   </div>
 
   <!-- Query Activity (dual-time tiles + hourly stacked bar) -->
-  <div class="section-title">Query Activity <span id="qa-derived-mode" class="scope-tag">automatic injection: —</span> <span id="qa-since" class="scope-tag">last 24h <span style="color:var(--text)">prominent</span> · all-time <span style="color:var(--muted)">muted</span></span></div>
+  <details id="query-activity" class="health-details">
+  <summary>Query Activity <span id="qa-derived-mode" class="scope-tag">automatic injection: —</span></summary>
+  <div id="query-activity-status" class="relay-note yellow" role="status"></div>
+  <p class="relay-note">Last 24 hours in bold · all-time totals in gray. Skip reasons cover the latest 1,000 skips in seven days.</p>
   <div class="qa-row">
     <div class="card">
       <div class="query-grid">
@@ -797,7 +1036,7 @@
         </div>
 
         <div class="query-tile">
-          <div class="tile-label"><span class="l24">feedback 24h</span> · <span class="lall">all-time</span> <a class="drill-link" onclick="filterFlaggedFeedback()">▸ review</a></div>
+          <div class="tile-label"><span class="l24">feedback 24h</span> · <span class="lall">all-time</span> <button type="button" class="btn drill-link" onclick="filterFlaggedFeedback()">Review feedback</button></div>
           <div class="dual">
             <span id="q-feedback-24h" class="v24">—</span>
             <span class="sep">·</span>
@@ -839,10 +1078,9 @@
     </div>
   </div>
 
-  <!-- ── Memory Browser ───────────────────────── -->
-  <div class="section-title debug-toggle" onclick="toggleMemoryBrowser()">
-    <span id="membrowser-arrow">&#9660;</span> Memory Browser
-  </div>
+  </details>
+  <details id="memory-browser" class="health-details">
+  <summary>Memory Browser</summary>
   <div class="card" id="membrowser-panel">
     <div class="browser-controls">
       <input type="text" id="search-input" placeholder="Search memories…">
@@ -905,10 +1143,9 @@
     </div>
   </div>
 
-  <!-- ── Query Debug ──────────────────────────── -->
-  <div class="section-title debug-toggle" onclick="toggleDebugPanel()">
-    <span id="debug-arrow">&#9654;</span> Query Debug
-  </div>
+  </details>
+  <details id="query-debug" class="health-details">
+  <summary>Query Debug</summary>
   <div class="card debug-section">
     <div id="debug-panel" class="debug-panel">
       <div class="debug-controls">
@@ -931,6 +1168,7 @@
     </div>
   </div>
 
+  </details>
   </div><!-- /view-operational -->
 
   <!-- ══ OPTIONAL EVALUATION VIEW · private ROI and quality evidence ═══════ -->
@@ -938,7 +1176,7 @@
 
     <!-- ── 1 · Reuse funnel headline (LIVE) ───────────────────── -->
     <div class="section-title">
-      Reuse Funnel <span class="framing-tag live">live</span>
+      Reuse Funnel <span class="framing-tag live">status snapshot</span>
       <span class="scope-tag">do agents pull prior work, and is it landing?</span>
     </div>
     <div class="card">
@@ -1011,9 +1249,81 @@
 
   <!-- Relay is observational: messages and names only, never a composer. -->
   <div id="view-relay" class="view hidden" aria-label="Relay workspace">
-    <div class="relay-workspace-head"><div><div class="section-title">Relay workspace <span class="scope-tag">recorded communication, never a workflow</span></div><div id="relay-window-note" class="relay-note">Loading Relay activity…</div></div><button class="btn" type="button" onclick="fetchRelay(true)">Refresh</button></div>
-   <details id="relay-work-ref-panel" class="capability relay-work-ref-panel" open><summary>Work reference participants</summary><div class="capability-body"><form id="relay-work-ref-find" class="relay-filter-bar"><div class="relay-work-ref-help">Scope is where a reference is meaningful, for example <code>git:github.com/org/repo</code>; Reference is the local feature or ticket name.</div><label class="relay-work-ref-field">Scope<input id="relay-work-ref-scope" maxlength="512" placeholder="Repository, roadmap, or tracker scope"></label><label class="relay-work-ref-field">Reference<input id="relay-work-ref-local" maxlength="512" placeholder="Feature or ticket reference"></label><label><input id="relay-work-ref-closed" type="checkbox"> Include closed sessions</label><button class="btn primary" type="submit">Find sessions</button><button id="relay-work-ref-clear" class="btn" type="button">Clear</button><details><summary>Advanced exact key</summary><label class="relay-work-ref-field">Exact key<input id="relay-work-ref-key" maxlength="72" placeholder="work:v1:…"></label></details></form><div id="relay-work-ref-status" class="relay-note" role="status">Enter a readable scope and reference, or an advanced exact key.</div><div id="relay-work-ref-participants" class="relay-detail" aria-live="polite"></div></div></details>   <div id="relay-filter-bar" class="relay-filter-bar" aria-label="Relay filters" hidden><label>Active containers <select id="relay-container-filter"><option value="">All ranked containers</option></select></label><label>Find container <input id="relay-container-search" type="search" placeholder="Repository or path" autocomplete="off"></label><label>Sessions <select id="relay-lifecycle-filter"><option value="recent">Recent in 24h</option><option value="dormant">Dormant</option><option value="closed">Closed</option><option value="all">All history</option></select></label><label>Runtime <select id="relay-runtime-filter"><option value="">All runtimes</option><option value="codex">Codex</option><option value="claude-code">Claude Code</option><option value="opencode">OpenCode</option></select></label><label>Delivery <select id="relay-state-filter"><option value="">All states</option><option value="pending">Pending</option><option value="delivered">Delivered</option><option value="expired">Expired</option><option value="claimed">Claimed</option><option value="suppressed">Suppressed</option></select></label><div class="relay-scope-help">Containers come from Relay session check-ins. They are ranked by active sessions; dormant and test scopes stay available through search.</div></div>
-    <div id="relay-workspace" class="relay-workspace" hidden><aside class="relay-session-pane"><label class="sr-only" for="relay-session-search">Find a Relay session</label><input id="relay-session-search" type="search" placeholder="Filter sessions" autocomplete="off"><div class="relay-session-tools"><button id="relay-session-discovery" class="btn" type="button">Browse all active</button></div><div id="relay-sessions" class="relay-sessions" role="list" aria-live="polite">Loading sessions…</div><button id="relay-sessions-more" class="btn" type="button" hidden onclick="loadMoreRelaySessions()">Load more sessions</button></aside><section class="relay-main-pane"><div class="relay-toolbar"><strong>Communication map</strong><span><span class="relay-zoom" aria-label="Map zoom"><button id="relay-zoom-out" class="btn" type="button" aria-label="Zoom out">&minus;</button><button id="relay-zoom-in" class="btn" type="button" aria-label="Zoom in">+</button><button id="relay-zoom-fit" class="btn" type="button">Fit</button></span> <button id="relay-clear" class="btn" type="button">Clear selection</button><button id="relay-more" class="btn" type="button" hidden onclick="loadMoreRelayMessages()">Load more messages</button></span></div><div id="relay-map-wrap" class="relay-map-scroll" tabindex="0" aria-label="Relay communication map"><div id="relay-map" class="relay-map">Loading messages…</div></div><p class="relay-map-hint">Drag background to pan · drag boxes to arrange</p><div class="relay-activity-grid"><section class="relay-message-pane" aria-label="Recorded messages"><h3>Recorded messages</h3><div id="relay-messages" class="relay-messages" aria-live="polite"></div></section><aside class="relay-detail-pane" aria-label="Selection detail"><div id="relay-message-detail" class="relay-detail" aria-live="polite"><p class="relay-note">Select a message to inspect delivery detail.</p></div><div id="relay-session-detail" class="relay-detail" aria-live="polite"></div></aside></div></section></div>
+    <div class="relay-workspace-head">
+      <div><h1>Relay activity</h1><div id="relay-snapshot"></div><div id="relay-window-note" role="status">Loading Relay activity…</div></div>
+      <div class="health-controls">
+        <label title="Checks the latest messages only while this page is visible and focused"><input id="auto-relay" type="checkbox" autocomplete="off"> Auto-refresh · 30s</label>
+        <button id="relay-refresh" class="btn primary" type="button" onclick="fetchRelay(true)">↻ Refresh activity</button>
+      </div>
+    </div>
+    <div id="relay-auto-note" class="relay-note" role="status" hidden></div>
+    <div class="relay-jump">
+      <button class="btn" id="relay-filters-toggle" aria-controls="relay-filter-bar" aria-expanded="false" type="button">Filters · workspace, sender, delivery</button>
+      <button id="relay-reset" class="btn" type="button" hidden>Reset filters</button>
+      <button class="btn" type="button" onclick="document.getElementById('relay-session-search').focus()">Find a session</button>
+      <button class="btn" type="button" onclick="document.querySelector('.relay-map-pane').focus()">Connections</button>
+    </div>
+    <div id="relay-filter-bar" class="relay-filter-bar" aria-label="Relay filters" hidden>
+      <label>Search workspace list<input id="relay-container-search" type="search" placeholder="Repository or path" autocomplete="off"></label>
+      <label>Workspace<select id="relay-container-filter"><option value="">All workspaces</option></select></label>
+      <label>Sender runtime<select id="relay-runtime-filter"><option value="">All runtimes</option><option value="codex">Codex</option><option value="claude-code">Claude Code</option><option value="opencode">OpenCode</option></select></label>
+      <label>Delivery status<select id="relay-state-filter"><option value="">All states</option><option value="pending">Pending</option><option value="delivered">Delivered</option><option value="expired">Expired</option><option value="claimed">Claimed</option><option value="suppressed">Suppressed</option></select></label>
+      <div class="relay-scope-help" role="status"></div>
+    </div>
+    <details id="relay-work-ref-panel" class="capability relay-work-ref-panel">
+      <summary>Find sessions by work reference</summary>
+      <div class="capability-body">
+        <form id="relay-work-ref-find" class="relay-filter-bar">
+          <label class="relay-work-ref-field">Scope<input id="relay-work-ref-scope" maxlength="512" placeholder="git:github.com/org/repo"></label>
+          <label class="relay-work-ref-field">Reference<input id="relay-work-ref-local" maxlength="512" placeholder="Feature or ticket reference"></label>
+          <label><input id="relay-work-ref-closed" type="checkbox"> Include closed sessions</label>
+          <button class="btn primary" type="submit">Find sessions</button>
+          <button id="relay-work-ref-clear" class="btn" type="button">Clear</button>
+          <details><summary>Advanced exact key</summary><label class="relay-work-ref-field">Exact key<input id="relay-work-ref-key" maxlength="72" placeholder="work:v1:…"></label></details>
+        </form>
+        <div id="relay-work-ref-status" class="relay-note" role="status">Use a scope and reference or an exact key. The workspace filter applies.</div>
+        <div id="relay-work-ref-participants" class="relay-detail" aria-live="polite"></div>
+      </div>
+    </details>
+    <div id="relay-workspace" class="relay-workspace" hidden>
+      <aside class="relay-session-pane">
+        <h2>Sessions</h2>
+        <label class="sr-only" for="relay-session-search">Search loaded sessions</label>
+        <input id="relay-session-search" type="search" placeholder="Search loaded sessions" autocomplete="off">
+        <div class="relay-session-tools"><button id="relay-session-discovery" class="btn" type="button">Browse directory</button></div>
+        <div id="relay-directory-error" class="relay-note" role="status" hidden></div>
+        <label id="relay-directory" hidden>Directory filter<select id="relay-lifecycle-filter"><option value="recent">Seen in last 24h</option><option value="dormant">Dormant</option><option value="closed">Closed</option><option value="all">All history</option></select></label>
+        <div id="relay-sessions" class="relay-sessions" aria-live="polite">Loading sessions…</div>
+        <button id="relay-sessions-more" class="btn" type="button" hidden onclick="loadMoreRelaySessions()">Load more sessions</button>
+      </aside>
+      <section class="relay-map-pane" tabindex="-1">
+        <div class="relay-toolbar"><h2 id="relay-map-title">Communication map</h2><span class="relay-zoom" aria-label="Map controls">
+          <button id="relay-pairs" class="btn" type="button">List</button>
+          <button id="relay-network" class="btn" type="button" hidden>Full map</button>
+          <button id="relay-zoom-out" class="btn" type="button" aria-label="Zoom out">&minus;</button>
+          <button id="relay-zoom-in" class="btn" type="button" aria-label="Zoom in">+</button>
+          <button id="relay-zoom-fit" class="btn" type="button">Fit</button>
+          <button id="relay-expand" class="btn" type="button" aria-pressed="false">Expand</button>
+        </span></div>
+        <label class="map-center">Message direction for
+          <select id="relay-map-center"></select>
+        </label>
+        <div id="relay-connections" aria-label="Conversations in loaded messages"></div>
+        <div id="relay-map-wrap" class="relay-map-scroll" tabindex="0" aria-label="Relay communication map"><div id="relay-map" class="relay-map">Loading messages…</div></div>
+        <p class="relay-map-hint">Drag background to pan · drag boxes to arrange</p>
+      </section>
+      <section class="relay-message-pane" aria-label="Recorded messages" tabindex="-1">
+        <div class="relay-toolbar"><h2>Messages <span id="relay-count"></span></h2><button id="relay-clear" class="btn" type="button" disabled>Clear selection</button></div>
+        <div id="relay-selection" role="status"></div>
+        <div id="relay-messages" class="relay-messages" aria-live="polite"></div>
+        <button id="relay-more" class="btn" type="button" hidden onclick="loadMoreRelayMessages()">Load older messages</button>
+      </section>
+      <aside class="relay-detail-pane" aria-label="Selection detail" tabindex="-1">
+        <button class="btn relay-jump" type="button" onclick="document.querySelector('.relay-message-pane').focus()">Back to messages</button>
+        <div id="relay-message-detail" class="relay-detail" aria-live="polite"></div>
+        <div id="relay-session-detail" class="relay-detail" aria-live="polite"></div>
+      </aside>
+    </div>
   </div><!-- /view-relay -->
 </div><!-- /content-wrap -->
 
@@ -1031,12 +1341,9 @@ let _evidenceCache = {};
 let _containers = [];
 let _actors = [];
 
-let _countdown = 10;
-let _countdownInterval = null;
 let _searchTimeout = null;
-let _statusData = null;
-let _queueData = null;
-let _relayData = null;
+// Undefined until the first response; null means the latest read failed.
+let _statusData, _queueData, _relayData;
 
 // ──────────────────────────────────────────────────
 // Helpers
@@ -1096,6 +1403,7 @@ function fmtNum(n) {
 
 function fmtMb(n) {
   if (n == null) return '—';
+  if (n < 0.01) return '< 0.01 MB';
   return n.toFixed(2) + ' MB';
 }
 
@@ -1135,19 +1443,16 @@ function shortContainer(ref) {
 // ──────────────────────────────────────────────────
 async function fetchStatus() {
   try {
-    const r = await fetch('/status?include_relay_wake=false');
+    const r = await dashboardRead('/status?include_relay_wake=false');
     if (!r.ok) throw new Error('status ' + r.status);
     const data = await r.json();
     _statusData = data;
     document.getElementById('error-banner').classList.remove('visible');
     renderStatus(data);
     renderSinceRestart(data);
-    renderOperationalSummary();
   } catch (e) {
+    _statusData = null;
     document.getElementById('error-banner').classList.add('visible');
-    const badge = document.getElementById('health-badge');
-    badge.textContent = 'unreachable';
-    badge.className = 'health-badge error';
   }
 }
 
@@ -1245,8 +1550,6 @@ function renderStackedBars(svgEl, buckets) {
 // New: /metrics/totals + hourly aggregates + skip reasons 7d
 // ──────────────────────────────────────────────────
 let _metricsTotals = null;     // {recent: {…}, alltime: {…}}
-let _hourlyQueryBuckets = [];  // 24 entries [{inj, skip}, …]
-let _activitySeries = [];      // 24 entries — memory creation per hour
 
 function _isoSinceHoursAgo(h) {
   return new Date(Date.now() - h * 3600 * 1000).toISOString();
@@ -1254,18 +1557,18 @@ function _isoSinceHoursAgo(h) {
 
 async function fetchMetricsTotals() {
   try {
-    const r = await fetch('/dashboard/api/metrics/totals?category=query');
-    if (!r.ok) return;
+    const r = await dashboardRead('/dashboard/api/metrics/totals?category=query');
+    if (!r.ok) return false;
     _metricsTotals = await r.json();
     renderQueryTiles();
-  } catch (e) { /* non-fatal */ }
+  } catch (e) { return false; }
 }
 
 async function fetchHourlyQuery() {
   try {
     const since = encodeURIComponent(_isoSinceHoursAgo(24));
-    const r = await fetch('/dashboard/api/metrics/aggregate?category=query&group_by=hour&since=' + since);
-    if (!r.ok) return;
+    const r = await dashboardRead('/dashboard/api/metrics/aggregate?category=query&group_by=hour&since=' + since);
+    if (!r.ok) return false;
     const data = await r.json();
     // Index by hour → totals per event_type, then build the 24-slot series
     const byHour = {};
@@ -1282,7 +1585,6 @@ async function fetchHourlyQuery() {
       const key = dt.toISOString().slice(0, 13);
       seq.push(byHour[key] || { inj: 0, skip: 0 });
     }
-    _hourlyQueryBuckets = seq;
     renderStackedBars(document.getElementById('qa-hourly'), seq);
     // Queries-card sparkline = total queries per hour
     renderSparkline(
@@ -1290,59 +1592,20 @@ async function fetchHourlyQuery() {
       seq.map(b => b.inj + b.skip),
       { stroke: '#66aaff', fill: true }
     );
-  } catch (e) { /* non-fatal */ }
-}
-
-async function fetchActivityHourly() {
-  // Memory-objects creation per hour over last 24h; backs the
-  // Memory Objects + Source Items sparklines (proxied: each created
-  // memory object derives from a recent source item).
-  try {
-    const r = await fetch('/dashboard/api/activity?limit=50');
-    if (!r.ok) return;
-    const data = await r.json();
-    const counts = {};
-    for (const it of (data.items || [])) {
-      if (!it.created_at) continue;
-      const dt = new Date(it.created_at);
-      if (isNaN(dt)) continue;
-      const key = new Date(Date.UTC(
-        dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate(), dt.getUTCHours()
-      )).toISOString().slice(0, 13);
-      counts[key] = (counts[key] || 0) + 1;
-    }
-    const now = new Date();
-    const seq = [];
-    let total24 = 0;
-    for (let i = 23; i >= 0; i--) {
-      const dt = new Date(now.getTime() - i * 3600 * 1000);
-      const key = dt.toISOString().slice(0, 13);
-      const c = counts[key] || 0;
-      seq.push(c);
-      total24 += c;
-    }
-    _activitySeries = seq;
-    renderSparkline(document.getElementById('spark-memory'), seq, { stroke: '#66aaff', fill: true });
-    renderSparkline(document.getElementById('spark-source'), seq, { stroke: '#66aaff', fill: true });
-    document.getElementById('m-created-24h').textContent = '+' + fmtNum(total24);
-  } catch (e) { /* non-fatal */ }
+  } catch (e) { return false; }
 }
 
 let _skipReasons = null;        // {reasons: {name -> {count_24h, count_7d, today, prior_avg, hourly_24h: number[], change_pct}}}
 async function fetchSkipReasonStats() {
   try {
-    const since24 = encodeURIComponent(_isoSinceHoursAgo(24));
+    const now = new Date();
     const since7d = encodeURIComponent(_isoSinceHoursAgo(7 * 24));
-    // Pull raw rows for both windows (capped at 1000/2000 — fine for dashboard scale)
-    const [r24, r7d] = await Promise.all([
-      fetch('/dashboard/api/metrics/query?category=query&event_type=skip&limit=1000&since=' + since24),
-      fetch('/dashboard/api/metrics/query?category=query&event_type=skip&limit=2000&since=' + since7d),
-    ]);
-    if (!r24.ok || !r7d.ok) return;
-    const data24 = await r24.json();
+    // Both windows use the same newest-first 1,000-row API cap.
+    const r7d = await dashboardRead('/dashboard/api/metrics/query?category=query&event_type=skip&limit=1000&since=' + since7d);
+    if (!r7d.ok) throw Error('Skip reasons unavailable');
     const data7d = await r7d.json();
 
-    const reasons = {};
+    const reasons = Object.create(null);
     const ensure = (name) => {
       if (!reasons[name]) reasons[name] = {
         count_24h: 0, count_7d: 0, today: 0,
@@ -1352,7 +1615,7 @@ async function fetchSkipReasonStats() {
     };
 
     // 7d rows → count_7d + per-day for delta calculation
-    const today_str = new Date().toISOString().slice(0, 10);
+    const today_str = now.toISOString().slice(0, 10);
     for (const m of (data7d.metrics || [])) {
       const reason = (m.payload && m.payload.skip_reason) || 'unknown';
       const ts = m.timestamp ? m.timestamp.slice(0, 10) : '';
@@ -1362,17 +1625,10 @@ async function fetchSkipReasonStats() {
         r.by_day[ts] = (r.by_day[ts] || 0) + 1;
         if (ts === today_str) r.today += 1;
       }
-    }
-
-    // 24h rows → count_24h + hourly bucket
-    const now = new Date();
-    for (const m of (data24.metrics || [])) {
-      const reason = (m.payload && m.payload.skip_reason) || 'unknown';
-      const r = ensure(reason);
-      r.count_24h += 1;
-      if (m.timestamp) {
-        const ts = new Date(m.timestamp);
-        const idx = 23 - Math.floor((now.getTime() - ts.getTime()) / 3600000);
+      const age = now - Date.parse(m.timestamp);
+      if (age <= 86400000) {
+        r.count_24h += 1;
+        const idx = 23 - Math.floor(age / 3600000);
         if (idx >= 0 && idx < 24) r.hourly_24h[idx] += 1;
       }
     }
@@ -1395,7 +1651,11 @@ async function fetchSkipReasonStats() {
 
     _skipReasons = { reasons };
     renderSkipReasonsTable();
-  } catch (e) { /* non-fatal */ }
+  } catch (e) {
+    document.getElementById('skip-tbody').innerHTML = '<tr><td colspan="5">Skip reasons unavailable.</td></tr>';
+    document.getElementById('skip-total-7d').textContent = '—';
+    return false;
+  }
 }
 
 function friendlyFailure(error) {
@@ -1405,20 +1665,16 @@ function friendlyFailure(error) {
   return text.length > 72 ? text.slice(0, 72) + '...' : (text || 'Unknown extraction error');
 }
 
-async function fetchExtractionFailures() {
-  try {
-    const r = await fetch('/debug/queue/health');
-    if (!r.ok) return;
-    const data = await r.json();
+function renderExtractionFailures(data) {
     const failures = data.recent_failures || [];
     const el = document.getElementById('extraction-fail-list'), state = document.getElementById('qs-failure-state'), details = document.getElementById('processing-diagnostics');
     if (failures.length === 0) {
       el.innerHTML = '<div style="color:var(--green);font-size:11px">No recent failures</div>';
-      if (state) { state.textContent = 'none'; state.className = 'scope-tag ok-text'; }
+      if (state) { state.textContent = ''; state.className = 'scope-tag ok-text'; }
       return;
     }
     if (state) { state.textContent = failures.length + ' recent'; state.className = 'scope-tag bad-text'; }
-    if (details) details.open = true;
+    if (details && !details.dataset.hasFailures) { details.open = true; details.dataset.hasFailures = 'true'; }
     const groups = {};
     for (const failure of failures) {
       const label = friendlyFailure(failure.processing_error);
@@ -1428,24 +1684,25 @@ async function fetchExtractionFailures() {
       groups[key].attempts = Math.max(groups[key].attempts, failure.processing_attempts || 0);
     }
     el.innerHTML = Object.values(groups).slice(0, 3).map(group => '<div class="item"><span class="cat">' + escapeHtml(group.category) + '</span> <span style="color:var(--text)">' + escapeHtml(group.label) + '</span><div style="color:var(--muted);font-size:9.5px">' + group.count + ' of ' + failures.length + ' recent failures - up to ' + group.attempts + ' attempts</div></div>').join('');
-  } catch (e) { /* non-fatal */ }
 }
 
-async function fetchQueueHealth() {
+async function fetchExtractionFailuresAndQueueHealth() {
   try {
-    const r = await fetch('/debug/queue/health');
+    const r = await dashboardRead('/debug/queue/health');
     if (!r.ok) throw new Error('queue ' + r.status);
     const data = await r.json();
     _queueData = data;
     renderQueue(data);
-    renderOperationalSummary();
-  } catch (e) { /* non-fatal */ }
+    renderExtractionFailures(data);
+  } catch (e) {
+    _queueData = null;
+  }
 }
 
 async function fetchFeedbackStats() {
   try {
-    const r = await fetch('/dashboard/api/feedback/stats');
-    if (!r.ok) return;
+    const r = await dashboardRead('/dashboard/api/feedback/stats');
+    if (!r.ok) return false;
     const data = await r.json();
     document.getElementById('q-feedback').textContent = fmtNum(data.total);
     if (data.not_relevant_rate != null) {
@@ -1463,12 +1720,12 @@ async function fetchFeedbackStats() {
     } else {
       sub24.textContent = '—';
     }
-  } catch (e) { /* non-fatal */ }
+  } catch (e) { return false; }
 }
 
 async function fetchContainers() {
   try {
-    const r = await fetch('/dashboard/api/containers');
+    const r = await dashboardRead('/dashboard/api/containers');
     if (!r.ok) return;
     const data = await r.json();
     _containers = data.containers || [];
@@ -1479,7 +1736,7 @@ async function fetchContainers() {
 
 async function fetchActors() {
   try {
-    const r = await fetch('/dashboard/api/actors');
+    const r = await dashboardRead('/dashboard/api/actors');
     if (!r.ok) return;
     const data = await r.json();
     _actors = data.actors || [];
@@ -1489,7 +1746,13 @@ async function fetchActors() {
 }
 
 
+let memoryRead=0;
 async function fetchMemories() {
+  const request=++memoryRead;
+  clearTimeout(_searchTimeout);
+  document.getElementById('btn-next').disabled=document.getElementById('btn-prev').disabled=true;
+  document.getElementById('pagination-info').textContent='Loading memories…';
+  document.getElementById('mem-tbody').innerHTML='';
   const type = document.getElementById('type-filter').value;
   const lc   = document.getElementById('lc-filter').value;
   const sort = document.getElementById('sort-filter').value;
@@ -1504,11 +1767,13 @@ async function fetchMemories() {
   if (search) params.set('search', search);
 
   try {
-    const r = await fetch('/dashboard/api/memories?' + params.toString());
+    const r = await dashboardRead('/dashboard/api/memories?' + params.toString());
     if (!r.ok) throw new Error('mem ' + r.status);
     const data = await r.json();
-    renderMemories(data);
+    if(request===memoryRead)renderMemories(data);
   } catch (e) {
+    if(request!==memoryRead)return;
+    document.getElementById('pagination-info').textContent='Choose Reload to retry.';
     document.getElementById('mem-tbody').innerHTML =
       '<tr><td colspan="7" class="no-mem" style="color:var(--red)">Failed to load memories: ' +
       escapeHtml(String(e)) + '</td></tr>';
@@ -1561,57 +1826,69 @@ function populateActorDropdown() {
 
 // ──────────────────────────────────────────────────
 // Overall operations: answer "is it working?" before exposing counters.
-function renderOperationalSummary() {
-  if (!_statusData) return;
-  if (!_queueData || !_relayData) {
-    document.getElementById('ops-title').textContent = 'Checking Pallium...';
-    const badge = document.getElementById('health-badge');
-    badge.textContent = 'checking';
-    badge.className = 'health-badge init';
-    return;
-  }
-  const ingestion = _statusData.ingestion || { status: 'ok', issues: [] };
+function renderOperationalSummary(interrupted=false) {
+  if (!interrupted && [_statusData, _queueData, _relayData].includes(undefined)) return;
+  const status = _statusData || {}, relay = _relayData || {};
+  const ingestion = status.ingestion || {};
   const sc24 = (_queueData && _queueData.status_counts_24h) || {};
-  const oldest = _statusData.oldest_pending_age_seconds;
-  const relayDeliveries = (_relayData && _relayData.deliveries) || {};
+  const oldest = status.oldest_pending_age_seconds;
+  const relayDeliveries = relay.deliveries || {};
   const issues = [];
-
-  if (ingestion.status !== 'ok') {
+  const schedulingUnknown = relay.status && !['usable','degraded'].includes(relay.relay_wake?.state);
+  const unavailable = [!ingestion.status && 'Service', !_queueData?.status_counts_24h && 'History processing', !relay.status && 'Relay', schedulingUnknown && 'Codex scheduling'].filter(Boolean);
+  const incomplete = interrupted || unavailable.length > 0;
+  document.getElementById('history-processing-panel')?.toggleAttribute('data-stale',!_queueData);
+  document.getElementById('storage-panel')?.toggleAttribute('data-stale',!_statusData);
+  const searchFailed = status.vector_expected === true && (status.vector_index_ready !== true || status.embedding_provider_ok !== true);
+  const ingestionFailed = !!ingestion.status && ingestion.status !== 'ok';
+  if (ingestionFailed) {
     const first = (ingestion.issues || [])[0] || {};
-    const hint = first.api_key_env ? ' - configure ' + first.api_key_env : '';
-    issues.push({text:'Memory extraction is not operating: provider credential is missing' + hint + '.',target:'derived-memory-panel'});
+    issues.push({text:first.api_key_env ? 'Memory extraction needs a credential: configure ' + first.api_key_env : 'Ingestion needs attention. Check processing and provider settings.',target:'derived-memory-panel'});
   }
-  if (_statusData.vector_expected === true && (_statusData.vector_index_ready !== true || _statusData.embedding_provider_ok !== true)) issues.push({text:'Semantic search is not operating: ' + (_statusData.embedding_provider_ok !== true ? 'the embedding provider is unavailable.' : 'the vector index is unavailable.'),target:'overview-panel'});
-  if ((sc24.failed || 0) > 0) issues.push({text:fmtNum(sc24.failed) + ' source items reached terminal failure in the last 24 hours.',target:'overview-panel'});
-  if ((_statusData.pending_items || 0) > 0 && oldest != null && oldest > 3600) issues.push({text:'The oldest pending Session History item has waited ' + formatUptime(oldest) + '.',target:'overview-panel'});
-  if ((relayDeliveries.expired_last_24h || 0) > 0) issues.push({text:fmtNum(relayDeliveries.expired_last_24h) + ' Relay delivery' + (relayDeliveries.expired_last_24h === 1 ? ' has' : 's have') + ' expired in the last 24 hours.',target:'relay-health-panel'});
-
-  const critical = ingestion.status !== 'ok' || (_statusData.vector_expected === true && (_statusData.vector_index_ready !== true || _statusData.embedding_provider_ok !== true));
-  const attention = critical || issues.length > 0;
+  if (searchFailed) issues.push({text:'Semantic search unavailable: ' + (status.embedding_provider_ok !== true ? 'check the embedding provider.' : 'check the vector index.'),target:'storage-panel'});
+  if (sc24.failed > 0) issues.push({text:'History processing failures in 24h: ' + fmtNum(sc24.failed),target:'processing-diagnostics'});
+  if (status.pending_items > 0 && oldest > 3600) issues.push({text:'Oldest history item waiting: ' + formatUptime(oldest),target:'history-processing-panel'});
+  const relayIssues = [];
+  if (relayDeliveries.expired_last_24h > 0) issues.push({text:'Expired Relay deliveries in 24h: ' + fmtNum(relayDeliveries.expired_last_24h),target:'expired'});
+  if (relay.codex_readiness?.state === 'review_required') relayIssues.push('Review changed hooks and restart Codex.');
+  else if (relay.awaiting_recipient_checkin?.status === 'actionable') relayIssues.push('Check the Codex wake failures.');
+  if (relay.possible_identity_collisions?.claimable_delivery_count) relayIssues.push('Pending deliveries share a session identity. Check the endpoints.');
+  if (relay.relay_wake?.state === 'degraded') relayIssues.push('Codex scheduling is degraded.');
+  if (relay.relay_wake?.unresolved_uncertain_count > 0) relayIssues.push('Codex retry paused. Open the recipient task for a normal turn; do not resend.');
+  if (relay.status === 'attention' && !relayIssues.length && !relayDeliveries.expired_last_24h) relayIssues.push('Review Relay delivery diagnostics.');
+  for (const text of relayIssues) issues.push({text,target:'relay-diagnostics'});
+  const critical = ingestionFailed || searchFailed;
+  const attention = issues.length > 0;
   const summary = document.getElementById('operational-summary');
   summary.hidden = false;
-  summary.className = 'ops-summary ' + (critical ? 'error' : (attention ? 'attention' : 'ok'));
-  document.getElementById('ops-title').textContent = critical ? 'Pallium needs attention' : (attention ? 'Pallium is operating with warnings' : 'Pallium is operating normally');
-  document.getElementById('ops-updated').textContent = 'updated ' + new Date().toLocaleTimeString();
+  summary.className = 'ops-summary ' + (critical ? 'error' : (attention || incomplete ? 'attention' : 'ok'));
+  document.getElementById('ops-title').textContent = incomplete ? 'Health check incomplete' : critical ? 'Pallium needs attention' : (attention ? 'Pallium is operating with warnings' : 'Pallium is operating normally');
+  document.getElementById('ops-updated').textContent = interrupted ? 'Check interrupted · some values may be stale' : unavailable.length ? unavailable.join(', ') + ' unavailable · previous values may be stale' : 'Checked ' + new Date().toLocaleString();
 
-  const system = (name, state, css) => '<span class="ops-system ' + css + '"><strong>' + escapeHtml(name) + '</strong> - ' + escapeHtml(state) + '</span>';
-  const relayState = _relayData.status === 'attention' ? 'delivery issue' : (_relayData.status === 'idle' ? 'ready, no activity' : 'operating');
-  const searchState = _statusData.vector_expected ? (_statusData.vector_index_ready === true && _statusData.embedding_provider_ok === true ? 'semantic ready' : 'semantic unavailable') : 'lexical only';
-  const searchClass = !_statusData.vector_expected || (_statusData.vector_index_ready === true && _statusData.embedding_provider_ok === true) ? 'ok' : 'bad';
+  const system = (name, state, css) => '<span class="ops-system ' + css + '"><strong>' + escapeHtml(name) + '</strong> · ' + escapeHtml(state) + '</span>';
+  const relayAttention = relayIssues.length || relayDeliveries.expired_last_24h;
+  const relayState = relayAttention ? 'review needed' : schedulingUnknown ? 'scheduling unknown' : relay.status === 'idle' ? 'idle' : 'operating';
+  const searchState = !status.vector_expected ? 'keyword only' : searchFailed ? 'unavailable' : 'semantic ready';
   document.getElementById('ops-systems').innerHTML = [
-    system('API', 'responding', 'ok'),
-    system('Ingestion', ingestion.status === 'ok' ? 'operating' : 'credential missing', ingestion.status === 'ok' ? 'ok' : 'bad'),
-    system('Search', searchState, searchClass),
-    system('Relay', relayState, _relayData && _relayData.status === 'attention' ? 'warn' : 'ok')
+    system('Service', _statusData ? 'responding' : 'unavailable', _statusData ? 'ok' : 'bad'),
+    system('Ingestion', ingestion.status === 'ok' ? 'operating' : ingestionFailed ? 'degraded' : 'unknown', ingestion.status === 'ok' ? 'ok' : 'warn'),
+    system('Search', _statusData ? searchState : 'unknown', !_statusData ? 'warn' : searchFailed ? 'bad' : 'ok'),
+    system('Relay', relay.status ? relayState : 'unavailable', !relay.status || relayAttention || schedulingUnknown ? 'warn' : 'ok')
   ].join('');
-  document.getElementById('ops-issues').innerHTML = issues.length
-    ? issues.map(issue => '<button type="button" class="ops-issue btn" data-ops-target="' + escapeHtml(issue.target) + '">' + escapeHtml(issue.text) + '</button>').join('')
-    : '<div style="color:var(--green);font-size:11.5px">No operational problems detected.</div>';
-  const issueLinks = document.getElementById('ops-issues'); if (issueLinks && issueLinks.querySelectorAll) issueLinks.querySelectorAll('[data-ops-target]').forEach(button => button.onclick = () => { const target = document.getElementById(button.dataset.opsTarget); if (target) { if ('open' in target) target.open = true; target.scrollIntoView({ behavior: 'smooth', block: 'start' }); } });
+  const issueLinks = document.getElementById('ops-issues');
+  issueLinks.innerHTML = issues.map(issue => '<button type="button" class="ops-issue btn" data-ops-target="' + issue.target + '">' + escapeHtml(issue.text) + '</button>').join('');
+  issueLinks.querySelectorAll?.('[data-ops-target]').forEach(button => button.onclick = () => {
+    if (button.dataset.opsTarget === 'expired') return openExpiredRelay();
+    const target = document.getElementById(button.dataset.opsTarget);
+    if ('open' in target) target.open = true;
+    target.tabIndex = -1;
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:'start'});
+  });
 
   const badge = document.getElementById('health-badge');
-  badge.textContent = critical ? 'needs attention' : (attention ? 'warning' : 'healthy');
-  badge.className = 'health-badge ' + (critical ? 'error' : (attention ? 'init' : 'ok'));
+  badge.textContent = critical ? 'Needs attention' : incomplete ? 'Health unknown' : attention ? 'Warning' : 'Healthy';
+  badge.className = 'health-badge ' + (critical ? 'error' : (attention || incomplete ? 'init' : 'ok'));
 }
 
 // renderer-test boundary: function renderRelay(data) {
@@ -1625,13 +1902,14 @@ function renderRelaySummary(data) {
   const pending = document.getElementById('relay-pending');
   pending.textContent = fmtNum(deliveries.pending_now || 0);
   pending.className = 'v24';
-  document.getElementById('relay-pending-sub').textContent = deliveries.oldest_pending_age_seconds == null ? 'next recipient turn' : 'oldest ' + formatUptime(deliveries.oldest_pending_age_seconds);
+  document.getElementById('relay-pending-sub').textContent = deliveries.oldest_pending_age_seconds == null ? (deliveries.pending_now ? 'age unknown' : 'none waiting') : 'oldest ' + formatUptime(deliveries.oldest_pending_age_seconds);
   const expired = document.getElementById('relay-expired-24h');
   expired.textContent = fmtNum(deliveries.expired_last_24h || 0);
   expired.className = 'v24 metric-link ' + ((deliveries.expired_last_24h || 0) ? 'red' : 'green');
   document.getElementById('relay-expired-total').textContent = fmtNum(deliveries.expired_total || 0);
-  document.getElementById('relay-latency').textContent = latency.total_p50 == null ? '-' : formatUptime(latency.total_p50);
-  document.getElementById('relay-latency-sub').textContent = latency.sample_size ? ('median - p95 ' + formatUptime(latency.total_p95) + ' - n=' + latency.sample_size) : 'no deliveries in 24h';
+  const duration = s => s == null ? '—' : s < 1 ? (s > 0 && s < .001 ? '<1 ms' : Math.round(s*1000)+' ms') : s < 60 ? +s.toFixed(1)+' s' : formatUptime(s);
+  document.getElementById('relay-latency').textContent = duration(latency.total_p50);
+  document.getElementById('relay-latency-sub').textContent = latency.sample_size ? ('p95 ' + duration(latency.total_p95) + ' · ' + fmtNum(latency.sample_size) + ' samples') : 'no samples in 24h';
   const labels = {'claude-code': 'Claude Code', 'codex': 'Codex', 'opencode': 'OpenCode'};
   document.getElementById('relay-runtimes').innerHTML = Object.keys(labels).map(runtime => {
     const row = (data.sessions || {})[runtime] || {};
@@ -1643,7 +1921,7 @@ function renderRelaySummary(data) {
     return '<span class="relay-runtime"><strong>' + labels[runtime] + '</strong> - ' + state + '</span>';
   }).join('');
   const healthDetails = [];
-  if (latency.acknowledgement_p95 != null) healthDetails.push('hook ack p95 ' + formatUptime(latency.acknowledgement_p95));
+  if (latency.acknowledgement_p95 != null) healthDetails.push('Hook acknowledgement p95 ' + duration(latency.acknowledgement_p95));
   healthDetails.push(fmtNum(deliveries.redeliveries_last_24h || 0) + ' redeliveries');
   healthDetails.push(fmtNum(messages.replies_last_24h || 0) + ' replies');
   const unacknowledgedCount = value => Number.isSafeInteger(value) && value >= 0 ? fmtNum(value) : 'unknown';
@@ -1680,7 +1958,7 @@ function renderRelaySummary(data) {
   const normalNote = (deliveries.pending_now || 0) > 0
     ? 'Waiting is usually expected until the recipient takes another turn.'
     : 'No delivery is currently waiting for a recipient turn.';
-  const waitingNote = [readinessNote, awaitingNote, awaitingEvidence, collisionNote, awaitingNote || collisionNote ? '' : normalNote].filter(Boolean).join(' ');
+  const waitingNote = [collisionNote, awaitingNote, awaitingEvidence, awaitingNote || collisionNote ? '' : normalNote, readinessNote].filter(Boolean).join('\n');
   const guidance = document.getElementById('relay-waiting-guidance');
   if (guidance) guidance.textContent = readinessState === 'review_required'
     ? 'cross-agent delivery - Codex hook review and restart required'
@@ -1689,9 +1967,9 @@ function renderRelaySummary(data) {
     : collisionCount
     ? 'cross-agent delivery - shared endpoint identities need review'
     : "cross-agent delivery - waiting is usually normal until the recipient's next turn";
-  document.getElementById('relay-note').textContent = waitingNote + ' ' + healthDetails.join(' - ');
+  document.getElementById('relay-note').textContent = waitingNote + '\n' + healthDetails.join(' · ');
   const relaySummary = document.getElementById('relay-capability-state');
-  if (relaySummary) relaySummary.textContent = (data.status || 'unknown') + ' · ' + fmtNum(deliveries.pending_now || 0) + ' pending · ' + fmtNum(deliveries.expired_last_24h || 0) + ' expired';
+  if (relaySummary) relaySummary.textContent = data.status==='attention' ? 'Review delivery warnings above.' : deliveries.pending_now ? 'Waiting includes pending and claimed deliveries.' : 'Delivery confirms receipt, not task completion.';
   renderRelayWakeHealth(data.relay_wake);
 }
 
@@ -1715,21 +1993,34 @@ function renderRelayWakeHealth(wake) {
     else if (wake.unresolved_uncertain_count > 0) parts.push(fmtNum(wake.unresolved_uncertain_count) + ' unresolved uncertain deliveries: automatic retry is held to avoid duplicate native turns. An ordinary turn in the recipient task can process retained messages safely; do not resend.');
   }
   parts.push('Codex only; this does not prove recipient reachability, unloaded-session support, sweep progress, or completed work. Recovery progress and trace loss are not recorded.');
-  target.textContent = parts.join(' ');
+  target.textContent = parts.join('\n');
   target.className = 'relay-note ' + (state === 'usable' ? 'green' : state === 'degraded' ? 'yellow' : '');
+}
+
+async function dashboardRead(url) {
+  const response = await fetch(url, {headers: {'X-Pallium-Dashboard': 'background'}});
+  if (response.status === 503 && response.headers?.has('Retry-After')) {
+    throw Object.assign(new Error('Check deferred to keep Relay responsive.'), {deferred:true});
+  }
+  return response;
 }
 
 async function fetchRelaySummary() {
   try {
-    const r = await fetch('/dashboard/api/relay/summary');
-    if (!r.ok) throw new Error('Relay summary unavailable');
+    const r = await dashboardRead('/dashboard/api/relay/summary');
+    if (!r.ok) throw new Error('Delivery evidence unavailable.');
     _relayData = await r.json();
     renderRelaySummary(_relayData);
     renderOperationalSummary();
   } catch (e) {
     _relayData = null;
+    const state = document.getElementById('relay-capability-state');
+    if (state) state.textContent = 'Unavailable · previous delivery counts may be stale';
+    const note = document.getElementById('relay-note');
+    if (note) note.textContent = e.deferred ? e.message : 'Delivery evidence unavailable.';
     renderRelayWakeHealth(null);
     renderOperationalSummary();
+    if (e.deferred) document.getElementById('ops-updated').textContent += ' · Check deferred. Refresh health to retry.';
   }
 }
 
@@ -1741,20 +2032,21 @@ function renderStatus(data) {
   const packages = Array.isArray(derived.packages) ? derived.packages.length : (derived.packages && typeof derived.packages === 'object' ? Object.keys(derived.packages).length : Number(derived.packages) || 0);
   const preserved = fmtNum(data.total_memory_objects || 0);
   const derivedText = derived.enabled === true
-    ? 'Enabled · ' + packages + ' packages · ' + preserved + ' memory objects'
+    ? 'Enabled · ' + packages + (packages===1?' package':' packages') + ' · ' + preserved + ' memory objects'
     : 'Disabled · ' + preserved + ' memory objects remain inspectable';
   if (derivedState) derivedState.textContent = derivedText;
   const memoryNote = document.getElementById('memory-inventory-note');
   if (memoryNote) memoryNote.textContent = derived.enabled === true
-    ? 'stored and generated knowledge, separate from original SourceItems'
+    ? 'Derived Memory is on.'
     : ((data.total_memory_objects || 0) > 0
-      ? 'Derived Memory is off; existing memory objects remain stored and inspectable.'
-      : 'Derived Memory is off; this install has no memory objects yet.');  const derivedSummary = document.getElementById('derived-capability-summary');
+      ? 'Derived Memory is off. Saved memories are still available.'
+      : 'Derived Memory is off. No saved memories yet.');  const derivedSummary = document.getElementById('derived-capability-summary');
   if (derivedSummary) derivedSummary.textContent = derived.enabled === true ? 'Enabled · ' + preserved + ' objects' : 'Disabled · ' + preserved + ' objects';
   const derivedPanel = document.getElementById('derived-memory-panel'), enabledKey = String(derived.enabled === true);
   if (derivedPanel && derivedPanel.dataset.enabled !== enabledKey) { derivedPanel.open = derived.enabled === true; derivedPanel.dataset.enabled = enabledKey; }
   const sessionSummary = document.getElementById('session-capability-state');
-  if (sessionSummary) { const funnel = data.historical_lookup_funnel || {}; sessionSummary.textContent = (funnel.armed ? 'Tracking on' : 'Tracking off') + ' · ' + fmtNum(data.total_source_items || 0) + ' sources'; }  const derivedMode = document.getElementById('qa-derived-mode');
+  if (sessionSummary) sessionSummary.textContent = fmtNum(data.total_source_items) + ' recorded items';
+  const derivedMode = document.getElementById('qa-derived-mode');
   if (derivedMode) {
     const injectionEnabled = derived.injection_enabled === true;
     derivedMode.textContent = injectionEnabled
@@ -1776,17 +2068,17 @@ function renderStatus(data) {
   document.getElementById('m-pending-mini').textContent = fmtNum(pending);
   // Absolute storage sizes are facts, not capacity gauges.
   const stor = data.storage || {};
-  document.getElementById('s-sqlite').textContent = fmtMb(stor.sqlite_mb || 0);
-  document.getElementById('s-relay').textContent = fmtMb(stor.relay_sqlite_mb || 0);
+  document.getElementById('s-sqlite').textContent = fmtMb(stor.sqlite_mb);
+  document.getElementById('s-relay').textContent = fmtMb(stor.relay_sqlite_mb);
   document.getElementById('s-vector').textContent = stor.vector_index_mb == null ? 'not built' : fmtMb(stor.vector_index_mb);
   const semanticExpected = data.vector_expected === true;
   const semanticReady = semanticExpected && data.vector_index_ready === true && data.embedding_provider_ok === true;
-  const searchState = semanticExpected ? (semanticReady ? 'ready' : 'unavailable') : 'lexical only';
+  const searchState = semanticExpected ? (semanticReady ? 'ready' : 'unavailable') : 'off';
   const searchEl = document.getElementById('s-vector-status');
   searchEl.textContent = searchState; searchEl.className = semanticReady || !semanticExpected ? 'ok-text' : 'bad-text';
   document.getElementById('s-embedding-status').textContent = semanticExpected ? (data.embedding_provider_ok === true ? 'available' : data.embedding_provider_ok === false ? 'unavailable' : 'unknown') : 'not required';
   const systemSearch = document.getElementById('system-search-state');
-  systemSearch.textContent = semanticExpected ? ('semantic ' + searchState) : 'lexical search';
+  systemSearch.textContent = semanticExpected ? ('semantic ' + searchState) : 'keyword only';
   systemSearch.className = 'scope-tag ' + (semanticReady || !semanticExpected ? 'ok-text' : 'bad-text');
 
   // last query timestamp from since-restart payload
@@ -1849,11 +2141,11 @@ function renderQueue(data) {
   document.getElementById('qs-completed-24h').textContent = fmtNum(done24);
   const f24 = document.getElementById('qs-failed-24h');
   f24.textContent = fmtNum(failed24); f24.className = 'v24 ' + (failed24 === 0 ? 'green' : 'red');
-  document.getElementById('qs-failed-detail').textContent = failed24 === 0 ? 'no processing failures' : failed24 + ' processing failures';
+  document.getElementById('qs-failed-detail').textContent = 'source items';
   document.getElementById('qs-failed-detail').style.color = failed24 === 0 ? 'var(--muted)' : 'var(--red)';
-  document.getElementById('qs-oldest').textContent = pending === 0 || data.oldest_pending_age_seconds == null ? 'none' : formatUptime(data.oldest_pending_age_seconds);
+  document.getElementById('qs-oldest').textContent = pending === 0 ? 'None' : data.oldest_pending_age_seconds == null ? 'Unknown' : formatUptime(data.oldest_pending_age_seconds);
   document.getElementById('qs-oldest').className = 'v24 ' + (pending === 0 ? 'muted' : 'yellow');
-  document.getElementById('queue-total-summary').textContent = 'All-time: ' + fmtNum(sc.completed || 0) + ' completed · ' + fmtNum(failed) + ' failed · ' + fmtNum(sc.skipped || 0) + ' skipped. These are counts, not success rates.';
+  document.getElementById('queue-total-summary').textContent = 'All time: ' + fmtNum(sc.completed || 0) + ' completed · ' + fmtNum(failed) + ' failed · ' + fmtNum(sc.skipped || 0) + ' skipped';
   const omf24 = document.getElementById('m-failed-24h');
   omf24.textContent = fmtNum(failed24); omf24.className = 'v24 ' + (failed24 === 0 ? 'green' : 'red');
   document.getElementById('m-failed-all').textContent = fmtNum(failed);
@@ -1994,10 +2286,10 @@ function renderSkipReasonsTable() {
 function filterFlaggedFeedback() {
   const sortSel = document.getElementById('sort-filter');
   if (sortSel) sortSel.value = 'most_negative';
-  if (typeof reloadMemories === 'function') reloadMemories();
-  // scroll to memory browser
-  const browser = document.getElementById('membrowser-panel');
-  if (browser) browser.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const browser = document.getElementById('memory-browser');
+  if (browser.open) reloadMemories();
+  else browser.open = true;
+  browser.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 
@@ -2027,7 +2319,7 @@ function renderMemTable() {
     const isExpanded = (m.id === _expandedId);
 
     rows.push(
-      '<tr class="mem-row' + (isExpanded ? ' expanded' : '') + '" onclick="toggleRow(\'' + escapeHtml(m.id) + '\')">' +
+      '<tr class="mem-row' + (isExpanded ? ' expanded' : '') + '" data-memory="'+escapeHtml(m.id)+'">' +
         '<td class="toggle-icon">' + (isExpanded ? '&#9660;' : '&#9654;') + '</td>' +
         '<td><span class="type-chip ' + typeSlug + '">' + escapeHtml(m.type || '?') + '</span></td>' +
         '<td><span class="lc-chip ' + lcSlug + '">' + escapeHtml(m.lifecycle || '?') + '</span></td>' +
@@ -2036,7 +2328,7 @@ function renderMemTable() {
           escapeHtml(shortContainer(m.container_ref)) + '</td>' +
         '<td title="' + escapeHtml(m.created_at || '') + '">' + formatDate(m.created_at) + '</td>' +
         '<td title="' + escapeHtml(m.display_text || '') + '">' +
-          escapeHtml(m.display_text || '<no summary>') + '</td>' +
+          '<button type="button" aria-expanded="'+isExpanded+'">'+escapeHtml(m.display_text || '<no summary>') + '</button></td>' +
       '</tr>'
     );
 
@@ -2046,17 +2338,26 @@ function renderMemTable() {
   }
 
   tbody.innerHTML = rows.join('');
+  tbody.querySelectorAll('[data-memory]').forEach(row=>row.onclick=()=>{
+    const id=row.dataset.memory;
+    toggleRow(id);
+    tbody.querySelector('[data-memory="'+CSS.escape(id)+'"] button')?.focus({preventScroll:true});
+  });
 
-  if (_expandedId) {
-    loadEvidence(_expandedId);
-    loadFeedback(_expandedId);
-    loadFlags(_expandedId);
+  if (_expandedId) loadMemoryDetails(_expandedId,tbody.querySelector('.detail-row'));
+}
+
+async function loadMemoryDetails(id,row) {
+  for (const read of [loadEvidence,loadFeedback,loadFlags]) {
+    if(!row.isConnected)return;
+    await read(id);
   }
 }
 
 function buildDetailRow(m) {
   const meta = [
-    '<span><b>id:</b> ' + escapeHtml(m.id) + ' <button class="copy-btn" onclick="event.stopPropagation();copyToClipboard(\'' + escapeHtml(m.id) + '\')">copy</button></span>',
+    '<span><b>id:</b> ' + escapeHtml(m.id) + ' <button class="copy-btn" data-id="'+escapeHtml(m.id)+'" onclick="copyToClipboard(this.dataset.id)">copy</button></span>',
+    '<span><b>type:</b> '+escapeHtml(m.type)+' · '+escapeHtml(m.container_ref||'No workspace')+' · '+escapeHtml(formatDate(m.created_at))+' · confidence: '+escapeHtml(m.confidence??'unknown')+'</span>',
     m.visibility  ? '<span><b>visibility:</b> ' + escapeHtml(m.visibility) + '</span>' : null,
     m.actor_ref || m.origin_agent_id || m.origin_session_id
       ? '<span><b>creation provenance:</b> actor ' + escapeHtml(m.actor_ref || '-') +
@@ -2194,7 +2495,7 @@ async function loadFeedback(id) {
   const container = document.getElementById('fb-' + id);
   if (!container) return;
   try {
-    const r = await fetch('/dashboard/api/memories/' + encodeURIComponent(id) + '/feedback');
+    const r = await dashboardRead('/dashboard/api/memories/' + encodeURIComponent(id) + '/feedback');
     if (!r.ok) throw new Error('feedback ' + r.status);
     const data = await r.json();
     const items = data.items || [];
@@ -2232,7 +2533,7 @@ async function loadFlags(id) {
   const container = document.getElementById('flags-' + id);
   if (!container) return;
   try {
-    const r = await fetch('/dashboard/api/memories/' + encodeURIComponent(id) + '/flags');
+    const r = await dashboardRead('/dashboard/api/memories/' + encodeURIComponent(id) + '/flags');
     if (!r.ok) throw new Error('flags ' + r.status);
     const data = await r.json();
     const items = data.items || [];
@@ -2265,7 +2566,7 @@ function updatePagination() {
   const page   = Math.floor(_offset / PAGE_SIZE) + 1;
   const pages  = Math.ceil(_total / PAGE_SIZE) || 1;
 
-  document.getElementById('pagination-info').textContent =
+  document.getElementById('pagination-info').textContent = !loaded ? 'Showing 0 memories' :
     'Showing ' + (_offset + 1) + '–' + (_offset + loaded) +
     ' of ' + _total + ' (page ' + page + ' of ' + pages + ')';
 
@@ -2295,8 +2596,13 @@ function reloadMemories() {
 // Search with debounce
 // ──────────────────────────────────────────────────
 document.getElementById('search-input').addEventListener('input', function() {
+  memoryRead++;
+  document.getElementById('mem-tbody').innerHTML='';
+  document.getElementById('pagination-info').textContent='Search changed. Choose Reload to update.';
+  document.getElementById('btn-next').disabled=document.getElementById('btn-prev').disabled=true;
   clearTimeout(_searchTimeout);
   _searchTimeout = setTimeout(() => {
+    if(!operationsVisible()||!document.getElementById('memory-browser').open)return;
     _offset = 0;
     fetchMemories();
   }, 400);
@@ -2310,24 +2616,13 @@ document.getElementById('search-input').addEventListener('input', function() {
 // ──────────────────────────────────────────────────
 // Query Debug
 // ──────────────────────────────────────────────────
-function toggleDebugPanel() {
-  const panel = document.getElementById('debug-panel');
-  const arrow = document.getElementById('debug-arrow');
-  const visible = panel.classList.toggle('visible');
-  arrow.innerHTML = visible ? '&#9660;' : '&#9654;';
-}
-
-function toggleMemoryBrowser() {
-  const panel = document.getElementById('membrowser-panel');
-  const arrow = document.getElementById('membrowser-arrow');
-  const hidden = panel.style.display === 'none';
-  panel.style.display = hidden ? '' : 'none';
-  arrow.innerHTML = hidden ? '&#9660;' : '&#9654;';
-}
-
 async function runQueryDebug() {
   const text = document.getElementById('debug-query-input').value.trim();
-  if (!text) return;
+  if (!text) {
+    document.getElementById('debug-result').textContent='Enter a query to test.';
+    document.getElementById('debug-query-input').focus();
+    return;
+  }
   const container = document.getElementById('debug-container').value;
   const actor = document.getElementById('debug-actor').value.trim();
   const thread = document.getElementById('debug-thread').value.trim();
@@ -2352,11 +2647,12 @@ async function runQueryDebug() {
 
     let html = '<div class="debug-result-header">';
     if (data.should_inject) {
-      html += '<span class="inject-yes">INJECT</span> — ';
+      html += '<span class="inject-yes">Memory would be included.</span> ';
     } else {
-      html += '<span class="inject-no">SKIP</span> — ';
+      html += '<span class="inject-no">No memory would be included.</span> ';
     }
-    html += 'reason: <b>' + escapeHtml(data.decision_reason || '?') + '</b>';
+    const reason=data.decision_reason;
+    html += reason==='injection_policy_unavailable' ? 'No injection policy is available for this query.' : escapeHtml((reason||'Reason unavailable').replaceAll('_',' '));
     html += '</div>';
 
     // Injectable blocks
@@ -2412,6 +2708,8 @@ async function runQueryDebug() {
 // ──────────────────────────────────────────────────
 async function fetchEffectivenessReports() {
   try {
+    if (!_statusData) await readStatus();
+    if (_currentDashboardView !== 'evaluation') return;
     const r = await fetch('/dashboard/api/effectiveness/reports');
     if (!r.ok) return;
     const data = await r.json();
@@ -2673,33 +2971,58 @@ function setupOperations(){
   const systemHeading=opHead('System Health'),systemCards=systemHeading&&systemHeading.nextElementSibling;
   const relayHeading=opHead('Agent Relay'),relayCard=relayHeading&&relayHeading.nextElementSibling;
   const lookupHeading=opHead('Historical Lookups'),lookupCard=lookupHeading&&lookupHeading.nextElementSibling;
-  const queryHeading=opHead('Query Activity'),queryCards=queryHeading&&queryHeading.nextElementSibling;
-  const memoryPanel=document.getElementById('membrowser-panel'),memoryHeading=memoryPanel&&memoryPanel.previousElementSibling;
-  const debugCards=document.querySelector('.debug-section'),debugHeading=debugCards&&debugCards.previousElementSibling;
   const summary=document.getElementById('operational-summary');
 
   const overview=document.createElement('section');overview.id='overview-panel';overview.className='ops-overview';overviewHeading.before(overview);
-  overview.append(overviewHeading,metrics,summary,systemHeading,systemCards);
+  overviewHeading.textContent='Inventory';
+  overview.append(summary,overviewHeading,metrics,systemHeading,systemCards);
 
   const relay=document.createElement('section');relay.id='relay-health-panel';relay.className='capability-static';
-  relayHeading.firstChild.nodeValue='Relay health ';relayHeading.insertAdjacentHTML('beforeend','<span id="relay-capability-state" class="scope-tag">Loading...</span>');
+  relayHeading.firstChild.nodeValue='Relay health ';
+  document.getElementById('relay-diagnostics').querySelector('summary').after(document.getElementById('relay-waiting-guidance'));
+  relayHeading.insertAdjacentHTML('beforeend','<span id="relay-capability-state" class="scope-tag">Loading…</span><button class="btn" type="button" onclick="switchView(\'relay\')">View messages →</button>');
   relayHeading.before(relay);relay.append(relayHeading,relayCard);
 
   const history=document.createElement('section');history.id='session-history-panel';history.className='capability-static';
-  const historyHeading=document.createElement('div');historyHeading.className='section-title';historyHeading.innerHTML='Session History <span class="scope-tag">original recorded work</span><span id="session-capability-state" class="scope-tag">Loading...</span>';
-  const historyIntro=document.createElement('p');historyIntro.className='source-intro';historyIntro.innerHTML='<strong>SourceItems are the original prompts, responses, tool results, and notes Pallium recorded.</strong> Browse recent work, then narrow with words or provenance.';
-  history.append(historyHeading,historyIntro);
+  const historyHeading=document.createElement('div');historyHeading.className='section-title';historyHeading.innerHTML='Session History <span id="session-capability-state" class="scope-tag">Loading…</span>';
+  const historyIntro=document.createElement('p');historyIntro.className='source-intro';historyIntro.textContent='SourceItems are the original prompts, responses, tool results, and notes Pallium recorded.';
+  history.append(historyHeading);
   const browser=document.createElement('details');browser.id='source-browser-panel';browser.className='capability';browser.open=false;browser.innerHTML='<summary>Browse or search recorded history</summary><div class="capability-body"></div>';
-  history.append(browser);setupSourceBrowser(browser.lastElementChild);
+  history.append(browser);browser.lastElementChild.append(historyIntro);setupSourceBrowser(browser.lastElementChild);
 
   const derived=document.createElement('details');derived.id='derived-memory-panel';derived.className='capability';derived.open=false;
   derived.innerHTML='<summary>Derived Memory — optional summaries and stored memory objects <span id="derived-capability-summary" class="scope-tag">Loading...</span></summary><div class="capability-body"></div>';
   const derivedBody=derived.lastElementChild;derivedBody.append(Object.assign(document.createElement('p'),{id:'derived-capability-state',className:'relay-note',textContent:'Checking Derived Memory state...'}));
-  [queryHeading,queryCards,memoryHeading,memoryPanel,debugHeading,debugCards].filter(Boolean).forEach(node=>derivedBody.append(node));
+  const activity=document.getElementById('query-activity'), memories=document.getElementById('memory-browser'), debug=document.getElementById('query-debug');
+  derivedBody.append(activity,memories,debug);
+  browser.ontoggle=debug.ontoggle=event=>{if(event.target.open)loadScopes()};
+  memories.ontoggle=()=>{if(memories.open){fetchContainers();reloadMemories()}};
+  activity.ontoggle=async()=>{
+    if(!activity.open||activity.hasAttribute('aria-busy'))return;
+    activity.setAttribute('aria-busy','true');
+    const status=document.getElementById('query-activity-status');
+    status.textContent='';
+    try {
+      for(const read of [fetchMetricsTotals,fetchHourlyQuery,fetchFeedbackStats,fetchSkipReasonStats]){
+        if(!activity.open||!derived.open||!operationsVisible()){
+          activity.open=false;
+          break;
+        }
+        if(await read()===false){
+          status.textContent='Query activity incomplete. Values may be stale. Reopen to retry.';
+          break;
+        }
+      }
+    } finally { activity.removeAttribute('aria-busy') }
+  };
 
   const evaluation=document.getElementById('view-how-it-helps');
   if(DASHBOARD_ROI_ENABLED&&evaluation){evaluation.prepend(lookupHeading,lookupCard)}else{lookupHeading?.remove();lookupCard?.remove();evaluation?.remove()}
   overview.after(relay,history,derived);
+}
+let scopeReads;
+function loadScopes(){
+  if(!scopeReads)scopeReads=Promise.all([fetchContainers(),fetchActors()]).finally(()=>{scopeReads=null});
 }
 function scoped(id){return(document.getElementById(id)||{}).value||''}function esc(s){return escapeHtml(s)}
 function refreshScopes(){const list=document.getElementById('source-container-options'),actor=document.getElementById('source-actor');if(!list||!actor)return;const selected=actor.value,containers=(_sourceFacets.containers||[]).length?_sourceFacets.containers:_containers.map(container_ref=>({container_ref})),actors=(_sourceFacets.actors||[]).length?_sourceFacets.actors:_actors.map(actor_ref=>({actor_ref}));list.innerHTML=containers.map(row=>'<option value="'+esc(row.container_ref)+'" label="'+esc(row.source_count==null?shortContainer(row.container_ref):shortContainer(row.container_ref))+'"></option>').join('');actor.innerHTML='<option value="">All owners</option>'+actors.map(row=>'<option value="'+esc(row.actor_ref)+'">'+esc(row.actor_ref)+(row.source_count==null?'':' · '+fmtNum(row.source_count))+'</option>').join('');actor.value=selected}
@@ -2711,22 +3034,140 @@ function setupSourceBrowser(parent){
   x.innerHTML='<p class="source-intro"><strong>Browse the original work Pallium recorded.</strong> Type to narrow the workspace list. Choose the data scope, then optionally search its content.</p><div class="source-controls"><label>Workspace<input id="source-container" type="search" list="source-container-options" placeholder="Type or choose workspace" autocomplete="off"><datalist id="source-container-options"></datalist></label><label>Owner (optional)<select id="source-actor"><option value="">All owners</option></select></label><label>Words or phrase<input id="source-query" type="search" placeholder="Decision, error, file, prompt..." autocomplete="off"></label><button id="source-load" class="btn primary" type="button">Browse history</button></div><details class="source-advanced"><summary>Advanced filters</summary><div class="source-controls"><label>Thread<input id="source-thread" placeholder="Exact thread ID"></label><label>Source type<input id="source-type" placeholder="e.g. user_prompt"></label><label>Role<input id="source-role" placeholder="e.g. user"></label><label>Agent<input id="source-agent" placeholder="Exact agent ID"></label></div></details><div id="source-status" class="source-status" role="status">Choose a workspace to browse across all owners.</div><div class="source-results-grid"><div class="source-master-pane"><div class="table-scroll source-list-scroll"><table class="mem-table source-table"><thead><tr><th>Recorded</th><th>Kind</th><th>Thread</th><th>Recorded work</th></tr></thead><tbody id="source-rows"><tr><td colspan="4">Browse to load Session History.</td></tr></tbody></table></div><div class="pagination"><span id="source-page" class="pagination-info"></span><span><button id="source-prev" class="btn" type="button">← Prev</button><button id="source-next" class="btn" type="button">Next →</button></span></div></div><div class="source-divider" role="separator" aria-label="Resize history list and detail" aria-orientation="vertical" aria-valuemin="360" tabindex="0"></div><aside id="source-detail" class="source-detail source-detail-pane" aria-live="polite"><p class="source-status">Select recorded work to inspect its stored content and provenance.</p></aside></div>';
   parent.append(x);fetchSourceFacets();setupSourceDivider(x.querySelector('.source-results-grid'));
   x.querySelector('#source-load').onclick=()=>{_sourceOffset=0;fetchSources()};x.querySelector('#source-query').onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();_sourceOffset=0;fetchSources()}};x.querySelector('#source-actor').onchange=()=>{_sourceOffset=0;fetchSources()};
-  let facetTimer=null;x.querySelector('#source-container').oninput=()=>{_sourceGeneration++;clearSourceSelection();clearTimeout(facetTimer);facetTimer=setTimeout(fetchSourceFacets,250)};x.querySelector('#source-container').onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();_sourceOffset=0;fetchSources()}};
+  x.querySelector('#source-prev').disabled=x.querySelector('#source-next').disabled=true;
+  x.querySelectorAll('input').forEach(input=>{
+    input.oninput=()=>{
+      _sourceGeneration++;
+      _sourceOffset=0;
+      resetSourceResults(scoped('source-container')?'Filters changed. Choose Browse history or press Enter.':'Choose a workspace to browse history.');
+    };
+    input.onkeydown=x.querySelector('#source-query').onkeydown;
+  });
   x.querySelector('#source-prev').onclick=()=>{_sourceOffset=Math.max(0,_sourceOffset-_sourcePage);fetchSources()};x.querySelector('#source-next').onclick=()=>{_sourceOffset+=_sourcePage;fetchSources()};
 }
 function sourcePreview(x){return String(x.content||x.display_text||x.summary||x.content_preview||'Open detail').replace(/\s+/g,' ').slice(0,240)}
-function sourceScopeSnapshot(){const p=sourceParams();return p?p.toString():''}function clearSourceSelection(){_sourceSelected=null;_sourceSelectedScope=null;_sourceDetailGeneration++;const el=document.getElementById('source-detail');if(el)el.innerHTML='<p class="source-status">Select recorded work to inspect its stored content and provenance.</p>'}async function fetchSources(){const p=sourceParams(),rows=document.getElementById('source-rows'),st=document.getElementById('source-status'),request=++_sourceGeneration,scope=p?p.toString():'',actor=scoped('source-actor');clearSourceSelection();if(!p){st.textContent='Choose a workspace before browsing history.';return}rows.innerHTML='<tr><td colspan="4">Loading source items…</td></tr>';try{const r=await fetch('/dashboard/api/sources?'+p);if(!r.ok)throw Error('Source list returned '+r.status);const d=await r.json();if(request!==_sourceGeneration||scope!==sourceScopeSnapshot())return;const a=d.items||d.sources||[],total=d.total??d.count;rows.innerHTML=a.length?a.map(x=>'<tr><td>'+esc(formatDate(x.effective_at||x.occurred_at||x.created_at))+'</td><td>'+esc(x.source_type||x.type||'—')+'</td><td title="'+esc(x.thread_ref||x.session_ref||'—')+'">'+esc(x.thread_ref||x.session_ref||'—')+'</td><td><button type="button" data-source="'+esc(x.id||x.source_item_id)+'">'+esc(sourcePreview(x))+'</button></td></tr>').join(''):'<tr><td colspan="4">No recorded work matches these filters.</td></tr>';rows.querySelectorAll('[data-source]').forEach(b=>b.onclick=()=>sourceDetail(b.dataset.source));document.getElementById('source-prev').disabled=!_sourceOffset;document.getElementById('source-next').disabled=a.length<_sourcePage||(total!=null&&_sourceOffset+a.length>=total);document.getElementById('source-page').textContent=total==null?'Loaded '+(_sourceOffset+a.length):(_sourceOffset+1)+'–'+(_sourceOffset+a.length)+' of '+total;st.textContent=actor?'Showing newest recorded work for '+actor+'.':'Showing newest recorded work across all owners.'}catch(e){if(request!==_sourceGeneration||scope!==sourceScopeSnapshot())return;rows.innerHTML='<tr><td colspan="4" style="color:var(--red)">'+esc(e.message)+'</td></tr>';st.textContent='Source list error; change filters or retry.'}}
-async function sourceDetail(id){const p=sourceParams(),el=document.getElementById('source-detail');if(!p)return;const request=++_sourceDetailGeneration,scope=p.toString();el.textContent='Loading detail…';try{const r=await fetch('/dashboard/api/sources/'+encodeURIComponent(id)+'?'+p);if(!r.ok)throw Error(r.status===404?'Unavailable, forgotten, deleted, or outside the active scope.':'Detail returned '+r.status);const d=await r.json();if(request!==_sourceDetailGeneration||scope!==sourceScopeSnapshot())return;const x=d.source||d,text=x.content||x.display_text||x.summary||x.redacted_content||'',meta=[['Source type',x.source_type],['Source ID',x.source_id],['Owner',x.actor_ref],['Agent',x.agent_ref],['Role',x.role],['Workspace',x.container_ref],['Thread',x.thread_ref],['Occurred',x.occurred_at],['Created',x.created_at],['Artifact',x.artifact_kind],['Visibility',x.visibility],['Processing',x.processing_status]].filter(([,v])=>v!=null&&v!=='').map(([k,v])=>'<div><label>'+esc(k)+'</label>'+esc(v)+'</div>').join('');_sourceSelected=id;_sourceSelectedScope={container_ref:x.container_ref,actor_ref:x.actor_ref};el.innerHTML='<div class="detail-meta"><b>SourceItem</b> '+esc(x.id||id)+'</div><pre class="payload-pre">'+esc(typeof text==='string'?text:JSON.stringify(text,null,2))+'</pre>'+(meta?'<div class="relay-detail-grid">'+meta+'</div>':'')+(x.metadata?'<details class="payload-details"><summary>Redacted metadata</summary><pre class="payload-pre">'+esc(JSON.stringify(x.metadata,null,2))+'</pre></details>':'')+'<button id="source-context" class="btn" type="button">Load surrounding context</button><div id="source-context-result" class="source-status"></div>';document.getElementById('source-context').onclick=()=>sourceContext(id)}catch(e){if(request!==_sourceDetailGeneration||scope!==sourceScopeSnapshot())return;el.innerHTML='<span class="evidence-error">'+esc(e.message)+'</span>'}}
-async function sourceContext(id){const el=document.getElementById('source-context-result'),scope=_sourceSelectedScope,request=_sourceDetailGeneration,activeScope=sourceScopeSnapshot();if(!scope)return;const q=new URLSearchParams({container_ref:scope.container_ref||'',query_visibility:'private',before:'4',after:'4',max_chars:'6000'});if(scope.actor_ref)q.set('query_actor_ref',scope.actor_ref);el.textContent='Loading bounded context…';try{const r=await fetch('/source/'+encodeURIComponent(id)+'/context?'+q);if(!r.ok)throw Error(r.status===404?'Context unavailable (deleted, forgotten, or out of scope).':'Context returned '+r.status);const d=await r.json();if(request!==_sourceDetailGeneration||_sourceSelected!==id||activeScope!==sourceScopeSnapshot())return;el.innerHTML='<pre class="payload-pre">'+esc(JSON.stringify(d.items||d.context||d,null,2))+'</pre>'}catch(e){if(request!==_sourceDetailGeneration||_sourceSelected!==id||activeScope!==sourceScopeSnapshot())return;el.textContent=e.message;el.className='evidence-error'}}
+function sourceScopeSnapshot(){return sourceParams()?.toString()||''}
+function resetSourceResults(note){
+  _sourceSelected=null;
+  _sourceSelectedScope=null;
+  _sourceDetailGeneration++;
+  document.getElementById('source-detail').innerHTML='<p class="source-status">Select a result to read it and see the surrounding conversation.</p>';
+  document.getElementById('source-status').textContent=note;
+  document.getElementById('source-rows').innerHTML='';
+  document.getElementById('source-page').textContent='';
+  document.getElementById('source-prev').disabled=document.getElementById('source-next').disabled=true;
+}
+async function fetchSources(){
+  const p=sourceParams(),request=++_sourceGeneration,actor=scoped('source-actor');
+  resetSourceResults(p?'Loading history…':'Choose a workspace before browsing history.');
+  if(!p)return;
+  const current=()=>request===_sourceGeneration&&p.toString()===sourceScopeSnapshot();
+  const rows=document.getElementById('source-rows'),st=document.getElementById('source-status');
+  try{
+    const r=await dashboardRead('/dashboard/api/sources?'+p);
+    if(!r.ok)throw Error('Source list returned '+r.status);
+    const d=await r.json();
+    if(!current())return;
+    const items=d.items||d.sources||[],total=d.total??d.count,end=_sourceOffset+items.length;
+    rows.innerHTML=items.length?items.map(x=>{
+      const thread=esc(x.thread_ref||x.session_ref||'—');
+      return '<tr><td>'+esc(formatDate(x.effective_at||x.occurred_at||x.created_at))+'</td><td>'+esc(x.role||x.source_type||x.type||'—')+'</td>'+
+        '<td title="'+thread+'">'+thread+'</td><td><button type="button" aria-pressed="false" data-source="'+esc(x.id||x.source_item_id)+'">'+esc(sourcePreview(x))+'</button></td></tr>';
+    }).join(''):'<tr><td colspan="4">No recorded work matches these filters.</td></tr>';
+    const buttons=rows.querySelectorAll('[data-source]');
+    buttons.forEach(button=>button.onclick=()=>{
+      buttons.forEach(row=>row.setAttribute('aria-pressed',String(row===button)));
+      sourceDetail(button.dataset.source);
+      const detail=document.getElementById('source-detail');
+      detail.scrollTop=0;
+      if(matchMedia('(max-width:980px)').matches){detail.tabIndex=-1;detail.focus();detail.scrollIntoView({block:'start'})}
+    });
+    document.getElementById('source-prev').disabled=!_sourceOffset;
+    document.getElementById('source-next').disabled=items.length<_sourcePage||(total!=null&&end>=total);
+    document.getElementById('source-page').textContent=!items.length?(_sourceOffset?'No more results':'0 results'):
+      (_sourceOffset+1)+'–'+end+(total==null?'':' of '+total);
+    st.textContent=(items.length?'Newest first':'No results')+(actor?' for '+actor+'.':' across all owners.');
+  }catch(e){
+    if(current())st.textContent=e.message+'. Choose Browse history to retry.';
+  }
+}
+async function sourceDetail(id){
+  const p=sourceParams(),el=document.getElementById('source-detail');
+  if(!p)return;
+  const request=++_sourceDetailGeneration,current=()=>request===_sourceDetailGeneration&&p.toString()===sourceScopeSnapshot();
+  el.textContent='Loading detail…';
+  try{
+    const r=await dashboardRead('/dashboard/api/sources/'+encodeURIComponent(id)+'?'+p);
+    if(!r.ok)throw Error(r.status===404?'Unavailable, forgotten, deleted, or outside the active scope.':'Detail returned '+r.status);
+    const d=await r.json();
+    if(!current())return;
+    const x=d.source||d,text=x.content||x.display_text||x.summary||x.redacted_content||'';
+    const meta=[['Record ID',x.id||id],['Source type',x.source_type],['Source ID',x.source_id],['Owner',x.actor_ref],['Agent',x.agent_ref],
+      ['Role',x.role],['Workspace',x.container_ref],['Thread',x.thread_ref],['Occurred',x.occurred_at],['Created',x.created_at],
+      ['Artifact',x.artifact_kind],['Visibility',x.visibility],['Processing',x.processing_status]]
+      .filter(([,v])=>v!=null&&v!=='').map(([k,v])=>'<div><label>'+esc(k)+'</label>'+esc(v)+'</div>').join('');
+    _sourceSelected=id;
+    _sourceSelectedScope={container_ref:x.container_ref,actor_ref:x.actor_ref};
+    el.innerHTML='<strong>'+esc(x.role||x.source_type||'Record')+' · '+esc(formatDate(x.effective_at||x.occurred_at||x.created_at))+'</strong>'+
+      '<div class="message-body">'+esc(typeof text==='string'?text:JSON.stringify(text,null,2))+'</div>'+
+      '<button id="source-context" class="btn" type="button">Show surrounding messages</button><div id="source-context-result" class="source-status"></div>'+
+      '<details><summary>Record details</summary><div class="relay-detail-grid">'+meta+'</div></details>'+
+      (x.metadata?'<details class="payload-details"><summary>Redacted metadata</summary><pre class="payload-pre">'+esc(JSON.stringify(x.metadata,null,2))+'</pre></details>':'');
+    document.getElementById('source-context').onclick=()=>sourceContext(id);
+  }catch(e){if(current())el.innerHTML='<span class="evidence-error">'+esc(e.message)+'</span>'}
+}
+async function sourceContext(id){
+  const el=document.getElementById('source-context-result'),button=document.getElementById('source-context'),scope=_sourceSelectedScope;
+  if(!scope)return;
+  const request=_sourceDetailGeneration,activeScope=sourceScopeSnapshot();
+  const current=()=>request===_sourceDetailGeneration&&_sourceSelected===id&&activeScope===sourceScopeSnapshot();
+  const q=new URLSearchParams({container_ref:scope.container_ref||'',query_visibility:'private',before:'4',after:'4',max_chars:'6000'});
+  if(scope.actor_ref)q.set('query_actor_ref',scope.actor_ref);
+  button.disabled=true;
+  el.className='source-status';
+  el.textContent='Loading surrounding messages…';
+  try{
+    const r=await fetch('/source/'+encodeURIComponent(id)+'/context?'+q);
+    if(!r.ok)throw Error(r.status===404?'Context unavailable (deleted, forgotten, or out of scope).':'Context returned '+r.status);
+    const d=await r.json();
+    if(!current())return;
+    const items=d.items||d.context||[];
+    el.innerHTML=(items.some(x=>!x.is_anchor)?'Oldest first · up to four messages on each side.':'No surrounding messages available.')+
+      items.map(x=>'<div class="history-turn'+(x.is_anchor?' anchor':'')+'"><strong>'+(x.is_anchor?'Selected · ':'')+
+        esc(x.role||x.source_type)+' · '+esc(formatDate(x.occurred_at||x.recorded_at))+'</strong>'+esc(x.content)+'</div>').join('')+
+      (d.next_source_item_id?'<p>More messages follow this excerpt.</p>':'')+
+      '<details><summary>Context details</summary><pre class="payload-pre">'+esc(JSON.stringify(items,null,2))+'</pre></details>';
+    button.textContent='Hide surrounding messages';
+    button.onclick=()=>{
+      el.hidden=!el.hidden;
+      button.textContent=el.hidden?'Show surrounding messages':'Hide surrounding messages';
+    };
+  }catch(e){if(current()){el.textContent=e.message;el.className='evidence-error'}}
+  finally{button.disabled=false}
+}
 function relayLifecycle(){const value=scoped('relay-lifecycle-filter');return value==='all'?'':(value||'recent')}
-function relayScopeSnapshot(){return JSON.stringify([scoped('relay-container-filter'),scoped('relay-runtime-filter'),scoped('relay-state-filter'),relayLifecycle()])}function resetRelaySelection(){_relay.selected=null;_relay.pair=null;_relay.message=null}
+function relayScopeSnapshot(){return JSON.stringify([scoped('relay-container-filter'),scoped('relay-runtime-filter'),scoped('relay-state-filter')])}
+function resetRelaySelection(){_relay.selected=null;_relay.pair=null;_relay.message=null}
 function resetRelayData(note){
+  _relay.mapCenter=null;
+  _relay.fullMap=false;
+  document.querySelector('.relay-map-pane').classList.remove('by-session','pairs');
+  document.getElementById('relay-map-center').textContent='';
+  document.getElementById('relay-network').hidden=true;
   resetRelaySelection();_relay.traces={};_relay.endpointSessions={};_relay.sessions=[];_relay.sessionOffset=0;_relay.sessionTotal=null;_relay.messages=[];_relay.next=null;_relay.until=null;_relay.showAllSessions=false;_relay.zoom=1;_relay.panX=0;_relay.panY=0;_relay.nodePositions={};_relay.movedNodes=new Set();_relay.mapFitPending=true;_relay.sessionLoadKey=null;_relay.messageLoadKey=null;
+  document.getElementById('relay-snapshot').textContent='';
   document.getElementById('relay-window-note').textContent=note||'Loading Relay activity…';
   document.getElementById('relay-sessions').textContent='Loading sessions…';
+  document.getElementById('relay-directory-error').hidden=true;
   document.getElementById('relay-map').textContent='Loading messages…';
-  document.getElementById('relay-messages').textContent='';
-  document.getElementById('relay-message-detail').innerHTML='<p class="relay-note">Select a message to inspect delivery detail.</p>';
+  document.getElementById('relay-connections').textContent='';
+  _relay.preferList=null;
+  document.getElementById('relay-messages').textContent='Loading messages…';
+  document.getElementById('relay-count').textContent='';
+  document.getElementById('relay-selection').textContent='';
+  document.getElementById('relay-message-detail').textContent='';
+  document.getElementById('relay-clear').disabled=true;
+  for(const id of ['relay-more','relay-sessions-more','relay-directory'])document.getElementById(id).hidden=true;
   document.getElementById('relay-session-detail').innerHTML=''
 }
 function relaySessionParams(offset=_relay.sessionOffset){
@@ -2736,13 +3177,17 @@ function relaySessionParams(offset=_relay.sessionOffset){
   return params
 }
 function relayMessageParams(next){
-  const params=new URLSearchParams({limit:100});
+  const params=new URLSearchParams({limit:25});
   [['runtime','relay-runtime-filter'],['container_ref','relay-container-filter'],['delivery_state','relay-state-filter']].forEach(([key,id])=>{if(scoped(id))params.set(key,scoped(id))});
   if(_relay.until)params.set('until',_relay.until);
   if(next){params.set('before_created_at',next.created_at);params.set('before_id',next.id)}
   return params
 }
-async function relayJson(url){const response=await fetch(url);if(!response.ok)throw Error('Relay read returned '+response.status);return response.json()}
+async function relayJson(url){
+  const response=await (url.startsWith('/dashboard/api/')?dashboardRead(url):fetch(url));
+  if(!response.ok)throw Error('Relay read returned '+response.status);
+  return response.json()
+}
 function rememberRelayEndpoints(data){for(const session of data.endpoint_sessions||[]){const id=rf(session,['id','endpoint_id'],'');if(id)_relay.endpointSessions[id]=session}for(const message of data.messages||data.items||[]){const from=rid(message,'from');if(from!=='unknown'&&!_relay.endpointSessions[from])_relay.endpointSessions[from]={id:from,runtime:rf(message,['sender_runtime'],'runtime unknown'),session_ref:rf(message,['sender_session_ref'],from),container_ref:rf(message,['container_ref'],'container unknown'),lifecycle:'historical',destination_health:null,_snapshot:true};for(const delivery of message.deliveries||[]){const to=rf(delivery,['recipient_endpoint_id'],'unknown');if(to!=='unknown'&&!_relay.endpointSessions[to])_relay.endpointSessions[to]={id:to,runtime:rf(delivery,['recipient_runtime'],'runtime unknown'),session_ref:rf(delivery,['recipient_session_ref'],to),container_ref:rf(delivery,['recipient_container_ref'],'container unknown'),lifecycle:'historical',destination_health:null,_snapshot:true}}}}
 function relayContainerLabel(row,rows){
   const ref=String(row.container_ref||'unknown'),short=shortContainer(ref),duplicate=rows.filter(item=>shortContainer(item.container_ref)===short).length>1;
@@ -2752,20 +3197,104 @@ function relayFacets(data){
   const select=document.getElementById('relay-container-filter'),selected=select.value,rows=data.containers||[];
   let options=rows.map(row=>'<option value="'+esc(row.container_ref)+'">'+esc(relayContainerLabel(row,rows))+'</option>').join('');
   if(selected&&!rows.some(row=>row.container_ref===selected))options='<option value="'+esc(selected)+'">Current · '+esc(shortContainer(selected))+'</option>'+options;
-  select.innerHTML='<option value="">All ranked containers</option>'+options;select.value=selected;_relay.containers=rows;
-  const help=document.querySelector('.relay-scope-help');if(help)help.textContent='Containers are ranked by active sessions, then recent activity.'+(data.has_more?' Search to reach additional containers.':'')
+  select.innerHTML='<option value="">All workspaces</option>'+options;select.value=selected;_relay.containers=rows;
+  const help=document.querySelector('.relay-scope-help');
+  if(help)help.textContent=scoped('relay-container-search')?(rows.length?'Choose a workspace to apply your search.':'No matching workspace options. Clear the search to see all options.'):data.has_more?'Search to find more workspaces.':''
 }
-async function fetchRelayFacets(){const request=++_relay.facetGeneration,scope=relayScopeSnapshot(),params=new URLSearchParams({limit:'100',offset:'0'}),search=scoped('relay-container-search');if(search)params.set('container_search',search);try{const data=await relayJson('/dashboard/api/relay/overview?'+params);if(request!==_relay.facetGeneration||scope!==relayScopeSnapshot()||search!==scoped('relay-container-search'))return;relayFacets(data)}catch(error){if(request===_relay.facetGeneration&&scope===relayScopeSnapshot()&&search===scoped('relay-container-search'))document.getElementById('relay-window-note').textContent='Container search failed; retry or clear the search.'}}
-function relayScopeChanged(){_relay.facetGeneration++;_relay.sessionLoadKey=null;_relay.messageLoadKey=null;clearRelayWorkRefLookup(false);const generation=++_relay.generation;resetRelayData('Loading Relay activity…');fetchRelay(true,generation)}
+async function fetchRelayFacets(){
+  if(document.hidden || _currentDashboardView!=='relay' || document.getElementById('relay-filters-toggle').getAttribute('aria-expanded')!=='true')return;
+  const request=++_relay.facetGeneration,search=scoped('relay-container-search');
+  const params=new URLSearchParams({limit:'100',offset:'0',include_summary:'false'});
+  if(search)params.set('container_search',search);
+  const help=document.querySelector('.relay-scope-help');
+  help.textContent='Loading workspaces…';
+  try{
+    const data=await relayJson('/dashboard/api/relay/overview?'+params);
+    if(request===_relay.facetGeneration&&search===scoped('relay-container-search'))relayFacets(data);
+  }catch(error){
+    if(request===_relay.facetGeneration)help.textContent='Workspace search failed. Reopen filters to retry.';
+  }
+}
+function relayScopeChanged(){
+  clearRelayWorkRefLookup(false);
+  if(window.location.hash.startsWith('#relay?'))history.replaceState(null,'','#relay');
+  fetchRelay(true)
+}
+function resetRelayFilters(state=''){
+  for(const id of ['relay-container-filter','relay-container-search','relay-runtime-filter','relay-session-search'])document.getElementById(id).value='';
+  document.getElementById('relay-lifecycle-filter').value='recent';
+  document.getElementById('relay-state-filter').value=state;
+  _relay.showAllSessions=false;
+  clearRelayWorkRefLookup(true)
+}
 function setupRelay(){
-  ['relay-container-filter','relay-runtime-filter','relay-lifecycle-filter','relay-state-filter'].forEach(id=>document.getElementById(id).onchange=relayScopeChanged);
-  let searchTimer=null;document.getElementById('relay-container-search').oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(fetchRelayFacets,250)};
-  document.getElementById('relay-session-search').oninput=()=>{if(scoped('relay-session-search'))_relay.showAllSessions=true;renderRelay()};
-  document.getElementById('relay-session-discovery').onclick=()=>{_relay.showAllSessions=!_relay.showAllSessions;renderRelay()};
+  const filters=document.getElementById('relay-filters-toggle');
+  let searchTimer;
+  filters.onclick=()=>{
+    clearTimeout(searchTimer);
+    const open=document.getElementById('relay-filter-bar').classList.toggle('show-filters');
+    filters.setAttribute('aria-expanded',String(open));
+    if(open)fetchRelayFacets()
+  };
+  ['relay-container-filter','relay-runtime-filter','relay-state-filter'].forEach(id=>document.getElementById(id).onchange=relayScopeChanged);
+  document.getElementById('relay-lifecycle-filter').onchange=()=>{
+    const selected=_relay.selected&&rsession(_relay.selected);
+    if(selected)_relay.endpointSessions[_relay.selected]=selected;
+    _relay.sessions=[];_relay.sessionOffset=0;_relay.sessionTotal=null;_relay.sessionLoadKey=null;
+    document.getElementById('relay-reset').hidden=relayLifecycle()==='recent'&&!['relay-container-filter','relay-runtime-filter','relay-state-filter'].some(id=>scoped(id));
+    renderRelaySessions();
+    loadMoreRelaySessions();
+  };
+  document.getElementById('relay-reset').onclick=()=>{
+    const searched=scoped('relay-container-search');
+    clearTimeout(searchTimer);resetRelayFilters();relayScopeChanged();
+    if(searched)fetchRelayFacets();
+  };
+  document.getElementById('relay-container-search').oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(fetchRelayFacets,350)};
+  document.getElementById('relay-session-search').oninput=renderRelaySessions;
+  document.getElementById('relay-session-discovery').onclick=()=>{
+    _relay.showAllSessions=!_relay.showAllSessions;
+    renderRelaySessions();
+    if(_relay.showAllSessions && _relay.sessionTotal==null)loadMoreRelaySessions();
+  };
   document.getElementById('relay-work-ref-find').onsubmit=findRelayWorkRefParticipants;
   document.getElementById('relay-work-ref-clear').onclick=()=>clearRelayWorkRefLookup(true);
-  document.getElementById('relay-clear').onclick=()=>{resetRelaySelection();renderRelay()};
-  document.getElementById('relay-zoom-out').onclick=()=>zoomRelay(.8);document.getElementById('relay-zoom-in').onclick=()=>zoomRelay(1.25);document.getElementById('relay-zoom-fit').onclick=()=>zoomRelay(1,true);
+  document.getElementById('relay-clear').onclick=()=>{
+    if(window.location.hash.startsWith('#relay?'))history.replaceState(null,'','#relay');
+    resetRelaySelection();renderRelay()
+  };
+  const expand=document.getElementById('relay-expand');
+  document.getElementById('relay-pairs').onclick=()=>{
+    _relay.preferList=!document.querySelector('.relay-map-pane').classList.contains('pairs');
+    _relay.fullMap=false;
+    renderMap(_relay.messages);
+  };
+  document.getElementById('relay-network').onclick=()=>{
+    _relay.fullMap=!_relay.fullMap;
+    renderMap(_relay.messages);
+  };
+  document.getElementById('relay-map-center').onchange=event=>{
+    _relay.mapCenter=event.target.value;
+    renderMap(_relay.messages);
+    document.getElementById('relay-connections').scrollTop=0;
+    scheduleRefresh();
+  };
+  matchMedia('(max-width:760px)').addEventListener('change',()=>{
+    if(_relay.messages.length)renderMap(_relay.messages);
+  });
+  expand.onclick=()=>{
+    const expanded=document.getElementById('relay-workspace').classList.toggle('expanded');
+    expand.textContent=expanded?'Collapse':'Expand';
+    expand.setAttribute('aria-pressed',String(expanded));
+    _relay.preferList=null;
+    _relay.fullMap=false;
+    renderMap(_relay.messages);
+    document.querySelector('.relay-map-pane').scrollIntoView({block:'start'})
+  };
+  new ResizeObserver(()=>{if(document.querySelector('#relay-map svg')?.clientWidth)zoomRelay(1,true)}).observe(document.getElementById('relay-map-wrap'));
+  document.getElementById('relay-zoom-out').onclick=()=>zoomRelay(.8);
+  document.getElementById('relay-zoom-in').onclick=()=>zoomRelay(1.25);
+  document.getElementById('relay-zoom-fit').onclick=()=>zoomRelay(1,true,false,0);
   const mapWrap=document.getElementById('relay-map-wrap');let panStart=null;mapWrap.onpointerdown=event=>{if(event.target.closest('[data-rnode],[data-rfrom]'))return;panStart={x:event.clientX,y:event.clientY,px:_relay.panX,py:_relay.panY};mapWrap.classList.add('is-panning');mapWrap.setPointerCapture?.(event.pointerId)};mapWrap.onpointermove=event=>{if(!panStart)return;_relay.panX=panStart.px+event.clientX-panStart.x;_relay.panY=panStart.py+event.clientY-panStart.y;document.getElementById('relay-map').style.transform='translate('+_relay.panX+'px,'+_relay.panY+'px)'};mapWrap.onpointerup=()=>{panStart=null;mapWrap.classList.remove('is-panning')};mapWrap.onpointercancel=mapWrap.onpointerup;
 }
 function relayDeepLinkId(rawHash){
@@ -2786,39 +3315,110 @@ async function resolveRelayDeepLink(rawHash,generation,scope){
   }catch(error){if(rawHash===window.location.hash&&generation===_relay.generation&&scope===relayScopeSnapshot())status.textContent='Relay session lookup failed: '+error.message}
 }
 async function fetchRelay(reset=true,generation=null,deepHash=null){
-  const request=generation==null?++_relay.generation:generation;if(reset&&generation==null&&!deepHash)resetRelayData('Loading Relay activity…');
+  const automatic=!reset;
+  const request=automatic?_relay.generation:generation==null?++_relay.generation:generation;
+  const stale=()=>request!==_relay.generation||automatic&&(!autoEnabled('relay')||relayPauseReason());
+  const refresh=document.getElementById('relay-refresh'),directoryToggle=document.getElementById('relay-session-discovery');
+  if(automatic)_relay.autoBusy=true;
+  refresh.disabled=directoryToggle.disabled=document.getElementById('relay-lifecycle-filter').disabled=true;
+  if(reset&&generation==null&&!deepHash){
+    const directory=_relay.showAllSessions;
+    resetRelayData('Loading Relay activity…');
+    _relay.showAllSessions=directory
+  }
   document.getElementById('relay-filter-bar').hidden=false;document.getElementById('relay-workspace').hidden=false;
+  const activeFilters=['relay-container-filter','relay-runtime-filter','relay-state-filter'].map(scoped).filter(Boolean);
+  document.getElementById('relay-reset').hidden=!activeFilters.length&&scoped('relay-lifecycle-filter')==='recent';
+  document.getElementById('relay-filters-toggle').textContent=activeFilters.length?['Filters',...activeFilters].join(' · '):'Filters · workspace, sender, delivery';
   try{
-    const scope=relayScopeSnapshot(),facetRequest=++_relay.facetGeneration,overviewParams=new URLSearchParams({limit:'100',offset:'0'}),containerSearch=scoped('relay-container-search');if(containerSearch)overviewParams.set('container_search',containerSearch);
-    const [overview,sessions,messages]=await Promise.all([relayJson('/dashboard/api/relay/overview?'+overviewParams),relayJson('/dashboard/api/relay/sessions?'+relaySessionParams(0)),relayJson('/dashboard/api/relay/messages?'+relayMessageParams())]);
-    if(request!==_relay.generation||scope!==relayScopeSnapshot())return;
-    _relay.overview=overview;if(facetRequest===_relay.facetGeneration&&containerSearch===scoped('relay-container-search'))relayFacets(overview);
-    const preserved=deepHash&&_relay.selected?rsession(_relay.selected):null,pageSessions=sessions.sessions||sessions.items||[],loadedSessionCount=pageSessions.length;_relay.sessions=pageSessions;if(preserved&&!_relay.sessions.some(row=>rf(row,['endpoint_id','id','session_id'])===_relay.selected))_relay.sessions.push(preserved);_relay.sessionOffset=loadedSessionCount;_relay.sessionTotal=sessions.total??null;
-    _relay.messages=messages.messages||messages.items||[];rememberRelayEndpoints(messages);_relay.mapFitPending=true;_relay.next=messages.has_more&&messages.next_before_created_at&&messages.next_before_id?{created_at:messages.next_before_created_at,id:messages.next_before_id}:null;_relay.until=messages.until||messages.as_of||null;
-    document.getElementById('relay-window-note').textContent='Recorded Relay activity · '+fmtNum(_relay.sessionTotal||0)+' sessions · newest messages first.';renderRelay();const rawHash=deepHash||window.location.hash;if(rawHash.startsWith('#relay?'))resolveRelayDeepLink(rawHash,request,scope)
+    const scope=relayScopeSnapshot();
+    const params=relayMessageParams();
+    if(automatic)params.delete('until');
+    const messages=await relayJson('/dashboard/api/relay/messages?'+params);
+    if(stale()||scope!==relayScopeSnapshot())return;
+    // Message pages include the participants. Only directory browsing needs a separate read.
+    const items=messages.messages||messages.items||[];
+    const sessions=!automatic&&(_relay.showAllSessions||!items.length||deepHash)
+      ? await relayJson('/dashboard/api/relay/sessions?'+relaySessionParams(0)) : {};
+    if(stale()||scope!==relayScopeSnapshot())return;
+    if(automatic){
+      _relay.endpointSessions={};
+      _relay.traces={};
+      if(items.length)_relay.showAllSessions=false;
+    }
+    if(!automatic||items.length){
+      const preserved=deepHash&&_relay.selected?rsession(_relay.selected):null;
+      _relay.sessions=sessions.sessions||sessions.items||[];
+      _relay.sessionOffset=_relay.sessions.length;
+      _relay.sessionTotal=sessions.total??null;
+      if(preserved&&!_relay.sessions.some(row=>rf(row,['endpoint_id','id','session_id'])===_relay.selected))_relay.sessions.push(preserved);
+    }
+    _relay.messages=items;
+    _relay.messageTotal=messages.total;
+    _relay.firstPageSize=items.length;
+    rememberRelayEndpoints(messages);
+    _relay.mapFitPending=true;
+    _relay.next=messages.has_more&&messages.next_before_created_at&&messages.next_before_id?{created_at:messages.next_before_created_at,id:messages.next_before_id}:null;
+    _relay.until=messages.until||messages.as_of||null;
+    renderRelay();const rawHash=deepHash||window.location.hash;if(rawHash.startsWith('#relay?'))resolveRelayDeepLink(rawHash,request,scope)
   }catch(error){
-    if(request!==_relay.generation)return;document.getElementById('relay-window-note').textContent='Relay workspace unavailable: '+error.message;document.getElementById('relay-sessions').textContent='Could not load Relay sessions.';document.getElementById('relay-map').textContent='Could not load recorded communication.'
+    if(stale())return;
+    if(automatic){
+      const reason=error.deferred?error.message:'Auto-refresh failed.';
+      document.getElementById('relay-window-note').textContent=reason+(_relay.until?' Showing the previous snapshot.':' Refresh activity to retry.');
+      return;
+    }
+    document.getElementById('relay-window-note').textContent='Activity unavailable. Refresh activity to retry. '+error.message;
+    document.getElementById('relay-sessions').textContent='Could not load Relay sessions.';
+    document.getElementById('relay-messages').textContent='Could not load messages.';
+    document.getElementById('relay-map').textContent='Could not load recorded communication.'
+  }finally{
+    if(automatic)_relay.autoBusy=false;
+    if(request===_relay.generation)refresh.disabled=directoryToggle.disabled=document.getElementById('relay-lifecycle-filter').disabled=false;
+    if(automatic||request===_relay.generation)scheduleRefresh();
   }
 }async function loadMoreRelaySessions(){
   if((_relay.sessionTotal!=null&&_relay.sessionOffset>=_relay.sessionTotal)||_relay.sessionLoadKey)return;
-  const generation=_relay.generation,scope=relayScopeSnapshot(),offset=_relay.sessionOffset,key=generation+':'+offset+':'+scope;_relay.sessionLoadKey=key;
-  try{const data=await relayJson('/dashboard/api/relay/sessions?'+relaySessionParams(offset));if(generation!==_relay.generation||scope!==relayScopeSnapshot()||_relay.sessionLoadKey!==key)return;const ids=new Set(_relay.sessions.map(item=>rf(item,['endpoint_id','id','session_id'])));_relay.sessions.push(...(data.sessions||data.items||[]).filter(item=>!ids.has(rf(item,['endpoint_id','id','session_id']))));_relay.sessionOffset=offset+(data.sessions||data.items||[]).length;_relay.sessionTotal=data.total??_relay.sessionTotal;renderRelay()}
-  catch(error){if(generation===_relay.generation&&scope===relayScopeSnapshot())document.getElementById('relay-window-note').textContent='Could not load more sessions: '+error.message}
-  finally{if(_relay.sessionLoadKey===key)_relay.sessionLoadKey=null}
+  const generation=_relay.generation,offset=_relay.sessionOffset,key=Symbol();
+  const errorNote=document.getElementById('relay-directory-error');
+  _relay.sessionLoadKey=key;
+  const current=()=>generation===_relay.generation&&_relay.sessionLoadKey===key;
+  try{
+    const data=await relayJson('/dashboard/api/relay/sessions?'+relaySessionParams(offset));
+    if(!current())return;
+    const rows=data.sessions||data.items||[];
+    const ids=new Set(_relay.sessions.map(item=>rf(item,['endpoint_id','id','session_id'])));
+    _relay.sessions.push(...rows.filter(item=>!ids.has(rf(item,['endpoint_id','id','session_id']))));
+    _relay.sessionOffset=offset+rows.length;
+    _relay.sessionTotal=data.total??_relay.sessionTotal;
+    errorNote.hidden=true;
+    errorNote.textContent='';
+    renderRelaySessions();
+  }
+  catch(error){
+    if(current()){
+      errorNote.hidden=false;
+      if(!offset){
+        _relay.showAllSessions=false;renderRelaySessions();
+        errorNote.textContent='Directory unavailable. Browse the session directory to retry.';
+      }else errorNote.textContent='Could not load more sessions: '+error.message;
+    }
+  }
+  finally{if(_relay.sessionLoadKey===key){_relay.sessionLoadKey=null;scheduleRefresh()}}
 }
 async function loadMoreRelayMessages(){
   if(!_relay.next||_relay.messageLoadKey)return;
   const generation=_relay.generation,scope=relayScopeSnapshot(),next={..._relay.next},key=generation+':'+JSON.stringify(next)+':'+scope;_relay.messageLoadKey=key;
   try{const data=await relayJson('/dashboard/api/relay/messages?'+relayMessageParams(next));if(generation!==_relay.generation||scope!==relayScopeSnapshot()||_relay.messageLoadKey!==key)return;rememberRelayEndpoints(data);const ids=new Set(_relay.messages.map((item,index)=>rf(item,['id','message_id'],'message-'+index)));_relay.messages.push(...(data.messages||data.items||[]).filter((item,index)=>!ids.has(rf(item,['id','message_id'],'new-message-'+index))));_relay.mapFitPending=true;_relay.next=data.has_more&&data.next_before_created_at&&data.next_before_id?{created_at:data.next_before_created_at,id:data.next_before_id}:null;renderRelay()}
   catch(error){if(generation===_relay.generation&&scope===relayScopeSnapshot())document.getElementById('relay-window-note').textContent='Could not load more messages: '+error.message}
-  finally{if(_relay.messageLoadKey===key)_relay.messageLoadKey=null}
+  finally{if(_relay.messageLoadKey===key){_relay.messageLoadKey=null;scheduleRefresh()}}
 }
 function rf(value,names,fallback='unknown'){for(const name of names)if(value&&value[name]!=null&&value[name]!=='')return String(value[name]);return fallback}
 function rid(message,side){return rf(message,side==='from'?['sender_endpoint_id','from_endpoint_id','sender_id','from_session_id','source_endpoint_id']:['recipient_endpoint_id','to_endpoint_id','recipient_id','to_session_id','target_endpoint_id'])}
 function rshort(value,max=20){const text=String(value||'unknown');return text.length>max?text.slice(0,9)+'…'+text.slice(-8):text}
 function rsessionName(session){const explicit=rf(session,['alias','title'],'');return explicit||rf(session,['runtime'],'runtime')+':'+rshort(rf(session,['session_ref','session_id','id']))}
 function rsession(id){return _relay.sessions.find(item=>rf(item,['endpoint_id','id','session_id'])===id)||_relay.endpointSessions[id]}
-function rname(id){const session=rsession(id);if(session)return rsessionName(session);if(id==='unrouted')return'Unknown / unrouted';if(id==='unknown')return'Unknown / legacy endpoint';return'Recorded session · '+rshort(id)}
+function rname(id){const session=rsession(id);if(session)return _relay.participantNames?.get(id)??rsessionName(session);if(id==='unrouted')return'Unknown / unrouted';if(id==='unknown')return'Unknown / legacy endpoint';return'Recorded session · '+rshort(id)}
 function rcontainer(id){const session=rsession(id);return session?shortContainer(rf(session,['container_ref'],'workspace not recorded')):'workspace not recorded'}
 function rdeliveries(message){
   const from=rid(message,'from'),deliveries=Array.isArray(message.deliveries)?message.deliveries:[];
@@ -2837,20 +3437,57 @@ function relayConnectionSummaries(pairs){
   return[...connections.values()]
 }
 function relayLayout(ids,pairs){
-  const degree=new Map(ids.map(id=>[id,0]));for(const pair of pairs){degree.set(pair.from,(degree.get(pair.from)||0)+pair.count);degree.set(pair.to,(degree.get(pair.to)||0)+pair.count)}
-  const ordered=[...ids].sort((a,b)=>(degree.get(b)||0)-(degree.get(a)||0)||String(a).localeCompare(String(b))),positions={},n=ordered.length,columns=Math.min(6,Math.max(1,Math.ceil(Math.sqrt(n*1.6)))),rows=Math.max(1,Math.ceil(n/columns)),width=Math.max(760,columns*210+120),height=Math.max(430,rows*145+120),cx=width/2,cy=height/2;
+  // Keep connected sessions together and reverse every other row so neighbors stay close.
+  const neighbors=new Map(ids.map(id=>[id,[]]));
+  for(const {from,to} of pairs){neighbors.get(from).push(to);neighbors.get(to).push(from)}
+  const ordered=[],seen=new Set();
+  for(const first of ids){
+    const stack=[first];
+    while(stack.length){
+      const id=stack.pop();
+      if(seen.has(id))continue;
+      seen.add(id);
+      ordered.push(id);
+      for(const next of neighbors.get(id))if(!seen.has(next))stack.push(next);
+    }
+  }
+  const positions={},n=ordered.length,columns=Math.min(6,Math.max(1,Math.round(Math.sqrt(n*1.4)))),rows=Math.max(1,Math.ceil(n/columns)),width=columns*234-48,height=rows*144-36,cx=width/2,cy=height/2;
   if(n===1)positions[ordered[0]]={x:cx,y:cy};
-  else ordered.forEach((id,index)=>{positions[id]={x:columns===1?cx:90+(index%columns)*((width-180)/(columns-1)),y:rows===1?cy:80+Math.floor(index/columns)*((height-160)/(rows-1))}});
+  else ordered.forEach((id,index)=>{
+    const row=Math.floor(index/columns),col=row%2?columns-1-index%columns:index%columns;
+    positions[id]={x:columns===1?cx:90+col*((width-180)/(columns-1)),y:rows===1?cy:44+row*((height-88)/(rows-1))};
+  });
   return{positions,width,height}
 }
 function relayPositions(ids,layout,saved,moved){for(const id of ids){layout.positions[id]=moved.has(id)&&saved[id]?saved[id]:{...layout.positions[id]};saved[id]={...layout.positions[id]}}return layout.positions}
 function relayClampPoint(point,width,height){return{x:Math.max(78,Math.min(width-78,point.x)),y:Math.max(34,Math.min(height-34,point.y))}}
 function relayEdgeGeometry(from,to,curved){
-  if(from.x===to.x&&from.y===to.y)return{path:'M'+(from.x+28)+' '+(from.y-30)+' C'+(from.x+105)+' '+(from.y-120)+' '+(from.x-105)+' '+(from.y-120)+' '+(from.x-28)+' '+(from.y-30),label:{x:from.x,y:from.y-103}};
+  // Keep long connections in the gaps between grid rows and columns.
+  const sx=Math.sign(to.x-from.x),sy=Math.sign(to.y-from.y);
+  if(!sx&&!sy){
+    const y=from.y>100?from.y-55:from.y+55;
+    return {path:`M${from.x-52} ${from.y+Math.sign(y-from.y)*34} V${y} H${from.x+52} V${from.y+Math.sign(y-from.y)*34}`,label:{x:from.x,y}};
+  }
+  if(Math.abs(to.x-from.x)>300||Math.abs(to.y-from.y)>200){
+    const x=from.x+(sx|| (from.x>150?-1:1))*106;
+    const y=to.y-(sy|| (to.y>100?1:-1))*60;
+    if(!sx)return {path:`M${from.x+Math.sign(x-from.x)*78} ${from.y} H${x} V${to.y} H${to.x+Math.sign(x-to.x)*78}`,label:{x,y:(from.y+to.y)/2}};
+    if(!sy)return {path:`M${from.x} ${from.y+Math.sign(y-from.y)*34} V${y} H${to.x} V${to.y+Math.sign(y-to.y)*34}`,label:{x:(from.x+to.x)/2,y}};
+    return {path:`M${from.x+sx*78} ${from.y} H${x} V${y} H${to.x} V${to.y-sy*34}`,label:{x:(x+to.x)/2,y}};
+  }
   const dx=to.x-from.x,dy=to.y-from.y,startScale=1/Math.max(Math.abs(dx)/78,Math.abs(dy)/34),start={x:from.x+dx*startScale,y:from.y+dy*startScale},end={x:to.x-dx*startScale,y:to.y-dy*startScale},length=Math.max(1,Math.hypot(dx,dy)),normal={x:-dy/length,y:dx/length},bend=curved?24:0,control={x:(start.x+end.x)/2+normal.x*bend,y:(start.y+end.y)/2+normal.y*bend};
   return{path:bend?'M'+start.x+' '+start.y+' Q'+control.x+' '+control.y+' '+end.x+' '+end.y:'M'+start.x+' '+start.y+' L'+end.x+' '+end.y,label:control}
 }
-function relayFocus(selector,match){const item=[...document.querySelectorAll(selector)].find(match);if(item)item.focus()}
+function relayFocus(selector,match){
+  if(matchMedia('(max-width:1099px)').matches){
+    const pane=document.querySelector(selector==='[data-rsession]'||selector==='[data-rmsg]'?'.relay-detail-pane':'.relay-message-pane');
+    pane.focus();
+    pane.scrollIntoView({block:'start'});
+    return
+  }
+  const item=[...document.querySelectorAll(selector)].find(match);
+  if(item)item.focus()
+}
 function selectRelayNode(id){_relay.selected=id;_relay.pair=null;_relay.message=null;renderRelay();relayFocus('[data-rnode]',item=>item.dataset.rnode===id)}
 function selectRelayPair(from,to){_relay.pair=[from,to];_relay.selected=null;_relay.message=null;renderRelay();relayFocus('[data-rfrom][data-rto]',item=>item.dataset.rfrom===from&&item.dataset.rto===to)}
 function relayUpdateMapPositions(svg){
@@ -2858,46 +3495,196 @@ function relayUpdateMapPositions(svg){
   svg.querySelectorAll('[data-rnode]').forEach(node=>{const point=_relay.nodePositions[node.dataset.rnode];if(!point)return;const rect=node.querySelector('rect'),texts=node.querySelectorAll('text');rect.setAttribute('x',point.x-78);rect.setAttribute('y',point.y-34);if(texts[0])texts[0].setAttribute('x',point.x-68),texts[0].setAttribute('y',point.y-11);if(texts[1])texts[1].setAttribute('x',point.x-68),texts[1].setAttribute('y',point.y+6);if(texts[2])texts[2].setAttribute('x',point.x-68),texts[2].setAttribute('y',point.y+22)});
   svg.querySelectorAll('[data-rfrom][data-rto]').forEach(edge=>{const from=_relay.nodePositions[edge.dataset.rfrom],to=_relay.nodePositions[edge.dataset.rto];if(!from||!to)return;const geometry=relayEdgeGeometry(from,to,false),paths=edge.querySelectorAll('path'),badge=edge.querySelector('.edge-count'),label=edge.querySelector('text');paths.forEach(path=>path.setAttribute('d',geometry.path));if(badge){const width=Number(badge.getAttribute('width'))||25;badge.setAttribute('x',geometry.label.x-width/2);badge.setAttribute('y',geometry.label.y-9)}if(label){label.setAttribute('x',geometry.label.x);label.setAttribute('y',geometry.label.y+3)}});
 }
+function relayMapCenter(connections,ids,select){
+  const degree=new Map(ids.map(id=>[id,0]));
+  for(const {a,b} of connections){
+    degree.set(a,degree.get(a)+1);
+    if(b!==a)degree.set(b,degree.get(b)+1);
+  }
+  ids.sort((a,b)=>degree.get(b)-degree.get(a));
+  const center=[_relay.mapCenter,_relay.selected,_relay.pair?.[0]].find(id=>degree.has(id))??ids[0];
+  select.innerHTML=ids.map(id=>'<option value="'+esc(id)+'">'+esc(rname(id))+' · '+degree.get(id)+(degree.get(id)===1?' connection':' connections')+'</option>').join('');
+  select.value=center;
+  return center;
+}
 function renderMap(messages,fit=true){
   const directed=relayPairSummaries(messages),connections=relayConnectionSummaries(directed),ids=[...new Set(connections.flatMap(connection=>[connection.a,connection.b]))],element=document.getElementById('relay-map');
+  const list=document.getElementById('relay-connections');
+  const expanded=document.getElementById('relay-workspace').classList.contains('expanded');
+  const useList=connections.length>0&&(_relay.preferList??(ids.length>2&&!expanded));
+  const dense=ids.length>6||connections.length>6;
+  const crowded=dense||matchMedia('(max-width:760px)').matches||(!expanded&&ids.length>2);
+  element.classList.toggle('dense',dense);
+  const branches=connections.length>0&&!useList&&crowded&&!_relay.fullMap;
+  const network=document.getElementById('relay-network'),select=document.getElementById('relay-map-center');
+  network.hidden=!connections.length||useList||!crowded;
+  network.textContent=branches?'Full map':'By session';
+  list.parentElement.classList.toggle('by-session',branches);
+  list.parentElement.classList.toggle('pairs',useList);
+  document.getElementById('relay-map-title').textContent=useList?'Conversations · '+connections.length:branches?'Connections by session':'Communication map';
+  document.getElementById('relay-pairs').textContent=useList?'Map':'List';
+  for(const control of list.parentElement.querySelectorAll('button.btn'))control.disabled=!connections.length&&control.id!=='relay-expand';
+  list.innerHTML='';
+  select.innerHTML='';
   if(!connections.length){element.textContent='No recorded exchange matches this loaded selection.';return}
-  const layoutEdges=connections.map(connection=>({from:connection.a,to:connection.b,count:connection.forward+connection.backward})),layout=relayLayout(ids,layoutEdges);relayPositions(ids,layout,_relay.nodePositions,_relay.movedNodes);const e=esc;
-  const edgeHtml=connections.map(connection=>{const geometry=relayEdgeGeometry(layout.positions[connection.a],layout.positions[connection.b],false),selected=_relay.pair&&_relay.pair.includes(connection.a)&&_relay.pair.includes(connection.b),forwardStates=Object.entries(connection.forwardStates).map(([state,count])=>state+' '+count).join(', '),backwardStates=Object.entries(connection.backwardStates).map(([state,count])=>state+' '+count).join(', '),label=connection.a===connection.b?String(connection.forward):connection.forward&&connection.backward?connection.forward+'↔'+connection.backward:connection.forward?connection.forward+'→':'←'+connection.backward,total=connection.forward+connection.backward,width=1.4+Math.min(1.8,Math.log2(total+1)*.55),badgeWidth=Math.max(25,label.length*7+10),description=rname(connection.a)+' to '+rname(connection.b)+': '+connection.forward+' ('+(forwardStates||'none')+'); reverse '+connection.backward+' ('+(backwardStates||'none')+')';return'<g class="relay-edge'+(selected?' selected':'')+'" role="button" tabindex="0" data-rfrom="'+e(connection.a)+'" data-rto="'+e(connection.b)+'" aria-label="'+e(description)+'"><title>'+e(description)+'</title><path d="'+geometry.path+'" stroke="transparent" stroke-width="16" fill="none"/><path class="edge-line" d="'+geometry.path+'" stroke-width="'+width+'"'+(connection.backward?' marker-start="url(#relay-arrow)"':'')+(connection.forward?' marker-end="url(#relay-arrow)"':'')+'/><rect class="edge-count" x="'+(geometry.label.x-badgeWidth/2)+'" y="'+(geometry.label.y-9)+'" width="'+badgeWidth+'" height="18" rx="9"/><text x="'+geometry.label.x+'" y="'+(geometry.label.y+3)+'" text-anchor="middle">'+label+'</text></g>'}).join('');
-  const nodeHtml=ids.map(id=>{const point=layout.positions[id],session=rsession(id),selected=_relay.selected===id;return'<g class="relay-node'+(selected?' selected':'')+(session?'':' unresolved')+'" role="button" tabindex="0" data-rnode="'+e(id)+'" aria-label="'+e(rname(id))+', '+e(rcontainer(id))+'"><rect x="'+(point.x-78)+'" y="'+(point.y-34)+'" width="156" height="68" rx="8"/><text x="'+(point.x-68)+'" y="'+(point.y-11)+'">'+e(rname(id)).slice(0,24)+'</text><text class="sub" x="'+(point.x-68)+'" y="'+(point.y+6)+'">'+e(rshort(id,25))+'</text><text class="sub" x="'+(point.x-68)+'" y="'+(point.y+22)+'">'+e(rcontainer(id)).slice(0,25)+'</text></g>'}).join('');
+  if(useList||branches){
+    element.innerHTML='';
+    const center=branches?relayMapCenter(connections,ids,select):null;
+    list.innerHTML=connections.map(({a,b,forward,backward})=>{
+      const selected=_relay.pair?.includes(a)&&_relay.pair.includes(b);
+      const button='<button type="button" data-rfrom="'+esc(a)+'" data-rto="'+esc(b)+'" aria-pressed="'+!!selected+'">';
+      if(branches){
+        if(a!==center&&b!==center)return '';
+        const peer=a===center?b:a;
+        const sent=a===center?forward:backward,received=a===center?backward:forward;
+        const counts=a===b?fmtNum(sent)+' to self':fmtNum(sent)+' outgoing · '+fmtNum(received)+' incoming';
+        return '<div>'+button+'<strong>'+esc(rname(peer))+'</strong><small>'+counts+'</small></button></div>';
+      }
+      const names=forward&&backward?rname(a)+' ↔ '+rname(b):rname(forward?a:b)+' → '+rname(forward?b:a);
+      const count=forward+backward;
+      return button+'<span>'+esc(names)+
+        '</span><small>'+fmtNum(count)+(count===1?' delivery':' deliveries')+'</small></button>';
+    }).join('');
+    list.querySelectorAll('button').forEach(button=>button.onclick=()=>{
+      if(branches)_relay.mapCenter=center;
+      selectRelayPair(button.dataset.rfrom,button.dataset.rto);
+      if(expanded)document.querySelector('.relay-message-pane').focus();
+    });
+    return;
+  }
+  const layout=relayLayout(ids,directed);
+  relayPositions(ids,layout,_relay.nodePositions,_relay.movedNodes);
+  const e=esc;
+  const edgeHtml=connections.map(({a,b,forward,backward,forwardStates,backwardStates})=>{
+    const geometry=relayEdgeGeometry(layout.positions[a],layout.positions[b],false);
+    const selected=_relay.pair?.includes(a)&&_relay.pair.includes(b);
+    const total=forward+backward,width=1.4+Math.min(1.8,Math.log2(total+1)*.55),badgeWidth=Math.max(25,String(total).length*7+10);
+    const states=values=>Object.entries(values).map(([state,count])=>state+' '+count).join(', ')||'none';
+    const description=rname(a)+' to '+rname(b)+': '+forward+' ('+states(forwardStates)+'); reverse '+backward+' ('+states(backwardStates)+')';
+    return '<g class="relay-edge'+(selected?' selected':'')+'" role="button" tabindex="0" data-rfrom="'+e(a)+'" data-rto="'+e(b)+'" aria-label="'+e(description)+'">'+
+      '<title>'+e(description)+'</title><path d="'+geometry.path+'" stroke="transparent" stroke-width="16" fill="none"/>'+
+      '<path class="edge-line" d="'+geometry.path+'" stroke-width="'+width+'"'+(backward?' marker-start="url(#relay-arrow)"':'')+(forward?' marker-end="url(#relay-arrow)"':'')+'/>'+
+      '<rect class="edge-count" x="'+(geometry.label.x-badgeWidth/2)+'" y="'+(geometry.label.y-9)+'" width="'+badgeWidth+'" height="18" rx="9"/>'+
+      '<text x="'+geometry.label.x+'" y="'+(geometry.label.y+3)+'" text-anchor="middle">'+total+'</text></g>';
+  }).join('');
+  const nodeHtml=ids.map(id=>{
+    const point=layout.positions[id],session=rsession(id),selected=_relay.selected===id;
+    const label=rname(id)+', '+rcontainer(id)+', '+id;
+    const name=session?rf(session,['alias','title','session_ref'],rname(id)):rname(id);
+    return '<g class="relay-node'+(selected?' selected':'')+(session?'':' unresolved')+'" role="button" tabindex="0" data-rnode="'+e(id)+'" aria-label="'+e(label)+'">'+
+      '<title>'+e(label)+'</title><rect x="'+(point.x-78)+'" y="'+(point.y-34)+'" width="156" height="68" rx="8"/>'+
+      '<text x="'+(point.x-68)+'" y="'+(point.y-11)+'">'+e(rshort(name,18))+'</text>'+
+      '<text class="sub" x="'+(point.x-68)+'" y="'+(point.y+7)+'">'+e(rf(session,['runtime'],'Unknown runtime'))+'</text>'+
+      '<text class="sub" x="'+(point.x-68)+'" y="'+(point.y+23)+'">'+e(rshort(rcontainer(id),20))+'</text></g>'
+  }).join('');
   element.innerHTML='<svg viewBox="0 0 '+layout.width+' '+layout.height+'" data-base-width="'+layout.width+'" data-base-height="'+layout.height+'" role="group" aria-label="Relay graph"><defs><marker id="relay-arrow" markerWidth="6" markerHeight="6" refX="5.5" refY="3" orient="auto-start-reverse"><path d="M0,0L6,3L0,6Z" fill="#66aaff"/></marker></defs>'+edgeHtml+nodeHtml+'</svg>';element.style.transform='translate('+_relay.panX+'px,'+_relay.panY+'px)';
   let dragging=null;const activate=item=>{if(_relay.suppressClick){_relay.suppressClick=false;return}item.dataset.rnode?selectRelayNode(item.dataset.rnode):selectRelayPair(item.dataset.rfrom,item.dataset.rto)};
   element.querySelectorAll('[data-rnode],[data-rfrom][data-rto]').forEach(item=>{item.onclick=()=>activate(item);item.onkeydown=event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();item.dataset.rnode?selectRelayNode(item.dataset.rnode):selectRelayPair(item.dataset.rfrom,item.dataset.rto)}};if(item.dataset.rnode)item.onpointerdown=event=>{if(event.button!==0)return;event.preventDefault();const svg=item.ownerSVGElement,point={...(_relay.nodePositions[item.dataset.rnode]||layout.positions[item.dataset.rnode])},start={x:event.clientX,y:event.clientY},matrix=svg.getScreenCTM(),scale=matrix?matrix.a||1:1;dragging={id:item.dataset.rnode,moved:false};const move=moveEvent=>{const dx=(moveEvent.clientX-start.x)/scale,dy=(moveEvent.clientY-start.y)/scale;if(Math.abs(dx)+Math.abs(dy)>3){dragging.moved=true;_relay.suppressClick=true;_relay.movedNodes.add(dragging.id)}_relay.nodePositions[dragging.id]=relayClampPoint({x:point.x+dx,y:point.y+dy},layout.width,layout.height);relayUpdateMapPositions(svg)};const up=()=>{document.removeEventListener('pointermove',move);document.removeEventListener('pointerup',up);const moved=dragging&&dragging.moved;if(moved)_relay.suppressClick=true;dragging=null;if(moved)setTimeout(()=>{_relay.suppressClick=false},0)};document.addEventListener('pointermove',move);document.addEventListener('pointerup',up)}});
+  const wide=[...element.querySelectorAll('.relay-node text')].filter(text=>text.getComputedTextLength()>136);
+  for(const text of wide){
+    text.setAttribute('textLength','136');
+    text.setAttribute('lengthAdjust','spacingAndGlyphs');
+  }
+  const hint=list.parentElement.querySelector('.relay-map-hint');
+  const instructions=crowded?'Drag to pan · Fit shows the whole map · focus a line for counts or choose By session':'Drag background to pan · drag boxes to arrange · numbers count deliveries';
+  hint.textContent=instructions;
+  element.querySelectorAll('.relay-edge').forEach(edge=>{
+    edge.onfocus=edge.onpointerenter=()=>{hint.textContent=edge.getAttribute('aria-label')};
+    edge.onblur=edge.onpointerleave=()=>{hint.textContent=instructions};
+  });
   if(fit)zoomRelay(1,true);else zoomRelay(1,false,true)
 }function relayFitScale(baseWidth,baseHeight,width,height){return Math.max(.1,Math.min(1,(width-24)/baseWidth,(height-24)/baseHeight))}
 function relayZoomScale(current,factor){return Math.max(.1,Math.min(2,current*factor))}
-function zoomRelay(factor=1,fit=false,preserve=false){
+function zoomRelay(factor=1,fit=false,preserve=false,minScale=.9){
   const svg=document.querySelector('#relay-map svg');if(!svg)return;const baseWidth=Number(svg.dataset.baseWidth),baseHeight=Number(svg.dataset.baseHeight),wrap=document.getElementById('relay-map-wrap');
-  if(!preserve)_relay.zoom=fit?relayFitScale(baseWidth,baseHeight,wrap.clientWidth,wrap.clientHeight):relayZoomScale(_relay.zoom,factor);svg.style.width=Math.round(baseWidth*_relay.zoom)+'px';svg.style.height=Math.round(baseHeight*_relay.zoom)+'px';document.getElementById('relay-map').style.transform='translate('+_relay.panX+'px,'+_relay.panY+'px)';if(fit){_relay.panX=0;_relay.panY=0;document.getElementById('relay-map').style.transform='translate(0,0)'}}
+  if(!preserve)_relay.zoom=fit?Math.max(minScale,relayFitScale(baseWidth,baseHeight,wrap.clientWidth,wrap.clientHeight)):relayZoomScale(_relay.zoom,factor);
+  svg.style.width=Math.round(baseWidth*_relay.zoom)+'px';
+  svg.style.height=Math.round(baseHeight*_relay.zoom)+'px';
+  if(fit)_relay.panX=_relay.panY=0;
+  document.getElementById('relay-map').style.transform='translate('+_relay.panX+'px,'+_relay.panY+'px)';
+}
 function relayVisibleSessions(){
   const query=scoped('relay-session-search').toLowerCase(),participantIds=[...new Set(redges(_relay.messages).flatMap(edge=>[edge.from,edge.to]))],participants=participantIds.map(id=>rsession(id)||{id,_metadataMissing:true});
-  if(!_relay.showAllSessions&&!query)return participants.length?participants:_relay.sessions;
-  const seen=new Set(),all=[..._relay.sessions,...participants].filter(session=>{const id=rf(session,['endpoint_id','id','session_id']);if(seen.has(id))return false;seen.add(id);return true});
-  return all.filter(session=>JSON.stringify(session).toLowerCase().includes(query))
+  const rows=_relay.showAllSessions||!participants.length?_relay.sessions:participants;
+  return rows.filter(session=>!query||[session.alias,session.title,session.session_ref,session.runtime,session.container_ref,session.id].some(value=>value&&String(value).toLowerCase().includes(query.replace(/^@/,''))))
 }
 function renderRelaySessions(){
   const sessions=relayVisibleSessions(),list=document.getElementById('relay-sessions');
-  list.innerHTML=sessions.length?sessions.map(session=>{const id=rf(session,['endpoint_id','id','session_id']),missing=session._metadataMissing,collision=session.possible_identity_collision,attention=collision?' · possible shared identity ('+fmtNum(collision.endpoint_claimable_delivery_count||0)+' here / '+fmtNum(collision.group_claimable_delivery_count||0)+' total'+(collision.is_most_recent_candidate?'; display candidate':'')+')':'';return'<button type="button" class="relay-session" role="listitem" aria-pressed="'+(_relay.selected===id)+'" data-rsession="'+esc(id)+'" title="'+esc(id)+'"><strong>'+esc(missing?rname(id):rsessionName(session))+'</strong><small>'+(missing?'Session metadata is missing from Relay storage.':esc(rf(session,['runtime','agent_ref'],'runtime unknown'))+' · '+esc(shortContainer(rf(session,['container_ref'],'container unknown'))))+'</small><small>'+esc(missing?rshort(id):formatDate(session.last_seen_at))+esc(attention)+'</small></button>'}).join(''):'No sessions match this loaded scope.';
+  list.innerHTML=sessions.length?sessions.map(session=>{
+    const id=rf(session,['endpoint_id','id','session_id']),missing=session._metadataMissing,collision=session.possible_identity_collision;
+    const attention=collision?' · possible shared identity ('+fmtNum(collision.endpoint_claimable_delivery_count||0)+' here / '+fmtNum(collision.group_claimable_delivery_count||0)+' total'+(collision.is_most_recent_candidate?'; display candidate':'')+')':'';
+    const seen=session.last_seen_at?'Last seen '+formatDate(session.last_seen_at):'Last seen unknown';
+    return '<button type="button" class="relay-session" aria-pressed="'+(_relay.selected===id)+'" data-rsession="'+esc(id)+'" title="'+esc(id)+'"><strong>'+esc(missing?rname(id):rsessionName(session))+'</strong><small>'+(missing?'No session metadata':esc(rf(session,['runtime','agent_ref'],'runtime unknown'))+' · '+esc(shortContainer(rf(session,['container_ref'],'workspace unknown'))))+'</small><small>'+esc(missing?rshort(id):seen)+esc(attention)+'</small></button>'
+  }).join(''):'No matching sessions here. Try the directory or change filters.';
   list.querySelectorAll('[data-rsession]').forEach(button=>button.onclick=()=>selectRelaySession(button.dataset.rsession));
   const partial=_relay.sessionTotal!=null&&_relay.sessionOffset<_relay.sessionTotal,more=document.getElementById('relay-sessions-more'),toggle=document.getElementById('relay-session-discovery');
   more.hidden=!(_relay.showAllSessions&&partial);more.textContent='Load more sessions ('+_relay.sessionOffset+' of '+_relay.sessionTotal+')';
-  toggle.textContent=_relay.showAllSessions?'Show conversation participants':'Browse all '+(_relay.sessionTotal||_relay.sessions.length)+' '+(relayLifecycle()||'historical')+' sessions'
+  const directory=document.getElementById('relay-directory');
+  if(_relay.showAllSessions && _relay.sessionTotal==null && !sessions.length)list.textContent='Loading directory…';
+  if(directory)directory.hidden=!_relay.showAllSessions;
+  toggle.textContent=_relay.showAllSessions?'Show message participants':'Browse session directory';
+  toggle.hidden=!_relay.messages.length&&_relay.showAllSessions
 }
 function renderRelay(){
+  if(!_relay.messages.length)_relay.showAllSessions=_relay.sessionTotal!=null;
+  // A runtime session can have separate endpoints in several workspaces.
+  const names=_relay.participantNames=new Map();
+  const seen=new Set(),repeated=new Set();
+  for(const id of Object.keys(_relay.endpointSessions)){
+    const name=rsessionName(rsession(id));
+    if(seen.has(name))repeated.add(name);
+    seen.add(name);
+    names.set(id,name);
+  }
+  for(const [id,name] of names){
+    if(repeated.has(name))names.set(id,rcontainer(id)+' · '+name);
+  }
   renderRelaySessions();
-  const messages=rfiltered(),partial=!!_relay.next,selection=_relay.selected?' for '+rname(_relay.selected):_relay.pair?' for '+rname(_relay.pair[0])+' ↔ '+rname(_relay.pair[1]):'';
-  document.getElementById('relay-window-note').textContent=(partial?'Partial':'Complete loaded')+' message window: '+messages.length+' shown'+selection+' from '+_relay.messages.length+' loaded.'+(partial?' Load more before treating it as complete.':'');
+  const messages=rfiltered(),partial=!!_relay.next,selection=_relay.selected?rname(_relay.selected):_relay.pair?_relay.pair.map(rname).join(' ↔ '):'';
+  document.getElementById('relay-window-note').textContent='';
+  const loaded=fmtNum(_relay.messages.length)+(partial&&_relay.messageTotal!=null?' of '+fmtNum(_relay.messageTotal):'');
+  document.getElementById('relay-snapshot').textContent='Snapshot · '+formatDate(_relay.until)+' · '+loaded+(_relay.messages.length===1&&!partial?' message':' messages')+' loaded'+(partial?' · Older messages available':'')+(scoped('relay-state-filter')==='expired'?' · All expiry dates':'');
+  document.getElementById('relay-count').textContent=fmtNum(messages.length);
+  document.getElementById('relay-selection').textContent=selection?'Filtered to '+selection:'Newest first';
   document.getElementById('relay-more').hidden=!partial;document.getElementById('relay-clear').disabled=!(_relay.selected||_relay.pair||_relay.message);
   renderMap(_relay.messages,!!_relay.mapFitPending);_relay.mapFitPending=false;renderMessages(messages);renderRDetail();if(_relay.message){document.getElementById('relay-session-detail').innerHTML=''}else renderRSession()
 }
+const deliveryMeanings = {
+  pending:'Waiting for the recipient to claim it.',
+  claimed:'Claimed by the recipient. Receipt is unconfirmed.',
+  delivered:'Receipt confirmed. Work may still be pending.',
+  expired:'The delivery window ended without confirmation.',
+  suppressed:'Relay withheld this delivery.',
+  unrouted:'No recorded recipient.',
+};
+function deliveryBadge(state){
+  const known=Object.hasOwn(deliveryMeanings,state);
+  return '<span class="delivery-state '+(known?state:'')+'">'+esc(state)+'</span>'
+}
+function messageText(message){
+  if(message.payload==null)return 'Message content unavailable';
+  return typeof message.payload==='string'?message.payload:JSON.stringify(message.payload)
+}
 function renderMessages(messages){
   const element=document.getElementById('relay-messages');
-  element.innerHTML=messages.length?messages.map((message,index)=>{const id=rf(message,['id','message_id'],'message-'+index),edges=rdeliveries(message),recipients=edges.map(edge=>rname(edge.to)+' · '+edge.state).join(' · '),time=formatDate(message.created_at||message.sent_at),payload=message.payload==null?'Payload not exposed':typeof message.payload==='string'?message.payload:JSON.stringify(message.payload);return'<button type="button" class="relay-message" aria-pressed="'+(_relay.message===id)+'" data-rmsg="'+esc(id)+'"><span class="time">'+esc(time)+'</span><span class="meta">'+esc(rname(rid(message,'from')))+' → '+esc(recipients)+'</span><span>'+esc(payload)+'</span></button>'}).join(''):'No messages in this loaded window match the selection.';
-  element.querySelectorAll('[data-rmsg]').forEach(button=>button.onclick=()=>{_relay.message=button.dataset.rmsg;element.querySelectorAll('[data-rmsg]').forEach(row=>row.setAttribute('aria-pressed',String(row===button)));document.getElementById('relay-clear').disabled=false;renderRDetail();loadRelayTrace(_relay.message);document.getElementById('relay-session-detail').innerHTML='';button.focus()})
+  element.innerHTML=messages.length?messages.map((message,index)=>{
+    const id=rf(message,['id','message_id'],'message-'+index),edges=rdeliveries(message);
+    const recipients=edges.map(edge=>rname(edge.to)).join(', '),time=formatDate(message.created_at||message.sent_at);
+    const states=[...new Set(edges.map(edge=>edge.state))].map(deliveryBadge).join('');
+    return '<button type="button" class="relay-message" aria-pressed="'+(_relay.message===id)+'" data-rmsg="'+esc(id)+'">'+
+      '<span class="message-head"><span class="time">'+esc(time)+(message.in_reply_to?' · Reply':'')+'</span>'+states+'</span>'+
+      '<span class="route">'+esc(rname(rid(message,'from')))+' → '+esc(recipients)+'</span>'+
+      '<span class="preview">'+esc(messageText(message))+'</span></button>'
+  }).join(''):_relay.next?'No matches in the loaded messages. Load older messages or clear the selection.':'No messages match. Clear the selection or reset filters.';
+  element.querySelectorAll('[data-rmsg]').forEach(button=>button.onclick=()=>{
+    _relay.message=button.dataset.rmsg;
+    element.querySelectorAll('[data-rmsg]').forEach(row=>row.setAttribute('aria-pressed',String(row===button)));
+    document.getElementById('relay-clear').disabled=false;
+    document.getElementById('relay-session-detail').innerHTML='';
+    renderRDetail();
+    button.focus();
+    if(matchMedia('(max-width:760px)').matches)relayFocus('[data-rmsg]',()=>false)
+  })
 }
 function relayActivationText(item){const a=item&&item.activation;if(!a)return "Activation unknown · fallback unknown";return a.behavior+" · "+a.availability+" · "+a.qualification+" · fallback "+a.fallback}
 function relayTraceHtml(messageId){
@@ -2909,25 +3696,73 @@ function relayTraceHtml(messageId){
 }
 async function loadRelayTrace(messageId){
   if(!messageId||_relay.traces[messageId])return;
-  const generation=_relay.generation,record={loading:true};_relay.traces[messageId]=record;renderRDetail();
+  const generation=_relay.generation,record={loading:true};_relay.traces[messageId]=record;
   try{const data=await relayJson('/dashboard/api/relay/messages/'+encodeURIComponent(messageId)+'/trace?limit=50');if(generation!==_relay.generation||_relay.traces[messageId]!==record)return;_relay.traces[messageId]={data}}
   catch(error){if(generation!==_relay.generation||_relay.traces[messageId]!==record)return;_relay.traces[messageId]={error:error.message}}
-  if(_relay.message===messageId)renderRDetail()
+  if(_relay.message===messageId){
+    const trace=document.getElementById('relay-trace-content');
+    if(trace)trace.innerHTML=relayTraceHtml(messageId)
+  }
 }function renderRDetail(){
   const element=document.getElementById('relay-message-detail'),message=_relay.messages.find((item,index)=>rf(item,['id','message_id'],'message-'+index)===_relay.message);
-  if(!message){element.innerHTML=(_relay.selected||_relay.pair)?'':'<p class="relay-note">Select a message to inspect delivery detail.</p>';return}
-  const messageId=rf(message,['id','message_id']),edges=rdeliveries(message),parent=rf(message,['in_reply_to','reply_to_id','parent_message_id'],''),parentLoaded=parent&&_relay.messages.some((item,index)=>rf(item,['id','message_id'],'message-'+index)===parent),deliveryHtml=edges.map(edge=>{const delivery=edge.delivery||{},timing=[delivery.claimed_at&&'claimed '+formatDate(delivery.claimed_at),delivery.lease_expires_at&&'lease '+formatDate(delivery.lease_expires_at),delivery.delivered_at&&'delivered '+formatDate(delivery.delivered_at)].filter(Boolean).join(' · ');return'<div><label>Recipient / state</label><code>'+esc(rname(edge.to))+'</code> · '+esc(edge.state)+(delivery.attempts!=null?' · '+esc(delivery.attempts)+' receiver claims':'')+(timing?'<br><small>'+esc(timing)+'</small>':'')+'<br><small>'+esc(relayActivationText(delivery))+'</small></div>'}).join(''),expiry=message.effective_expired===true?'Effectively expired.':message.expires_at?'Expires '+formatDate(message.expires_at)+'.':'No practical expiry recorded.',parentHtml=!parent?'':parentLoaded?'<button class="btn" id="rparent" type="button">Open parent message</button>':'<p class="relay-note">Parent message '+esc(parent)+' is unavailable or outside this loaded message window.</p>';
-  element.innerHTML='<h3>Recorded delivery detail</h3><div class="relay-detail-grid"><div><label>Sent selector</label><code>'+esc(rf(message,['selector','recipient_selector','address'],'not recorded'))+'</code></div>'+deliveryHtml+'<div><label>Recorded</label>'+esc(formatDate(message.created_at||message.sent_at))+'</div></div><p class="relay-note">'+expiry+' Current delivery state is authoritative; activation evidence below is diagnostic only.</p>'+parentHtml+relayTraceHtml(messageId);
-  const button=document.getElementById('rparent');if(button)button.onclick=()=>{_relay.message=parent;renderMessages(rfiltered());renderRDetail();loadRelayTrace(parent);relayFocus('[data-rmsg]',item=>item.dataset.rmsg===parent)}
+  element.parentElement.scrollTop=0;
+  if(!message){
+    if(_relay.selected){element.innerHTML='';return}
+    const counts=new Map();
+    for(const {state} of redges(rfiltered()))counts.set(state,(counts.get(state)||0)+1);
+    element.innerHTML='<h3>Deliveries in view</h3>'+[...counts].map(([state,count])=>
+      '<div class="status-line">'+deliveryBadge(state)+'<small>'+esc(Object.hasOwn(deliveryMeanings,state)?deliveryMeanings[state]:'Status unknown')+'</small><strong>'+fmtNum(count)+'</strong></div>'
+    ).join('')+'<p class="relay-note">'+(counts.size?'Select a message for details or a connection to filter the list.':'No delivery records to show.')+'</p>';
+    return
+  }
+  const messageId=rf(message,['id','message_id']),edges=rdeliveries(message);
+  const parent=rf(message,['in_reply_to','reply_to_id','parent_message_id'],'');
+  const parentLoaded=parent&&_relay.messages.some(item=>rf(item,['id','message_id'])===parent);
+  const parentHtml=!parent?'':parentLoaded?'<button class="btn" id="rparent" type="button">Open parent message</button>':'<p class="relay-note">Parent message '+esc(parent)+' is outside this view or unavailable.</p>';
+  const deliveryHtml=edges.map(({to,state})=>'<div class="status-line">'+deliveryBadge(state)+'<small>'+esc(rname(to))+' · '+esc(Object.hasOwn(deliveryMeanings,state)?deliveryMeanings[state]:'Status unknown')+'</small></div>').join('');
+  const timing=edges.map(({delivery:d,to})=>!d?'':'<div><label>'+esc(rname(to))+'</label>'+esc([
+    d.attempts!=null&&'Claims: '+d.attempts,d.claimed_at&&'Claimed '+formatDate(d.claimed_at),
+    d.lease_expires_at&&'Lease ends '+formatDate(d.lease_expires_at),d.delivered_at&&'Delivered '+formatDate(d.delivered_at),
+  ].filter(Boolean).join(' · '))+'<br>'+esc(relayActivationText(d))+'</div>').join('');
+  element.innerHTML='<h3>From '+esc(rname(rid(message,'from')))+'</h3>'+deliveryHtml+
+    '<p class="relay-note">'+esc(formatDate(message.created_at||message.sent_at))+(message.redacted?' · Redacted':'')+'</p>'+
+    '<div class="relay-actions">'+parentHtml+'<button class="btn" id="rconversation" type="button">Show conversation</button></div>'+
+    '<div class="message-body">'+esc(messageText(message))+'</div>'+
+    '<details><summary>Delivery trace &amp; addresses</summary><div class="relay-detail-grid"><div><label>Sent to</label><code>'+esc(rf(message,['selector','recipient_selector','address'],'not recorded'))+'</code></div>'+
+    '<div><label>Message expiry</label>'+esc(message.expires_at?formatDate(message.expires_at):'No expiry recorded')+'</div>'+timing+'</div>'+
+    '<div id="relay-trace-content">'+relayTraceHtml(messageId)+'</div></details>';
+  const trace=document.getElementById('relay-trace-content').parentElement;
+  trace.ontoggle=()=>{if(trace.open)loadRelayTrace(messageId)};
+  const conversation=document.getElementById('rconversation');
+  conversation.hidden=edges.length!==1||!edges[0].delivery;
+  conversation.onclick=()=>{
+    selectRelayPair(edges[0].from,edges[0].to);
+    document.querySelector('.relay-message-pane').focus();
+  };
+  const button=document.getElementById('rparent');
+  if(button)button.onclick=()=>{
+    if(!rfiltered().some(item=>rf(item,['id','message_id'])===parent))resetRelaySelection();
+    _relay.message=parent;renderRelay();
+    relayFocus('[data-rmsg]',item=>item.dataset.rmsg===parent)
+  }
 }function renderRSession(){
   const element=document.getElementById('relay-session-detail'),session=rsession(_relay.selected);
   if(!_relay.selected){element.innerHTML='';return}
   if(!session){element.innerHTML='<h3>'+esc(rname(_relay.selected))+'</h3><p class="relay-note">Relay storage has no metadata for this historical endpoint.</p>';return}
   if(session._snapshot){const id=rf(session,['endpoint_id','id','session_id']);element.innerHTML='<h3>'+esc(rsessionName(session))+'</h3><div class="relay-detail-grid"><div><label>Container</label>'+esc(rf(session,['container_ref']))+'</div><div><label>Runtime</label>'+esc(rf(session,['runtime','agent_ref']))+'</div><div><label>Endpoint identity</label><code>'+esc(id)+'</code></div></div><p class="relay-note">Recorded message metadata only. The current Relay session record is unavailable, so name changes are disabled.</p>';return}
   const id=rf(session,['endpoint_id','id','session_id']),alias=rf(session,['alias'],''),selector=rf(session,['canonical_selector','selector'],id),aliasSelector=alias?'<div><label>Name selector</label><code id="raliasselector">@'+esc(alias)+'</code><button id="raliascopy" class="copy-btn" type="button">copy</button></div>':'';
-  element.innerHTML='<h3>'+esc(rsessionName(session))+'</h3><div class="relay-detail-grid"><div><label>Canonical selector</label><code id="rselector">'+esc(selector)+'</code><button id="rcopy" class="copy-btn" type="button">copy</button></div>'+aliasSelector+'<div><label>Container</label>'+esc(rf(session,['container_ref']))+'</div><div><label>Runtime</label>'+esc(rf(session,['runtime','agent_ref']))+'</div><div><label>Lifecycle</label>'+esc(rf(session,['lifecycle','lifecycle_state'],'not recorded'))+'</div><div><label>Destination health</label>'+esc(rf(session,['destination_health','health'],'not recorded'))+'</div><div><label>Activation</label>'+esc(relayActivationText(session))+'</div><div><label>Endpoint identity</label><code>'+esc(id)+'</code></div></div><form class="relay-alias" id="ralias"><label>Name<input id="raliasinput" maxlength="32" value="'+esc(alias)+'"></label><button class="btn primary" type="submit">Save name</button><button id="rremove" class="btn" type="button">Remove</button></form><div id="raliasstatus" class="relay-alias-status" role="status">Names are optional; changes target this canonical endpoint.</div><section id="rworkrefs" class="relay-detail"><p class="relay-note">Loading associated work references…</p></section>';
+  element.innerHTML='<h3>'+esc(rsessionName(session))+'</h3>'+
+    '<div class="relay-detail-grid"><div><label>Runtime</label>'+esc(rf(session,['runtime','agent_ref']))+'</div><div><label>Session status</label>'+esc(rf(session,['lifecycle','lifecycle_state'],'not recorded'))+'</div>'+
+    '<div><label>Workspace</label>'+esc(rf(session,['container_ref']))+'</div><div><label>Last seen</label>'+esc(formatDate(session.last_seen_at))+'</div></div>'+
+    '<details><summary>Session addresses &amp; name</summary><div class="relay-detail-grid"><div><label>Exact address</label><code id="rselector">'+esc(selector)+'</code> <button id="rcopy" class="copy-btn" type="button">Copy</button></div>'+aliasSelector+
+    '<div><label>Native session</label><code>'+esc(rf(session,['session_ref']))+'</code></div><div><label>Recorded destination health</label>'+esc(rf(session,['destination_health','health'],'not recorded'))+'</div>'+
+    '<div><label>Activation</label>'+esc(relayActivationText(session))+'</div></div>'+
+    '<form class="relay-alias" id="ralias"><label>Name<input id="raliasinput" maxlength="32" value="'+esc(alias)+'"></label><button class="btn primary" type="submit">Save name</button><button id="rremove" class="btn" type="button"'+(alias?'':' disabled')+'>Remove name</button></form>'+
+    '<div id="raliasstatus" class="relay-alias-status" role="status">Changes apply to this session only.</div></details>'+
+    '<details><summary>Work references</summary><section id="rworkrefs" class="relay-detail"><p class="relay-note">Loading associated work references…</p></section></details>';
   document.getElementById('rcopy').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('rselector').textContent);const aliasCopy=document.getElementById('raliascopy');if(aliasCopy)aliasCopy.onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('raliasselector').textContent);document.getElementById('ralias').onsubmit=event=>{event.preventDefault();saveAlias(id,false)};document.getElementById('rremove').onclick=()=>{if(confirm('Remove this alias?'))saveAlias(id,true)}
-;loadRelaySessionWorkRefs(id,session)
+  const refs=document.getElementById('rworkrefs').parentElement;
+  refs.ontoggle=()=>{if(refs.open){refs.ontoggle=null;loadRelaySessionWorkRefs(id,session)}};
 }
 function selectRelaySession(id,authoritative=null){
   if(authoritative){
@@ -2947,7 +3782,7 @@ function applyRelayWorkRefLookup(scope,local){
 function clearRelayWorkRefLookup(clearInputs=true){
   _relay.workRefGeneration++;_relay.workRefRows=[];_relay.workRefLookup=null;
   if(clearInputs){document.getElementById('relay-work-ref-key').value='';document.getElementById('relay-work-ref-scope').value='';document.getElementById('relay-work-ref-local').value='';document.getElementById('relay-work-ref-closed').checked=false}
-  document.getElementById('relay-work-ref-status').textContent='Enter a readable scope and reference, or an advanced exact key.';
+  document.getElementById('relay-work-ref-status').textContent='Use a scope and reference or an exact key. The workspace filter applies.';
   document.getElementById('relay-work-ref-participants').innerHTML=''
 }
 async function findRelayWorkRefParticipants(event,append=false){
@@ -2987,53 +3822,107 @@ async function mutateRelaySessionWorkRef(id,action,scope_ref,local_ref){
   catch(error){status.textContent=error.message}
 }const _VIEWS = { operational: 'view-operational', relay: 'view-relay' };
 if(DASHBOARD_ROI_ENABLED)_VIEWS.evaluation='view-how-it-helps';
-let _currentDashboardView = null;
+let _currentDashboardView = null, refreshTimer;
 function switchView(name, preserveHash=false, deepHash=null) {
   if (!_VIEWS[name]) name = 'operational';
-  const changedView = _currentDashboardView !== null && _currentDashboardView !== name;
+  const entering = _currentDashboardView !== name;
+  const changedView = _currentDashboardView !== null && entering;
+  if(entering && _currentDashboardView==='relay' && !_relay.until)_relay.generation++;
   _currentDashboardView = name;
   for (const [key, id] of Object.entries(_VIEWS)) {
     const view = document.getElementById(id), tab = document.getElementById('tab-' + key);
     if (view) view.classList.toggle('hidden', key !== name);
     if (tab) { tab.classList.toggle('active', key === name); tab.setAttribute('aria-selected', key === name ? 'true' : 'false'); }
   }
-  if (name === 'relay') fetchRelay(true,null,deepHash);
-  if (name === 'evaluation') fetchEffectivenessReports();
+  if (entering) clearTimeout(refreshTimer);
+  if (name === 'operational' && entering) {
+    if(healthPending)refreshHealth();
+    else scheduleRefresh();
+  }
+  if (name === 'relay' && (deepHash || !_relay.until || window.location.hash.startsWith('#relay?'))) fetchRelay(true,null,deepHash);
+  else if(name==='relay'&&entering)scheduleRefresh();
+  if (name === 'evaluation' && entering) fetchEffectivenessReports();
   if (!preserveHash && ('#' + name) !== window.location.hash) history.replaceState(null, '', '#' + name);
   if (changedView) window.scrollTo(0, 0);
 }
-function openExpiredRelay(){const state=document.getElementById('relay-state-filter');if(state)state.value='expired';switchView('relay')}function _initViewFromHash() {
+function openExpiredRelay(){resetRelayFilters('expired');_relay.until=null;switchView('relay')}function _initViewFromHash() {
   const h = (window.location.hash || '').replace(/^#/, '');
   const relayHash=h.startsWith('relay?'),rawHash=relayHash?'#'+h:null;
   if(relayHash&&_currentDashboardView==='relay'){fetchRelay(true,null,rawHash);return}
   switchView(relayHash?'relay':(_VIEWS[h] ? h : 'operational'),relayHash,rawHash);
 }
-window.addEventListener('hashchange', _initViewFromHash);
 
 // ──────────────────────────────────────────────────
-// Refresh countdown
-// ──────────────────────────────────────────────────
-function startCountdown() {
-  _countdown = 10;
-  if (_countdownInterval) clearInterval(_countdownInterval);
-  _countdownInterval = setInterval(() => {
-    _countdown--;
-    document.getElementById('header-refresh').textContent =
-      'refresh in ' + _countdown + 's';
-    if (_countdown <= 0) {
-      _countdown = 10;
-      fetchStatus();
-      fetchQueueHealth();
-      fetchRelaySummary();
-      fetchFeedbackStats();
-      fetchMetricsTotals();
-      fetchHourlyQuery();
-      fetchActivityHourly();
-      fetchSkipReasonStats();
-      fetchExtractionFailures();
-      if(DASHBOARD_ROI_ENABLED)fetchEffectivenessReports();
-    }
-  }, 1000);
+// The three diagnostic routes share service capacity. Never queue a second cycle.
+let healthBusy=false, healthPending=true, statusRead;
+function operationsVisible(){
+  return !document.hidden && _currentDashboardView==='operational';
+}
+function readStatus(){
+  return statusRead ??= fetchStatus().finally(()=>{statusRead=null});
+}
+function autoEnabled(view){
+  return _currentDashboardView===view && !document.hidden && document.hasFocus() &&
+    document.getElementById(view==='relay'?'auto-relay':'auto-health').checked;
+}
+function relayPauseReason(){
+  if(_relay.message||_relay.selected||_relay.pair||window.location.hash.startsWith('#relay?'))return 'Clear the selection to resume.';
+  if(_relay.messages.length>_relay.firstPageSize||_relay.messageLoadKey)return 'Refresh activity to return to the latest messages.';
+  if((_relay.showAllSessions&&_relay.messages.length)||_relay.sessionLoadKey)return 'Return to message participants to resume.';
+  if(document.getElementById('relay-workspace').classList.contains('expanded'))return 'Collapse the map to resume.';
+  if(_relay.fullMap||document.querySelector('.relay-map-pane.by-session')&&_relay.mapCenter)return 'Switch to List to resume.';
+  if(document.getElementById('relay-messages').scrollTop>0)return 'Scroll to the newest message to resume.';
+  return '';
+}
+function scheduleRefresh(){
+  clearTimeout(refreshTimer);
+  const view=_currentDashboardView;
+  if(view==='relay'){
+    const note=document.getElementById('relay-auto-note');
+    const reason=document.getElementById('auto-relay').checked&&relayPauseReason();
+    note.hidden=!reason;
+    note.textContent=reason?'Auto-refresh paused. '+reason:'';
+    if(reason||document.getElementById('relay-refresh').disabled)return;
+  }else if(view!=='operational')return;
+  if(healthBusy||_relay.autoBusy||!autoEnabled(view))return;
+  refreshTimer=setTimeout(()=>{
+    if(!autoEnabled(view)||(view==='relay'&&document.getElementById('relay-refresh').disabled))return;
+    if(view==='operational')refreshHealth(true);
+    else if(relayPauseReason())scheduleRefresh();
+    else fetchRelay(false);
+  },30000);
+}
+async function refreshHealth(automatic=false){
+  if(healthBusy || !operationsVisible())return;
+  clearTimeout(refreshTimer);
+  const button=document.getElementById('refresh-health');
+  healthBusy=button.disabled=true;
+  healthPending=!automatic;
+  const proceed=()=>{
+    if(operationsVisible()&&(!automatic||autoEnabled('operational')))return true;
+    renderOperationalSummary(true);
+    return false;
+  };
+  const summary=document.getElementById('operational-summary');
+  if(summary.classList.contains('ok')){
+    summary.classList.remove('ok');
+    document.getElementById('ops-title').textContent='Checking Pallium…';
+    const badge=document.getElementById('health-badge');
+    badge.className='health-badge init';
+    badge.textContent='Checking health';
+  }
+  document.getElementById('ops-updated').textContent='Checking health…';
+  try {
+    await readStatus();
+    if(!proceed())return;
+    await fetchExtractionFailuresAndQueueHealth();
+    if(!proceed())return;
+    await fetchRelaySummary();
+    healthPending=false;
+  } finally {
+    healthBusy=button.disabled=false;
+    scheduleRefresh();
+  }
 }
 
 // ──────────────────────────────────────────────────
@@ -3043,21 +3932,24 @@ function startCountdown() {
   setupOperations();
   setupRelay();
 
-  _initViewFromHash();
-  fetchStatus();
-  fetchQueueHealth();
-  fetchRelaySummary();
-  fetchFeedbackStats();
-  fetchMetricsTotals();
-  fetchHourlyQuery();
-  fetchActivityHourly();
-  fetchSkipReasonStats();
-  fetchExtractionFailures();
-  if(DASHBOARD_ROI_ENABLED)fetchEffectivenessReports();
-  fetchContainers();
-  fetchActors();
-  fetchMemories();
-  startCountdown();
+  document.getElementById('auto-health').onchange=scheduleRefresh;
+  document.getElementById('auto-relay').onchange=scheduleRefresh;
+  document.getElementById('relay-workspace').addEventListener('click',scheduleRefresh);
+  document.getElementById('relay-messages').addEventListener('scroll',scheduleRefresh);
+  window.addEventListener('blur',()=>clearTimeout(refreshTimer));
+  window.addEventListener('focus',scheduleRefresh);
+  let pendingView=true;
+  function navigate(){
+    pendingView=document.hidden;
+    if(!pendingView)_initViewFromHash();
+  }
+  window.addEventListener('hashchange',navigate);
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden && pendingView)navigate();
+    else if(operationsVisible() && healthPending)refreshHealth();
+    else scheduleRefresh();
+  });
+  navigate();
 })();
 </script>
 </body>

@@ -1,0 +1,572 @@
+// Run with Node and Playwright available to require(). All requests stay in this browser context.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const html = readFileSync(new URL('../app/dashboard.html', import.meta.url), 'utf8');
+const now = '2026-06-20T12:00:00Z';
+const workspace = 'git:example.org/studio/atlas';
+const sessions = ['Planner', 'Reviewer', 'Builder', '東京', 'Records'].map((alias, i) => ({
+  id: 'relay-session-' + String(i).repeat(32), alias, session_ref: 'session-' + i,
+  runtime: ['opencode', 'codex', 'claude-code'][i % 3], lifecycle: 'recent',
+  destination_health: 'active', container_ref: workspace, last_seen_at: now,
+}));
+const messages = [
+  ['pending', 'Can you review the latest changes to the export?'],
+  ['delivered', 'The export is ready. I checked the column order and date formats.'],
+  ['claimed', 'Collecting the remaining examples for the report.'],
+  ['expired', 'Check the nightly results before publishing.'],
+  ['suppressed', 'A later update superseded this request.'],
+  ['delivered', 'Updated the sample data and verified the build.'],
+  ['delivered', '<img src=x onerror=alert(1)> ' + 'long'.repeat(200)],
+].map(([state, payload], i) => ({
+  id: `m${i}`, created_at: `2026-06-20T11:${59-i}:00Z`, payload, in_reply_to: i === 0 ? 'm1' : null,
+  sender_endpoint_id: sessions[i % 4].id, recipient_selector: '@' + sessions[(i+1)%4].alias,
+  deliveries: [{ recipient_endpoint_id: sessions[(i+1)%4].id, state, attempts: i === 0 ? 0 : 1 }],
+}));
+const summary = {
+  status: 'active', sessions: { opencode: { recent: 2 }, codex: { recent: 2 }, 'claude-code': { recent: 1 } },
+  messages: { total: 1280, last_24h: 68 }, deliveries: { pending_now: 2, oldest_pending_age_seconds: 95,
+    last_24h: 66, delivered_total: 1278, expired_total: 0, expired_last_24h: 0 },
+  latency_seconds: { sample_size: 66, total_p50: 0.42, total_p95: 3.7 },
+  relay_wake: { assessment: 'codex_scheduling_only', state: 'usable', reason: 'recovery_running',
+    eligible_pending_count: 0, unresolved_uncertain_count: 0 },
+};
+const responses = {
+  '/status': { uptime_seconds: 116500, ingestion: { status: 'ok' }, vector_expected: true,
+    vector_index_ready: true, embedding_provider_ok: true, total_source_items: 42861,
+    total_memory_objects: 1589, active_memory_objects: 1254, derived_memory: { enabled: false },
+    storage: { sqlite_mb: 84, relay_sqlite_mb: 15, vector_index_mb: 12 } },
+  '/debug/queue/health': { status_counts: { completed: 42861 }, status_counts_24h: { completed: 346 } },
+  '/relay/summary': summary,
+  '/relay/overview': { containers: [{ container_ref: workspace, active_session_count: 5, session_count: 5 }] },
+  '/relay/sessions': { sessions, total: sessions.length },
+  '/containers': { containers: [workspace] },
+  '/sources': {items:[{id:'first',content:'Review the export? Include the translated headings and review it on mobile.',role:'user',created_at:now}],total:1},
+  '/sources/first': {source:{id:'first',content:'Review the export?',role:'user',created_at:now,container_ref:workspace}},
+  '/source/first/context': {items:[
+    {is_anchor:true,role:'user',content:'Review the export?',recorded_at:now},
+    {role:'assistant',content:'東京 <img src=x> checked',recorded_at:now},
+  ]},
+  '/relay/messages': { messages, endpoint_sessions: sessions, until: now, has_more: true,
+    next_before_created_at: messages.at(-1).created_at, next_before_id: 'm6' },
+};
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 920 }, timezoneId: 'UTC' });
+  page.setDefaultTimeout(4000);
+  const errors = [], reads = [];
+  const health = ['/status','/debug/queue/health','/relay/summary'];
+  const relay = ['/relay/messages'];
+  let holdStatus, holdMessages, holdSessions, holdQueue, evaluation=false;
+  page.on('pageerror', e => errors.push(e.message));
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace('/dashboard/api', '');
+    if (url.origin !== 'http://dashboard.test' || route.request().method() !== 'GET') {
+      errors.push('Unexpected request: ' + path);
+      return route.abort();
+    }
+    if (path === '/dashboard') return route.fulfill({ contentType: 'text/html', body: evaluation ?
+      html.replace('<body data-roi-enabled="false">','<body data-roi-enabled="true">') : html });
+    reads.push(path);
+    if (health.includes(path) || (url.pathname.startsWith('/dashboard/api/') && path !== '/effectiveness/reports')) {
+      assert.equal(route.request().headers()['x-pallium-dashboard'], 'background', path);
+    }
+    if (path === '/status' && holdStatus) return holdStatus(route);
+    if (path === '/debug/queue/health' && holdQueue) return holdQueue(route);
+    if (path === '/relay/sessions' && holdSessions) return holdSessions(route);
+    if (path === '/relay/messages' && holdMessages) return holdMessages(route);
+    if (path === '/relay/overview') assert.equal(url.searchParams.get('include_summary'),'false');
+    const data = responses[path];
+    if (data === 'deferred') return route.fulfill({ status: 503, headers: { 'Retry-After': '1' } });
+    if (data === null) return route.fulfill({ status: 503 });
+    if (path === '/relay/messages') {
+      assert.equal(url.searchParams.get('limit'),'25');
+      if (url.searchParams.has('before_id')) {
+        assert.equal(url.searchParams.get('until'), now);
+        return route.fulfill({ json: { ...data, messages: [messages.at(-1), { ...messages[0], id: 'older' }], has_more: false } });
+      }
+      const state = url.searchParams.get('delivery_state');
+      if (state) return route.fulfill({ json: { ...data, has_more: false,
+        messages: data.messages.filter(m => m.deliveries[0].state === state) } });
+    }
+    return route.fulfill({ json: data ?? {} });
+  });
+  const capture = async name => {
+    if (process.env.DASHBOARD_SHOTS) await page.screenshot({ path: join(process.env.DASHBOARD_SHOTS, name + '.png') });
+  };
+  await page.goto('http://dashboard.test/dashboard');
+  await page.getByText('Pallium is operating normally').waitFor();
+  const text = selector => page.locator(selector).innerText();
+  const checkWidth = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), page.viewportSize().width);
+  assert.equal(await text('#relay-latency'), '420 ms');
+  assert.equal(await page.isVisible('#tab-evaluation'), false);
+  assert.equal(await page.isVisible('#relay-wake-health'), false);
+  assert.deepEqual(reads.splice(0),health);
+  await capture('operations');
+  for (const path of ['/status', '/debug/queue/health', '/relay/summary']) {
+    const original = responses[path];
+    responses[path] = path === '/relay/summary' ? 'deferred' : null;
+    await page.reload();
+    await page.getByText('Health check incomplete').waitFor();
+    assert.doesNotMatch(await text('#health-badge'), /healthy/i);
+    if (path === '/relay/summary') assert.match(await text('#ops-updated'),/Check deferred/);
+    responses[path] = original;
+  }
+  const usable = summary.relay_wake;
+  summary.relay_wake = {...usable, state:'unknown', reason:'authority_unavailable'};
+  await page.reload();
+  await page.getByText('Health check incomplete').waitFor();
+  assert.equal(await text('#health-badge'),'Health unknown');
+  assert.match(await text('#ops-updated'),/Codex scheduling unavailable/);
+  assert.match(await text('#ops-systems'),/scheduling unknown/);
+  summary.relay_wake = {...usable, state:'degraded', reason:'authority_uninitialized'};
+  await page.reload();
+  await page.getByText('Codex scheduling is degraded.').waitFor();
+  assert.equal(await text('#health-badge'),'Warning');
+  summary.relay_wake = usable;
+  summary.status = 'attention';
+  summary.codex_readiness = { state: 'review_required' };
+  await page.reload();
+  await page.locator('[data-ops-target="relay-diagnostics"]').click();
+  assert.match(await text('#relay-note'), /restart Codex/);
+  assert.match(await text('#ops-title'), /warnings/);
+  summary.status = 'active';
+  delete summary.codex_readiness;
+  await page.reload();
+  await page.getByText('Pallium is operating normally').waitFor();
+  reads.length=0;
+  await page.click('#tab-relay');
+  await page.locator('[data-rmsg="m0"]').waitFor();
+  assert.ok((await page.locator('[data-rmsg="m0"]').boundingBox()).y < 500);
+  assert.match(await text('#relay-snapshot'), /Snapshot.*Older messages/);
+  assert.equal(await page.isVisible('#refresh-health'), false);
+  assert.deepEqual(reads.splice(0),relay);
+  assert.equal(await page.isVisible('#relay-work-ref-find'), false);
+  assert.equal(await page.locator('[data-rsession]').count(), 4);
+  await capture('relay');
+  responses['/relay/sessions']=null;
+  await page.locator('#relay-window-note').evaluate(el=>el.textContent='Previous timeline retained.');
+  await page.click('#relay-session-discovery');
+  await page.getByText(/Directory unavailable/).waitFor();
+  assert.equal(await text('#relay-window-note'),'Previous timeline retained.');
+  assert.equal(await page.locator('[data-rsession]').count(),4);
+  assert.deepEqual(reads.splice(0),['/relay/sessions']);
+  responses['/relay/sessions']={sessions,total:sessions.length};
+  await page.click('#relay-session-discovery');
+  await page.locator('[data-rsession]').nth(4).waitFor();
+  assert.equal(await page.locator('[data-rsession]').count(), 5);
+  assert.equal(await page.isVisible('#relay-directory-error'),false);
+  assert.equal(await text('#relay-window-note'),'Previous timeline retained.');
+  assert.deepEqual(reads.splice(0),['/relay/sessions']);
+  await page.fill('#relay-session-search', '@Records');
+  await page.locator('[data-rsession]').click();
+  assert.match(await text('#relay-messages'), /No matches/);
+  await page.click('#relay-clear');
+  await page.fill('#relay-session-search', '');
+  await page.click('#relay-session-discovery');
+  await page.locator('[data-rsession]').first().press('Enter');
+  assert.match(await text('#relay-selection'), /Planner/);
+  await page.getByText('Session addresses & name').click();
+  assert.equal(await text('#rselector'), sessions[0].id);
+  assert.deepEqual(reads,[]);
+  await page.locator('summary').filter({hasText:/^Work references$/}).click();
+  await page.locator('#rworkadd').waitFor();
+  assert.deepEqual(reads.splice(0),['/relay/sessions/work-refs']);
+  await page.click('[data-rmsg="m0"]');
+  assert.match(await text('#relay-message-detail'), /Waiting for the recipient/);
+  assert.equal(await page.isVisible('#relay-connections'),false);
+  assert.ok((await page.locator('#rparent').boundingBox()).y<page.viewportSize().height);
+  await page.click('#rparent');
+  assert.match(await text('#relay-message-detail'), /Receipt confirmed/);
+  assert.equal(await text('#relay-selection'), 'Newest first');
+  assert.deepEqual(reads,[]);
+  await page.getByText('Delivery trace & addresses').click();
+  await page.getByText('No trace events are available.').waitFor();
+  assert.match(await text('#relay-trace-content'), /No trace events/);
+  assert.deepEqual(reads.splice(0),['/relay/messages/m1/trace']);
+  await page.click('#relay-more');
+  await page.locator('[data-rmsg="older"]').waitFor();
+  assert.equal(await page.locator('[data-rmsg]').count(), messages.length + 1);
+  assert.equal(await page.isVisible('#relay-more'), false);
+  assert.deepEqual(reads.splice(0),relay);
+  await page.click('#relay-session-discovery');
+  const snapshot=await text('#relay-snapshot'),detail=await text('#relay-message-detail');
+  const waitingDirectory=new Promise(resolve=>{holdSessions=resolve});
+  await page.selectOption('#relay-lifecycle-filter','dormant');
+  const lateDirectory=await waitingDirectory;
+  holdSessions=null;
+  assert.equal(new URL(lateDirectory.request().url()).searchParams.get('lifecycle'),'dormant');
+  responses['/relay/sessions']={sessions:[sessions[4]],total:1};
+  await page.selectOption('#relay-lifecycle-filter','closed');
+  await page.locator(`[data-rsession="${sessions[4].id}"]`).waitFor();
+  await lateDirectory.fulfill({json:{sessions:[sessions[0]],total:1}});
+  await page.waitForLoadState('networkidle');
+  assert.equal(await page.locator('[data-rsession]').getAttribute('data-rsession'),sessions[4].id);
+  assert.equal(await text('#relay-snapshot'),snapshot);
+  assert.equal(await text('#relay-message-detail'),detail);
+  assert.ok(await page.isVisible('[data-rmsg="older"]'));
+  responses['/relay/sessions']={sessions,total:sessions.length};
+  await page.selectOption('#relay-lifecycle-filter','recent');
+  await page.locator('[data-rsession]').nth(4).waitFor();
+  assert.deepEqual(reads.splice(0),Array(3).fill('/relay/sessions'));
+  await page.click('#relay-session-discovery');
+  await page.click('#rconversation');
+  assert.match(await text('#relay-selection'),/↔/);
+  await page.click('#relay-clear');
+  await page.locator('#relay-connections button').first().press('Enter');
+  assert.match(await text('#relay-selection'), /↔/);
+  await page.click('#relay-pairs');
+  await page.click('#relay-network');
+  await page.locator('#relay-map [data-rfrom]').first().press('Enter');
+  assert.match(await text('#relay-selection'), /↔/);
+  await page.click('#relay-pairs');
+  await page.click('#relay-expand');
+  await page.click('#relay-zoom-in');
+  await page.click('#relay-zoom-fit');
+  await page.click('#relay-expand');
+  reads.length=0;
+  await page.click('#relay-filters-toggle');
+  await page.locator('#relay-container-filter option').nth(1).waitFor({state:'attached'});
+  assert.deepEqual(reads.splice(0),['/relay/overview']);
+  await page.selectOption('#relay-state-filter', 'expired');
+  await page.locator('[data-rmsg="m3"]').waitFor();
+  assert.deepEqual(reads.splice(0),relay);
+  assert.equal(await page.locator('[data-rmsg]').count(), 1);
+  await page.click('#relay-reset');
+  await page.click('#relay-filters-toggle');
+  await page.locator('[data-rmsg="m6"]').click();
+  assert.equal(await text('.message-body'), messages[6].payload);
+  assert.equal(await page.locator('#relay-workspace img').count(), 0);
+  for (const width of [1100, 900, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await checkWidth();
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.click('#relay-clear');
+  await page.locator('[data-rmsg="m0"]').scrollIntoViewIfNeeded();
+  await page.evaluate(() => window.scrollTo(0,0));
+  await capture('relay-phone');
+  await page.click('[data-rmsg="m0"]');
+  assert.equal(await page.evaluate(() => document.activeElement.classList.contains('relay-detail-pane')), true);
+  await page.getByText('Back to messages').click();
+  const activity = responses['/relay/messages'];
+  responses['/relay/messages'] = null;
+  await page.getByRole('button', {name:/Refresh activity/}).click();
+  await page.getByText('Could not load messages.').waitFor();
+  assert.equal(await page.isVisible('#relay-more'), false);
+  responses['/relay/messages'] = { messages: [], until: now };
+  await page.getByRole('button', {name:/Refresh activity/}).click();
+  await page.getByText('No delivery records to show.').waitFor();
+  responses['/relay/messages'] = activity;
+  await page.click('#check-health');
+  await page.locator('#refresh-health:enabled').waitFor();
+  await checkWidth();
+  await capture('operations-phone');
+  await page.click('#relay-expired-24h');
+  await page.locator('[data-rmsg="m3"]').waitFor();
+  assert.equal(await page.inputValue('#relay-state-filter'), 'expired');
+  assert.match(await text('#relay-filters-toggle'), /expired/);
+  assert.equal(await page.isVisible('#relay-reset'),true);
+  await page.click('#relay-filters-toggle');
+  await page.click('#relay-reset');
+  await page.locator('[data-rmsg="m0"]').waitFor();
+  await page.selectOption('#relay-container-filter', workspace);
+  await page.waitForFunction(() => document.querySelector('#relay-snapshot').textContent.includes('loaded'));
+  await page.click('#relay-filters-toggle');
+  await checkWidth();
+  await page.click('#tab-operational');
+  await page.locator('#refresh-health:enabled').waitFor();
+  reads.length=0;
+  await page.click('#source-browser-panel summary');
+  await page.waitForFunction(()=>document.querySelector('#source-container-options option'));
+  assert.deepEqual(reads.splice(0).sort(),['/actors','/containers']);
+  await page.fill('#source-container', workspace);
+  await page.click('#source-load');
+  await page.waitForSelector('[data-source]');
+  assert.ok(await page.locator('[data-source]').evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await page.click('[data-source]');
+  await page.click('#source-context');
+  await page.locator('.history-turn.anchor').waitFor();
+  assert.match(await text('.history-turn.anchor'),/Selected.*Review the export/s);
+  assert.match(await text('.history-turn:last-of-type'),/東京 <img src=x> checked/);
+  assert.equal(await page.locator('#source-context-result img').count(),0);
+  await page.click('#source-context');
+  await page.click('#source-context');
+  assert.deepEqual(reads.splice(0),['/sources','/sources/first','/source/first/context']);
+  await page.fill('#source-query','missing');
+  assert.equal(await page.locator('[data-source],.history-turn').count(),0);
+  assert.ok(await page.isDisabled('#source-next'));
+  assert.deepEqual(reads,[]);
+  responses['/sources']={items:[],total:0};
+  await page.press('#source-query','Enter');
+  await page.getByText('0 results',{exact:true}).waitFor();
+  assert.equal(await text('#source-page'),'0 results');
+  await checkWidth();
+
+  // A single page can connect many sessions to one participant.
+  const group=Array.from({length:18},(_,i)=>({...sessions[0],id:`peer-${i}`,alias:i===1?'東京 <img> '+ 'wide'.repeat(20):`Peer ${i}`}));
+  group[2].alias=group[3].alias=null;
+  group[3].container_ref='git:example.org/studio/other';
+  const busy=Array.from({length:25},(_,i)=>({
+    ...messages[1],id:`busy-${i}`,sender_endpoint_id:group[i<17?0:i-16].id,
+    deliveries:[{recipient_endpoint_id:group[i<17?i+1:0].id,state:'delivered'}],
+  }));
+  responses['/relay/messages']={...activity,messages:busy,endpoint_sessions:group,total:20000};
+  await page.setViewportSize({width:1440,height:920});
+  reads.length=0;
+  await page.goto('http://dashboard.test/dashboard?dense#relay');
+  await page.locator('[data-rmsg="busy-24"]').waitFor();
+  assert.match(await text('#relay-snapshot'),/25 of 20,000 messages loaded/);
+  const connections=page.locator('#relay-connections button');
+  assert.equal(await connections.count(),17);
+  await page.click('#relay-expand');
+  assert.equal(await page.inputValue('#relay-map-center'),'peer-0');
+  assert.equal(await page.locator('#relay-map-center option').count(),18);
+  assert.match(await text('#relay-map-center'),/studio\/atlas · opencode:session-0/);
+  assert.match(await text('#relay-map-center'),/studio\/other · opencode:session-0/);
+  assert.equal(await page.locator('#relay-map svg,#relay-connections img').count(),0);
+  assert.equal(await connections.count(),17);
+  assert.match(await connections.first().innerText(),/1 outgoing · 1 incoming/);
+  assert.match(await connections.last().innerText(),/1 outgoing · 0 incoming/);
+  await capture('relay-dense');
+  await page.selectOption('#relay-map-center','peer-17');
+  assert.equal(await connections.count(),1);
+  assert.match(await connections.first().innerText(),/0 outgoing · 1 incoming/);
+  await connections.first().press('Enter');
+  assert.equal(await page.locator('[data-rmsg]').count(),1);
+  assert.equal(await page.inputValue('#relay-map-center'),'peer-17');
+  await page.click('#relay-clear');
+  await page.click('#relay-network');
+  assert.equal(await page.locator('.relay-node').count(),18);
+  assert.ok(await page.locator('.relay-node text').evaluateAll(labels=>labels.every(label=>label.getBoundingClientRect().right<=label.parentNode.querySelector('rect').getBoundingClientRect().right)));
+  assert.equal(await page.locator('.relay-edge').count(),17);
+  assert.equal(await page.locator('.edge-count:visible').count(),0);
+  await page.locator('.relay-edge').first().focus();
+  assert.match(await text('.relay-map-hint'),/delivered 1/);
+  await page.click('#relay-network');
+  await page.selectOption('#relay-map-center','peer-0');
+  for(const width of [900,390,320]){
+    await page.setViewportSize({width,height:844});
+    await checkWidth();
+    assert.ok(await connections.evaluateAll(rows=>rows.every(b=>b.scrollWidth<=b.clientWidth)));
+  }
+  await page.click('#relay-pairs');
+  assert.equal(await connections.count(),17);
+  assert.deepEqual(reads.splice(0),relay,'navigating dense connections reuses loaded messages');
+  responses['/relay/messages']=activity;
+
+  // Virtual time advances browser timers only. Hold a real response across several cycles.
+  await page.clock.install();
+  await page.setViewportSize({width:1440,height:920});
+  responses['/status'].derived_memory.enabled=true;
+  reads.length=0;
+  await page.goto('http://dashboard.test/dashboard?performance');
+  await page.getByText('Pallium is operating normally').waitFor();
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads.splice(0),health,'no background reads even with derivation enabled');
+  const delayed = new Promise(resolve=>{holdStatus=resolve});
+  await page.check('#auto-health');
+  await page.clock.runFor(30000);
+  await page.locator('#refresh-health:disabled').waitFor();
+  const held=await delayed;
+  holdStatus=null;
+  assert.equal(await text('#health-badge'),'Checking health');
+  assert.equal(await text('#ops-title'),'Checking Pallium…');
+  assert.equal(await page.locator('#operational-summary.ok').count(),0);
+  await page.clock.runFor(90000);
+  assert.ok(await page.isDisabled('#refresh-health'));
+  assert.deepEqual(reads,['/status']);
+  await held.fulfill({json:responses['/status']});
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),health);
+  const hide=hidden=>page.evaluate(value=>{
+    Object.defineProperty(document,'hidden',{value,configurable:true});
+    document.dispatchEvent(new Event('visibilitychange'));
+  },hidden);
+  const focus=focused=>page.evaluate(value=>{
+    Object.defineProperty(document,'hasFocus',{value:()=>value,configurable:true});
+    window.dispatchEvent(new Event(value?'focus':'blur'));
+  },focused);
+  await focus(false);
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads,[],'a visible but unfocused window stays quiet');
+  await focus(true);
+  const interrupt=new Promise(resolve=>{holdStatus=resolve});
+  await page.clock.runFor(30000);
+  const interrupted=await interrupt;
+  holdStatus=null;
+  await focus(false);
+  await interrupted.fulfill({status:503});
+  await page.locator('#refresh-health:enabled').waitFor();
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads.splice(0),['/status'],'blur stops the rest of the automatic health check');
+  assert.match(await text('#ops-updated'),/interrupted/);
+  assert.equal(await text('#health-badge'),'Health unknown');
+  assert.equal(await text('#ops-title'),'Health check incomplete');
+  await focus(true);
+  await page.clock.runFor(30000);
+  await page.getByText('Pallium is operating normally').waitFor();
+  assert.deepEqual(reads.splice(0),health);
+  const waitingQueue=new Promise(resolve=>{holdQueue=resolve});
+  await page.clock.runFor(30000);
+  const queue=await waitingQueue;
+  holdQueue=null;
+  await focus(false);
+  await queue.fulfill({json:{status_counts_24h:{failed:3}}});
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.match(await text('#ops-issues'),/History processing failures in 24h: 3/);
+  assert.equal(await text('#health-badge'),'Health unknown');
+  assert.deepEqual(reads.splice(0),health.slice(0,2));
+  await focus(true);
+  await hide(true);
+  await page.clock.runFor(90000);
+  await hide(false);
+  await page.clock.runFor(29000);
+  assert.deepEqual(reads,[]);
+  await page.clock.runFor(1000);
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),health);
+  assert.equal(await text('#health-badge'),'Healthy');
+  await page.click('#tab-relay');
+  await page.locator('[data-rmsg="m0"]').waitFor();
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads.splice(0),relay);
+  await page.click('#tab-operational');
+  await page.click('#tab-relay');
+  await page.clock.runFor(60000);
+  assert.deepEqual(reads,[],'switching between loaded snapshots makes no requests');
+  await page.check('#auto-relay');
+  await focus(false);
+  await page.clock.runFor(90000);
+  await focus(true);
+  await hide(true);
+  await page.clock.runFor(90000);
+  await hide(false);
+  await page.clock.runFor(29000);
+  assert.deepEqual(reads,[],'no Relay polling or catch-up burst while inactive');
+  const nextMessages=new Promise(resolve=>{holdMessages=resolve});
+  await page.clock.runFor(1000);
+  const firstAuto=await nextMessages;
+  holdMessages=null;
+  assert.equal(new URL(firstAuto.request().url()).searchParams.has('until'),false);
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads.splice(0),relay,'one message read even when a refresh takes longer than the interval');
+  await page.click('[data-rmsg="m0"]');
+  await firstAuto.fulfill({json:{...activity,messages:[]}});
+  await page.locator('#relay-refresh:enabled').waitFor();
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads,[]);
+  assert.match(await text('#relay-message-detail'),/Waiting for the recipient/);
+  assert.match(await text('#relay-auto-note'),/paused/);
+  await page.click('#relay-clear');
+  const fresh={...messages[0],id:'fresh',payload:'New request'};
+  responses['/relay/messages']={...activity,messages:[fresh,...messages]};
+  await page.clock.runFor(30000);
+  await page.locator('[data-rmsg="fresh"]').waitFor();
+  assert.deepEqual(reads.splice(0),relay);
+  responses['/relay/messages']=null;
+  await page.clock.runFor(30000);
+  await page.getByText(/Auto-refresh failed/).waitFor();
+  assert.ok(await page.isVisible('[data-rmsg="fresh"]'));
+  assert.deepEqual(reads.splice(0),relay);
+  responses['/relay/messages']='deferred';
+  await page.clock.runFor(30000);
+  await page.getByText(/Check deferred.*previous snapshot/).waitFor();
+  assert.ok(await page.isVisible('[data-rmsg="fresh"]'));
+  assert.deepEqual(reads.splice(0),relay);
+  responses['/relay/messages']=activity;
+  await page.click('#relay-more');
+  await page.locator('[data-rmsg="older"]').waitFor();
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads.splice(0),relay,'paging older messages suspends automatic checks');
+  await page.click('#relay-refresh');
+  await page.locator('[data-rmsg="m0"]').waitFor();
+  await page.locator('[data-rsession]').first().click();
+  await page.getByText('Session addresses & name').click();
+  await page.fill('#raliasinput','unsaved');
+  await page.clock.runFor(90000);
+  assert.equal(await page.inputValue('#raliasinput'),'unsaved');
+  assert.deepEqual(reads.splice(0),relay,'an edit stays in place');
+  await page.click('#relay-clear');
+  const lastMessages=new Promise(resolve=>{holdMessages=resolve});
+  await page.clock.runFor(30000);
+  const lastAuto=await lastMessages;
+  holdMessages=null;
+  await page.click('#tab-operational');
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads.splice(0),relay,'auto-refresh cycles never overlap across views');
+  await lastAuto.fulfill({json:{...activity,messages:[]}});
+  await page.waitForFunction(()=>!document.getElementById('relay-refresh').disabled);
+  await page.click('#tab-relay');
+  await page.locator('[data-rmsg="m0"]').waitFor();
+  await page.uncheck('#auto-relay');
+  await page.clock.runFor(60000);
+  assert.deepEqual(reads,[],'turning off Relay refresh stops its timer');
+  await page.click('#check-health');
+  await page.locator('#refresh-health:enabled').waitFor();
+  await page.uncheck('#auto-health');
+  await page.click('#refresh-health');
+  await page.locator('#refresh-health:enabled').waitFor();
+  await page.clock.runFor(60000);
+  assert.deepEqual(reads.splice(0),[...health,...health]);
+  const paused = new Promise(resolve=>{holdStatus=resolve});
+  await page.click('#refresh-health');
+  const inFlight=await paused;
+  holdStatus=null;
+  await hide(true);
+  await inFlight.fulfill({json:responses['/status']});
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),['/status'],'a hidden page stops after the in-flight read');
+  await hide(false);
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),health,'a partial health check recovers when visible');
+  const stamp=await page.evaluate(()=>Date.now());
+  responses['/metrics/totals']='deferred';
+  await page.click('#query-activity summary');
+  await page.getByText(/Query activity incomplete/).waitFor();
+  assert.deepEqual(reads.splice(0),['/metrics/totals']);
+  await page.click('#query-activity summary');
+  responses['/metrics/totals']={};
+  responses['/metrics/query']={metrics:[1,48].map(hours=>({timestamp:new Date(stamp-hours*3600000).toISOString(),payload:{skip_reason:'sample'}}))};
+  await page.click('#query-activity summary');
+  await page.locator('#skip-tbody').getByText('sample').waitFor();
+  assert.equal(await text('#query-activity-status'),'');
+  assert.deepEqual(await page.locator('#skip-tbody .count').allTextContents(),['1','2']);
+  assert.deepEqual(reads.splice(0),['/metrics/totals','/metrics/aggregate','/feedback/stats','/metrics/query']);
+  await page.click('#memory-browser summary');
+  await page.locator('#pagination-info').getByText(/Showing/).waitFor();
+  assert.deepEqual(reads.splice(0).sort(),['/containers','/memories']);
+  responses['/memories']={memories:[{id:'memory-a',display_text:'Review the export before publishing.',type:'decision',lifecycle:'active'}],total:1};
+  await page.setViewportSize({width:390,height:844});
+  await page.click('#memory-browser .btn.primary');
+  const memory=page.locator('.mem-row button');
+  await memory.press('Enter');
+  await page.locator('.detail-row').waitFor();
+  assert.ok((await memory.boundingBox()).width>140,'memory summary has space beside status');
+  await checkWidth();
+  await memory.press('Enter');
+  assert.equal(await page.locator('.detail-row').count(),0);
+  await page.waitForLoadState('networkidle');
+  reads.length=0;
+  evaluation=true;
+  await page.addInitScript(()=>Object.defineProperty(document,'hidden',{value:true,configurable:true}));
+  await page.goto('http://dashboard.test/dashboard?another#relay');
+  await page.clock.runFor(90000);
+  assert.deepEqual(reads,[],'a background tab defers its first snapshot');
+  await hide(false);
+  await page.locator('[data-rmsg="m0"]').waitFor();
+  assert.deepEqual(reads.splice(0),relay);
+  const report=page.waitForResponse(r=>r.url().endsWith('/effectiveness/reports'));
+  await page.click('#tab-evaluation');
+  await report;
+  await page.clock.runFor(60000);
+  assert.deepEqual(reads,['/status','/effectiveness/reports']);
+  assert.deepEqual(errors, []);
+  console.log('Dashboard browser journeys passed');
+} finally {
+  await browser.close();
+}

@@ -138,7 +138,597 @@ class TestDashboardMemoriesEndpoint:
         assert body["limit"] == 200
 
 
+_BACKGROUND = {"X-Pallium-Dashboard": "background"}
+
+
+@pytest.mark.asyncio
+async def test_dashboard_priority_waits_for_quiet_then_reads_fresh_data(client, monkeypatch):
+    import asyncio
+    import httpx
+    from app import main
+
+    # Complete a real write entirely between two observations, before the first read.
+    first, release = asyncio.Event(), asyncio.Event()
+    waits = []
+
+    async def pause(seconds):
+        waits.append(seconds)
+        first.set()
+        await release.wait()
+
+    monkeypatch.setattr(main, "_dashboard_sleep", pause)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as http:
+        path = "/dashboard/api/relay/sessions"
+        page = asyncio.create_task(http.get(path, headers=_BACKGROUND))
+        try:
+            await asyncio.wait_for(first.wait(), 2)
+            assert client.app.state._wait_for_operations(0)
+            async with asyncio.timeout(3):
+                assert (await http.get(path)).json()["total"] == 0
+                assert (await http.get(path, headers={"X-Pallium-Dashboard": "other"})).status_code == 200
+                assert (await http.get("/dashboard/api/actors", headers=_BACKGROUND)).status_code == 200
+                assert (await http.get("/health", headers=_BACKGROUND)).status_code in (200, 503)
+                turn = await http.post("/relay/turn", headers=_BACKGROUND, json={
+                    "runtime": "opencode", "session_ref": "東京", "container_ref": "workspace",
+                })
+            assert turn.status_code == 200 and not page.done()
+        finally:
+            release.set()
+        assert (await page).json()["total"] == 1
+        assert waits == [.015, .015]
+        for url in ("/status?include_relay_wake=false", "/debug/queue/health",
+                    "/dashboard/api/relay/summary", "/dashboard/api/relay/overview",
+                    "/dashboard/api/relay/messages?limit=0"):
+            waits.clear()
+            response = await http.get(url, headers=_BACKGROUND)
+            assert response.status_code == (422 if "limit=0" in url else 200)
+            assert waits == [.015]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_priority_tracks_queued_wakes_and_cancelled_workers(client, tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    import httpx
+    from app import main
+
+    runners = {}
+    build = main.build_router
+    limiter = main.anyio.CapacityLimiter
+    admission = limiter(3)
+
+    def capture(*args, **kwargs):
+        runners.update(kwargs)
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(main, "build_router", capture)
+    with monkeypatch.context() as setup:
+        setup.setattr(main.anyio, "CapacityLimiter", lambda n: admission if n == 3 else limiter(n))
+        app = create_app(_test_config(tmp_path))
+    entered, release = threading.Barrier(4), threading.Event()
+    queued_started = threading.Event()
+
+    def hold():
+        entered.wait(5)
+        assert release.wait(8)
+
+    wake = runners["relay_wake_runner"]
+    workers = []
+    url = "/debug/queue/health"
+    try:
+        # Occupy only the admission gate. No worker is running yet.
+        borrowers = [object() for _ in range(3)]
+        for borrower in borrowers:
+            admission.acquire_on_behalf_of_nowait(borrower)
+        queued = asyncio.create_task(wake(queued_started.set))
+        workers.append(queued)
+        await asyncio.sleep(0)
+        assert admission.statistics().tasks_waiting == 1
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            with monkeypatch.context() as setup:
+                pauses = []
+
+                async def cancel_queued(seconds):
+                    pauses.append(seconds)
+                    if len(pauses) == 2:
+                        queued.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await queued
+                    assert len(pauses) <= 3
+
+                setup.setattr(main, "_dashboard_sleep", cancel_queued)
+                assert (await http.get(url, headers=_BACKGROUND)).status_code == 200
+                assert pauses == [.015] * 3
+        for borrower in borrowers:
+            admission.release_on_behalf_of(borrower)
+        workers.extend(asyncio.create_task(wake(hold)) for _ in range(3))
+        await asyncio.to_thread(entered.wait, 5)
+        assert not queued_started.is_set()
+        for task in workers:
+            task.cancel()
+        for task in workers:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not app.state._wait_for_operations(0)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            # The cancelled callers' workers are still running. The cap lets
+            # fresh health data through even when wake work never goes idle.
+            start = asyncio.get_running_loop().time()
+            reading = asyncio.create_task(http.get(url, headers=_BACKGROUND))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app), base_url="http://test") as other:
+                assert (await other.get(url, headers=_BACKGROUND)).status_code == 200
+            assert (await http.get(url)).status_code == 200
+            assert not reading.done()
+            assert (await asyncio.wait_for(reading, 3)).status_code == 200
+            assert asyncio.get_running_loop().time() - start >= 1
+            assert not queued_started.is_set()
+            release.set()
+            assert await asyncio.to_thread(app.state._wait_for_operations, 3)
+            # A held read-only operation does not extend the quiet interval.
+            release.clear()
+            started = threading.Event()
+            read = asyncio.create_task(runners["relay_read_runner"](lambda: (started.set(), release.wait(5))))
+            workers.append(read)
+            assert await asyncio.to_thread(started.wait, 2)
+            pauses = []
+
+            async def once(seconds):
+                pauses.append(seconds)
+                assert len(pauses) == 1
+
+            monkeypatch.setattr(main, "_dashboard_sleep", once)
+            assert (await http.get(url, headers=_BACKGROUND)).status_code == 200
+            assert pauses == [.015]
+    finally:
+        release.set()
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await asyncio.to_thread(app.state._wait_for_operations)
+        app.state._close_constructed()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_priority_disconnect_and_cancel_before_dispatch(client, monkeypatch):
+    import asyncio
+    import httpx
+    from app import main
+
+    app = client.app
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(seconds):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(main, "_dashboard_sleep", pause)
+    monkeypatch.setattr(app.state.pallium_service, "get_queue_health", lambda: pytest.fail("dispatched"))
+    path = "/debug/queue/health"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        task = asyncio.create_task(http.get(path, headers=_BACKGROUND))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    started.clear()
+    incoming = asyncio.Queue()
+    outgoing = asyncio.Queue()
+    incoming.put_nowait({"type": "http.request", "body": b""})
+    scope = {"type": "http", "method": "GET", "path": path, "query_string": b"",
+             "headers": [(b"x-pallium-dashboard", b"background")]}
+    task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+    await asyncio.wait_for(started.wait(), 2)
+    incoming.put_nowait({"type": "http.disconnect"})
+    release.set()
+    await asyncio.wait_for(task, 2)
+    assert outgoing.get_nowait()["status"] == 503
+    assert app.state._wait_for_operations(0)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_priority_production_status_shutdown(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+    from app import main
+    from tests.test_health import _prebuilt_production_inner, _wait_for_health
+
+    started, release = asyncio.Event(), asyncio.Event()
+    waits = []
+
+    async def pause(seconds):
+        waits.append(seconds)
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(main, "_dashboard_sleep", pause)
+    url = "/status?include_relay_wake=false"
+    async with _prebuilt_production_inner(monkeypatch, lambda: create_app(_test_config(tmp_path))) as inner:
+        production = main.app()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=production), base_url="http://test") as http:
+            unavailable = await http.get(url, headers=_BACKGROUND)
+            assert unavailable.status_code == 503 and unavailable.json()["initialized"] is False
+            assert not waits
+            async with production.router.lifespan_context(production):
+                await _wait_for_health(http, lambda body: body.get("initialized") is True)
+                release.set()
+                body = (await http.get(url, headers=_BACKGROUND)).json()
+                assert body["initialized"] and "ready" in body and body["relay_wake"] is None
+                assert waits == [.015]
+                release.clear()
+                started.clear()
+                monkeypatch.setattr(inner.state, "_status_response", lambda *_: pytest.fail("late dispatch"))
+                pending = asyncio.create_task(http.get(url, headers=_BACKGROUND))
+                await asyncio.wait_for(started.wait(), 2)
+                assert inner.state._wait_for_operations(0)
+            release.set()
+            response = await asyncio.wait_for(pending, 2)
+            assert response.status_code == 503 and response.json() == unavailable.json()
+            assert waits == [.015, .015]
+
+
+def test_browser_reader_yields_to_relay_and_recovers(client):
+    import sqlite3
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import event, Engine
+
+    storage = client.app.state.pallium_service._storage
+    path = "/dashboard/api/relay/sessions"
+    now = datetime.now(timezone.utc)
+    with storage._relay_session_factory.begin() as session:
+        session.add_all(RelaySessionRecord(
+            id=f"relay-session-{n:032x}", session_ref=f"peer-{n}", runtime="hermes",
+            container_ref="workspace", first_seen_at=now, last_seen_at=now,
+        ) for n in range(200))
+    opened, closed, errors = [], [], []
+    reading, writing, release = threading.Event(), threading.Event(), threading.Event()
+
+    def overlap(conn, cursor, statement, *args):
+        if "ORDER BY relay_sessions.last_seen_at" in statement and not opened:
+            assert storage._relay_engine.pool.checkedout() == 0
+            opened.append(conn.connection.driver_connection)
+            event.listen(conn.engine, "close", lambda db, record: closed.append(db), once=True)
+            event.listen(conn.engine, "handle_error", lambda ctx: errors.append(ctx.original_exception), once=True)
+            reading.set()
+            assert writing.wait(5)
+        # Hold the actual turn inside its transaction, after time-limited admission.
+        if (conn.engine is storage._relay_engine and conn.connection.driver_connection.in_transaction
+                and storage._relay_writer_lock.locked() and reading.is_set() and not writing.is_set()):
+            writing.set()
+            assert release.wait(10)
+
+    event.listen(Engine, "before_cursor_execute", overlap)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            page = pool.submit(client.get, path, headers=_BACKGROUND)
+            assert reading.wait(5)
+            turn = pool.submit(client.post, "/relay/turn", json={
+                "runtime": "opencode", "session_ref": "reader-recovery", "container_ref": "workspace",
+            })
+            try:
+                deferred = page.result(timeout=5)
+                assert writing.is_set() and not turn.done()
+                assert deferred.status_code == 503 and deferred.headers["retry-after"] == "1"
+                assert "sessions" not in deferred.json()
+                assert [e.sqlite_errorcode for e in errors] == [sqlite3.SQLITE_INTERRUPT]
+                assert len(opened) == 1 and closed == opened
+                for route in ("relay/summary", "relay/messages", "relay/overview", "actors", "memories", "metrics/totals?category=query"):
+                    assert client.get("/dashboard/api/" + route, headers=_BACKGROUND).status_code == 503
+                assert client.get(path, params={"compact": True}).status_code == 200
+            finally:
+                release.set()
+        assert turn.result().status_code == 200
+    finally:
+        event.remove(Engine, "before_cursor_execute", overlap)
+    assert client.get(path, headers=_BACKGROUND).json()["total"] == 201
+
+
+def test_browser_budget_applies_across_queries_then_resets(client, monkeypatch):
+    from app import dashboard
+    from sqlalchemy import Engine, event
+
+    now = 0
+    monkeypatch.setattr(dashboard, "monotonic", lambda: now)
+    reads = []
+
+    def advance(conn, cursor, statement, *args):
+        nonlocal now
+        reads.append(statement)
+        now = 3
+
+    path = "/dashboard/api/metrics/totals?category=query"
+    event.listen(Engine, "after_cursor_execute", advance)
+    try:
+        response = client.get(path, headers=_BACKGROUND)
+        assert response.status_code == 503 and response.headers["retry-after"] == "1"
+        assert len(reads) == 1
+    finally:
+        event.remove(Engine, "after_cursor_execute", advance)
+    assert client.get(path, headers=_BACKGROUND).status_code == 200
+
+
+def test_background_cancellation_keeps_one_reader_and_relay_progress(client, monkeypatch):
+    import asyncio
+    import threading
+    import httpx
+
+    app = client.app
+    entered, release = threading.Event(), threading.Event()
+    path = "/dashboard/api/relay/messages"
+    from app import dashboard
+    original = dashboard._dashboard_page
+
+    def hold(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard, "_dashboard_page", hold)
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            first = asyncio.create_task(http.get(path, headers=_BACKGROUND))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                assert (await http.get("/status?include_relay_wake=false")).status_code == 200
+                queued = asyncio.create_task(http.get("/dashboard/api/actors", headers=_BACKGROUND))
+                await asyncio.sleep(0)
+                assert not queued.done()
+                queued.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await queued
+                assert (await http.get("/dashboard/api/actors", headers=_BACKGROUND)).status_code == 503
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert (await http.get("/dashboard/api/actors", headers=_BACKGROUND)).status_code == 503
+                turn = await http.post("/relay/turn", json={
+                    "runtime": "opencode", "session_ref": "peer", "container_ref": "workspace",
+                })
+                assert turn.status_code == 200
+                assert not app.state._wait_for_operations(0)
+            finally:
+                release.set()
+                await asyncio.gather(first, return_exceptions=True)
+            assert await asyncio.to_thread(app.state._wait_for_operations, 5)
+            assert (await http.get(path, headers=_BACKGROUND)).status_code == 200
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("sort", ["newest", "most_negative"])
+def test_memory_search_pages_keep_scope_and_visibility(client, sort):
+    from storage.sqlite_schema import MemoryFeedbackRecord
+
+    storage = client.app.state.pallium_service._storage
+    for scope in ("here", "elsewhere"):
+        _seed_memory(client.app, container_ref=scope)
+    first = _seed_memory(client.app, container_ref="here")
+    deleted = _seed_memory(client.app, container_ref="here")
+    storage.soft_delete_memory(deleted.id, reason="test")
+    with storage._session_factory.begin() as session:
+        session.add(MemoryFeedbackRecord(id="negative", memory_object_id=first.id,
+                                         rating="not_relevant", created_at=first.created_at))
+    params = {"search": "decision", "container_ref": "here", "sort": sort, "limit": 1}
+    pages = [client.get("/dashboard/api/memories", params={**params, "offset": offset}, headers=_BACKGROUND).json()
+             for offset in range(3)]
+    assert [p["total"] for p in pages] == [2, 2, 2]
+    assert pages[-1]["memories"] == []
+    ids = [row["id"] for p in pages for row in p["memories"]]
+    assert len(set(ids)) == 2 and first.id in ids and deleted.id not in ids
+    if sort == "most_negative":
+        assert ids[0] == first.id
+    candidate = _seed_memory(client.app, container_ref="here", lifecycle="candidate")
+    with storage._session_factory.begin() as session:
+        session.add(MemoryFlagRecord(id="flag", memory_object_id=first.id, reason="review",
+                                     source_ref="test", flagged_at=first.created_at))
+    for filters, expected in [
+        ({}, set(ids)), ({"include_candidates": True}, {*ids, candidate.id}),
+        ({"include_soft_deleted": True}, {*ids, deleted.id}),
+        ({"lifecycle": "candidate"}, {candidate.id}), ({"lifecycle": "flagged"}, {first.id}),
+        ({"type": "other"}, set()),
+    ]:
+        result = client.get("/dashboard/api/memories", headers=_BACKGROUND,
+                            params={**params, "limit": 10, **filters}).json()
+        assert result["total"] == len(expected)
+        assert {row["id"] for row in result["memories"]} == expected
+
+
+def test_background_metrics_and_workspace_filters_skip_shared_pools(client):
+    from sqlalchemy import Engine, event
+
+    storage = client.app.state.pallium_service._storage
+    reads = []
+
+    def capture(conn, cursor, statement, *args):
+        if "relay_sessions" in statement or "relay_messages" in statement or "metrics" in statement:
+            assert conn.engine not in (storage._engine, storage._relay_engine)
+            reads.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", capture)
+    try:
+        response = client.get("/dashboard/api/relay/overview?include_summary=false", headers=_BACKGROUND)
+        assert response.status_code == 200 and "summary" not in response.json()
+        assert len(reads) == 1 and "relay_messages" not in reads[0]
+        for endpoint in ("query", "aggregate", "totals"):
+            reads.clear()
+            response = client.get(f"/dashboard/api/metrics/{endpoint}?category=query&group_by=hour", headers=_BACKGROUND)
+            assert response.status_code == 200 and reads
+    finally:
+        event.remove(Engine, "before_cursor_execute", capture)
+
+
+def test_summary_excludes_missing_messages_from_age_expiry_and_latency(client):
+    storage = client.app.state.pallium_service._storage
+    now = datetime.now(timezone.utc)
+    with storage._relay_session_factory.begin() as session:
+        for state in ("delivered", "pending", "claimed", "expired"):
+            session.add(RelayDeliveryRecord(
+                id=state, message_id=state, state=state, attempts=2, recipient_runtime="opencode",
+                recipient_session_ref="peer", claimed_at=now, delivered_at=now if state == "delivered" else None,
+            ))
+    summary = client.get("/dashboard/api/relay/summary", headers=_BACKGROUND).json()
+    counts = summary["deliveries"]
+    assert counts["total"] == 4 and counts["delivered_total"] == counts["last_24h"] == 1
+    assert counts["expired_total"] == counts["expired_last_24h"] == counts["pending_now"] == 0
+    assert counts["oldest_pending_age_seconds"] is None
+    assert counts["redeliveries_last_24h"] == summary["latency_seconds"]["sample_size"] == 0
+
+
+@pytest.mark.parametrize("headers", [{}, _BACKGROUND])
+def test_timeline_ack_between_page_and_deliveries_uses_one_snapshot(client, monkeypatch, headers):
+    from app import dashboard
+
+    scope = {"container_ref": "workspace"}
+    for peer in ("sender", "target"):
+        assert client.post("/relay/turn", json={
+            **scope, "runtime": "opencode", "session_ref": peer,
+        }).status_code == 200
+    sent = client.post("/relay/messages", json={
+        **scope, "sender_runtime": "opencode", "sender_session_ref": "sender",
+        "recipient": "opencode:target", "payload": "hello",
+    })
+    assert sent.status_code == 200
+    claim, = client.post("/relay/turn", json={
+        **scope, "runtime": "opencode", "session_ref": "target",
+    }).json()["deliveries"]
+    page = dashboard._dashboard_page
+
+    def ack_after_page(*args, **kwargs):
+        result = page(*args, **kwargs)
+        assert client.post("/relay/deliveries/ack", json={
+            **scope, "delivery_id": claim["delivery_id"], "claim_token": claim["claim_token"],
+        }).status_code == 200
+        return result
+
+    path = "/dashboard/api/relay/messages"
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard, "_dashboard_page", ack_after_page)
+        snapshot = client.get(path, params={"delivery_state": "claimed"}, headers=headers).json()
+    assert snapshot["total"] == len(snapshot["messages"]) == 1
+    assert snapshot["messages"][0]["deliveries"][0]["state"] == "claimed"
+    assert client.get(path, params={"delivery_state": "claimed"}, headers=headers).json()["total"] == 0
+    assert client.get(path, headers=headers).json()["messages"][0]["deliveries"][0]["state"] == "delivered"
+
+
+def test_browser_does_not_qualify_an_old_page_with_a_new_owner(client):
+    from sqlalchemy import Engine, event
+    from storage.sqlite_schema import RelayEndpointGenerationRecord, RelayOpenCodeWakeRecord
+
+    storage = client.app.state.pallium_service._storage
+    endpoint = client.post("/relay/turn", json={
+        "runtime": "opencode", "session_ref": "peer", "container_ref": "before",
+    }).json()["session"]["endpoint_id"]
+
+    def move_before_owner_read(conn, cursor, statement, *args):
+        if conn.engine is storage._relay_engine or "relay_opencode_wakes" not in statement:
+            return
+        with storage._relay_session_factory.begin() as writer:
+            writer.get(RelaySessionRecord, endpoint).container_ref = "after"
+            writer.merge(RelayEndpointGenerationRecord(endpoint_id=endpoint, generation=1))
+            writer.merge(RelayOpenCodeWakeRecord(
+                endpoint_id=endpoint, scope_generation=1, native_location="private",
+                owner_id="new", owner_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            ))
+
+    path = "/dashboard/api/relay/sessions"
+    event.listen(Engine, "before_cursor_execute", move_before_owner_read)
+    try:
+        previous, = client.get(path, headers=_BACKGROUND).json()["sessions"]
+    finally:
+        event.remove(Engine, "before_cursor_execute", move_before_owner_read)
+    current, = client.get(path, headers=_BACKGROUND).json()["sessions"]
+    assert previous["container_ref"] == "before" and previous["activation"]["qualification"] != "qualified"
+    assert current["container_ref"] == "after" and current["activation"]["qualification"] == "qualified"
+
+
+def test_browser_uses_separate_readers_and_batches_registrations(tmp_path, monkeypatch):
+    from sqlalchemy import Engine, event
+    from storage.sqlite_schema import RelayOpenCodeWakeRecord
+
+    app = create_app(replace(_test_config(tmp_path), relay_sqlite_url=f"sqlite:///{tmp_path / 'relay #雪.db'}"))
+    storage = app.state.pallium_service._storage
+    now = datetime.now(timezone.utc)
+    with TestClient(app) as client:
+        with storage._relay_session_factory.begin() as session:
+            for n, kind in enumerate(("active", "missing", "expired", "live", "moved", "closed", "dormant", "unreachable", "no-owner")):
+                endpoint = f"relay-session-{n:032x}"
+                session.add(RelaySessionRecord(
+                    id=endpoint, runtime="opencode", session_ref=kind, container_ref="test",
+                    state=kind if kind in {"closed", "unreachable"} else "active",
+                    last_seen_at=now - timedelta(days=2) if kind == "dormant" else now, first_seen_at=now,
+                ))
+                if kind != "missing":
+                    session.add(RelayOpenCodeWakeRecord(
+                        endpoint_id=endpoint, native_location="private", scope_generation=int(kind == "moved"),
+                        owner_id=None if kind == "no-owner" else kind,
+                        owner_expires_at=now + timedelta(hours=-1 if kind in {"expired", "live"} else 1),
+                    ))
+        seen = []
+
+        def capture(conn, cursor, statement, *args):
+            if "relay_opencode_wakes" in statement or "relay_sessions" in statement:
+                seen.append(statement)
+                assert conn.engine not in (storage._engine, storage._relay_engine)
+
+        monkeypatch.setattr("core.opencode_wake_hub.OpenCodeWakeHub.live", lambda self, owner: owner == "live")
+        event.listen(Engine, "before_cursor_execute", capture)
+        try:
+            response = client.get("/dashboard/api/relay/sessions", headers=_BACKGROUND)
+        finally:
+            event.remove(Engine, "before_cursor_execute", capture)
+        assert response.status_code == 200
+        assert sum("relay_opencode_wakes" in sql for sql in seen) == 1
+        assert len(seen) == 4
+        assert {s["session_ref"] for s in response.json()["sessions"]
+                if s["activation"]["qualification"] == "qualified"} == {"active", "live"}
+        assert "native_location" not in response.text and "owner_id" not in response.text
+
+
 class TestDashboardRelaySummary:
+
+    def test_dashboard_observes_wake_once_per_page_outside_reader(self, tmp_path: Path, monkeypatch) -> None:
+        from types import SimpleNamespace
+
+        app = create_app(_test_config(tmp_path))
+        with TestClient(app) as client:
+            endpoints = []
+            for i in range(3):
+                turn = client.post("/relay/turn", json={
+                    "runtime": "codex", "session_ref": f"peer-{i}", "container_ref": "project",
+                })
+                assert turn.status_code == 200
+                endpoints.append(turn.json()["session"]["endpoint_id"])
+            for recipient in (1, 1, 2):
+                assert client.post("/relay/messages", json={
+                    "sender_runtime": "codex", "sender_session_ref": "peer-0", "container_ref": "project",
+                    "recipient": endpoints[recipient], "payload": "hello",
+                }).status_code == 200
+            registry = app.state.codex_wake_registry
+            pool = app.state.pallium_service._storage._relay_engine.pool
+            calls = []
+
+            def observe():
+                calls.append(pool.checkedout())
+                return (SimpleNamespace(recipient_endpoint_id=endpoints[1]),) if len(calls) == 1 else ()
+
+            monkeypatch.setattr(registry, "reservations_if_usable", observe)
+            monkeypatch.setattr(registry, "snapshot", lambda *_: pytest.fail("per-row native action lock"))
+            monkeypatch.setattr("app.dashboard.current_platform", lambda: "windows")
+            page = client.get("/dashboard/api/relay/messages").json()
+            assert calls == [0]
+            views = {row["id"]: row["activation"] for row in page["endpoint_sessions"]}
+            assert views[endpoints[1]]["availability"] == "attempt_inflight"
+            assert len(page["messages"]) == 3
+            for message in page["messages"]:
+                delivery = message["deliveries"][0]
+                assert delivery["activation"] == views[delivery["recipient_endpoint_id"]]
+            directory = client.get("/dashboard/api/relay/sessions").json()
+            assert calls == [0, 0]
+            assert all(row["activation"]["availability"] != "attempt_inflight" for row in directory["sessions"])
+            for params in ({"compact": True}, {"runtime": "opencode"}):
+                assert client.get("/dashboard/api/relay/sessions", params=params).status_code == 200
+            assert calls == [0, 0]
 
     def test_compact_session_page_count_uses_same_sqlite_snapshot(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from sqlalchemy.orm import Session
@@ -1505,6 +2095,11 @@ class TestDashboardSourceAndRelayProjections:
             assert all(endpoints["sender"] in {item["sender_endpoint_id"], *[d["recipient_endpoint_id"] for d in item["deliveries"]]} for item in first["messages"])
             second = client.get(query + f"&until={first['until'].replace('+', '%2B')}&before_created_at={first['next_before_created_at'].replace('+', '%2B')}&before_id={first['next_before_id']}").json()
             assert second["has_more"] is False and len(second["messages"]) == 1
+            assert second["total"] == 2 and second["messages"][0]["id"] != first["messages"][0]["id"]
+            last = second["messages"][0]
+            empty = client.get(query + "&before_created_at=" + last["created_at"].replace("+", "%2B")
+                               + "&before_id=" + last["id"], headers=_BACKGROUND).json()
+            assert empty["total"] == 2 and empty["messages"] == [] and not empty["has_more"]
             assert client.get("/dashboard/api/relay/messages?peer_endpoint_id=x").status_code == 422
             assert client.get("/dashboard/api/relay/messages?runtime=codex&container_ref=c1").json()["total"] == 1
 
@@ -1529,6 +2124,8 @@ class TestDashboardSourceAndRelayProjections:
             second = client.get("/dashboard/api/sources", params={**params, "offset": 1}).json()
             assert first["total"] == 2 and [item["id"] for item in first["sources"]] == ["page-b"]
             assert [item["id"] for item in second["sources"]] == ["page-a"]
+            end = client.get("/dashboard/api/sources", params={**params, "offset": 2}, headers=_BACKGROUND).json()
+            assert end["total"] == 2 and end["sources"] == []
             assert client.get("/dashboard/api/sources/public", params={"container_ref": "c1", "actor_ref": "a1", "query_visibility": "public"}).status_code == 404
             assert client.get("/dashboard/api/sources/public", params={"container_ref": "c1", "query_visibility": "public"}).status_code == 200
             assert client.get("/dashboard/api/sources/global", params={"container_ref": "c1", "actor_ref": "a1", "query_visibility": "public"}).status_code == 200
@@ -1707,6 +2304,10 @@ class TestDashboardRelayOverview:
             assert summary["unreachable_session_count"] == 2 and "overview-secret" not in str(overview)
             assert overview["containers"][0]["container_ref"] == "git:alpha"
             assert overview["has_more"] is True and overview["next_offset"] == 1
+            facets = client.get("/dashboard/api/relay/overview?limit=1&include_summary=false", headers=_BACKGROUND).json()
+            assert {k: v for k, v in overview.items() if k not in ("as_of", "summary")} == {
+                k: v for k, v in facets.items() if k != "as_of"
+            }
             next_page = client.get("/dashboard/api/relay/overview", params={"limit": 1, "offset": 1}).json()
             assert next_page["containers"][0]["container_ref"] != overview["containers"][0]["container_ref"]
             search = client.get("/dashboard/api/relay/overview", params={"container_search": "東京"}).json()

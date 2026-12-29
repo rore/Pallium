@@ -83,7 +83,7 @@ function integratedFetchHarness(hash){
     function rf(value,names,fallback='unknown'){for(const name of names)if(value&&value[name]!=null&&value[name]!=='')return String(value[name]);return fallback}
     function rsession(id){return _relay.sessions.find(row=>rf(row,['endpoint_id','id','session_id'])===id)||_relay.endpointSessions[id]}
     function rsessionName(row){return row.alias||row.session_ref||row.id}
-    function relayFocus(){}
+    function relayFocus(){}function scheduleRefresh(){}
     ${selectionSource}
     ${flowSource}
     return{fetchRelay};
@@ -93,10 +93,18 @@ function integratedFetchHarness(hash){
 
 const invalid='#relay?session=@alias',flow=integratedFetchHarness(raw),oldFetch=flow.fetchRelay(true,null,raw);
 await Promise.resolve();flow.window.location.hash=invalid;const newFetch=flow.fetchRelay(true,null,invalid);await Promise.resolve();
-assert.equal(flow.state.generation,2);for(const [index,body] of [[3,{containers:[]}],[4,{sessions:[{id:'current-base'}],total:2}],[5,{messages:[],has_more:false}]])flow.pending[index].resolve(body);
+assert.equal(flow.state.generation,2);
+assert.equal(flow.pending.length,2,'only the first read of each snapshot starts');
+for(const [path,body] of [['messages',{messages:[],has_more:false}],['sessions',{sessions:[{id:'current-base'}],total:2}]]){
+  const read=flow.pending.at(-1);
+  assert.ok(read.url.startsWith('/dashboard/api/relay/'+path+'?'));
+  read.resolve(body);await Promise.resolve();
+}
 await newFetch;assert.match(flow.status.textContent,/Invalid/);assert.equal(flow.state.selected,'existing');
-for(const [index,body] of [[0,{containers:[]}],[1,{sessions:[{id:'stale-base'}],total:1}],[2,{messages:[],has_more:false}]])flow.pending[index].resolve(body);
+flow.pending[0].resolve({messages:[{id:'stale-message'}],has_more:false});
 await oldFetch;assert.match(flow.status.textContent,/Invalid/);assert.equal(flow.state.selected,'existing');assert.deepEqual(flow.state.sessions.map(row=>row.id),['current-base','existing']);assert.equal(flow.state.sessionOffset,1);
+assert.equal(flow.pending.length,3,'superseded snapshot stops before reading sessions; no workspace scan');
+assert.deepEqual(flow.state.messages,[]);
 
 const viewStart=html.indexOf('const _VIEWS ='),viewEnd=html.indexOf('// ──────────────────────────────────────────────────',viewStart);
 assert.ok(viewStart>=0&&viewEnd>viewStart);const viewSource=html.slice(viewStart,viewEnd);
@@ -106,8 +114,8 @@ function viewHarness(hash){
   const window={location:{hash},scrollTo(){},addEventListener(){}};const fetches=[],resolves=[],replacements=[];
   const history={replaceState(_a,_b,next){replacements.push(next);window.location.hash=next}};
   const api=new Function('document','window','history','fetches','resolves',`
-    const DASHBOARD_ROI_ENABLED=true;let _relay={generation:3};
-    function fetchRelay(...args){fetches.push(args)}function fetchEffectivenessReports(){}
+    const DASHBOARD_ROI_ENABLED=true,healthPending=true;let _relay={generation:3};
+    function fetchRelay(...args){fetches.push(args)}function fetchEffectivenessReports(){}function refreshHealth(){}
     function resolveRelayDeepLink(...args){resolves.push(args)}function relayScopeSnapshot(){return 'scope-a'}
     ${viewSource}
     return{init:_initViewFromHash,switchView,current:()=>_currentDashboardView};

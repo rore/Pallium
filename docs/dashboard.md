@@ -2,8 +2,6 @@
 
 The local dashboard presents **Operations** (the default) for service and capability health and **Relay** for recorded sessions and exchanges. An optional **Evaluation** view exposes private product-effectiveness diagnostics only when `[features].dashboard_roi` is enabled. The dashboard does not create agents, send messages, assign work, or define workflows.
 
-![Dashboard](../assets/dashboard_screenshot.png)
-
 ## Access
 
 - Service mode: http://localhost:19836/dashboard
@@ -13,21 +11,38 @@ The default service binds locally and the dashboard has no authentication. If a 
 
 ## Operations
 
-Operations opens with an always-visible Overview: separate totals for original Session History source items and all stored Memory objects, the current operating summary, and System Health. System Health reports semantic-search readiness, absolute database inventory, and current/24-hour processing counts without inventing capacity limits or success rates. Relay Health follows as an always-visible status surface, then Session History. Only the Session History browser and lower-level diagnostics use progressive disclosure. Ordinary pending Relay delivery is neutral; expired delivery, impaired dependencies, and possible split-identity backlog are called out with actionable links.
+Start with the health summary. Select a warning to see the affected service, processing failures or Relay deliveries. A failed read, interrupted check or unavailable Codex scheduling evidence makes the check incomplete. Previously loaded figures may be stale.
+
+**Operations** checks health once when first opened. Check the timestamp before acting. Choose **Refresh health** for a new reading, or **Check health** from another view.
+
+**Auto-refresh** is opt-in separately for Operations and Relay. Only the active view refreshes. Switching browser tabs, minimizing the window or moving focus to another application pauses automatic checks. Returning starts a fresh 30-second wait. Missed checks are skipped. An in-flight request can finish.
+
+**Inventory** separates original history items from stored memories. **System Health** shows search readiness, storage sizes and processing counts. **Relay health** counts both pending and claimed deliveries as waiting. Waiting alone is normal. Expand **Delivery diagnostics & Codex scheduling** for check-in, retry and backlog details.
 
 ### Session History
 
-Session History remains useful with semantic packages disabled. The section shows the total original SourceItem inventory and collapses only its browser. The browser explains what is searchable, accepts a typed workspace plus an optional owner filter and content/provenance filters, and keeps a compact scrolling list beside a selected detail pane. The divider between them supports pointer dragging and keyboard arrows; narrow layouts stack the panes. Scrollbars use the dashboard theme.
+Choose a workspace in **Browse or search recorded history**. Add an owner or search phrase if needed. Press Enter or choose **Browse history**. Editing the search clears the previous results. Select a result to read it, then choose **Show surrounding messages** for up to four messages on each side in chronological order. The selected message is highlighted. Expand **Record details** for exact IDs, timestamps and scope.
+
+History works with semantic packages disabled. Drag the divider or use its arrow keys to resize the panes. Narrow screens stack them.
 
 The governed projection requires exact `container_ref` and typed `query_visibility`; `actor_ref` is optional metadata filtering. When omitted, Session History searches all otherwise-visible owners in that workspace; when supplied, it is an exact filter. Visibility, forgotten state, filters, and pagination are applied before counts and ordering, with per-record defense and redaction afterward. Detail is read-only and telemetry-free. An explicit surrounding-context action reuses `/source/{id}/context` with the selected item's recorded scope; refresh does not manufacture lookup events.
 ### Derived Memory
 
-Derived Memory is optional and last in Operations. Its section is collapsed while derivation is disabled and opens automatically while enabled; its object total remains visible in Overview either way. Existing Memory Browser, query activity, injection/skip/feedback/flag diagnostics, Query Debug, and extraction reports remain here. Disabled processing means no new derivation, not data loss: preserved memories remain browsable and historical/offline diagnostics retain honest labels. Empty, unavailable, and stale states are explicit.
+Derived Memory opens automatically when enabled. Saved memories remain browsable when derivation is off. Expand **Memory Browser**, **Query Activity** or **Query Debug** to load the relevant data. Reopen Query Activity for updated figures. Its breakdown by skip reason covers the newest 1,000 skips over seven days. The 24-hour and all-time totals come from separate aggregate counts.
 ### Evaluation
 
 Evaluation is hidden and its report endpoint returns 404 by default. Set `[features].dashboard_roi = true` or `PALLIUM_FEATURES_DASHBOARD_ROI=true` only on the private installation used for product measurement. The view contains lookup/reuse, candidate-recovery, and fidelity evidence with explicit denominators, timestamps, uncertainty, and “not measured” states; none is presented as proof of downstream benefit.
 
 ## Relay
+
+Relay shows a **snapshot** of up to 25 messages per page. Switching between loaded Operations and Relay views preserves the snapshots. Use **Refresh activity** for new messages.
+
+Enable **Auto-refresh** to check the latest message page every 30 seconds with the current filters. It pauses when you select a message, conversation or session, scroll down the timeline, browse the directory with messages loaded, expand the map or load older messages. A note explains how to resume. Automatic checks leave the previous snapshot visible if a read fails.
+
+1. Open **Filters** to choose a workspace, sender runtime or delivery status. Searching the workspace list narrows its options; select one to apply it. **Reset filters** returns to all activity.
+2. Select a session or choose a pair in **Conversations** to narrow the loaded messages. **Clear selection** keeps your filters. **Load older messages** extends the same snapshot.
+3. Select a message to read the full text and delivery state. **Show conversation** shows loaded exchanges between the two sessions in either direction. **Open parent message** follows a reply when its parent is loaded. **Delivered** confirms receipt. It says nothing about whether the recipient finished the work. Expand **Delivery trace & addresses** for timing and activation evidence.
+4. To find someone outside the message list, use **Browse session directory** or **Find sessions by work reference**. Search applies to loaded sessions. Changing the directory filter refreshes only the session list. Your selected exchange and older messages stay in place.
 
 Relay opens directly into service-global recorded activity without an actor/owner picker. Relay sessions, messages, and names have no actor scope. Ordinary recipient discovery remains container-local, while an exact endpoint ID or global `@name` can address a known session across containers; sends remain targeted and there is no broadcast.
 
@@ -36,7 +51,15 @@ Named and unnamed sessions appear across containers with endpoint ID, name, runt
 The work-reference participant panel accepts either readable Scope and Reference fields or one collapsed advanced exact key, and intersects results with the visible container filter. Results can open the authoritative session detail even when that session was outside the initially loaded activity window, or copy its canonical selector. A selected session's readable references rerun the same exact lookup; raw hashes stay under Advanced exact key. Explicit correction retains the three-reference limit, and closed participants require Include closed.
 
 For an isolated acceptance journey, run `python examples/relay_session_work_associations_demo.py --serve --port 19839`, then open `http://127.0.0.1:19839/dashboard#relay`. The temporary database is deleted on exit. The command prints the exact readable lookup; two active participants are staged, ClosedReviewer appears only with Include closed, and RelayDev is staged at 3/3 explicit references so a fourth Apply visibly exercises the capacity error. A malformed advanced exact key exercises the read error without changing associations.
-A canonical session can be opened directly with `/dashboard#relay?session=<percent-encoded relay-session endpoint_id>`; only one canonical `session` parameter is accepted, and malformed or unknown targets leave the current selection unchanged. The communication map and recorded-message timeline stay visible together. The map initially fits the complete loaded projection, hides browser scrollbars, pans by background drag, allows node dragging, and provides zoom and Fit controls. Reciprocal traffic collapses into one bidirectional connection while preserving direction counts. Messages are newest-first with recorded time visually primary; selected delivery detail stays beside the bounded scrolling list. Aliases are endpoint-only and disappear from message detail. The expired-delivery KPI in Operations opens Relay with the expired filter selected.
+A canonical session can be opened directly with `/dashboard#relay?session=<percent-encoded relay-session endpoint_id>`; only one canonical `session` parameter is accepted, and malformed or unknown targets leave the current selection unchanged.
+
+With more than two participants, Relay starts with a conversation list. The snapshot shows how many matching messages are loaded. **Map** and **Expand** use those messages only.
+
+On small screens or busy maps, **Connections by session** starts with the selected session or the one with the most connections. Pick a session to see outgoing and incoming counts for each peer. These include all delivery states. Choose a peer to read the exchange and check receipt. **List** shows every loaded pair. Switching views uses the messages already in the browser.
+
+**Full map** shows the network. Drag the background to pan or a session to move it. **Fit** zooms out to the entire network. Small maps show total deliveries on each line. Busy maps hide these labels to prevent overlap. Hover over or focus a line for counts and delivery states in each direction. Choose **By session** when lines cross.
+
+On narrow screens, **Find a session**, **Connections** and **Back to messages** jump between sections. The expired count in Operations covers 24 hours and opens expired deliveries across all dates.
 
 The graph and list use the same bounded, redacted projection, fixed `until` boundary, and deterministic `(created_at, id)` ordering. Legacy null endpoint IDs remain unresolved. Delivery admission never implies recipient action, and claim tokens or receipts are never exposed.
 
@@ -107,7 +130,17 @@ Eligible pending counts measure Codex deliveries, not coalesced endpoints: activ
 Relay Health may flag a possible identity collision when claimable backlog exists on one of multiple scoped endpoints sharing a runtime/session identity. This is diagnostic uncertainty: matching identity does not prove the endpoints have the same consumer, and the dashboard never recommends retargeting or repair. The display candidate is only the unique latest active endpoint seen within 24 hours; ties and closed, unreachable, or dormant latest endpoints have no candidate. Diagnostic claimability is read-only and differs from guarded repair eligibility, which rejects every stored claimed source delivery, including claims whose lease has elapsed.
 ## Read behavior and states
 
-Dashboard projections are bounded app-local reads over existing records and allowlisted report files; they do not alter storage, claim deliveries, expand context, or expose pre-redaction content. Every panel has honest loading, empty, error, stale, and partial states with retry or next-page affordances. Narrow layouts stack capability cards and Relay panes without page overflow; keyboard users can reach tabs, collapsibles, filters, list/detail controls, graph nodes/edges, names, and linear graph alternatives with visible focus and status/error announcements.
+By default an idle dashboard makes no periodic API requests. Operations reads service status, queue health and Relay health one at a time. A populated Relay timeline gets its participants from the message page. The directory loads when requested, when opening a session link or when there are no messages. Workspace counts, delivery traces and work references load on demand. A request already in progress can finish after the tab is hidden.
+
+**Check deferred** means the dashboard gave way to Relay or reached its read budget. Operations marks the check incomplete. Automatic Relay refresh keeps the previous snapshot. Use **Refresh health** or **Refresh activity** to try again. With auto-refresh enabled, the next attempt follows the normal schedule. Leave it off during latency-sensitive work.
+
+The page sends `X-Pallium-Dashboard: background` on status, queue health and dashboard database reads. Before starting status, queue health, Relay summary, messages, sessions or workspace counts, the server looks for a 15 ms break in local Relay write and wake work. It waits up to one second per request, then proceeds through normal checks. This can add up to three seconds across the three Operations checks. No diagnostic worker is held during this wait. The page shows that a check is in progress and keeps existing warnings visible.
+
+Each app instance runs one background dashboard database read at a time. It allows one second to wait for that slot. Status and queue health use their usual diagnostic workers separately. Direct dashboard queries on ordinary file-backed SQLite stores use separate read-only connections with a 25 ms lock timeout. They check for a local Relay writer, cancellation and a shared three-second budget every 1,000 SQLite instructions. Deferred requests return `503` with `Retry-After: 1`. The workspace selector requests `include_summary=false` on `/dashboard/api/relay/overview` to skip global counts. The default still includes the summary.
+
+These checks are cooperative. They cannot guarantee a response deadline or zero impact. Counts and searches can scan whole tables. Readers still share CPU, disk and SQLite WAL files with Relay. The writer signal covers only the local storage instance. Other clients without the header, in-memory or URI databases, shared status and queue checks, and service calls such as wake health and trace do not get the same SQL interruption. Work-reference reads, memory expansion, context and Query Debug use existing service routes.
+
+Dashboard projections read existing records and allowlisted report files. They do not claim deliveries or expose pre-redaction content. Opening surrounding context or running Query Debug can record a lookup event. Session name changes and work-reference edits require separate, explicit actions. After changing a history search, submit it again to load results.
 
 ## When to use it
 
