@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from common import (
+    UNANSWERED,
     RELAY_OUTPUT_BUDGET,
     RELAY_TURN_BUDGET,
     acknowledge_relay,
@@ -25,6 +26,8 @@ from common import (
     pallium_request,
     read_hook_input,
     read_turn,
+    claude_prompt_generation,
+    claude_wake_generation,
     register_claude_wake,
     recover_claude_wake_admission,
     source_turn_key,
@@ -55,11 +58,16 @@ def main() -> None:
         admitted_busy = has_session and recover_claude_wake_admission(
             session_id, payload.get("prompt_id"),
         )
+        # This prompt's own registration, if nothing newer registered: then the window is already busy.
+        own = claude_wake_generation(session_id) if admitted_busy else (
+            claude_prompt_generation(session_id, payload.get("prompt_id")) if has_session else None)
         if has_session and payload.get("stop_hook_active") is True:
-            register_claude_wake(session_id, idle=True)
+            register_claude_wake(session_id, idle=True, **({} if own is None else {"after": own}))
         elif has_session:
             try:
-                busy_confirmed = admitted_busy or register_claude_wake(session_id, idle=False) is True
+                busy_confirmed = (
+                    admitted_busy or own is not None or register_claude_wake(session_id, idle=False) is True)
+                newest = claude_wake_generation(session_id) if own is None and busy_confirmed else own
                 relay_scope = format_injection(
                     [], container_ref, budget_chars=RELAY_OUTPUT_BUDGET,
                     thread_ref=session_id, actor_ref=actor_ref,
@@ -80,7 +88,7 @@ def main() -> None:
                         not deliveries and turn.get("has_more") is False
                         and type(remaining_count) is int and remaining_count == 0
                     ):
-                        register_claude_wake(session_id, idle=True)
+                        register_claude_wake(session_id, idle=True, **({} if newest is None else {"after": newest}))
                     elif deliveries:
                         rendered, claimed = format_relay(
                             deliveries, budget_chars=RELAY_OUTPUT_BUDGET,
@@ -94,6 +102,10 @@ def main() -> None:
                             _emit_relay("\n\n".join((rendered, relay_scope)))
                             acknowledge_relay(claimed, container_ref=container_ref)
                             raise SystemExit(2)
+                elif own is not None and turn is UNANSWERED:
+                    # Staying busy would refuse every later wake. The service drops a claim whose caller
+                    # stopped waiting, and mail claimed for a lost answer comes back after its lease.
+                    register_claude_wake(session_id, idle=True, after=own, unanswered=True)
             except Exception:
                 pass
         requested_source_turn_id = source_turn_key(payload.get("prompt_id"))

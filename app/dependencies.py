@@ -963,13 +963,15 @@ def build_router(
         elif request.get("runtime") == "claude-code":
             # A Stop hook that confirmed idle before this turn owns the busy
             # transition itself; a late stamp here would overwrite its idle.
-            if request.get("claude_turn_admission") == "none":
+            admission = request.get("claude_turn_admission")
+            if admission == "none":
                 return
             registry.mark_busy(
                 runtime="claude-code",
                 session_ref=session_ref,
                 container_ref=container_ref,
                 endpoint_id=session.get("endpoint_id"),
+                generation=admission,
             )
 
     return create_router(

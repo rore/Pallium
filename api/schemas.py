@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
@@ -924,9 +924,12 @@ class RelayTurnRequest(RelayCaller):
     previous_container_ref: str | None = Field(default=None, min_length=1, max_length=512)
     previous_endpoint_id: str | None = Field(default=None, min_length=1, max_length=128)
     previous_scope_generation: int | None = Field(default=None, ge=0)
-    claude_turn_admission: Literal["none"] | None = Field(
+    claude_turn_admission: Literal["none"] | Annotated[int, Field(strict=True, ge=1)] | None = Field(
         default=None,
-        description="Claude Stop hooks with a confirmed idle registration, and tools, opt out of the post-turn busy stamp.",
+        description=(
+            "Claude Stop hooks with a confirmed idle registration, and tools, opt out of the post-turn busy stamp. "
+            "A prompt names its own registration's generation, which is stamped again only if it was replaced."
+        ),
     )
 
     @model_validator(mode="before")

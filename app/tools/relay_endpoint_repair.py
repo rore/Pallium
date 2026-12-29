@@ -376,6 +376,10 @@ def _claude_intents(path: Path) -> tuple[dict[str, Any], set[tuple[str, str, str
             profile = (raw["session_namespace"],)
             if not isinstance(profile[0], str) or not re.fullmatch(r"[0-9a-f]{64}", profile[0]):
                 raise ValueError("Claude intent store contains an invalid intent")
+        if "after_generation" in keys:
+            keys.remove("after_generation")
+            if raw.get("idle") is not True or type(raw["after_generation"]) is not int or raw["after_generation"] < 1:
+                raise ValueError("Claude intent store contains an invalid intent")
         if "frame_id" in keys:
             keys.remove("frame_id")
             if keys not in (register_keys, bound_keys) or not _valid_claude_frame_id(raw["frame_id"]):

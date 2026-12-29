@@ -307,7 +307,9 @@ class ClaudeWakeRegistry:
         self._clock = clock
         self._wall_clock = wall_clock
         self._lock = threading.RLock()
-        self._generation = 0
+        # Starts at the wall clock, so a restart never gives a number again that an ended row had.
+        # ponytail: a clock set back across a restart could; an idle must match the inbox and binding too.
+        self._generation = int(self._wall_clock() * 1_000_000)
         self._registrations: dict[tuple[str, ...], _Registration] = {}
         self._state_dir = state_dir
         self._canonical = state_dir / "capabilities.json" if state_dir else None
@@ -345,6 +347,8 @@ class ClaudeWakeRegistry:
         frame_id: str | None = None,
         consumer_key: str | None = None,
         session_namespace: str | None = None,
+        after_generation: int | None = None,
+        on_applied: Callable[[int], object] | None = None,
     ) -> bool | None:
         """Admit safety state, then consume intent only after completion (False defers).
 
@@ -353,6 +357,8 @@ class ClaudeWakeRegistry:
         A None result means the binding lookup failed before any registration mutation.
         ``consumer_key`` enrolls the process's own mod with this exact registration, so an
         older or delayed request can never enroll over a newer one.
+        ``on_applied`` gets a busy row's new generation. An idle that names it as ``after_generation``
+        applies only while the window is still busy with exactly that registration.
         """
         if not isinstance(idle, bool) or not self._valid_registration(
             runtime, session_ref, container_ref, socket_path, token
@@ -378,6 +384,8 @@ class ClaudeWakeRegistry:
             raise ValueError("invalid registration")
         if session_namespace is not None and not (bound and _valid_namespace(session_namespace)):
             raise ValueError("invalid registration")
+        if after_generation is not None and not (idle and type(after_generation) is int and after_generation > 0):
+            raise ValueError("invalid registration")
         key = _key(runtime, session_ref, container_ref, session_namespace)
         scope = dict(zip(_SCOPE, key))
         with self._lock, self._scoped_intent_lock(*key) as acquired:
@@ -399,6 +407,7 @@ class ClaudeWakeRegistry:
                     or intent.get("bound_scope_generation") != bound_scope_generation
                     or intent.get("consumer_key") != consumer_key
                     or intent.get("session_namespace") != session_namespace
+                    or intent.get("after_generation") != after_generation
                 ):
                     return False
             if bound:
@@ -458,6 +467,16 @@ class ClaudeWakeRegistry:
                 return True
             unconfirmed = tracked and replayed
             existing = self._registrations.get(key)
+            if after_generation is not None:
+                # Decided under the lock every busy takes, also the one that a Relay turn sets by itself.
+                if existing is None or (
+                    existing.state, existing.generation, existing.socket_path, existing.token,
+                    existing.bound_endpoint_id, existing.bound_scope_generation,
+                ) != ("busy", after_generation, socket_path, token, bound_endpoint_id, bound_scope_generation):
+                    self._delete_intent_locked(*key, expected_intent_id=intent_id)
+                    return False
+                if replayed:
+                    return True  # Still busy and still its own: only the live request makes it idle.
             if not bound and existing is not None and existing.bound_endpoint_id is not None:
                 # An unbound writer never strips a binding; dispatch still enforces it.
                 bound_endpoint_id = existing.bound_endpoint_id
@@ -520,6 +539,8 @@ class ClaudeWakeRegistry:
             if self._state_dir is not None and not self._clear_unusable_locked():
                 return False
             self._registrations[key] = registration
+            if on_applied is not None and registration.state == "busy":
+                on_applied(registration.generation)
             if tracked:
                 self._handled[key] = (intent_id, "replay-persisted" if unconfirmed else "live-applied")
             else:
@@ -538,13 +559,17 @@ class ClaudeWakeRegistry:
 
     def mark_busy(
         self, *, runtime: str, session_ref: str, container_ref: str, endpoint_id: str | None = None,
+        generation: int | None = None,
     ) -> bool:
-        """Fail closed immediately when a coordinator observes active Claude work."""
+        """Fail closed immediately when a coordinator observes active Claude work.
+
+        ``generation``: the caller's own busy registration. While that still holds, nothing changes.
+        """
         with self._lock:
             registration = self._row_locked(runtime, session_ref, container_ref, endpoint_id)
             if registration is None:
                 return False
-            if registration.state == "wake_inflight":
+            if registration.state == "wake_inflight" or (registration.state, registration.generation) == ("busy", generation):
                 return True
             self._generation += 1
             busy = replace(registration, generation=self._generation, idle=False, state="busy", delivery_id=None, attempted_at=None, recipient_endpoint_id=None)
@@ -1062,6 +1087,7 @@ class ClaudeWakeRegistry:
                                 verify_binding=verify_binding,
                                 frame_id=intent.get("frame_id"),
                                 consumer_key=intent.get("consumer_key"),
+                                after_generation=intent.get("after_generation"),
                             )
                     except (KeyError, ValueError):
                         applied = False

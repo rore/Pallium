@@ -1547,10 +1547,32 @@ def _keep_waiting_completion(payload: dict[str, object], waiting: dict[str, obje
     return True
 
 
-def _write_wake_intent(payload: dict[str, object], *, guard: Callable[[Path], bool] | None = None) -> bool:
+def _idle_allowed(payload: dict[str, object], target: Path, *, unanswered: bool) -> bool:
+    """Whether this idle may be saved. Whether it is still the newest is the service's decision, on apply.
+
+    A waiting busy is newer work the service has not seen yet. Call it under the intent lock.
+    """
+    if (_read_wake_intent(target) or {}).get("idle") is False:
+        return False
+    if not unanswered:
+        return True
+    saved = _saved_wake_row(payload["session_ref"], payload["container_ref"])
+    consumers = saved[1].get("consumers", {}) if saved else None
+    return isinstance(consumers, dict) and not any(
+        # An enrolled window needs no idle: the mod takes the mail.
+        not isinstance(item, dict) or (item.get("session_ref"), item.get("socket_path"))
+        == (payload["session_ref"], payload["socket_path"]) for item in consumers.values()
+    )
+
+
+def _write_wake_intent(
+    payload: dict[str, object], *, guard: Callable[[Path], bool] | None = None,
+    check: Callable[[Path], bool] | None = None,
+) -> bool:
     """Durably publish the exact registration before its loopback request.
 
-    ``guard`` decides under the lock, in place of the usual rule for a waiting registration.
+    ``check`` may refuse under the lock, before the usual rule for a waiting registration.
+    ``guard`` decides under the lock, in place of that rule.
     Without it ``payload`` may take over the frame of a waiting idle, and must be sent as it is then.
     """
     identity = tuple(
@@ -1578,7 +1600,7 @@ def _write_wake_intent(payload: dict[str, object], *, guard: Callable[[Path], bo
             return False
         temporary = target.with_name(target.name + ".tmp")
         try:
-            if guard is not None and not guard(target):
+            if (check is not None and not check(target)) or (guard is not None and not guard(target)):
                 return False
             if payload.get("closed") is True and "expected_admission_id" in payload and target.exists():
                 # Preserve every pending intent; reconciliation arbitrates the captured admission.
@@ -1639,10 +1661,13 @@ def register_claude_wake(
     idle: bool = False,
     frame_id: str | None = None,
     prompt_id: object = None,
+    after: int | None = None,
+    unanswered: bool = False,
 ) -> bool:
     """Register this process for wakes of the session's one mailbox; without a known mailbox do nothing.
 
     The intent is written ahead, and an ambiguous answer leaves it intact.
+    ``after``: the generation of the turn that ended. The service refuses this idle if newer work registered.
     """
     mailbox = _own_mailbox(session_ref)
     if mailbox is None:
@@ -1657,7 +1682,39 @@ def register_claude_wake(
             return _write_wake_intent(payload, guard=lambda target: (
                 _same_json(_read_wake_intent(target), waiting) and _holds_wake_frame(waiting)
             )) and _post_claude_wake_registration(payload) is True
-    return _register_claude_wake(session_ref, mailbox, idle=idle, frame_id=frame_id, intent_id=intent_id) is True
+    return _register_claude_wake(
+        session_ref, mailbox, idle=idle, frame_id=frame_id, intent_id=intent_id, after=after, unanswered=unanswered,
+    ) is True
+
+
+def claude_wake_generation(session_ref: object) -> int | None:
+    """The generation the service gave this process's last registration, if it answered."""
+    return _wake_generations.get(session_ref) if isinstance(session_ref, str) else None
+
+
+def note_claude_prompt(session_ref: object, prompt_id: object) -> None:
+    """Save which registration is this prompt's, for its Stop. A note that is out of date proves nothing."""
+    sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
+    prompt_key, generation = source_turn_key(prompt_id), claude_wake_generation(session_ref)
+    if sid is not None and prompt_key and generation is not None:
+        _update_session_state(sid, lambda state: {**state, "wake_prompt": [prompt_key, generation]})
+
+
+def claude_prompt_generation(session_ref: object, prompt_id: object) -> int | None:
+    """This prompt's own registration, if it is still the newest of a window without a saved move."""
+    sid = _safe_session_id(session_ref if isinstance(session_ref, str) else None)
+    mailbox, prompt_key = session_mailbox(session_ref), source_turn_key(prompt_id)
+    state = (_read_session_state(sid) if sid is not None else None) or {}
+    note = state.get("wake_prompt")
+    if (
+        mailbox is None or prompt_key is None or _saved_move(state, "claude-code") is not None
+        or not isinstance(note, list) or len(note) != 2 or note[0] != prompt_key or type(note[1]) is not int
+    ):
+        return None
+    row = (_saved_wake_row(session_ref, mailbox[0]) or ({},))[0]
+    ours = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET"), os.environ.get("CLAUDE_CODE_MESSAGING_TOKEN")
+    newest = row.get("state") == "busy" and row.get("generation") == note[1]
+    return note[1] if newest and (row.get("socket_path"), row.get("token")) == ours else None
 
 
 def _waiting_confirmation(
@@ -1698,6 +1755,8 @@ def _register_claude_wake(
     frame_id: str | None = None,
     intent_id: str | None = None,
     consumer_key: str | None = None,
+    after: int | None = None,
+    unanswered: bool = False,
 ) -> bool | None:
     container_ref, endpoint_id, generation = mailbox
     socket_path = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET")
@@ -1727,7 +1786,11 @@ def _register_claude_wake(
     if len(json.dumps(body_data).encode("utf-8")) > _CREDENTIAL_BODY_MAX_BYTES:
         close_claude_wake(session_ref, credential_loss=True)
         return False
-    if not _write_wake_intent(body_data):
+    checked = {}
+    if after is not None:
+        body_data["after_generation"] = after
+        checked["check"] = lambda target: _idle_allowed(body_data, target, unanswered=unanswered)
+    if not _write_wake_intent(body_data, **checked):
         return False
     return _post_claude_wake_registration(body_data)
 
@@ -1775,7 +1838,18 @@ def register_claude_consumer(session_ref: str, key: str) -> tuple[bool, str | No
     return False, str(CLAUDE_WAKE_DIR / "signals" / hashlib.sha256(key.encode("ascii")).hexdigest() / "wake")
 
 
+_wake_generations: dict[str, int] = {}
+
+
+def _keep_generation(payload: dict[str, object], response: object) -> bool:
+    value = getattr(response, "headers", None) and response.headers.get("X-Pallium-Wake-Generation")
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
+        _wake_generations[payload["session_ref"]] = int(value)
+    return True
+
+
 def _post_claude_wake_registration(payload: dict[str, object]) -> bool | None:
+    _wake_generations.pop(payload.get("session_ref"), None)
     request = urllib.request.Request(
         f"{PALLIUM_BASE_URL}{CLAUDE_WAKE_REGISTER_PATH}",
         data=json.dumps(payload).encode("utf-8"),
@@ -1796,8 +1870,8 @@ def _post_claude_wake_registration(payload: dict[str, object]) -> bool | None:
             if timeout <= 0:
                 return False
             try:
-                with opener.open(request, timeout=timeout):
-                    return True
+                with opener.open(request, timeout=timeout) as response:
+                    return _keep_generation(payload, response)
             except urllib.error.HTTPError as exc:
                 with exc:
                     if "consumer_key" in payload and exc.code in (400, 404):
@@ -1809,8 +1883,8 @@ def _post_claude_wake_registration(payload: dict[str, object]) -> bool | None:
             remaining = min(request_deadline.remaining(), remaining_safe_time())
             if remaining <= 0:
                 return False
-            with opener.open(request, timeout=remaining):
-                return True
+            with opener.open(request, timeout=remaining) as response:
+                return _keep_generation(payload, response)
 
         return _run_before_deadline(send_request, request_deadline)
     except Exception:
@@ -1940,6 +2014,10 @@ def close_claude_wake(session_ref: object, *, credential_loss: bool = False, end
     except Exception:
         return False
 
+# The service stayed silent. A refusal or an unusable answer is not that, so only this very object counts.
+UNANSWERED: dict[str, Any] = {"error": "relay turn unanswered"}
+
+
 def relay_request(
     method: str, path: str, payload: Any, *, timeout: float, deadline: HookDeadline | None = None
 ) -> dict | list | None:
@@ -2040,6 +2118,11 @@ def relay_request(
         )
         if path == "/relay/turn" and "previous_endpoint_id" in payload and getattr(exc, "code", None) in (404, 409):
             return {"refused": True}  # Only a saved move asks this, and must know it can never succeed.
+        if path == "/relay/turn" and payload.get("claude_turn_admission") == "none" and (
+            isinstance(exc, (TimeoutError, ConnectionError, urllib.error.URLError))
+            and (getattr(exc, "code", None) or 500) >= 500
+        ):
+            return UNANSWERED
         return None
 
 
@@ -2872,7 +2955,7 @@ def relay_turn(
     timeout: float = 0.75,
     title: str | None = None,
     structural_work_refs: object = None,
-    claude_turn_admission: str | None = None,
+    claude_turn_admission: str | int | None = None,
     register_session: bool = True,
     deadline: HookDeadline | None = None,
     request: Callable[..., dict[str, Any] | list[Any] | None] | None = None,
@@ -2911,6 +2994,8 @@ def relay_turn(
     response = send(payload)
     if not isinstance(response, dict):
         return None
+    if response is UNANSWERED:
+        return UNANSWERED
     mailbox = _answered_mailbox(response)
     if mailbox is None:
         nothing_yet = register_session is not True and "error" not in response and response.get("session", 0) is None

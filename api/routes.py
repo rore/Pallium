@@ -1369,7 +1369,7 @@ def create_router(
     async def register_claude_wake(http_request: Request) -> Response:
         try:
             payload = await _claude_wake_body(http_request)
-            if not isinstance(payload, dict) or set(payload) - {"session_namespace"} not in ({
+            if not isinstance(payload, dict) or set(payload) - {"session_namespace", "after_generation"} not in ({
                 "runtime", "session_ref", "container_ref", "socket_path", "token",
             }, {
                 "runtime", "session_ref", "container_ref", "socket_path", "token", "idle",
@@ -1399,9 +1399,10 @@ def create_router(
                         if exc.status_code != 404:
                             raise
 
+            applied: list[int] = []
             registered = await _run_relay_operation(lambda: wake_registry.register(
                 **payload, complete_registration=complete_registration,
-                verify_binding=claude_wake_verify_binding,
+                verify_binding=claude_wake_verify_binding, on_applied=applied.append,
             ))
             if registered is None:
                 raise HTTPException(status_code=503, detail="claude_wake_binding_unavailable")
@@ -1409,7 +1410,8 @@ def create_router(
                 raise HTTPException(status_code=409, detail="registration rejected")
         except (TypeError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
             raise HTTPException(status_code=400, detail="invalid registration")
-        return Response(status_code=204)
+        return Response(status_code=204, headers={
+            "X-Pallium-Wake-Generation": str(applied[-1])} if applied else None)
 
     @router.post("/internal/claude-wake/close", status_code=204)
     async def close_claude_wake(http_request: Request) -> Response:

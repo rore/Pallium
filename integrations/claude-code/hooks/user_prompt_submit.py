@@ -30,6 +30,8 @@ from common import (
     discover_work_refs,
     injected_work_ref,
     work_ref_warning,
+    claude_wake_generation,
+    note_claude_prompt,
     register_claude_wake,
     remember_wake_turn,
     relay_name_snapshot,
@@ -63,8 +65,11 @@ def main() -> None:
         mailbox = session_mailbox(session_id)
         wake_frame = _WAKE_NOTICE_RE.fullmatch(prompt) if isinstance(prompt, str) else None
         admission = {"frame_id": wake_frame.group(1), "prompt_id": payload.get("prompt_id")} if wake_frame else {}
-        if has_session:
-            register_claude_wake(session_id, idle=False, **admission)
+        turn_options = {}
+        if has_session and register_claude_wake(session_id, idle=False, **admission) is True:
+            # The turn marks the window busy again only if something replaced this registration.
+            turn_options = {"claude_turn_admission": claude_wake_generation(session_id)}
+            note_claude_prompt(session_id, payload.get("prompt_id"))
 
         if not isinstance(prompt, str) or not prompt or prompt.startswith("/"):
             return
@@ -95,10 +100,11 @@ def main() -> None:
             work_refs_status = "unavailable"
             # A wake may arrive after the session closed: it reads mail but never reopens the mailbox.
             # No person waits on a marked wake turn; a late answer there would commit the claim and drop the payload.
-            relay_response = relay_turn("claude-code", session_id, container_ref, register_session=not internal_wake, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=3 if internal_wake else 0.75, request=relay_request)
+            relay_response = relay_turn("claude-code", session_id, container_ref, register_session=not internal_wake, max_chars=RELAY_TURN_BUDGET, structural_work_refs=structural_work_refs_payload(container_ref, discovery, cwd), timeout=3 if internal_wake else 0.75, request=relay_request, **turn_options)
             relay_response = relay_response or {}
             if session_mailbox(session_id) != mailbox:
                 register_claude_wake(session_id, idle=False, **admission)  # This turn first named the mailbox.
+                note_claude_prompt(session_id, payload.get("prompt_id"))
             confirmed_refs = confirmed_registry_work_refs(relay_response)
             candidate_status = relay_response.get("structural_work_refs_status")
             if candidate_status in {"complete", "unavailable"}:
