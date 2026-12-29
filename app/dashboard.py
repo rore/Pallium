@@ -192,6 +192,13 @@ def _dashboard_relay_session(
     return result
 
 
+def _begin_relay_snapshot(session):
+    # Legacy sqlite3 does not open a read transaction for SELECT.
+    connection = session.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+
+
 def _dashboard_relay_identity_collisions(
     session,
     as_of: datetime,
@@ -201,10 +208,7 @@ def _dashboard_relay_identity_collisions(
     include_summary: bool = True,
 ) -> tuple[dict, dict[str, dict]]:
     """Read-only evidence for ambiguous runtime/session identities."""
-    connection = session.connection()
-    driver_connection = connection.connection.driver_connection
-    if not driver_connection.in_transaction:
-        connection.exec_driver_sql("BEGIN")
+    _begin_relay_snapshot(session)
     as_of = _dashboard_utc(as_of)
     cutoff = as_of - timedelta(hours=24)
     # Filter the aggregates, not the join: SQLite otherwise builds a Bloom
@@ -625,8 +629,8 @@ def mount_dashboard(
             item.recipient_endpoint_id for item in dashboard_codex_registry.reservations_if_usable()
         } if any(record.runtime == "codex" and record.state != "closed"
                  and _dashboard_utc(record.last_seen_at) >= cutoff for record, _ in records) else set()
-        recent = [record.id for record, _ in records if record.runtime == "opencode"
-                  and record.state == "active" and _dashboard_utc(record.last_seen_at) >= cutoff]
+        recent = {record.id: generation for record, generation in records if record.runtime == "opencode"
+                  and record.state == "active" and _dashboard_utc(record.last_seen_at) >= cutoff}
         registered = set()
         if recent and relay_service is not None:
             # Batch the same owner, scope and active-session checks as relay_opencode_wake_active.
@@ -634,15 +638,15 @@ def mount_dashboard(
             generation = RelayEndpointGenerationRecord
             with reader(request, factory) as session:
                 owners = session.execute(
-                    select(wake.endpoint_id, wake.owner_id, wake.owner_expires_at)
+                    select(wake.endpoint_id, wake.scope_generation, wake.owner_id, wake.owner_expires_at)
                     .join(RelaySessionRecord, RelaySessionRecord.id == wake.endpoint_id)
                     .outerjoin(generation, generation.endpoint_id == wake.endpoint_id)
-                    .where(wake.endpoint_id.in_(recent), RelaySessionRecord.state == "active",
+                    .where(wake.endpoint_id.in_(list(recent)), RelaySessionRecord.state == "active",
                            RelaySessionRecord.runtime == "opencode",
                            wake.scope_generation == func.coalesce(generation.generation, 0))
                 ).all()
             now = datetime.now(timezone.utc)
-            registered = {endpoint for endpoint, owner, expiry in owners if owner and (
+            registered = {endpoint for endpoint, scope, owner, expiry in owners if recent[endpoint] == scope and owner and (
                 _dashboard_utc(expiry) > now or relay_service.opencode_wake_hub.live(owner)
             )}
         return lambda row: relay_activation(row, reserved, registered)
@@ -1286,9 +1290,7 @@ def mount_dashboard(
             clause = and_(clause, RelaySessionRecord.state != "closed", RelaySessionRecord.last_seen_at < cutoff)
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
         with reader(request, factory) as session:
-            connection = session.connection()
-            if not connection.connection.driver_connection.in_transaction:
-                connection.exec_driver_sql("BEGIN")
+            _begin_relay_snapshot(session)
             total = session.scalar(select(func.count()).select_from(RelaySessionRecord).where(clause)) or 0
             page_ids = select(RelaySessionRecord.id).where(clause).order_by(
                 RelaySessionRecord.last_seen_at.desc(), RelaySessionRecord.id.desc(),
@@ -1402,7 +1404,7 @@ def mount_dashboard(
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
         with reader(request, factory) as session:
             # SQLite's legacy driver does not start a read snapshot for Session's implicit BEGIN.
-            session.connection().exec_driver_sql("BEGIN")
+            _begin_relay_snapshot(session)
             observed_at = datetime.now(timezone.utc)
             cutoff = _dashboard_utc(until) or observed_at
             before_at = _dashboard_utc(before_created_at)
@@ -1534,6 +1536,7 @@ def mount_dashboard(
             clause = and_(clause, delivery_filter.where(effective_delivery_state).exists())
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
         with reader(request, factory) as session:
+            _begin_relay_snapshot(session)
             total, page = _dashboard_page(
                 session, RelayMessageRecord,
                 select(RelayMessageRecord.id, RelayMessageRecord.created_at.label("at")).where(clause),

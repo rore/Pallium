@@ -1,0 +1,38 @@
+name: Dashboard Relay load
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - app/dashboard.py
+      - app/dashboard.html
+      - tests/test_dashboard_relay_load.py
+      - .github/workflows/dashboard-relay-load.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-relay-load-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev,mcp]"
+      - name: Compare foreground Relay with and without dashboard requests
+        env:
+          HOME: ${{ runner.temp }}/dashboard-home
+          PALLIUM_HOME: ${{ runner.temp }}/dashboard-home/.pallium
+        run: |
+          mkdir -p "$PALLIUM_HOME"
+          python -m pytest tests/test_dashboard_relay_load.py -m slow -n 0 -q -s --tb=short --log-disable=app

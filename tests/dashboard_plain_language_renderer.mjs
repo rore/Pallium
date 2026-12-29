@@ -176,7 +176,7 @@ assert.match(elements['hh-fidelity'].innerHTML, /100% of 1 scored memories inclu
 assert.match(elements['hh-fidelity'].innerHTML, /0% of 1 scored memories drifted/);
 assert.doesNotMatch(elements['hh-fidelity'].innerHTML, /50% of 2 scored memories included unsupported claims/);
 
-const operationalStart = html.indexOf('function renderOperationalSummary() {');
+const operationalStart = html.indexOf('function renderOperationalSummary(');
 const operationalEnd = html.indexOf('function renderRelay(data) {', operationalStart);
 assert.ok(operationalStart >= 0 && operationalEnd > operationalStart);
 
@@ -204,14 +204,14 @@ const cleanStatus = {
   vector_expected: true, vector_index_ready: true, pending_items: 0,
 };
 const cleanQueue = { status_counts_24h: { failed: 0 } };
-const cleanRelay = { status: 'idle', deliveries: { expired_last_24h: 0 } };
+const cleanRelay = { status: 'idle', deliveries: { expired_last_24h: 0 }, relay_wake: { state: 'usable' } };
 renderOperational(cleanStatus, cleanQueue, cleanRelay);
 assert.equal(operationalElements['operational-summary'].hidden, false);
 assert.equal(operationalElements['ops-title'].textContent, 'Pallium is operating normally');
 
 operationalElements['operational-summary'].open = false;
 renderOperational(cleanStatus, cleanQueue, {
-  status: 'attention', deliveries: { expired_last_24h: 1 },
+  ...cleanRelay, status: 'attention', deliveries: { expired_last_24h: 1 },
 });
 assert.equal(operationalElements['operational-summary'].hidden, false);
 assert.equal(operationalElements['operational-summary'].open, false);

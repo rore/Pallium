@@ -11,7 +11,7 @@ The default service binds locally and the dashboard has no authentication. If a 
 
 ## Operations
 
-Start with the health summary. Select a warning to see the affected service, processing failures or Relay deliveries. If a health read fails, the summary marks the check incomplete. Previously loaded figures may be stale.
+Start with the health summary. Select a warning to see the affected service, processing failures or Relay deliveries. A failed read, interrupted check or unavailable Codex scheduling evidence makes the check incomplete. Previously loaded figures may be stale.
 
 **Operations** checks health once when first opened. Check the timestamp before acting. Choose **Refresh health** for a new reading, or **Check health** from another view.
 
@@ -42,7 +42,7 @@ Enable **Auto-refresh** to check the latest message page every 30 seconds with t
 1. Open **Filters** to choose a workspace, sender runtime or delivery status. Searching the workspace list narrows its options; select one to apply it. **Reset filters** returns to all activity.
 2. Select a session or choose a pair in **Conversations** to narrow the loaded messages. **Clear selection** keeps your filters. **Load older messages** extends the same snapshot.
 3. Select a message to read the full text and delivery state. **Show conversation** shows loaded exchanges between the two sessions in either direction. **Open parent message** follows a reply when its parent is loaded. **Delivered** confirms receipt. It says nothing about whether the recipient finished the work. Expand **Delivery trace & addresses** for timing and activation evidence.
-4. To find someone outside the message list, use **Browse session directory** or **Find sessions by work reference**. Search applies to loaded sessions. The directory filter controls session recency separately from messages.
+4. To find someone outside the message list, use **Browse session directory** or **Find sessions by work reference**. Search applies to loaded sessions. Changing the directory filter refreshes only the session list. Your selected exchange and older messages stay in place.
 
 Relay opens directly into service-global recorded activity without an actor/owner picker. Relay sessions, messages, and names have no actor scope. Ordinary recipient discovery remains container-local, while an exact endpoint ID or global `@name` can address a known session across containers; sends remain targeted and there is no broadcast.
 

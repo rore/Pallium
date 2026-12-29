@@ -350,6 +350,73 @@ def test_summary_excludes_missing_messages_from_age_expiry_and_latency(client):
     assert counts["redeliveries_last_24h"] == summary["latency_seconds"]["sample_size"] == 0
 
 
+@pytest.mark.parametrize("headers", [{}, _BACKGROUND])
+def test_timeline_ack_between_page_and_deliveries_uses_one_snapshot(client, monkeypatch, headers):
+    from app import dashboard
+
+    scope = {"container_ref": "workspace"}
+    for peer in ("sender", "target"):
+        assert client.post("/relay/turn", json={
+            **scope, "runtime": "opencode", "session_ref": peer,
+        }).status_code == 200
+    sent = client.post("/relay/messages", json={
+        **scope, "sender_runtime": "opencode", "sender_session_ref": "sender",
+        "recipient": "opencode:target", "payload": "hello",
+    })
+    assert sent.status_code == 200
+    claim, = client.post("/relay/turn", json={
+        **scope, "runtime": "opencode", "session_ref": "target",
+    }).json()["deliveries"]
+    page = dashboard._dashboard_page
+
+    def ack_after_page(*args, **kwargs):
+        result = page(*args, **kwargs)
+        assert client.post("/relay/deliveries/ack", json={
+            **scope, "delivery_id": claim["delivery_id"], "claim_token": claim["claim_token"],
+        }).status_code == 200
+        return result
+
+    path = "/dashboard/api/relay/messages"
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard, "_dashboard_page", ack_after_page)
+        snapshot = client.get(path, params={"delivery_state": "claimed"}, headers=headers).json()
+    assert snapshot["total"] == len(snapshot["messages"]) == 1
+    assert snapshot["messages"][0]["deliveries"][0]["state"] == "claimed"
+    assert client.get(path, params={"delivery_state": "claimed"}, headers=headers).json()["total"] == 0
+    assert client.get(path, headers=headers).json()["messages"][0]["deliveries"][0]["state"] == "delivered"
+
+
+def test_browser_does_not_qualify_an_old_page_with_a_new_owner(client):
+    from sqlalchemy import Engine, event
+    from storage.sqlite_schema import RelayEndpointGenerationRecord, RelayOpenCodeWakeRecord
+
+    storage = client.app.state.pallium_service._storage
+    endpoint = client.post("/relay/turn", json={
+        "runtime": "opencode", "session_ref": "peer", "container_ref": "before",
+    }).json()["session"]["endpoint_id"]
+
+    def move_before_owner_read(conn, cursor, statement, *args):
+        if conn.engine is storage._relay_engine or "relay_opencode_wakes" not in statement:
+            return
+        with storage._relay_session_factory.begin() as writer:
+            writer.get(RelaySessionRecord, endpoint).container_ref = "after"
+            writer.merge(RelayEndpointGenerationRecord(endpoint_id=endpoint, generation=1))
+            writer.merge(RelayOpenCodeWakeRecord(
+                endpoint_id=endpoint, scope_generation=1, native_location="private",
+                owner_id="new", owner_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            ))
+
+    path = "/dashboard/api/relay/sessions"
+    event.listen(Engine, "before_cursor_execute", move_before_owner_read)
+    try:
+        previous, = client.get(path, headers=_BACKGROUND).json()["sessions"]
+    finally:
+        event.remove(Engine, "before_cursor_execute", move_before_owner_read)
+    current, = client.get(path, headers=_BACKGROUND).json()["sessions"]
+    assert previous["container_ref"] == "before" and previous["activation"]["qualification"] != "qualified"
+    assert current["container_ref"] == "after" and current["activation"]["qualification"] == "qualified"
+
+
 def test_browser_uses_separate_readers_and_batches_registrations(tmp_path, monkeypatch):
     from sqlalchemy import Engine, event
     from storage.sqlite_schema import RelayOpenCodeWakeRecord

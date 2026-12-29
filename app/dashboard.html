@@ -1825,15 +1825,17 @@ function populateActorDropdown() {
 
 // ──────────────────────────────────────────────────
 // Overall operations: answer "is it working?" before exposing counters.
-function renderOperationalSummary() {
-  if ([_statusData, _queueData, _relayData].includes(undefined)) return;
+function renderOperationalSummary(interrupted=false) {
+  if (!interrupted && [_statusData, _queueData, _relayData].includes(undefined)) return;
   const status = _statusData || {}, relay = _relayData || {};
   const ingestion = status.ingestion || {};
   const sc24 = (_queueData && _queueData.status_counts_24h) || {};
   const oldest = status.oldest_pending_age_seconds;
   const relayDeliveries = relay.deliveries || {};
   const issues = [];
-  const unavailable = [!ingestion.status && 'Service', !_queueData?.status_counts_24h && 'History processing', !relay.status && 'Relay'].filter(Boolean);
+  const schedulingUnknown = relay.status && !['usable','degraded'].includes(relay.relay_wake?.state);
+  const unavailable = [!ingestion.status && 'Service', !_queueData?.status_counts_24h && 'History processing', !relay.status && 'Relay', schedulingUnknown && 'Codex scheduling'].filter(Boolean);
+  const incomplete = interrupted || unavailable.length > 0;
   document.getElementById('history-processing-panel')?.toggleAttribute('data-stale',!_queueData);
   document.getElementById('storage-panel')?.toggleAttribute('data-stale',!_statusData);
   const searchFailed = status.vector_expected === true && (status.vector_index_ready !== true || status.embedding_provider_ok !== true);
@@ -1858,19 +1860,19 @@ function renderOperationalSummary() {
   const attention = issues.length > 0;
   const summary = document.getElementById('operational-summary');
   summary.hidden = false;
-  summary.className = 'ops-summary ' + (critical ? 'error' : (attention || unavailable.length ? 'attention' : 'ok'));
-  document.getElementById('ops-title').textContent = unavailable.length ? 'Health check incomplete' : critical ? 'Pallium needs attention' : (attention ? 'Pallium is operating with warnings' : 'Pallium is operating normally');
-  document.getElementById('ops-updated').textContent = unavailable.length ? unavailable.join(', ') + ' unavailable · previous values may be stale' : 'Checked ' + new Date().toLocaleString();
+  summary.className = 'ops-summary ' + (critical ? 'error' : (attention || incomplete ? 'attention' : 'ok'));
+  document.getElementById('ops-title').textContent = incomplete ? 'Health check incomplete' : critical ? 'Pallium needs attention' : (attention ? 'Pallium is operating with warnings' : 'Pallium is operating normally');
+  document.getElementById('ops-updated').textContent = interrupted ? 'Check interrupted · some values may be stale' : unavailable.length ? unavailable.join(', ') + ' unavailable · previous values may be stale' : 'Checked ' + new Date().toLocaleString();
 
   const system = (name, state, css) => '<span class="ops-system ' + css + '"><strong>' + escapeHtml(name) + '</strong> · ' + escapeHtml(state) + '</span>';
   const relayAttention = relayIssues.length || relayDeliveries.expired_last_24h;
-  const relayState = relayAttention ? 'review needed' : relay.status === 'idle' ? 'idle' : 'operating';
+  const relayState = relayAttention ? 'review needed' : schedulingUnknown ? 'scheduling unknown' : relay.status === 'idle' ? 'idle' : 'operating';
   const searchState = !status.vector_expected ? 'keyword only' : searchFailed ? 'unavailable' : 'semantic ready';
   document.getElementById('ops-systems').innerHTML = [
     system('Service', _statusData ? 'responding' : 'unavailable', _statusData ? 'ok' : 'bad'),
     system('Ingestion', ingestion.status === 'ok' ? 'operating' : ingestionFailed ? 'degraded' : 'unknown', ingestion.status === 'ok' ? 'ok' : 'warn'),
     system('Search', _statusData ? searchState : 'unknown', !_statusData ? 'warn' : searchFailed ? 'bad' : 'ok'),
-    system('Relay', relay.status ? relayState : 'unavailable', !relay.status || relayAttention ? 'warn' : 'ok')
+    system('Relay', relay.status ? relayState : 'unavailable', !relay.status || relayAttention || schedulingUnknown ? 'warn' : 'ok')
   ].join('');
   const issueLinks = document.getElementById('ops-issues');
   issueLinks.innerHTML = issues.map(issue => '<button type="button" class="ops-issue btn" data-ops-target="' + issue.target + '">' + escapeHtml(issue.text) + '</button>').join('');
@@ -1884,8 +1886,8 @@ function renderOperationalSummary() {
   });
 
   const badge = document.getElementById('health-badge');
-  badge.textContent = critical ? 'Needs attention' : unavailable.length ? 'Health unknown' : attention ? 'Warning' : 'Healthy';
-  badge.className = 'health-badge ' + (critical ? 'error' : (attention || unavailable.length ? 'init' : 'ok'));
+  badge.textContent = critical ? 'Needs attention' : incomplete ? 'Health unknown' : attention ? 'Warning' : 'Healthy';
+  badge.className = 'health-badge ' + (critical ? 'error' : (attention || incomplete ? 'init' : 'ok'));
 }
 
 // renderer-test boundary: function renderRelay(data) {
@@ -3143,7 +3145,8 @@ async function sourceContext(id){
   finally{button.disabled=false}
 }
 function relayLifecycle(){const value=scoped('relay-lifecycle-filter');return value==='all'?'':(value||'recent')}
-function relayScopeSnapshot(){return JSON.stringify([scoped('relay-container-filter'),scoped('relay-runtime-filter'),scoped('relay-state-filter'),relayLifecycle()])}function resetRelaySelection(){_relay.selected=null;_relay.pair=null;_relay.message=null}
+function relayScopeSnapshot(){return JSON.stringify([scoped('relay-container-filter'),scoped('relay-runtime-filter'),scoped('relay-state-filter')])}
+function resetRelaySelection(){_relay.selected=null;_relay.pair=null;_relay.message=null}
 function resetRelayData(note){
   _relay.mapCenter=null;
   _relay.fullMap=false;
@@ -3231,7 +3234,15 @@ function setupRelay(){
     filters.setAttribute('aria-expanded',String(open));
     if(open)fetchRelayFacets()
   };
-  ['relay-container-filter','relay-runtime-filter','relay-lifecycle-filter','relay-state-filter'].forEach(id=>document.getElementById(id).onchange=relayScopeChanged);
+  ['relay-container-filter','relay-runtime-filter','relay-state-filter'].forEach(id=>document.getElementById(id).onchange=relayScopeChanged);
+  document.getElementById('relay-lifecycle-filter').onchange=()=>{
+    const selected=_relay.selected&&rsession(_relay.selected);
+    if(selected)_relay.endpointSessions[_relay.selected]=selected;
+    _relay.sessions=[];_relay.sessionOffset=0;_relay.sessionTotal=null;_relay.sessionLoadKey=null;
+    document.getElementById('relay-reset').hidden=relayLifecycle()==='recent'&&!['relay-container-filter','relay-runtime-filter','relay-state-filter'].some(id=>scoped(id));
+    renderRelaySessions();
+    loadMoreRelaySessions();
+  };
   document.getElementById('relay-reset').onclick=()=>{
     const searched=scoped('relay-container-search');
     clearTimeout(searchTimer);resetRelayFilters();relayScopeChanged();
@@ -3307,7 +3318,7 @@ async function fetchRelay(reset=true,generation=null,deepHash=null){
   const stale=()=>request!==_relay.generation||automatic&&(!autoEnabled('relay')||relayPauseReason());
   const refresh=document.getElementById('relay-refresh'),directoryToggle=document.getElementById('relay-session-discovery');
   if(automatic)_relay.autoBusy=true;
-  refresh.disabled=directoryToggle.disabled=true;
+  refresh.disabled=directoryToggle.disabled=document.getElementById('relay-lifecycle-filter').disabled=true;
   if(reset&&generation==null&&!deepHash){
     const directory=_relay.showAllSessions;
     resetRelayData('Loading Relay activity…');
@@ -3361,15 +3372,26 @@ async function fetchRelay(reset=true,generation=null,deepHash=null){
     document.getElementById('relay-map').textContent='Could not load recorded communication.'
   }finally{
     if(automatic)_relay.autoBusy=false;
-    if(request===_relay.generation)refresh.disabled=directoryToggle.disabled=false;
+    if(request===_relay.generation)refresh.disabled=directoryToggle.disabled=document.getElementById('relay-lifecycle-filter').disabled=false;
     if(automatic||request===_relay.generation)scheduleRefresh();
   }
 }async function loadMoreRelaySessions(){
   if((_relay.sessionTotal!=null&&_relay.sessionOffset>=_relay.sessionTotal)||_relay.sessionLoadKey)return;
-  const generation=_relay.generation,scope=relayScopeSnapshot(),offset=_relay.sessionOffset,key=generation+':'+offset+':'+scope;_relay.sessionLoadKey=key;
-  try{const data=await relayJson('/dashboard/api/relay/sessions?'+relaySessionParams(offset));if(generation!==_relay.generation||scope!==relayScopeSnapshot()||_relay.sessionLoadKey!==key)return;const ids=new Set(_relay.sessions.map(item=>rf(item,['endpoint_id','id','session_id'])));_relay.sessions.push(...(data.sessions||data.items||[]).filter(item=>!ids.has(rf(item,['endpoint_id','id','session_id']))));_relay.sessionOffset=offset+(data.sessions||data.items||[]).length;_relay.sessionTotal=data.total??_relay.sessionTotal;renderRelay()}
+  const generation=_relay.generation,offset=_relay.sessionOffset,key=Symbol();
+  _relay.sessionLoadKey=key;
+  const current=()=>generation===_relay.generation&&_relay.sessionLoadKey===key;
+  try{
+    const data=await relayJson('/dashboard/api/relay/sessions?'+relaySessionParams(offset));
+    if(!current())return;
+    const rows=data.sessions||data.items||[];
+    const ids=new Set(_relay.sessions.map(item=>rf(item,['endpoint_id','id','session_id'])));
+    _relay.sessions.push(...rows.filter(item=>!ids.has(rf(item,['endpoint_id','id','session_id']))));
+    _relay.sessionOffset=offset+rows.length;
+    _relay.sessionTotal=data.total??_relay.sessionTotal;
+    renderRelaySessions();
+  }
   catch(error){
-    if(generation===_relay.generation&&scope===relayScopeSnapshot()){
+    if(current()){
       if(!offset){
         _relay.showAllSessions=false;renderRelaySessions();
         document.getElementById('relay-window-note').textContent='Directory unavailable. Browse the session directory to retry.';
@@ -3872,7 +3894,7 @@ async function refreshHealth(automatic=false){
   healthPending=!automatic;
   const proceed=()=>{
     if(operationsVisible()&&(!automatic||autoEnabled('operational')))return true;
-    document.getElementById('ops-updated').textContent='Check interrupted · some values may be stale';
+    renderOperationalSummary(true);
     return false;
   };
   document.getElementById('ops-updated').textContent='Checking health…';
