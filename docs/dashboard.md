@@ -17,6 +17,8 @@ Start with the health summary. Select a warning to see the affected service, pro
 
 **Auto-refresh** is opt-in separately for Operations and Relay. Only the active view refreshes. Switching browser tabs, minimizing the window or moving focus to another application pauses automatic checks. Returning starts a fresh 30-second wait. Missed checks are skipped. An in-flight request can finish.
 
+The countdown beside **Auto-refresh** changes to **Refreshing…** during a check or **Paused** when checks stop. **Last attempt** records when an incomplete check ended. Previously displayed values can still be stale. Operations refreshes health, and Relay refreshes the latest messages. Open diagnostics keep their own data.
+
 **Inventory** separates original history items from stored memories. **System Health** shows search readiness, storage sizes and processing counts. **Relay health** counts both pending and claimed deliveries as waiting. Waiting alone is normal. Expand **Delivery diagnostics & Codex scheduling** for check-in, retry and backlog details.
 
 ### Session History
