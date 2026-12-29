@@ -80,6 +80,60 @@ def status(client, message):
     return result.json()["deliveries"][0]
 
 
+@pytest.mark.parametrize("boundary", ["message", "lease"])
+@pytest.mark.parametrize("offset", [-1, 0, 1], ids=["before", "at", "after"])
+def test_ordinary_claim_uses_writer_time_at_expiry(exact_client, monkeypatch, boundary, offset):
+    from storage import sqlite_relay
+
+    client, storage = exact_client
+    message = send(client)
+    delivery_id = message["deliveries"][0]["delivery_id"]
+    original = claim(client, delivery_id, max_messages=1)["deliveries"][0] if boundary == "lease" else None
+    expiry = original["lease_expires_at"] if original else message["expires_at"]
+    cutoff = datetime.fromisoformat(expiry)
+    entered = cutoff - timedelta(milliseconds=10)
+    acquired = cutoff + timedelta(microseconds=offset)
+    eligible = offset >= 0 if original else offset < 0
+    clock = [acquired]
+    real_now = sqlite_relay._now
+    monkeypatch.setattr(sqlite_relay, "_now", lambda now=None: clock[0] if now is None else real_now(now))
+
+    scope = {"runtime": "codex", "session_ref": "target", **SCOPE}
+    candidate = client.get("/relay/pending-candidate", params=scope)
+    assert candidate.status_code == 200
+    assert bool(candidate.json()) == eligible
+    assert [row["delivery_id"] for row in RelayService(storage).wake_candidates()] == (
+        [delivery_id] if eligible else []
+    )
+
+    begin = storage._begin_relay_immediate
+    clock[0] = entered
+
+    @contextmanager
+    def begin_at_expiry():
+        with begin() as db:
+            assert clock[0] == entered
+            clock[0] = acquired
+            yield db
+
+    with monkeypatch.context() as seam:
+        seam.setattr(storage, "_begin_relay_immediate", begin_at_expiry)
+        response = client.post("/relay/turn", json={**scope, "max_messages": 1})
+    assert response.status_code == 200
+    deliveries = response.json()["deliveries"]
+    assert [row["delivery_id"] for row in deliveries] == ([delivery_id] if eligible else [])
+    assert status(client, message)["attempts"] == int(original is not None) + int(eligible)
+    if eligible:
+        delivery, = deliveries
+        assert datetime.fromisoformat(delivery["claimed_at"]) == acquired
+        assert datetime.fromisoformat(delivery["lease_expires_at"]) == acquired + timedelta(seconds=60)
+        if original:
+            stale = client.post("/relay/deliveries/ack", json={
+                "delivery_id": delivery_id, "claim_token": original["claim_token"], **SCOPE,
+            })
+            assert stale.status_code == 409
+
+
 @pytest.mark.parametrize("field,value", [
     ("previous_container_ref", None),
     ("previous_endpoint_id", None),

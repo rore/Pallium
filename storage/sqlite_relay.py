@@ -454,15 +454,15 @@ class SQLiteRelayMixin:
             native_input_id=native_input_id,
             require_unclaimed=require_unclaimed,
         )
-        current = _now(now)
         if operation == "context":
             return self.relay_turn(
                 runtime="opencode", session_ref=session_ref, container_ref=container_ref,
                 title=None, max_chars=max_chars, max_messages=max_messages,
                 lease_seconds=60, register_session=False, exact_delivery_id=delivery_id,
                 opencode_wake=request,
-                now=now if require_unclaimed else current,
+                now=now,
             )
+        current = _now(now)
         with self._begin_relay_immediate() as db:
             owner = None
             try:
@@ -1785,13 +1785,11 @@ class SQLiteRelayMixin:
                 raise error
 
         check_claim_expiry("before_acquisition")
-        current = _now(now)
         managed_expiry = getattr(self, "_relay_expiry_managed", False) is True
         require_unclaimed = opencode_wake is not None and opencode_wake.get("require_unclaimed") is True
         with self._begin_relay_immediate() as db:
-            if require_unclaimed:
-                current = _now(now)
             check_claim_expiry("after_acquisition")
+            current = _now(now)
 
             owner = expiry_owner = None
             try:
