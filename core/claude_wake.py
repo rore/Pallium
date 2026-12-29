@@ -844,10 +844,14 @@ class ClaudeWakeRegistry:
         except OSError:
             return False
 
-    def consumer_enrolled(self, session_ref: str, container_ref: str, endpoint_id: str | None = None) -> bool:
+    def consumer_enrolled(self, session_ref: str, container_ref: str, endpoint_id: str | None = None) -> bool | None:
+        """Whether the mod takes this window's mail. None: it does not, and the window is not idle
+        (busy, already being woken, unreachable or unknown), so no wake can reach it now."""
         with self._lock:
             item = self._row_locked(RUNTIME, session_ref, container_ref, endpoint_id)
-            return item is not None and self._consumer_of(item) is not None
+            if item is not None and self._consumer_of(item) is not None:
+                return True
+            return False if item is not None and item.idle else None
 
     def authenticate_consumer(self, op: str, name: str, frame_id: str, mac: str) -> tuple[str, str, dict[tuple[str, ...], str | None]] | None:
         """(session, key, scopes) for a request signed by this live enrollment.
