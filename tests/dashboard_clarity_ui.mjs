@@ -43,7 +43,10 @@ const responses = {
   '/relay/summary': summary,
   '/relay/overview': { containers: [{ container_ref: workspace, active_session_count: 5, session_count: 5 }] },
   '/relay/sessions': { sessions, total: sessions.length },
-  '/containers': { containers: [workspace,'git:example.org/studio/atlas-mobile','東京 <img src=x>'] },
+  '/containers': {
+    containers: [workspace,'git:example.org/studio/atlas-mobile','東京 <img src=x>'],
+    history_suggestions: [workspace],
+  },
   '/actors': {actors:['Morgan','Kai']},
   '/sources': {sources:[{id:'first',content:'Earlier notes. '.repeat(30)+'Review the export? Include the translated headings and review it on mobile.',role:'user',created_at:now,thread_ref:'Discussion 1'}],total:1},
   '/sources/first': {source:{id:'first',content:'Review the export?',role:'user',created_at:now,container_ref:workspace,actor_ref:'Morgan',thread_ref:'Discussion 1'}},
@@ -351,7 +354,16 @@ try {
   await page.waitForSelector('#source-container-options button');
   await page.waitForFunction(()=>document.querySelectorAll('#source-actor option').length===3);
   assert.deepEqual(reads.splice(0).sort(),['/actors','/containers']);
+  assert.deepEqual(await page.locator('[data-workspace]').allTextContents(),[workspace]);
+  await page.getByRole('button',{name:'Show all workspaces'}).click();
+  assert.equal(await page.locator('[data-workspace]').count(),3);
   assert.equal(await page.locator('#source-container-options img').count(),0);
+  await page.getByRole('button',{name:'Show recent and active workspaces'}).click();
+  assert.equal(await page.locator('[data-workspace]').count(),1);
+  await page.fill('#source-container','atlas-mobile');
+  await page.getByRole('button',{name:'git:example.org/studio/atlas-mobile',exact:true}).click();
+  assert.equal(await page.inputValue('#source-container'),'git:example.org/studio/atlas-mobile');
+  assert.ok(await page.isEnabled('#source-load'));
   await page.fill('#source-container','atlas');
   assert.equal(await page.locator('[data-workspace]').count(),2);
   await page.press('#source-container','Enter');

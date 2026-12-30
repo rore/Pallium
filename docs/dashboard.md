@@ -29,7 +29,7 @@ When **Auto-refresh** is enabled, the countdown changes to **Refreshing…** dur
 
 ### Session History
 
-In **Browse or search recorded history**, type part of a workspace name and select the matching workspace. Enter a phrase or leave it blank for recent records. Use the additional filters to narrow by owner, role, thread, source type or agent. Press Enter or choose **Search history**. Editing a filter clears stale results. **Clear filters** keeps the workspace.
+In **Browse or search recorded history**, choose from up to eight workspaces, based on the most recent prompts and days with prompt activity over the last two weeks. To find older workspaces, type part of a name or choose **Show all workspaces**. Enter a phrase or leave it blank for recent records. Use the additional filters to narrow by owner, role, thread, source type or agent. Press Enter or choose **Search history**. Editing a filter clears stale results. **Clear filters** keeps the workspace.
 
 Each result shows an excerpt around the first text match. A result can also match metadata. Select a result to read it, then choose **Show surrounding messages** for up to four messages on each side in chronological order. **Results** returns to the selected row without repeating the search. Expand **Record details** for exact IDs, timestamps and scope.
 

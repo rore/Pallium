@@ -1780,12 +1780,13 @@ async function fetchFeedbackStats() {
   } catch (e) { return false; }
 }
 
-async function fetchContainers() {
+async function fetchContainers(includeHistory=false) {
   try {
-    const r = await dashboardRead('/dashboard/api/containers');
+    const r = await dashboardRead('/dashboard/api/containers'+(includeHistory?'?history=true':''));
     if (!r.ok) throw Error('Workspace list unavailable.');
     const data = await r.json();
     _containers = data.containers || [];
+    if(includeHistory) workspaceSuggestions = data.history_suggestions || [];
     workspaceListAvailable=true;
     populateContainerDropdowns();
     refreshScopes();
@@ -3144,7 +3145,7 @@ function setupOperations(){
 
   const history=document.createElement('section');history.id='session-history-panel';history.className='capability-static';
   const historyHeading=document.createElement('div');historyHeading.className='section-title';historyHeading.innerHTML='Session History <span id="session-capability-state" class="scope-tag">Loading…</span>';
-  const historyIntro=document.createElement('p');historyIntro.className='source-intro';historyIntro.textContent='Find the original prompts, responses, tool results, and notes. Type to narrow the workspace list, then choose a workspace. Leave the search blank to browse recent records.';
+  const historyIntro=document.createElement('p');historyIntro.className='source-intro';historyIntro.textContent='Find the original prompts, responses, tool results, and notes. Choose a recent or active workspace, or type a name to find older ones. Leave Words or phrase blank to browse recent records.';
   history.append(historyHeading);
   const browser=document.createElement('details');browser.id='source-browser-panel';browser.className='capability';browser.open=false;browser.innerHTML='<summary>Browse or search recorded history</summary><div class="capability-body"></div>';
   history.append(browser);browser.lastElementChild.append(historyIntro);setupSourceBrowser(browser.lastElementChild);
@@ -3182,26 +3183,33 @@ function setupOperations(){
 }
 let scopeReads;
 function loadScopes(){
-  if(!scopeReads)scopeReads=Promise.all([fetchContainers(),fetchActors()]).finally(()=>{scopeReads=null});
+  if(!scopeReads)scopeReads=Promise.all([fetchContainers(true),fetchActors()]).finally(()=>{scopeReads=null});
 }
 function scoped(id){return(document.getElementById(id)||{}).value||''}function esc(s){return escapeHtml(s)}
-let workspaceListAvailable;
+let workspaceListAvailable, workspaceSuggestions=[], showAllWorkspaces=false;
 function showWorkspaces(){
   const list=document.getElementById('source-container-options');
   const input=document.getElementById('source-container');
+  const more=document.getElementById('source-container-more');
   const value=input.value;
   const exact=_containers.includes(value);
   document.getElementById('source-load').disabled=!value.trim() || (!exact && workspaceListAvailable!==false);
+  more.hidden=true;
   if(workspaceListAvailable===false){
     list.textContent='Workspace list unavailable. Reopen to retry or enter the exact workspace ID.';
     return;
   }
   if(exact){list.replaceChildren();return}
   const filter=value.trim().toLowerCase();
-  const matches=_containers.filter(ref=>ref.toLowerCase().includes(filter));
+  const matches=filter?_containers.filter(ref=>ref.toLowerCase().includes(filter)):
+    showAllWorkspaces?_containers:workspaceSuggestions;
+  more.hidden=!!filter || _containers.length<=workspaceSuggestions.length;
+  more.setAttribute('aria-expanded',String(showAllWorkspaces));
+  more.textContent=showAllWorkspaces?'Show recent and active workspaces':'Show all workspaces';
   list.innerHTML=matches.map(ref=>'<button type="button" class="btn" data-workspace="'+esc(ref)+'">'+esc(ref)+'</button>').join('');
   if(!matches.length)list.textContent=workspaceListAvailable===undefined?'Loading workspaces…':
-    _containers.length?'No workspace matches. Try a shorter name.':'No workspaces available.';
+    !_containers.length?'No workspaces available.':filter?'No workspace matches. Try a shorter name.':
+    'No recent workspace activity. Search by name or show all workspaces.';
 }
 function refreshScopes(){
   showWorkspaces();
@@ -3223,6 +3231,7 @@ function setupSourceBrowser(parent){
       <button id="source-clear" class="btn" type="button">Clear filters</button>
     </div>
     <div id="source-container-options" class="source-status" role="group" aria-label="Matching workspaces"></div>
+    <button id="source-container-more" class="btn" type="button" aria-controls="source-container-options" aria-expanded="false" hidden>Show all workspaces</button>
     <details class="source-advanced"><summary>Filter by owner, role, thread, source or agent</summary>
       <div class="source-controls">
         <label>Owner<select id="source-actor"><option value="">All owners</option></select></label>
@@ -3248,6 +3257,10 @@ function setupSourceBrowser(parent){
   parent.append(x);
   setupSourceDivider(x.querySelector('.source-results-grid'));
   const form=x.querySelector('form'),workspace=form.querySelector('#source-container'),query=form.querySelector('#source-query');
+  form.querySelector('#source-container-more').onclick=()=>{
+    showAllWorkspaces=!showAllWorkspaces;
+    showWorkspaces();
+  };
   workspace.onkeydown=event=>{
     if(event.key==='ArrowDown' && form.querySelector('[data-workspace]')){
       event.preventDefault();
@@ -3261,7 +3274,10 @@ function setupSourceBrowser(parent){
     fetchSources();
   };
   form.oninput=event=>{
-    if(event.target===workspace)showWorkspaces();
+    if(event.target===workspace){
+      showAllWorkspaces=false;
+      showWorkspaces();
+    }
     _sourceGeneration++;
     _sourceOffset=0;
     resetSourceResults(form.querySelector('#source-load').disabled?'Choose a workspace to begin.':'Press Enter or choose Search history.');
