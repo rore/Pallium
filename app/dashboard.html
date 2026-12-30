@@ -1893,7 +1893,7 @@ function populateActorDropdown() {
 
 // ──────────────────────────────────────────────────
 // Overall operations: answer "is it working?" before exposing counters.
-function renderOperationalSummary(interrupted=false) {
+function renderOperationalSummary(interrupted=false, relayDeferred=false) {
   if (!interrupted && [_statusData, _queueData, _relayData].includes(undefined)) return;
   const status = _statusData || {}, relay = _relayData || {};
   const ingestion = status.ingestion || {};
@@ -1902,8 +1902,8 @@ function renderOperationalSummary(interrupted=false) {
   const relayDeliveries = relay.deliveries || {};
   const issues = [];
   const schedulingUnknown = relay.status && !['usable','degraded'].includes(relay.relay_wake?.state);
-  const unavailable = [!ingestion.status && 'Service', !_queueData?.status_counts_24h && 'History processing', !relay.status && 'Relay', schedulingUnknown && 'Codex scheduling'].filter(Boolean);
-  const incomplete = interrupted || unavailable.length > 0;
+  const unavailable = [!ingestion.status && 'Service', !_queueData?.status_counts_24h && 'History processing', !relay.status && !relayDeferred && 'Relay', schedulingUnknown && 'Codex scheduling'].filter(Boolean);
+  const incomplete = interrupted || relayDeferred || unavailable.length > 0;
   document.getElementById('history-processing-panel')?.toggleAttribute('data-stale',!_queueData);
   document.getElementById('storage-panel')?.toggleAttribute('data-stale',!_statusData);
   const searchFailed = status.vector_expected === true && (status.vector_index_ready !== true || status.embedding_provider_ok !== true);
@@ -1937,7 +1937,11 @@ function renderOperationalSummary(interrupted=false) {
   document.getElementById('ops-title').textContent = incomplete ? 'Health check incomplete' : critical ? 'Pallium needs attention' : (attention ? 'Pallium is operating with warnings' : 'Pallium is operating normally');
   const updated = document.getElementById('ops-updated');
   if (incomplete) {
-    const reason = interrupted ? 'Check interrupted' : unavailable.join(', ') + ' unavailable';
+    const reason = [
+      interrupted && 'Check interrupted',
+      relayDeferred && 'Relay stats check deferred',
+      unavailable.length && unavailable.join(', ') + ' unavailable',
+    ].filter(Boolean).join(' · ');
     updated.textContent = 'Last attempt ' + new Date().toLocaleTimeString() + ' · ' + reason + ' · previous values may be stale';
   } else {
     updated.textContent = 'Checked ' + new Date().toLocaleString();
@@ -1951,7 +1955,7 @@ function renderOperationalSummary(interrupted=false) {
     system('Service', _statusData ? 'responding' : 'unavailable', _statusData ? 'ok' : 'bad'),
     system('Ingestion', ingestion.status === 'ok' ? 'operating' : ingestionFailed ? 'degraded' : 'unknown', ingestion.status === 'ok' ? 'ok' : 'warn'),
     system('Search', _statusData ? searchState : 'unknown', !_statusData ? 'warn' : searchFailed ? 'bad' : 'ok'),
-    system('Relay', relay.status ? relayState : 'unavailable', !relay.status || relayAttention || schedulingUnknown ? 'warn' : 'ok')
+    system('Relay', relay.status ? relayState : relayDeferred ? 'stats check deferred' : 'unavailable', !relay.status || relayAttention || schedulingUnknown ? 'warn' : 'ok')
   ].join('');
   const issueLinks = document.getElementById('ops-issues');
   issueLinks.innerHTML = issues.map(issue => '<button type="button" class="ops-issue btn" data-ops-target="' + issue.target + '">' + escapeHtml(issue.text) + '</button>').join('');
@@ -2116,17 +2120,26 @@ async function dashboardRead(url) {
   return response;
 }
 
+async function retryDeferredRead(read, isCurrent, onWait) {
+  try {
+    return await read();
+  } catch (error) {
+    if (!error.deferred || !isCurrent()) throw error;
+    onWait();
+    await new Promise(resolve => setTimeout(resolve, 1000)); // Matches the server's Retry-After.
+    if (!isCurrent()) throw error;
+    return read();
+  }
+}
+
 let relaySummaryLoaded = false;
 async function fetchRelaySummary(retryDeferred=false) {
   const url = '/dashboard/api/relay/summary';
   try {
-    const r = await dashboardRead(url).catch(async error => {
-      if (!retryDeferred || !error.deferred || !operationsVisible()) throw error;
-      document.getElementById('ops-updated').textContent = 'Relay stats deferred · retrying…';
-      await new Promise(resolve => setTimeout(resolve, 1000)); // Matches the server's Retry-After.
-      if (!operationsVisible()) throw error;
-      return dashboardRead(url);
-    });
+    const r = await (retryDeferred
+      ? retryDeferredRead(() => dashboardRead(url), operationsVisible,
+        () => { document.getElementById('ops-updated').textContent = 'Relay stats deferred · retrying…'; })
+      : dashboardRead(url));
     if (!r.ok) throw new Error('Delivery evidence unavailable.');
     _relayData = await r.json();
     renderRelaySummary(_relayData);
@@ -2135,8 +2148,11 @@ async function fetchRelaySummary(retryDeferred=false) {
   } catch (e) {
     _relayData = null;
     const state = document.getElementById('relay-capability-state');
-    if (state) state.textContent = relaySummaryLoaded
-      ? 'Unavailable · previous delivery counts may be stale' : 'No delivery counts available';
+    if (state) {
+      const reason = e.deferred ? 'Stats check deferred' : 'Unavailable';
+      const counts = relaySummaryLoaded ? 'previous delivery counts may be stale' : 'No delivery counts available';
+      state.textContent = reason + ' · ' + counts;
+    }
     if (!relaySummaryLoaded) {
       const waiting = document.getElementById('relay-pending-sub');
       if (waiting) waiting.textContent = 'Unavailable';
@@ -2151,8 +2167,7 @@ async function fetchRelaySummary(retryDeferred=false) {
     const guidance = document.getElementById('relay-waiting-guidance');
     if (guidance) guidance.textContent = '';
     renderRelayWakeHealth(null);
-    renderOperationalSummary();
-    if (e.deferred) document.getElementById('ops-updated').textContent += ' · Check deferred';
+    renderOperationalSummary(false, e.deferred);
   }
 }
 
@@ -3581,15 +3596,25 @@ async function fetchRelay(reset=true,generation=null,deepHash=null){
   document.getElementById('relay-filters-toggle').textContent=activeFilters.length?['Filters',...activeFilters].join(' · '):'Filters · workspace, sender, delivery';
   try{
     const scope=relayScopeSnapshot();
+    const current=()=>!stale() && scope===relayScopeSnapshot();
+    let retryAvailable=reset;
+    const read=url=>retryAvailable
+      ? retryDeferredRead(()=>relayJson(url),
+        ()=>current() && !document.hidden && _currentDashboardView==='relay',
+        ()=>{
+          retryAvailable=false;
+          document.getElementById('relay-window-note').textContent='Relay activity deferred · retrying…';
+        })
+      : relayJson(url);
     const params=relayMessageParams();
     if(automatic)params.delete('until');
-    const messages=await relayJson('/dashboard/api/relay/messages?'+params);
-    if(stale()||scope!==relayScopeSnapshot())return;
+    const messages=await read('/dashboard/api/relay/messages?'+params);
+    if(!current())return;
     // Message pages include the participants. Only directory browsing needs a separate read.
     const items=messages.messages||messages.items||[];
     const sessions=!automatic&&(_relay.showAllSessions||!items.length||deepHash)
-      ? await relayJson('/dashboard/api/relay/sessions?'+relaySessionParams(0)) : {};
-    if(stale()||scope!==relayScopeSnapshot())return;
+      ? await read('/dashboard/api/relay/sessions?'+relaySessionParams(0)) : {};
+    if(!current())return;
     if(automatic){
       _relay.endpointSessions={};
       _relay.traces={};

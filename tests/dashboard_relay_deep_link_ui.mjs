@@ -66,6 +66,9 @@ const staleScope=harness.resolveRelayDeepLink(raw,7,'scope-a');await Promise.res
 assert.equal(harness.state.selected,'existing');
 
 function integratedFetchHarness(hash){
+  const retryStart=html.indexOf('async function retryDeferredRead(');
+  const retryEnd=html.indexOf('let relaySummaryLoaded',retryStart);
+  assert.ok(retryStart>=0&&retryEnd>retryStart);
   const status={textContent:''},elements={
     'relay-window-note':status,'relay-filter-bar':{hidden:true},'relay-workspace':{hidden:true},
     'relay-container-search':{value:''},'relay-sessions':{textContent:''},'relay-map':{textContent:''},
@@ -84,6 +87,7 @@ function integratedFetchHarness(hash){
     function rsession(id){return _relay.sessions.find(row=>rf(row,['endpoint_id','id','session_id'])===id)||_relay.endpointSessions[id]}
     function rsessionName(row){return row.alias||row.session_ref||row.id}
     function relayFocus(){}function scheduleRefresh(){}
+    ${html.slice(retryStart,retryEnd)}
     ${selectionSource}
     ${flowSource}
     return{fetchRelay};
@@ -98,7 +102,7 @@ assert.equal(flow.pending.length,2,'only the first read of each snapshot starts'
 for(const [path,body] of [['messages',{messages:[],has_more:false}],['sessions',{sessions:[{id:'current-base'}],total:2}]]){
   const read=flow.pending.at(-1);
   assert.ok(read.url.startsWith('/dashboard/api/relay/'+path+'?'));
-  read.resolve(body);await Promise.resolve();
+  read.resolve(body);await new Promise(setImmediate);
 }
 await newFetch;assert.match(flow.status.textContent,/Invalid/);assert.equal(flow.state.selected,'existing');
 flow.pending[0].resolve({messages:[{id:'stale-message'}],has_more:false});
