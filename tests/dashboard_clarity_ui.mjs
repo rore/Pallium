@@ -120,7 +120,7 @@ try {
     await page.reload();
     await page.getByText('Health check incomplete').waitFor();
     assert.doesNotMatch(await text('#health-badge'), /healthy/i);
-    if (path === '/relay/summary') assert.match(await text('#ops-updated'),/Check deferred/);
+    if (path === '/relay/summary') assert.match(await text('#ops-updated'),/Relay stats check deferred/);
     responses[path] = original;
   }
   const usable = summary.relay_wake;
@@ -573,7 +573,7 @@ try {
   assert.deepEqual(reads.splice(0),[...health,'/relay/summary'],'persistent deferrals stop after one retry');
   assert.equal(await text('#relay-messages-24h'),'68');
   assert.match(await text('#relay-capability-state'),/previous delivery counts may be stale/);
-  assert.match(await text('#ops-updated'),/Check deferred/);
+  assert.match(await text('#ops-updated'),/Relay stats check deferred/);
 
   await page.click('#refresh-health');
   await retrying.waitFor();
@@ -635,19 +635,34 @@ try {
     await page.clock.runFor(1000);
     await page.locator('#refresh-health:enabled').waitFor();
     const attempt=await text('#ops-updated');
-    assert.match(attempt,/Last attempt .*Relay unavailable.*stale.*Check deferred/);
+    assert.match(attempt,/Last attempt .*Relay stats check deferred.*stale/);
+    assert.match(await text('#ops-systems'),/Relay · stats check deferred/);
     assert.notEqual(attempt,lastAttempt);
     lastAttempt=attempt;
     assert.equal(await text('#health-badge'),'Health unknown');
     assert.deepEqual(reads.splice(0),health);
     await checkWidth();
   }
+  const deferredStatus = new Promise(resolve=>{holdStatus=resolve});
+  await page.clock.runFor(15000);
+  const deferredHealthCheck = await deferredStatus;
+  holdStatus=null;
+  await page.evaluate(()=>Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true}));
+  await deferredHealthCheck.fulfill({json:service});
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.match(await text('#ops-updated'),/Check interrupted.*Relay stats check deferred/);
+  assert.match(await text('#ops-systems'),/Relay · stats check deferred/);
+  assert.deepEqual(reads.splice(0),['/status']);
   responses['/relay/summary']=summary;
   await page.setViewportSize({width:1440,height:920});
-  await page.clock.runFor(15000);
+  await page.evaluate(()=>{
+    delete document.hasFocus;
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+  });
   await page.getByText('Pallium is operating normally').waitFor();
   assert.match(await text('#ops-updated'),/^Checked /);
-  assert.deepEqual(reads.splice(0),health,'the next scheduled attempt recovers without a manual retry');
+  assert.deepEqual(reads.splice(0),health,'the next automatic attempt recovers without a manual retry');
   const delayed = new Promise(resolve=>{holdStatus=resolve});
   await page.clock.runFor(15000);
   await page.locator('#refresh-health:disabled').waitFor();
@@ -754,10 +769,55 @@ try {
   await focus(true);
   await oneCycle();
   assert.equal(await text('#health-badge'),'Healthy');
+  const retryingActivity=page.getByText('Relay activity deferred · retrying…',{exact:true});
+  responses['/relay/messages']='deferred';
   await page.click('#tab-relay');
+  await retryingActivity.waitFor();
+  assert.ok(await page.isDisabled('#relay-refresh'));
+  assert.deepEqual(reads.splice(0),relay);
+  responses['/relay/messages']=activity;
+  await page.clock.runFor(1000);
   await page.locator('[data-rmsg="m0"]').waitFor();
   await page.clock.runFor(90000);
-  assert.deepEqual(reads.splice(0),relay);
+  assert.deepEqual(reads.splice(0),relay,'opening Relay retries once with auto-refresh off');
+  assert.ok(await page.locator('[data-rsession]').count());
+  assert.ok(await page.locator('#relay-connections button, #relay-map .relay-edge').count());
+
+  responses['/relay/messages']={messages:[],until:now};
+  const directory=responses['/relay/sessions'];
+  responses['/relay/sessions']='deferred';
+  await page.click('#relay-refresh');
+  await retryingActivity.waitFor();
+  assert.deepEqual(reads.splice(0),[...relay,'/relay/sessions']);
+  responses['/relay/sessions']=directory;
+  await page.clock.runFor(1000);
+  await page.getByText('No delivery records to show.').waitFor();
+  assert.deepEqual(reads.splice(0),['/relay/sessions'],'retry only the deferred directory read');
+
+  responses['/relay/messages']='deferred';
+  await page.click('#relay-refresh');
+  await retryingActivity.waitFor();
+  responses['/relay/messages']={messages:[],until:now};
+  responses['/relay/sessions']='deferred';
+  await page.clock.runFor(1000);
+  await page.getByText(/^Activity unavailable/).waitFor();
+  await page.clock.runFor(30000);
+  assert.deepEqual(reads.splice(0),[...relay,...relay,'/relay/sessions'],'one retry is shared across the load');
+
+  responses['/relay/sessions']=directory;
+  responses['/relay/messages']='deferred';
+  await page.click('#relay-refresh');
+  await retryingActivity.waitFor();
+  await hide(true);
+  await page.clock.runFor(1000);
+  await page.locator('#relay-refresh:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),relay,'a hidden page does not retry');
+  await hide(false);
+  responses['/relay/messages']=activity;
+  await page.click('#relay-refresh');
+  await page.locator('[data-rmsg="m0"]').waitFor();
+  assert.deepEqual(reads.splice(0),[...relay,'/relay/sessions']);
+  await page.getByRole('button',{name:'Show message participants'}).click();
   await page.click('#tab-operational');
   await page.click('#tab-relay');
   await page.clock.runFor(60000);
