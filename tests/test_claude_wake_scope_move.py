@@ -228,6 +228,7 @@ def harness(
     h.cwd, h.transport, h.turns = [A], [], []
     h.turn_statuses = []
     h.registrations = []
+    h.registration_attempts = []
     h.acks = []
     h.lose = []      # per /relay/turn POST: None, "before" (never reaches), "after" (response lost)
     #                  or "slow" (answered after 1.2 s, as under service load)
@@ -256,8 +257,13 @@ def harness(
     class Opener:
         def open(self, request, timeout):
             path = request.full_url.removeprefix(commons[0]["PALLIUM_BASE_URL"])
+            registration = path == "/internal/claude-wake/register"
+            if registration:
+                attempt = {"container_ref": json.loads(request.data)["container_ref"], "status": None}
+                h.registration_attempts.append(attempt)
             response = http.post(path, content=request.data, headers={"Content-Type": "application/json"})
-            if path == "/internal/claude-wake/register":
+            if registration:
+                attempt["status"] = response.status_code
                 h.registrations.append((request.data, timeout, response.status_code))
             if response.status_code >= 400:
                 raise urllib.error.HTTPError(
