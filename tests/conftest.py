@@ -220,10 +220,10 @@ def relay_admission_clock(request, monkeypatch):
 def claude_setup_session_lock(monkeypatch):
     """Keep uncontended fixture lock setup independent of filesystem latency."""
     @contextmanager
-    def setup_lock(hook, session_id):
+    def setup_lock(hook, session_id, *, path=None):
         common = hook.relay_turn.__globals__
         native_acquire, native_time = common["_acquire_file_lock"], common["time"]
-        expected = common["SESSIONS_DIR"] / f"{session_id}.lock"
+        expected = path or common["SESSIONS_DIR"] / f"{session_id}.lock"
         acquisitions = []
 
         def acquire(path, budget):
