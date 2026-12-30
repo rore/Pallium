@@ -769,12 +769,14 @@ export default {
           await ctx.session.wait({ sessionID: id });
           await native();
         }
-        const owner = repairOwner || await registration();
-        const outside266 = !!successor && owner.service.version === "2.6.6";
+         const owner = repairOwner || await registration();
+         const outside266 = !!successor && owner.service.version === "2.6.6";
+         const drained267 = owner.service.version === "2.6.7" && !repairAdmission;
+         const hasWakeMarker = (m) => m.metadata?.pallium_relay_wake === true;
         const sameOwner = async () => {
           if ((await registration()).key !== owner.key) throw new Error();
         };
-        if (repairOwner) await sameOwner();
+         if (repairOwner) await sameOwner();
         const get = async (route) => {
           if (!valid()) throw new Error();
           const signal = successor?.signal ?? item.abort.signal, controller = new AbortController();
@@ -826,15 +828,14 @@ export default {
               new Set(page.data.map((m) => m.id)).size !== page.data.length) throw new Error();
           return [...page.data].reverse();
           };
-          const exactAnchor = (m) => m?.type === "user" && m.id === fields.native_input_id &&
-            matchesWakeNotice(m.text, m.metadata) && m.metadata.generation === fields.generation &&
-            m.metadata.delivery_id === fields.delivery_id;
+           const exactAnchor = (m) => m?.type === "user" && m.id === fields.native_input_id &&
+             matchesWakeNotice(m.text, m.metadata) && m.metadata.generation === fields.generation &&
+             m.metadata.delivery_id === fields.delivery_id;
           // Never walk cursors or filter away an interfering user/idle.
           let messages = outside ? null : await readPage();
           if (successor && messages) {
             const candidate = outside266 ? null : settledWakeProof(messages, binding.endpoint_id);
-            // 2.6.7 is measured in-page only: the page must hold the exact input the writer still holds.
-            if (owner.service.version === "2.6.7" && candidate?.native_input_id !== successor.heldInput) throw new Error();
+             if (drained267 && candidate && candidate.native_input_id !== successor.heldInput) throw new Error();
             if (candidate) {
               if (!Number.isSafeInteger(candidate.generation) || candidate.generation < 1 ||
                   successor.history.some((m) => m.id === candidate.native_input_id)) throw new Error();
@@ -843,8 +844,8 @@ export default {
               return { id: candidate.terminal_message_id, outcome: messages[end].outcome, fields: candidate,
                 prefix: JSON.stringify(messages.slice(start, end + 1)) };
             }
-            if (messages.length !== 200 || messages.some((m) => m.id === successor.heldInput ||
-                m.metadata?.pallium_relay_wake === true)) throw new Error();
+             if (messages.length !== 200 || messages.some((m) => m.id === successor.heldInput || hasWakeMarker(m)))
+               throw new Error();
           }
           const inputId = successor ? successor.heldInput : fields.native_input_id;
           const index = successor ? -1 : messages.findIndex((m) => m.id === inputId);
@@ -852,8 +853,10 @@ export default {
             // Outside the page: the exact read (delivered history only) precedes a full newest page that
             // excludes the input, so every idle on that page ended a run after the input was delivered.
             // This proves the input drained; its own first idle is not identified.
-            if (successor ? !inputId || successor.history.some((m) => m.id === inputId) :
-                !OUTSIDE_PAGE_HOSTS.has(owner.service.version)) throw new Error();
+             if (successor ? !inputId || successor.history.some((m) => m.id === inputId) :
+                 drained267 ? messages.length !== 200 || messages.some(hasWakeMarker) :
+                   !OUTSIDE_PAGE_HOSTS.has(owner.service.version))
+               throw new Error();
             const exact = (await get(`/api/session/${encodeURIComponent(id)}/message/${encodeURIComponent(inputId)}`))?.data;
             const generation = exact?.metadata?.generation, deliveryId = exact?.metadata?.delivery_id;
             if (successor ? exact?.type !== "user" || exact.id !== inputId ||
@@ -863,8 +866,8 @@ export default {
               throw new Error();
             messages = await readPage();
             if (messages.length !== 200 || messages.some((m) => m.id === inputId ||
-                successor && m.metadata?.pallium_relay_wake === true)) throw new Error();
-            if (outside266) {
+                 (successor || drained267) && hasWakeMarker(m))) throw new Error();
+             if (outside266 || drained267) {
               return { outside: true, evidence: { exact, page: messages },
                 fields: { generation, delivery_id: deliveryId, native_input_id: inputId } };
             }
@@ -889,7 +892,7 @@ export default {
           if (!valid()) throw new Error();
           const response = await ctx.session.context({ sessionID: id });
           const messages = Array.isArray(response) ? response : response?.data;
-          if (outside266) {
+           if (selected.evidence) {
             if (!valid() || !Array.isArray(messages) || !usableStockContext(messages) ||
                 messages.some((m) => m.id === selected.fields.native_input_id ||
                   m.metadata?.pallium_relay_wake === true)) throw new Error();
@@ -936,21 +939,31 @@ export default {
               session.endpoint_id !== binding.endpoint_id || session.scope_generation !== binding.scope_generation ||
               session.state !== "recent" || session.destination_health !== "active") return;
         }
-        await native();
-        let final = await proof(!!successor && selected.outside);
-        if (outside266) {
-          await native();
-          final = await corroborate(final);
-        }
-        if (final.outside !== selected.outside || final.id !== selected.id ||
-            final.outcome !== selected.outcome || final.prefix !== selected.prefix)
-          throw new Error();
-        if (!outside266) {
-          await native();
-          await corroborate(selected);
-          if (!successor && !selected.outside) await native();
-        }
-        await sameOwner();
+         if (drained267 && selected.outside) {
+           const deliveryId = selected.fields.delivery_id;
+           if (!validDelivery(deliveryId) || !valid()) return;
+           // This is durable delivery state, independent of best-effort activation events.
+           const trace = await pallium.relayRequest("GET", `/relay/messages/${encodeURIComponent(deliveryId)}/trace`,
+             { limit: 1, as_of_sequence: 0 }, 2000, successor?.signal ?? item.abort.signal);
+           const exact = Array.isArray(trace?.delivery_snapshots) &&
+             trace.delivery_snapshots.filter((row) => row?.delivery_id === deliveryId);
+           if (trace?.contract !== "relay-delivery-trace/v1" || exact?.length !== 1) throw new Error();
+           const [delivery] = exact;
+           if (delivery.state !== "delivered" || delivery.stored_state !== "delivered" || !delivery.delivered_at ||
+               !Number.isInteger(delivery.attempts) || delivery.attempts < 1 ||
+               delivery.recipient_runtime !== "opencode" || delivery.recipient_session_ref !== id ||
+               delivery.recipient_endpoint_id !== binding.endpoint_id ||
+               delivery.recipient_container_ref !== binding.container_ref) throw new Error();
+         }
+         await native();
+         const second = await proof(!!successor && selected.outside);
+         await native();
+         const final = await corroborate(second);
+         if (final.outside !== selected.outside || final.id !== selected.id ||
+             final.outcome !== selected.outcome || final.prefix !== selected.prefix)
+           throw new Error();
+         if (!successor && !selected.outside) await native();
+         await sameOwner();
         if (!valid()) return;
         // Backend commit fences backend authority; this is not an atomic cross-service snapshot.
         if (successor) {
