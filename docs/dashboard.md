@@ -23,18 +23,22 @@ Relay warnings show how many deliveries are affected. The Codex wake count inclu
 
 When **Auto-refresh** is enabled, the countdown changes to **Refreshing…** during a check or **Paused** when automatic checks stop. **Last attempt** records when an incomplete check ended. Previously displayed values can still be stale. Relay refreshes the latest messages. An Operations health check updates **Maintenance and recent failure detail** and **Delivery diagnostics & Codex scheduling**, even when they are open. The Derived Memory panels keep their data until reopened or reloaded.
 
-**Inventory** separates original history items from stored memories. **System Health** shows search readiness, storage sizes and processing counts. **Relay health** counts both pending and claimed deliveries as waiting. Waiting alone is normal. Expand **Delivery diagnostics & Codex scheduling** for check-in, retry and backlog details.
+**Inventory** links to **Search Session History** for original messages and **Browse stored memories** for saved facts and decisions. **System Health** shows search readiness, storage sizes and processing counts.
+
+**Relay health** counts both pending and claimed deliveries as waiting. Waiting alone is normal. Select a warning to open **Delivery diagnostics & Codex scheduling**. Start with the suggested actions. **Inspect affected sessions** links to recipients when their addresses are available. The list may be partial. To check a specific delivery, open pending or claimed messages, select a message and open **Delivery trace & addresses**. Expand **Delivery counts, hook checks and scheduler details** for the underlying evidence.
 
 ### Session History
 
-Choose a workspace in **Browse or search recorded history**. Add an owner or search phrase if needed. Press Enter or choose **Browse history**. Editing the search clears the previous results. Select a result to read it, then choose **Show surrounding messages** for up to four messages on each side in chronological order. The selected message is highlighted. Expand **Record details** for exact IDs, timestamps and scope.
+In **Browse or search recorded history**, type part of a workspace name and select the matching workspace. Enter a phrase or leave it blank for recent records. Use the additional filters to narrow by owner, role, thread, source type or agent. Press Enter or choose **Search history**. Editing a filter clears stale results. **Clear filters** keeps the workspace.
+
+Each result shows an excerpt around the first text match. A result can also match metadata. Select a result to read it, then choose **Show surrounding messages** for up to four messages on each side in chronological order. **Results** returns to the selected row without repeating the search. Expand **Record details** for exact IDs, timestamps and scope.
 
 History works with semantic packages disabled. Drag the divider or use its arrow keys to resize the panes. Narrow screens stack them.
 
 The governed projection requires exact `container_ref` and typed `query_visibility`; `actor_ref` is optional metadata filtering. When omitted, Session History searches all otherwise-visible owners in that workspace; when supplied, it is an exact filter. Visibility, forgotten state, filters, and pagination are applied before counts and ordering, with per-record defense and redaction afterward. Detail is read-only and telemetry-free. An explicit surrounding-context action reuses `/source/{id}/context` with the selected item's recorded scope; refresh does not manufacture lookup events.
 ### Derived Memory
 
-Derived Memory opens automatically when enabled. Saved memories remain browsable when derivation is off. Expand **Memory Browser**, **Query Activity** or **Query Debug** to load the relevant data. Reopen Query Activity for updated figures. Its breakdown by skip reason covers the newest 1,000 skips over seven days. The 24-hour and all-time totals come from separate aggregate counts.
+Derived Memory opens automatically when enabled. Saved memories remain browsable when derivation is off. In **Memory Browser**, search across workspaces or select one. Open a summary to read the saved text and inspect its source material, feedback and flags. Expand **Query Activity** or **Query Debug** separately for diagnostics. Reopen Query Activity for updated figures. Its breakdown by skip reason covers the newest 1,000 skips over seven days. The 24-hour and all-time totals come from separate aggregate counts.
 ### Evaluation
 
 Evaluation is hidden and its report endpoint returns 404 by default. Set `[features].dashboard_roi = true` or `PALLIUM_FEATURES_DASHBOARD_ROI=true` only on the private installation used for product measurement. The view contains lookup/reuse, candidate-recovery, and fidelity evidence with explicit denominators, timestamps, uncertainty, and “not measured” states; none is presented as proof of downstream benefit.

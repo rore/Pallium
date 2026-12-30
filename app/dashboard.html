@@ -666,6 +666,12 @@
   .relay-runtime-row { gap:20px }
   #relay-diagnostics .relay-note { white-space:pre-line; line-height:1.7; max-width:95ch }
   #relay-diagnostics .green { color:var(--muted) }
+  #relay-actions { margin:10px 0; padding-left:20px; font-size:14px; line-height:1.55 }
+  #relay-actions li+li { margin-top:6px }
+  #relay-recipients { margin:10px 0; line-height:1.7; overflow-wrap:anywhere }
+  #relay-recipients a { color:var(--blue) }
+  #relay-evidence { margin-top:12px }
+  #relay-diagnostics { scroll-margin-top:110px }
   #relay-health-panel .section-title .btn { margin-left:auto }
   @media(min-width:1100px) and (max-height:900px) {
     .ops-summary { margin-top:12px; padding:10px 16px }
@@ -794,12 +800,26 @@
   #relay-reset[hidden] { display:none }
   .source-controls label:has(input) { flex:1 1 220px }
   .source-controls input { width:100%; min-width:0 }
-  .source-list-scroll::after { display:none }
-  .source-table button { white-space:normal; overflow-wrap:anywhere; width:100% }
-  .source-table td:last-child { white-space:normal }
+  .metrics-row .metric-link { color:var(--blue); text-align:left; font-size:13px }
+  #source-browser-panel,#memory-browser { scroll-margin-top:110px }
+  #source-container-options { display:flex; flex-wrap:wrap; gap:6px; max-height:118px; overflow:auto }
+  #source-container-options button { white-space:normal; overflow-wrap:anywhere; text-align:left }
+  #source-browser .source-advanced summary,#source-browser .source-status,#source-browser-panel .source-intro { font-size:13px; overflow-wrap:anywhere }
+  #source-browser .source-advanced summary { color:var(--blue) }
+  .source-results-grid:has(#source-rows:empty) { display:none }
+  #source-rows button { display:block; width:100%; border:0; border-bottom:1px solid var(--border); background:transparent; text-align:left; cursor:pointer; padding:12px; white-space:normal; overflow-wrap:anywhere; color:var(--text); font:14px/1.5 var(--font) }
+  #source-rows button:hover,#source-rows [aria-pressed=true] { background:#203651; box-shadow:inset 3px 0 var(--blue) }
+  #source-rows small { display:block; color:var(--blue); font-size:12px; margin-bottom:4px }
+  #source-browser mark { background:#f9d684; color:#171725; border-radius:2px }
+  .source-list-scroll { scroll-padding-block:6px }
+  #source-detail { min-width:0; margin:0; max-height:min(500px,65vh) }
+  #source-detail .source-controls { position:sticky; top:-10px; padding:6px 0; background:var(--card) }
   .source-detail-pane { top:70px }
-  .mem-row button { background:none; color:var(--blue); font:inherit; text-align:left; padding:0; border:none; cursor:pointer; max-width:100%; overflow:hidden; text-overflow:ellipsis }
-  .source-table tr:has([aria-pressed=true]),.history-turn.anchor { background:#203651 }
+  .mem-row button { background:none; color:var(--blue); font:14px/1.4 var(--font); text-align:left; padding:0; border:none; cursor:pointer; max-width:100%; white-space:normal; overflow-wrap:anywhere }
+  #memory-browser .browser-controls>* { min-width:0; max-width:100%; font-size:14px }
+  #memory-browser #search-input { flex:2 1 220px }
+  #memory-browser #container-filter { flex:1 1 190px }
+  .history-turn.anchor { background:#203651 }
   .history-turn { padding:10px; border-top:1px solid var(--border); color:var(--text); font-size:14px; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere }
   .history-turn strong { display:block; color:var(--blue); font-size:12px }
   #source-detail .message-body { white-space:pre-wrap; overflow-wrap:anywhere; font-size:14px; margin:8px 0 }
@@ -828,11 +848,8 @@
     .ops-systems { grid-template-columns:repeat(2,minmax(0,1fr)) }
   }
   @media(max-width:760px) {
-    #source-browser .source-table { min-width:0; width:100% }
-    #source-browser .source-table td { white-space:normal }
-    #source-browser .source-table :is(td,th):is(:nth-child(2),:nth-child(3)) { display:none }
-    #source-browser .source-table th:first-child { width:90px }
-    #source-browser .source-table button { text-align:left; font-size:13px; min-height:30px; -webkit-line-clamp:3 }
+    #memory-browser .browser-controls { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+    #memory-browser :is(#search-input,#container-filter) { grid-column:1/-1 }
     #memory-browser .mem-table { display:block; min-width:0 }
     #memory-browser :is(thead,tbody,.detail-row,.detail-row td) { display:block; width:100% }
     #memory-browser :is(.mem-row,thead tr) { display:grid; grid-template-columns:24px 80px minmax(0,1fr) }
@@ -903,7 +920,7 @@
   <div class="metrics-row">
 
     <div class="card">
-      <div class="metric-label">Stored memories</div>
+      <div class="metric-label"><button id="find-memory" class="metric-link" type="button" onclick="openBrowser('memory-browser','search-input')">Browse stored memories →</button></div>
       <div class="dual">
         <span id="m-memory" class="v24 purple">—</span><span class="sep">total ·</span><span id="m-memory-active" class="vall">—</span><span class="sep">active</span>
       </div>
@@ -911,7 +928,7 @@
     </div>
 
     <div class="card">
-      <div class="metric-label">Session History source items</div>
+      <div class="metric-label"><button id="find-history" class="metric-link" type="button" onclick="openBrowser('source-browser-panel','source-container')">Search Session History →</button></div>
       <div class="dual">
         <span id="m-source" class="v24 blue">—</span><span class="sep">total ·</span><span id="m-source-24h" class="vall">—</span><span class="sep">completed in 24h</span>
       </div>
@@ -1007,8 +1024,17 @@
     <div id="relay-runtimes" class="relay-runtime-row"></div>
     <details class="health-details" id="relay-diagnostics">
       <summary>Delivery diagnostics &amp; Codex scheduling</summary>
-      <div id="relay-note" class="relay-note">Loading Relay activity…</div>
-      <div id="relay-wake-health" class="relay-note" role="status">Codex scheduling: unknown. Loading evidence…</div>
+      <div id="relay-advice" hidden>
+        <ul id="relay-actions"></ul>
+        <details id="relay-recipients" hidden><summary>Inspect affected sessions</summary><div id="relay-links"></div></details>
+        <button class="btn" type="button" onclick="openDeliveryState('pending')">View pending messages →</button>
+        <button class="btn" type="button" onclick="openDeliveryState('claimed')">View claimed messages →</button>
+      </div>
+      <details id="relay-evidence">
+        <summary>Delivery counts, hook checks and scheduler details</summary>
+        <div id="relay-note" class="relay-note">Loading Relay activity…</div>
+        <div id="relay-wake-health" class="relay-note" role="status">Codex scheduling: unknown. Loading evidence…</div>
+      </details>
     </details>
   </div>
 
@@ -1095,11 +1121,13 @@
 
   </details>
   <details id="memory-browser" class="health-details">
-  <summary>Memory Browser</summary>
+  <summary>Memory Browser · find a saved fact or decision</summary>
   <div class="card" id="membrowser-panel">
+    <p class="source-intro">Search saved memories across workspaces or narrow the list. Open a summary to see its source material, feedback and flags.</p>
     <div class="browser-controls">
-      <input type="text" id="search-input" placeholder="Search memories…">
-      <select id="type-filter">
+      <input type="search" id="search-input" aria-label="Search saved memories" placeholder="Search saved memories…">
+      <select id="container-filter" aria-label="Memory workspace"><option value="">All workspaces</option></select>
+      <select id="type-filter" aria-label="Memory type">
         <option value="">All types</option>
         <option value="atomic_fact">atomic_fact</option>
         <option value="constraint_memory">constraint_memory</option>
@@ -1113,22 +1141,21 @@
         <option value="thread_summary">thread_summary</option>
         <option value="turn_summary">turn_summary</option>
       </select>
-      <select id="lc-filter">
+      <select id="lc-filter" aria-label="Memory status">
         <option value="">All lifecycles</option>
         <option value="active">active</option>
         <option value="superseded">superseded</option>
         <option value="suppressed">suppressed</option>
         <option value="flagged">flagged</option>
       </select>
-      <select id="container-filter">
-        <option value="">All containers</option>
-      </select>
-      <select id="sort-filter">
+      <select id="sort-filter" aria-label="Sort memories">
         <option value="">Newest first</option>
         <option value="most_negative">Most negatively rated</option>
       </select>
       <button class="btn primary" onclick="reloadMemories()">Reload</button>
+      <button class="btn" id="clear-memory" type="button">Clear filters</button>
     </div>
+    <div id="memory-workspace-note" class="source-status" role="status"></div>
 
     <div class="table-scroll">
     <table class="mem-table">
@@ -1138,7 +1165,7 @@
           <th class="col-type">Type</th>
           <th class="col-lc">Lifecycle</th>
           <th class="col-conf">Conf</th>
-          <th class="col-container">Container</th>
+          <th class="col-container">Workspace</th>
           <th class="col-created">Created</th>
           <th class="col-summary">Summary</th>
         </tr>
@@ -1150,7 +1177,7 @@
     </div>
 
     <div class="pagination">
-      <div id="pagination-info" class="pagination-info">—</div>
+      <div id="pagination-info" class="pagination-info" role="status">—</div>
       <div class="pagination-btns">
         <button class="btn" id="btn-prev" onclick="goPrev()" disabled>&#8592; Prev</button>
         <button class="btn" id="btn-next" onclick="goNext()" disabled>Next &#8594;</button>
@@ -1160,7 +1187,7 @@
 
   </details>
   <details id="query-debug" class="health-details">
-  <summary>Query Debug</summary>
+  <summary>Query Debug · test which memories a query would find</summary>
   <div class="card debug-section">
     <div id="debug-panel" class="debug-panel">
       <div class="debug-controls">
@@ -1756,23 +1783,32 @@ async function fetchFeedbackStats() {
 async function fetchContainers() {
   try {
     const r = await dashboardRead('/dashboard/api/containers');
-    if (!r.ok) return;
+    if (!r.ok) throw Error('Workspace list unavailable.');
     const data = await r.json();
     _containers = data.containers || [];
+    workspaceListAvailable=true;
     populateContainerDropdowns();
     refreshScopes();
-  } catch (e) { /* non-fatal */ }
+    document.getElementById('memory-workspace-note').textContent='';
+  } catch (e) {
+    workspaceListAvailable=false;
+    document.getElementById('memory-workspace-note').textContent='Workspace list unavailable. Reopen Memory Browser to retry.';
+    showWorkspaces();
+  }
 }
 
 async function fetchActors() {
   try {
     const r = await dashboardRead('/dashboard/api/actors');
-    if (!r.ok) return;
+    if (!r.ok) throw Error('Owner list unavailable.');
     const data = await r.json();
     _actors = data.actors || [];
     populateActorDropdown();
     refreshScopes();
-      } catch (e) { /* non-fatal */ }
+    document.getElementById('source-owner-note').textContent='';
+  } catch (e) {
+    document.getElementById('source-owner-note').textContent='Owner list unavailable. Reopen to retry.';
+  }
 }
 
 
@@ -1829,14 +1865,15 @@ function populateContainerDropdowns() {
   ];
   for (const sel of selects) {
     const current = sel.value;
-    sel.innerHTML = '<option value="">' + (sel.id === 'debug-container' ? 'No container' : 'All containers') + '</option>';
+    sel.innerHTML = '<option value="">' + (sel.id === 'debug-container' ? 'No container' : 'All workspaces') + '</option>';
     for (const c of _containers) {
       const opt = document.createElement('option');
       opt.value = c;
-      opt.textContent = shortContainer(c);
+      opt.textContent = sel.id === 'container-filter' ? c : shortContainer(c);
       opt.title = c;
       sel.appendChild(opt);
     }
+    if(current&&!_containers.includes(current))sel.add(new Option(current,current));
     sel.value = current;
   }
 }
@@ -2000,14 +2037,47 @@ function renderRelaySummary(data) {
     ? 'Waiting is usually expected until the recipient takes another turn.'
     : 'No delivery is currently waiting for a recipient turn.';
   const waitingNote = [collisionNote, awaitingNote, awaitingEvidence, awaitingNote || collisionNote ? '' : normalNote, readinessNote].filter(Boolean).join('\n');
+  const advice = document.getElementById('relay-advice');
+  const actions = document.getElementById('relay-actions');
+  const held = data.relay_wake?.unresolved_uncertain_count;
+  const steps = [];
+  if (readinessState === 'review_required') steps.push('Review the changed hooks in Codex, then restart Codex.');
+  if (awaiting.status === 'actionable' && awaiting.failure_count > 0)
+    steps.push('Wake failed or was deferred for '+fmtNum(awaiting.failure_count)+' of '+fmtNum(awaiting.count)+' Codex deliveries awaiting check-in. Open the recipient task and take a normal turn.');
+  if (held > 0) steps.push('Retries paused: '+fmtNum(held)+'. The first wake may have worked. Do not resend. A normal turn in the recipient task can pick up the message.');
+  if (collisionCount) steps.push('Deliveries with a shared session identity: '+fmtNum(collisionCount)+'. Check the destination workspace and session before changing anything. Sharing can be intentional.');
+  if (data.relay_wake?.state === 'degraded') steps.push('Codex may miss automatic wakes. Check the scheduler details below.');
+  if (!['usable','degraded'].includes(data.relay_wake?.state)) steps.push('Codex scheduling could not be verified. Check health again before acting.');
+  if (awaiting.unknown_count) steps.push('Some wake records are incomplete. Check the delivery trace before acting.');
+  if (deliveries.expired_last_24h) steps.push('Use Expired above to inspect messages that timed out.');
+  if (!steps.length) steps.push(deliveries.pending_now ? 'A busy recipient may need another turn. Waiting alone does not mean delivery failed.' : normalNote);
+  if (deliveries.pending_now || collisionCount || held || awaiting.count)
+    steps.push('Select a message, then open Delivery trace & addresses. These lists cover all workspaces. Warning counts can overlap.');
+  actions.innerHTML = steps.map(step=>'<li>'+escapeHtml(step)+'</li>').join('');
+  const links = [];
+  function sessionLink(id, label) {
+    if (/^relay-session-[0-9a-f]{32}$/.test(id))
+      links.push('<div><a href="#relay?session='+id+'">'+escapeHtml(label)+'</a></div>');
+  }
+  for (const row of awaiting.details || []) {
+    if (readinessState === 'review_required' || ['failed','deferred'].includes(row.trace_outcome))
+      sessionLink(row.endpoint_id,'Codex · '+row.trace_outcome+' · '+formatDate(row.trace_recorded_at)+' · message '+row.message_id);
+  }
+  for (const group of collisions.groups || []) {
+    for (const endpoint of group.endpoints || [])
+      sessionLink(endpoint.endpoint_id,group.runtime+' · '+endpoint.container_ref+' · '+endpoint.lifecycle+' · waiting: '+fmtNum(endpoint.claimable_delivery_count));
+  }
+  if (collisions.details_truncated || (awaiting.details_truncated && awaiting.status==='actionable'))
+    links.push('<p>Only part of the session list is available. Totals include all affected deliveries.</p>');
+  document.getElementById('relay-links').innerHTML = links.join('');
+  document.getElementById('relay-recipients').hidden = !links.length;
+  advice.hidden = false;
   const guidance = document.getElementById('relay-waiting-guidance');
-  if (guidance) guidance.textContent = readinessState === 'review_required'
-    ? 'cross-agent delivery - Codex hook review and restart required'
-    : awaiting.status === 'actionable'
-    ? 'cross-agent delivery - Codex wake evidence needs review'
-    : collisionCount
-    ? 'cross-agent delivery - shared endpoint identities need review'
-    : "cross-agent delivery - waiting is usually normal until the recipient's next turn";
+  if (guidance) guidance.textContent = 'Waiting for receipt: '+unacknowledgedCount(deliveries.live_unacknowledged_total)+
+    ' · '+(readinessState === 'review_required' ? 'Codex hook review and restart required.' :
+    awaiting.status === 'actionable' ? 'Codex wake evidence needs review.' :
+    collisionCount ? 'Shared endpoint identities need review.' :
+    held ? 'Automatic retry is paused.' : 'Waiting is usually normal until the next turn.');
   document.getElementById('relay-note').textContent = waitingNote + '\n' + healthDetails.join(' · ');
   const relaySummary = document.getElementById('relay-capability-state');
   if (relaySummary) relaySummary.textContent = data.status==='attention' ? 'Review delivery warnings above.' : deliveries.pending_now ? 'Waiting includes pending and claimed deliveries.' : 'Delivery confirms receipt, not task completion.';
@@ -2073,6 +2143,11 @@ async function fetchRelaySummary(retryDeferred=false) {
     }
     const note = document.getElementById('relay-note');
     if (note) note.textContent = e.deferred ? e.message : 'Delivery evidence unavailable.';
+    const advice = document.getElementById('relay-advice');
+    if (advice) {
+      advice.hidden = true;
+      document.getElementById('relay-links').replaceChildren();
+    }
     const guidance = document.getElementById('relay-waiting-guidance');
     if (guidance) guidance.textContent = '';
     renderRelayWakeHealth(null);
@@ -2100,7 +2175,10 @@ function renderStatus(data) {
       : 'Derived Memory is off. No saved memories yet.');  const derivedSummary = document.getElementById('derived-capability-summary');
   if (derivedSummary) derivedSummary.textContent = derived.enabled === true ? 'Enabled · ' + preserved + ' objects' : 'Disabled · ' + preserved + ' objects';
   const derivedPanel = document.getElementById('derived-memory-panel'), enabledKey = String(derived.enabled === true);
-  if (derivedPanel && derivedPanel.dataset.enabled !== enabledKey) { derivedPanel.open = derived.enabled === true; derivedPanel.dataset.enabled = enabledKey; }
+  if (derivedPanel && derivedPanel.dataset.enabled !== enabledKey) {
+    derivedPanel.open = derived.enabled === true || derivedPanel.open;
+    derivedPanel.dataset.enabled = enabledKey;
+  }
   const sessionSummary = document.getElementById('session-capability-state');
   if (sessionSummary) sessionSummary.textContent = fmtNum(data.total_source_items) + ' recorded items';
   const derivedMode = document.getElementById('qa-derived-mode');
@@ -2362,7 +2440,7 @@ function renderMemories(data) {
 function renderMemTable() {
   const tbody = document.getElementById('mem-tbody');
   if (_memories.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="no-mem">No memories found.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="no-mem">No saved memories found. Clear filters or search Session History for the original conversation.</td></tr>';
     return;
   }
 
@@ -2457,15 +2535,14 @@ function buildDetailRow(m) {
   return '<tr class="detail-row" id="detail-' + escapeHtml(m.id) + '">' +
     '<td colspan="7">' +
       '<div class="detail-inner" onclick="event.stopPropagation()">' +
-        '<div class="detail-meta">' + meta + '</div>' +
         contentHtml +
-        techHtml +
-        '<div class="evidence-section-title">Flags</div>' +
-        '<div id="flags-' + escapeHtml(m.id) + '" class="evidence-loading">Loading flags…</div>' +
+        '<div class="evidence-section-title">Evidence · original records</div>' +
+        '<div id="ev-' + escapeHtml(m.id) + '" class="evidence-loading">Loading evidence…</div>' +
         '<div class="evidence-section-title" style="margin-top:12px">Feedback ' + fbBadge + '</div>' +
         '<div id="fb-' + escapeHtml(m.id) + '" class="evidence-loading">Loading feedback…</div>' +
-        '<div class="evidence-section-title" style="margin-top:12px">Evidence</div>' +
-        '<div id="ev-' + escapeHtml(m.id) + '" class="evidence-loading">Loading evidence…</div>' +
+        '<div class="evidence-section-title" style="margin-top:12px">Flags</div>' +
+        '<div id="flags-' + escapeHtml(m.id) + '" class="evidence-loading">Loading flags…</div>' +
+        '<details class="payload-details"><summary>Memory details and origin</summary><div class="detail-meta">' + meta + '</div>'+techHtml+'</details>' +
       '</div>' +
     '</td>' +
   '</tr>';
@@ -2496,7 +2573,7 @@ async function loadEvidence(id) {
     }
 
     // Group by thread_ref, sort chronologically within each group
-    const groups = {};
+    const groups = Object.create(null);
     for (const ev of items) {
       const thread = ev.thread_ref || '_no_thread';
       if (!groups[thread]) groups[thread] = [];
@@ -2527,7 +2604,7 @@ async function loadEvidence(id) {
           ev.role      ? 'role: ' + escapeHtml(ev.role) : null,
           ev.actor_ref ? 'actor: ' + escapeHtml(ev.actor_ref) : null,
           ev.occurred_at ? formatDate(ev.occurred_at) : null,
-          ev.source_type ? ev.source_type : null,
+          ev.source_type ? escapeHtml(ev.source_type) : null,
         ].filter(Boolean).join(' · ');
         html += '<li class="evidence-item role-' + roleSlug + '">' +
           '<div class="evidence-meta">' + meta + '</div>' +
@@ -2666,6 +2743,10 @@ document.getElementById('search-input').addEventListener('input', function() {
 ['type-filter', 'lc-filter', 'container-filter', 'sort-filter'].forEach(id => {
   document.getElementById(id).addEventListener('change', reloadMemories);
 });
+document.getElementById('clear-memory').onclick=()=>{
+  document.querySelectorAll('#memory-browser .browser-controls :is(input,select)').forEach(control=>control.value='');
+  reloadMemories();
+};
 
 // ──────────────────────────────────────────────────
 // Query Debug
@@ -3018,8 +3099,15 @@ function renderDerivationFidelity(entry) {
 // ──────────────────────────────────────────────────
 // Operations ownership, governed SourceItems, and bounded Relay workspace.
 const DASHBOARD_ROI_ENABLED=document.body.dataset.roiEnabled==='true';
-let _sourceOffset=0,_sourceSelected=null,_sourceSelectedScope=null,_sourceFacets={containers:[],actors:[]},_sourceGeneration=0,_sourceDetailGeneration=0,_relay={endpointSessions:{},sessions:[],sessionOffset:0,sessionTotal:null,sessionLimit:100,messages:[],selected:null,pair:null,message:null,next:null,until:null,generation:0,facetGeneration:0,zoom:1,showAllSessions:false,overview:null,containers:[],sessionLoadKey:null,messageLoadKey:null,workRefGeneration:0,workRefRows:[],workRefLookup:null,traces:{},nodePositions:{},movedNodes:new Set(),panX:0,panY:0,dragging:null,suppressClick:false,mapFitPending:true};const _sourcePage=25;
+let _sourceOffset=0,_sourceSelected=null,_sourceSelectedScope=null,_sourceGeneration=0,_sourceDetailGeneration=0,_relay={endpointSessions:{},sessions:[],sessionOffset:0,sessionTotal:null,sessionLimit:100,messages:[],selected:null,pair:null,message:null,next:null,until:null,generation:0,facetGeneration:0,zoom:1,showAllSessions:false,overview:null,containers:[],sessionLoadKey:null,messageLoadKey:null,workRefGeneration:0,workRefRows:[],workRefLookup:null,traces:{},nodePositions:{},movedNodes:new Set(),panX:0,panY:0,dragging:null,suppressClick:false,mapFitPending:true};const _sourcePage=25;
 function opHead(name){return [...document.querySelectorAll('#view-operational>.section-title')].find(x=>x.textContent.trim().startsWith(name))}
+function openBrowser(id,field){
+  const panel=document.getElementById(id);
+  if(id==='memory-browser')document.getElementById('derived-memory-panel').open=true;
+  panel.open=true;
+  document.getElementById(field).focus({preventScroll:true});
+  panel.scrollIntoView({block:'start'});
+}
 function setupOperations(){
   const overviewHeading=opHead('Overview'),metrics=overviewHeading&&overviewHeading.nextElementSibling;
   const systemHeading=opHead('System Health'),systemCards=systemHeading&&systemHeading.nextElementSibling;
@@ -3039,16 +3127,16 @@ function setupOperations(){
 
   const history=document.createElement('section');history.id='session-history-panel';history.className='capability-static';
   const historyHeading=document.createElement('div');historyHeading.className='section-title';historyHeading.innerHTML='Session History <span id="session-capability-state" class="scope-tag">Loading…</span>';
-  const historyIntro=document.createElement('p');historyIntro.className='source-intro';historyIntro.textContent='SourceItems are the original prompts, responses, tool results, and notes Pallium recorded.';
+  const historyIntro=document.createElement('p');historyIntro.className='source-intro';historyIntro.textContent='Find the original prompts, responses, tool results, and notes. Type to narrow the workspace list, then choose a workspace. Leave the search blank to browse recent records.';
   history.append(historyHeading);
   const browser=document.createElement('details');browser.id='source-browser-panel';browser.className='capability';browser.open=false;browser.innerHTML='<summary>Browse or search recorded history</summary><div class="capability-body"></div>';
   history.append(browser);browser.lastElementChild.append(historyIntro);setupSourceBrowser(browser.lastElementChild);
 
   const derived=document.createElement('details');derived.id='derived-memory-panel';derived.className='capability';derived.open=false;
-  derived.innerHTML='<summary>Derived Memory — optional summaries and stored memory objects <span id="derived-capability-summary" class="scope-tag">Loading...</span></summary><div class="capability-body"></div>';
+  derived.innerHTML='<summary>Derived Memory · saved facts, decisions and summaries <span id="derived-capability-summary" class="scope-tag">Loading...</span></summary><div class="capability-body"></div>';
   const derivedBody=derived.lastElementChild;derivedBody.append(Object.assign(document.createElement('p'),{id:'derived-capability-state',className:'relay-note',textContent:'Checking Derived Memory state...'}));
   const activity=document.getElementById('query-activity'), memories=document.getElementById('memory-browser'), debug=document.getElementById('query-debug');
-  derivedBody.append(activity,memories,debug);
+  derivedBody.append(memories,activity,debug);
   browser.ontoggle=debug.ontoggle=event=>{if(event.target.open)loadScopes()};
   memories.ontoggle=()=>{if(memories.open){fetchContainers();reloadMemories()}};
   activity.ontoggle=async()=>{
@@ -3073,33 +3161,115 @@ function setupOperations(){
   const evaluation=document.getElementById('view-how-it-helps');
   if(DASHBOARD_ROI_ENABLED&&evaluation){evaluation.prepend(lookupHeading,lookupCard)}else{lookupHeading?.remove();lookupCard?.remove();evaluation?.remove()}
   overview.after(relay,history,derived);
+  refreshScopes();
 }
 let scopeReads;
 function loadScopes(){
   if(!scopeReads)scopeReads=Promise.all([fetchContainers(),fetchActors()]).finally(()=>{scopeReads=null});
 }
 function scoped(id){return(document.getElementById(id)||{}).value||''}function esc(s){return escapeHtml(s)}
-function refreshScopes(){const list=document.getElementById('source-container-options'),actor=document.getElementById('source-actor');if(!list||!actor)return;const selected=actor.value,containers=(_sourceFacets.containers||[]).length?_sourceFacets.containers:_containers.map(container_ref=>({container_ref})),actors=(_sourceFacets.actors||[]).length?_sourceFacets.actors:_actors.map(actor_ref=>({actor_ref}));list.innerHTML=containers.map(row=>'<option value="'+esc(row.container_ref)+'" label="'+esc(row.source_count==null?shortContainer(row.container_ref):shortContainer(row.container_ref))+'"></option>').join('');actor.innerHTML='<option value="">All owners</option>'+actors.map(row=>'<option value="'+esc(row.actor_ref)+'">'+esc(row.actor_ref)+(row.source_count==null?'':' · '+fmtNum(row.source_count))+'</option>').join('');actor.value=selected}
+let workspaceListAvailable;
+function showWorkspaces(){
+  const list=document.getElementById('source-container-options');
+  const input=document.getElementById('source-container');
+  const value=input.value;
+  const exact=_containers.includes(value);
+  document.getElementById('source-load').disabled=!value.trim() || (!exact && workspaceListAvailable!==false);
+  if(workspaceListAvailable===false){
+    list.textContent='Workspace list unavailable. Reopen to retry or enter the exact workspace ID.';
+    return;
+  }
+  if(exact){list.replaceChildren();return}
+  const filter=value.trim().toLowerCase();
+  const matches=_containers.filter(ref=>ref.toLowerCase().includes(filter));
+  list.innerHTML=matches.map(ref=>'<button type="button" class="btn" data-workspace="'+esc(ref)+'">'+esc(ref)+'</button>').join('');
+  if(!matches.length)list.textContent=workspaceListAvailable===undefined?'Loading workspaces…':
+    _containers.length?'No workspace matches. Try a shorter name.':'No workspaces available.';
+}
+function refreshScopes(){
+  showWorkspaces();
+  const actor=document.getElementById('source-actor');
+  const selected=actor.value;
+  actor.innerHTML='<option value="">All owners</option>'+_actors.map(ref=>'<option value="'+esc(ref)+'">'+esc(ref)+'</option>').join('');
+  if(selected&&!_actors.includes(selected))actor.add(new Option(selected,selected));
+  actor.value=selected;
+}
 function sourceParams(){const c=scoped('source-container'),a=scoped('source-actor');if(!c)return null;const p=new URLSearchParams({container_ref:c,query_visibility:'private',limit:_sourcePage,offset:_sourceOffset});if(a)p.set('actor_ref',a);[['search','source-query'],['thread_ref','source-thread'],['source_type','source-type'],['role','source-role'],['agent_ref','source-agent']].forEach(([k,id])=>{if(scoped(id))p.set(k,scoped(id))});return p}
-function fetchSourceFacets(){refreshScopes()}
 function setupSourceDivider(grid){const divider=grid.querySelector('.source-divider'),master=grid.querySelector('.source-master-pane');const resize=clientX=>{if(matchMedia('(max-width:980px)').matches)return;const box=grid.getBoundingClientRect(),width=Math.max(360,Math.min(box.width-320,clientX-box.left));grid.style.gridTemplateColumns=width+'px 8px minmax(300px,1fr)';divider.setAttribute('aria-valuenow',Math.round(width))};divider.onpointerdown=event=>{event.preventDefault();try{divider.setPointerCapture?.(event.pointerId)}catch{}const move=e=>resize(e.clientX),up=()=>{divider.removeEventListener('pointermove',move);divider.removeEventListener('pointerup',up)};divider.addEventListener('pointermove',move);divider.addEventListener('pointerup',up)};divider.onkeydown=event=>{if(event.key!=='ArrowLeft'&&event.key!=='ArrowRight')return;event.preventDefault();resize(grid.getBoundingClientRect().left+master.getBoundingClientRect().width+(event.key==='ArrowLeft'?-24:24))}}
 function setupSourceBrowser(parent){
   const x=document.createElement('section');x.id='source-browser';
-  x.innerHTML='<p class="source-intro"><strong>Browse the original work Pallium recorded.</strong> Type to narrow the workspace list. Choose the data scope, then optionally search its content.</p><div class="source-controls"><label>Workspace<input id="source-container" type="search" list="source-container-options" placeholder="Type or choose workspace" autocomplete="off"><datalist id="source-container-options"></datalist></label><label>Owner (optional)<select id="source-actor"><option value="">All owners</option></select></label><label>Words or phrase<input id="source-query" type="search" placeholder="Decision, error, file, prompt..." autocomplete="off"></label><button id="source-load" class="btn primary" type="button">Browse history</button></div><details class="source-advanced"><summary>Advanced filters</summary><div class="source-controls"><label>Thread<input id="source-thread" placeholder="Exact thread ID"></label><label>Source type<input id="source-type" placeholder="e.g. user_prompt"></label><label>Role<input id="source-role" placeholder="e.g. user"></label><label>Agent<input id="source-agent" placeholder="Exact agent ID"></label></div></details><div id="source-status" class="source-status" role="status">Choose a workspace to browse across all owners.</div><div class="source-results-grid"><div class="source-master-pane"><div class="table-scroll source-list-scroll"><table class="mem-table source-table"><thead><tr><th>Recorded</th><th>Kind</th><th>Thread</th><th>Recorded work</th></tr></thead><tbody id="source-rows"><tr><td colspan="4">Browse to load Session History.</td></tr></tbody></table></div><div class="pagination"><span id="source-page" class="pagination-info"></span><span><button id="source-prev" class="btn" type="button">← Prev</button><button id="source-next" class="btn" type="button">Next →</button></span></div></div><div class="source-divider" role="separator" aria-label="Resize history list and detail" aria-orientation="vertical" aria-valuemin="360" tabindex="0"></div><aside id="source-detail" class="source-detail source-detail-pane" aria-live="polite"><p class="source-status">Select recorded work to inspect its stored content and provenance.</p></aside></div>';
-  parent.append(x);fetchSourceFacets();setupSourceDivider(x.querySelector('.source-results-grid'));
-  x.querySelector('#source-load').onclick=()=>{_sourceOffset=0;fetchSources()};x.querySelector('#source-query').onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();_sourceOffset=0;fetchSources()}};x.querySelector('#source-actor').onchange=()=>{_sourceOffset=0;fetchSources()};
-  x.querySelector('#source-prev').disabled=x.querySelector('#source-next').disabled=true;
-  x.querySelectorAll('input').forEach(input=>{
-    input.oninput=()=>{
-      _sourceGeneration++;
-      _sourceOffset=0;
-      resetSourceResults(scoped('source-container')?'Filters changed. Choose Browse history or press Enter.':'Choose a workspace to browse history.');
-    };
-    input.onkeydown=x.querySelector('#source-query').onkeydown;
-  });
+  x.innerHTML=`<form>
+    <div class="source-controls">
+      <label>Workspace<input id="source-container" type="search" required placeholder="Filter workspaces by name" aria-controls="source-container-options" autocomplete="off"></label>
+      <label>Words or phrase<input id="source-query" type="search" placeholder="Decision, error, file, prompt…" autocomplete="off"></label>
+      <button id="source-load" class="btn primary" type="submit" disabled>Search history</button>
+      <button id="source-clear" class="btn" type="button">Clear filters</button>
+    </div>
+    <div id="source-container-options" class="source-status" role="group" aria-label="Matching workspaces"></div>
+    <details class="source-advanced"><summary>Filter by owner, role, thread, source or agent</summary>
+      <div class="source-controls">
+        <label>Owner<select id="source-actor"><option value="">All owners</option></select></label>
+        <label>Role<input id="source-role" list="source-roles" placeholder="Any role"><datalist id="source-roles"><option>user</option><option>assistant</option><option>tool</option></datalist></label>
+        <label>Thread<input id="source-thread" placeholder="Exact thread ID"></label>
+        <label>Source type<input id="source-type" placeholder="e.g. user_prompt"></label>
+        <label>Agent<input id="source-agent" placeholder="Exact agent ID"></label>
+      </div>
+    </details>
+    <div id="source-owner-note" class="source-status" role="status"></div>
+    <div id="source-status" class="source-status" role="status">Choose a workspace to begin.</div>
+  </form>
+  <div class="source-results-grid">
+    <div class="source-master-pane">
+      <div class="pagination"><span id="source-page" class="pagination-info"></span>
+        <span><button id="source-prev" class="btn" type="button" disabled>← Prev</button> <button id="source-next" class="btn" type="button" disabled>Next →</button></span>
+      </div>
+      <div class="source-list-scroll" id="source-rows"></div>
+    </div>
+    <div class="source-divider" role="separator" aria-label="Resize history list and detail" aria-orientation="vertical" aria-valuemin="360" tabindex="0"></div>
+    <aside id="source-detail" class="source-detail source-detail-pane" aria-live="polite"></aside>
+  </div>`;
+  parent.append(x);
+  setupSourceDivider(x.querySelector('.source-results-grid'));
+  const form=x.querySelector('form'),workspace=form.querySelector('#source-container'),query=form.querySelector('#source-query');
+  workspace.onkeydown=event=>{
+    if(event.key==='ArrowDown' && form.querySelector('[data-workspace]')){
+      event.preventDefault();
+      form.querySelector('[data-workspace]').focus();
+    }
+  };
+  form.onsubmit=event=>{
+    event.preventDefault();
+    if(form.querySelector('#source-load').disabled)return;
+    _sourceOffset=0;
+    fetchSources();
+  };
+  form.oninput=event=>{
+    if(event.target===workspace)showWorkspaces();
+    _sourceGeneration++;
+    _sourceOffset=0;
+    resetSourceResults(form.querySelector('#source-load').disabled?'Choose a workspace to begin.':'Press Enter or choose Search history.');
+  };
+  form.querySelector('#source-container-options').onclick=event=>{
+    if(!event.target.dataset.workspace)return;
+    workspace.value=event.target.dataset.workspace;
+    workspace.dispatchEvent(new Event('input',{bubbles:true}));
+    query.focus();
+  };
+  form.querySelector('#source-clear').onclick=()=>{
+    form.querySelectorAll('input,select').forEach(control=>{if(control!==workspace)control.value=''});
+    query.dispatchEvent(new Event('input',{bubbles:true}));
+    query.focus();
+  };
   x.querySelector('#source-prev').onclick=()=>{_sourceOffset=Math.max(0,_sourceOffset-_sourcePage);fetchSources()};x.querySelector('#source-next').onclick=()=>{_sourceOffset+=_sourcePage;fetchSources()};
 }
-function sourcePreview(x){return String(x.content||x.display_text||x.summary||x.content_preview||'Open detail').replace(/\s+/g,' ').slice(0,240)}
+function sourceExcerpt(text,preview=false){
+  const query=scoped('source-query').trim();
+  const at=query?text.search(new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'iu')):-1;
+  const start=preview?Math.max(0,at-58):0,end=preview?start+240:text.length;
+  const matchEnd=Math.min(end,at+query.length);
+  const body=at<0?esc(text.slice(0,end)):esc(text.slice(start,at))+'<mark>'+esc(text.slice(at,matchEnd))+'</mark>'+esc(text.slice(matchEnd,end));
+  return (start?'…':'')+body+(end<text.length?'…':'');
+}
 function sourceScopeSnapshot(){return sourceParams()?.toString()||''}
 function resetSourceResults(note){
   _sourceSelected=null;
@@ -3123,26 +3293,29 @@ async function fetchSources(){
     const d=await r.json();
     if(!current())return;
     const items=d.items||d.sources||[],total=d.total??d.count,end=_sourceOffset+items.length;
-    rows.innerHTML=items.length?items.map(x=>{
-      const thread=esc(x.thread_ref||x.session_ref||'—');
-      return '<tr><td>'+esc(formatDate(x.effective_at||x.occurred_at||x.created_at))+'</td><td>'+esc(x.role||x.source_type||x.type||'—')+'</td>'+
-        '<td title="'+thread+'">'+thread+'</td><td><button type="button" aria-pressed="false" data-source="'+esc(x.id||x.source_item_id)+'">'+esc(sourcePreview(x))+'</button></td></tr>';
-    }).join(''):'<tr><td colspan="4">No recorded work matches these filters.</td></tr>';
+    rows.scrollTop=0;
+    rows.innerHTML=items.map(x=>{
+      const label=[x.role||x.source_type||x.type,x.agent_ref,formatDate(x.effective_at||x.occurred_at||x.created_at),x.thread_ref||x.session_ref].filter(Boolean).join(' · ');
+      const text=String(x.content||x.display_text||x.summary||x.content_preview||'Open record details');
+      return '<button type="button" aria-pressed="false" data-source="'+esc(x.id||x.source_item_id)+'"><small>'+esc(label)+'</small>'+sourceExcerpt(text,true)+'</button>';
+    }).join('');
+    if(!items.length)rows.innerHTML='<p class="source-status">Try fewer words, clear filters or choose another workspace.</p>';
     const buttons=rows.querySelectorAll('[data-source]');
     buttons.forEach(button=>button.onclick=()=>{
       buttons.forEach(row=>row.setAttribute('aria-pressed',String(row===button)));
       sourceDetail(button.dataset.source);
       const detail=document.getElementById('source-detail');
       detail.scrollTop=0;
-      if(matchMedia('(max-width:980px)').matches){detail.tabIndex=-1;detail.focus();detail.scrollIntoView({block:'start'})}
+      if(matchMedia('(max-width:980px)').matches){detail.tabIndex=-1;detail.focus()}
     });
     document.getElementById('source-prev').disabled=!_sourceOffset;
-    document.getElementById('source-next').disabled=items.length<_sourcePage||(total!=null&&end>=total);
+    document.getElementById('source-next').disabled=total==null?items.length<_sourcePage:_sourceOffset+_sourcePage>=total;
     document.getElementById('source-page').textContent=!items.length?(_sourceOffset?'No more results':'0 results'):
       (_sourceOffset+1)+'–'+end+(total==null?'':' of '+total);
-    st.textContent=(items.length?'Newest first':'No results')+(actor?' for '+actor+'.':' across all owners.');
+    st.textContent=(items.length?'Newest first':'No results')+(actor?' for '+actor+'.':' across all owners.')+
+      (items.length&&scoped('source-query').trim()?' Matches can also come from metadata.':'');
   }catch(e){
-    if(current())st.textContent=e.message+'. Choose Browse history to retry.';
+    if(current())st.textContent=e.message+' Choose Search history to retry.';
   }
 }
 async function sourceDetail(id){
@@ -3163,12 +3336,25 @@ async function sourceDetail(id){
     _sourceSelected=id;
     _sourceSelectedScope={container_ref:x.container_ref,actor_ref:x.actor_ref};
     el.innerHTML='<strong>'+esc(x.role||x.source_type||'Record')+' · '+esc(formatDate(x.effective_at||x.occurred_at||x.created_at))+'</strong>'+
-      '<div class="message-body">'+esc(typeof text==='string'?text:JSON.stringify(text,null,2))+'</div>'+
-      '<button id="source-context" class="btn" type="button">Show surrounding messages</button><div id="source-context-result" class="source-status"></div>'+
+      '<div class="source-controls"><button id="source-back" class="btn" type="button">← Results</button>'+
+      '<button id="source-context" class="btn" type="button">Show surrounding messages</button></div><div id="source-context-result" class="source-status"></div>'+
+      '<div class="message-body">'+sourceExcerpt(typeof text==='string'?text:JSON.stringify(text,null,2))+'</div>'+
       '<details><summary>Record details</summary><div class="relay-detail-grid">'+meta+'</div></details>'+
       (x.metadata?'<details class="payload-details"><summary>Redacted metadata</summary><pre class="payload-pre">'+esc(JSON.stringify(x.metadata,null,2))+'</pre></details>':'');
     document.getElementById('source-context').onclick=()=>sourceContext(id);
-  }catch(e){if(current())el.innerHTML='<span class="evidence-error">'+esc(e.message)+'</span>'}
+    if(document.activeElement===el)el.scrollIntoView({block:'start'});
+    centerSourceMatch(el);
+    el.querySelector?.('#source-back').addEventListener('click',()=>{
+      const selected=document.querySelector('[data-source][aria-pressed=true]');
+      selected?.focus();
+      selected?.scrollIntoView({block:'center'});
+    });
+  }catch(e){if(current())el.innerHTML='<span class="evidence-error">'+esc(e.message)+' Select the result again to retry.</span>'}
+}
+function centerSourceMatch(detail){
+  const match=detail.querySelector?.('.message-body mark');
+  if(match && detail.scrollHeight>detail.clientHeight)
+    detail.scrollTop+=match.getBoundingClientRect().top-detail.getBoundingClientRect().top-detail.clientHeight/2;
 }
 async function sourceContext(id){
   const el=document.getElementById('source-context-result'),button=document.getElementById('source-context'),scope=_sourceSelectedScope;
@@ -3191,9 +3377,17 @@ async function sourceContext(id){
         esc(x.role||x.source_type)+' · '+esc(formatDate(x.occurred_at||x.recorded_at))+'</strong>'+esc(x.content)+'</div>').join('')+
       (d.next_source_item_id?'<p>More messages follow this excerpt.</p>':'')+
       '<details><summary>Context details</summary><pre class="payload-pre">'+esc(JSON.stringify(items,null,2))+'</pre></details>';
+    const original=document.querySelector('#source-detail .message-body');
+    const hasAnchor=items.some(x=>x.is_anchor);
+    original.hidden=hasAnchor;
+    const detail=document.getElementById('source-detail');
+    detail.scrollTop=0;
     button.textContent='Hide surrounding messages';
     button.onclick=()=>{
       el.hidden=!el.hidden;
+      original.hidden=hasAnchor&&!el.hidden;
+      if(el.hidden)centerSourceMatch(detail);
+      else detail.scrollTop=0;
       button.textContent=el.hidden?'Show surrounding messages':'Hide surrounding messages';
     };
   }catch(e){if(current()){el.textContent=e.message;el.className='evidence-error'}}
@@ -3902,7 +4096,9 @@ function switchView(name, preserveHash=false, deepHash=null, checkHealth=false) 
   if (!preserveHash && ('#' + name) !== window.location.hash) history.replaceState(null, '', '#' + name);
   if (changedView) window.scrollTo(0, 0);
 }
-function openExpiredRelay(){resetRelayFilters('expired');_relay.until=null;switchView('relay')}function _initViewFromHash() {
+function openExpiredRelay(){openDeliveryState('expired')}
+function openDeliveryState(state){resetRelayFilters(state);_relay.until=null;switchView('relay')}
+function _initViewFromHash() {
   const h = (window.location.hash || '').replace(/^#/, '');
   const relayHash=h.startsWith('relay?'),rawHash=relayHash?'#'+h:null;
   if(relayHash&&_currentDashboardView==='relay'){fetchRelay(true,null,rawHash);return}
