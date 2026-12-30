@@ -665,9 +665,11 @@ def test_exact_codex_turn_uses_one_admission_and_preserves_phase_failures(
                     try:
                         assert await asyncio.to_thread(callback_entered.wait, 5)
                         request.cancel()
+                        await asyncio.sleep(0)
+                        assert not app.state._wait_for_operations(0)
+                        release_callback.set()
                         with pytest.raises(asyncio.CancelledError):
                             await request
-                        assert not app.state._wait_for_operations(0)
                     finally:
                         release_callback.set()
                         if not request.done():
@@ -1736,18 +1738,17 @@ def test_relay_and_diagnostics_survive_saturated_memory_worker_capacity(tmp_path
                 "container_ref": "git:example.test/capacity",
                 "actor_ref": "capacity-user",
             }))
-            assert await asyncio.to_thread(relay_started.wait, 0.5)
-            cancelled.cancel()
             try:
-                await cancelled
-            except asyncio.CancelledError:
-                pass
-            else:
-                raise AssertionError("cancelled Relay request must stay cancelled")
-            assert not relay_finished.is_set()
-            shutdown_barrier = await _start_operation_barrier(app)
-            await _assert_barrier_waiting(shutdown_barrier)
-            relay_release.set()
+                assert await asyncio.to_thread(relay_started.wait, 0.5)
+                cancelled.cancel()
+                await asyncio.sleep(0)
+                assert not relay_finished.is_set()
+                shutdown_barrier = await _start_operation_barrier(app)
+                await _assert_barrier_waiting(shutdown_barrier)
+            finally:
+                relay_release.set()
+                await asyncio.gather(cancelled, return_exceptions=True)
+            assert cancelled.cancelled(), "cancelled Relay request must stay cancelled"
             assert await asyncio.to_thread(relay_finished.wait, 0.5)
             assert await asyncio.wait_for(shutdown_barrier, 1)
 
@@ -1848,7 +1849,9 @@ def test_codex_operation_tracking_settles_after_event_loop_closes(tmp_path, monk
             finally:
                 if worker_threads and threading.current_thread() is worker_threads[0]:
                     finished.set()
-        return await original_dispatch(observe_completion, **kwargs)
+        # Inject loss of the waiter so this fault test can close its loop
+        # before the worker finishes, regardless of AnyIO's cancellation policy.
+        return await original_dispatch(observe_completion, **{**kwargs, "abandon_on_cancel": True})
 
     monkeypatch.setattr(dependencies, "create_router", observe_router)
     monkeypatch.setattr("app.main.anyio.to_thread.run_sync", observe_dispatch)
@@ -1915,9 +1918,8 @@ def test_codex_operation_tracking_settles_after_event_loop_closes(tmp_path, monk
         assert not finished.is_set()
         assert not app.state._wait_for_operations(0)
         release.set()
+        # AnyIO can keep the pool thread alive after this operation finishes.
         assert finished.wait(1)
-        worker_threads[0].join(5)
-        assert not worker_threads[0].is_alive()
         assert app.state._wait_for_operations(1)
         expected = {None: callback_result, "callback": callback_error, "schedule": schedule_error}
         assert outcomes == [expected[failure]]
@@ -1925,8 +1927,6 @@ def test_codex_operation_tracking_settles_after_event_loop_closes(tmp_path, monk
         release.set()
         if not loop.is_closed():
             loop.close()
-        for worker in worker_threads:
-            worker.join(5)
         app.state._wait_for_operations()
         cleanup.close()
         print("pallium closed-loop readiness: " + json.dumps(readiness), file=sys.stderr)
@@ -2387,9 +2387,7 @@ def test_operation_tracking_covers_cancellation_and_failure_boundaries(tmp_path,
                 assert await asyncio.to_thread(three_native_started.wait, 1)
                 for task in running_native:
                     task.cancel()
-                for task in running_native:
-                    with pytest.raises(asyncio.CancelledError):
-                        await task
+                await asyncio.sleep(0)
                 replacement = asyncio.create_task(captured_runners["codex"](replacement_started.set))
                 # An ordinary operation can complete, while a fourth Codex worker cannot.
                 assert await asyncio.wait_for(captured_runners["ordinary"](lambda: "ordinary"), 1) == "ordinary"
@@ -2401,9 +2399,11 @@ def test_operation_tracking_covers_cancellation_and_failure_boundaries(tmp_path,
                 await _assert_barrier_waiting(running_barrier)
             finally:
                 native_release.set()
+                await asyncio.gather(*running_native, return_exceptions=True)
                 if replacement is not None:
                     await asyncio.wait_for(replacement, 3)
                 assert await asyncio.to_thread(app.state._wait_for_operations, 3)
+            assert all(task.cancelled() for task in running_native)
             assert replacement_started.is_set()
             assert await asyncio.wait_for(running_barrier, 1)
 
@@ -2594,8 +2594,7 @@ def test_summary_cancellation_keeps_diagnostic_workers_owned_until_drain(
                 assert started_count == 2 and not requests[2].done()
                 cancelled = requests[2 if cancel_target == "queued" else 0]
                 cancelled.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await cancelled
+                await asyncio.sleep(0)
                 assert not finished.is_set()
                 turn_request = asyncio.create_task(http.post("/relay/turn", json={
                     "runtime": "claude-code", "session_ref": "summary-drain-target",
@@ -2613,6 +2612,7 @@ def test_summary_cancellation_keeps_diagnostic_workers_owned_until_drain(
                 await _assert_barrier_waiting(barrier)
                 release.set()
                 results = await asyncio.gather(*requests, return_exceptions=True)
+                assert cancelled.cancelled()
                 assert sum(isinstance(result, asyncio.CancelledError) for result in results) == 1
                 responses = [result for result in results if isinstance(result, httpx.Response)]
                 assert len(responses) == 2 and all(result.status_code == 200 for result in responses)
