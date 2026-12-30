@@ -320,7 +320,9 @@ def harness(
             enrolled = commons[0]["relay_turn"]("claude-code", SID, A, request=relay_request)
             assert h.turn_statuses == [200]
             assert enrolled and enrolled["session"]["scope_generation"] == 0
-        assert commons[0]["register_claude_wake"](SID, idle=False) is True
+        intent_lock = commons[0]["_wake_intent_path"]("claude-code", SID, A).with_suffix(".lock")
+        with claude_setup_session_lock(stop, SID, path=intent_lock):
+            assert commons[0]["register_claude_wake"](SID, idle=False) is True
         h.turns.clear()
         h.turn_statuses.clear()
         h.registrations.clear()

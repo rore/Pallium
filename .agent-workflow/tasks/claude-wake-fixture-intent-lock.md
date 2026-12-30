@@ -38,5 +38,23 @@ The setup already protects its first lock with `claude_setup_session_lock`. The 
 **Verification:**
 The exact case with the delay, before and after. The scope-move and mailbox modules without a delay. The full suite runs in hosted CI.
 
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Evidence
+
+The setup line failed with `pre_attempt_deadline` in hosted run [52787347526](https://github.com/rore/Pallium/actions/runs/52787347526) (Linux 3.12, first attempt) and in nine Windows jobs of seven earlier runs.
+
+Local runs on Windows with Python 3.13. The delay is 0.15 s while the setup's registration lock file is opened, added from outside the test.
+
+| Version | Delay | Cases | Result |
+|---|---|---|---|
+| Before | 0.15 s | the exact mailbox case | error in setup |
+| After | 0.15 s | the exact mailbox case | passes |
+| After | none | mailbox and scope-move modules | 55 pass |
+
+This changes the setup only. The hook still refuses a registration when its lock file takes more than 0.1 s to open, and the tests that require that refusal are unchanged. Tests that take this lock after the setup can still fail on a slow machine.
+
+## Result review
+
+- Self-review: the fixture takes one optional lock path, and its other callers are unchanged. The setup makes one real lock attempt, so a held lock now fails at once instead of being retried for 0.1 s. No other process uses this lock during setup.
