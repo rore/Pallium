@@ -88,6 +88,25 @@ A caller guard does its own read in both versions.
 - A refused write is not saved for later. A later hook can write again, but nothing guarantees that another hook runs. A valid waiting registration can still be applied by the service.
 - The file errors are simulated. Only the connection to the window is simulated in the hook tests. The tests start the hooks themselves, so they do not show that a real window picks up the wake. No native Claude run was made.
 
+### First hosted run
+
+Run [52787347526](https://github.com/rore/Pallium/actions/runs/52787347526), first attempt, on `50442ab2` with base `08646c54`. Windows smoke, Redline and Agent Workflow passed. Both Linux jobs stopped at their first failure, so neither ran the whole suite.
+
+| Job | Failing case | Class | What happened |
+|---|---|---|---|
+| Linux 3.12 | `test_claude_relay_mailbox.py::test_a_managed_tool_cannot_act_for_an_address_outside_its_profile[an unlisted address]`, in setup | Prior failure | A lock file was not ready within its 0.1 s limit (`pre_attempt_deadline`). The hook gives up without trying the lock. Only one lock is taken in this step, the one before the changed lines, so those lines did not run. |
+| Linux 3.13 | `test_claude_wake_dispatch.py::test_create_app_preserves_new_intent_during_old_cleanup[http-closed-idle-semantic]`, line 2187 | Not a regression; exact case not seen failing before | The changed code wrote the registration and returned true. The request to the service then never started. The test replaces the hook's clock with one that nearly stands still, but the one-second request limit is still measured on the real clock. The log shows a 2.7 s pause earlier in the test, so the limit had already passed. |
+
+Evidence:
+
+- The four files involved in these tests (both modules, the shared scope-move module and `conftest.py`) are identical on base and candidate.
+- Both exact cases pass on base and candidate without a delay, on Windows with Python 3.13.
+- A 0.15 s delay while the lock file is opened fails the first case on both, with the same `pre_attempt_deadline` message. A 1.5 s delay before the service answers the first registration fails the second case on both, at line 2187.
+- The same setup line failed with the same message in nine Windows jobs across seven of the 20 earlier failed runs checked. One of them, run 52759393857, tested the exact base `08646c54`. No earlier Linux failure at that line was found.
+- `service-performance.md` records an earlier failure of the second test at the same wait, with another parameter. Its cause was not established there.
+
+Why the hosted machine paused is unknown. The first failure is also a real limit in the hook: if opening a lock file takes more than 0.1 s, that registration is refused. This was so before this change. No test or product code was changed for this triage, and no hosted run was repeated.
+
 ## Result review
 
 Agent technical review: Independent architect, PASS on 2026-12-30, no remaining findings.
