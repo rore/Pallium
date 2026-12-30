@@ -406,6 +406,59 @@ try {
   await page.click('#refresh-health');
   await page.locator('#refresh-health:enabled').waitFor();
   assert.deepEqual(reads.splice(0),health);
+
+  responses['/relay/summary']='deferred';
+  await page.reload();
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.equal(await text('#relay-messages-24h'),'—');
+  assert.match(await text('#relay-capability-state'),/No delivery counts available/);
+  assert.equal(await text('#relay-pending-sub'),'Unavailable');
+  assert.deepEqual(reads.splice(0),health,'initial check does not retry');
+
+  const retrying=page.getByText('Relay stats deferred · retrying…',{exact:true});
+  await page.click('#refresh-health');
+  await retrying.waitFor();
+  assert.ok(await page.isDisabled('#refresh-health'));
+  assert.deepEqual(reads.splice(0),health);
+  responses['/relay/summary']=summary;
+  await page.clock.runFor(1000);
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),['/relay/summary'],'retry reads only Relay stats');
+  assert.equal(await text('#relay-messages-24h'),'68');
+  assert.equal(await text('#relay-latency'),'420 ms');
+  assert.match(await text('#ops-updated'),/^Checked /);
+
+  responses['/relay/summary']='deferred';
+  await page.click('#tab-relay');
+  await page.locator('[data-rmsg="m0"]').waitFor();
+  reads.length=0;
+  await page.click('#check-health');
+  await retrying.waitFor();
+  await page.clock.runFor(1000);
+  await page.locator('#refresh-health:enabled').waitFor();
+  await page.clock.runFor(30000);
+  assert.deepEqual(reads.splice(0),[...health,'/relay/summary'],'persistent deferrals stop after one retry');
+  assert.equal(await text('#relay-messages-24h'),'68');
+  assert.match(await text('#relay-capability-state'),/previous delivery counts may be stale/);
+  assert.match(await text('#ops-updated'),/Check deferred/);
+
+  await page.click('#refresh-health');
+  await retrying.waitFor();
+  await page.evaluate(()=>Object.defineProperty(document,'hidden',{value:true,configurable:true}));
+  await page.clock.runFor(1000);
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),health,'leaving the dashboard skips the retry');
+  await page.evaluate(()=>delete document.hidden);
+
+  responses['/relay/summary']=null;
+  await page.click('#refresh-health');
+  await page.locator('#refresh-health:enabled').waitFor();
+  await page.clock.runFor(1000);
+  assert.deepEqual(reads.splice(0),health,'ordinary errors do not retry');
+  responses['/relay/summary']=summary;
+  await page.reload();
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),health);
   await page.check('#auto-health');
   await page.clock.runFor(11000);
   assert.equal(await text('#health-timer'),'Next in 4s');

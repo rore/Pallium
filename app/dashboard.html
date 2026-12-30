@@ -873,7 +873,7 @@
       <button id="tab-evaluation" class="view-tab roi-only" aria-selected="false" onclick="switchView('evaluation')">Evaluation</button>
     </nav>
     <button id="health-badge" type="button" class="health-badge init" title="View system health" onclick="document.getElementById('operational-summary').scrollIntoView()">Checking health</button>
-    <button id="check-health" type="button" class="btn" onclick="switchView('operational');refreshHealth()">Check health</button>
+    <button id="check-health" type="button" class="btn" onclick="switchView('operational',false,null,true)">Check health</button>
     <span id="funnel-pill" class="funnel-pill off roi-only" title="Historical-lookup reuse funnel — is effectiveness measurement armed?">funnel: —</span>
     <span id="header-uptime" class="header-uptime" title="Service uptime is estimated between automatic checks and corrected by each status reading.">uptime: —</span>
   </div>
@@ -891,7 +891,7 @@
       <div class="health-controls">
         <span id="ops-updated" class="ops-updated">Checking health…</span>
         <label title="Checks health only while this page is visible and focused"><input id="auto-health" type="checkbox" autocomplete="off" aria-label="Auto-refresh" aria-describedby="health-timer"> Auto-refresh · <span id="health-timer" role="timer">15s</span></label>
-        <button id="refresh-health" class="btn" type="button" onclick="refreshHealth()">Refresh health</button>
+        <button id="refresh-health" class="btn" type="button" onclick="refreshHealth('manual')">Refresh health</button>
       </div>
     </div>
     <div id="ops-systems" class="ops-systems"></div>
@@ -2046,17 +2046,31 @@ async function dashboardRead(url) {
   return response;
 }
 
-async function fetchRelaySummary() {
+let relaySummaryLoaded = false;
+async function fetchRelaySummary(retryDeferred=false) {
+  const url = '/dashboard/api/relay/summary';
   try {
-    const r = await dashboardRead('/dashboard/api/relay/summary');
+    const r = await dashboardRead(url).catch(async error => {
+      if (!retryDeferred || !error.deferred || !operationsVisible()) throw error;
+      document.getElementById('ops-updated').textContent = 'Relay stats deferred · retrying…';
+      await new Promise(resolve => setTimeout(resolve, 1000)); // Matches the server's Retry-After.
+      if (!operationsVisible()) throw error;
+      return dashboardRead(url);
+    });
     if (!r.ok) throw new Error('Delivery evidence unavailable.');
     _relayData = await r.json();
     renderRelaySummary(_relayData);
+    relaySummaryLoaded = true;
     renderOperationalSummary();
   } catch (e) {
     _relayData = null;
     const state = document.getElementById('relay-capability-state');
-    if (state) state.textContent = 'Unavailable · previous delivery counts may be stale';
+    if (state) state.textContent = relaySummaryLoaded
+      ? 'Unavailable · previous delivery counts may be stale' : 'No delivery counts available';
+    if (!relaySummaryLoaded) {
+      const waiting = document.getElementById('relay-pending-sub');
+      if (waiting) waiting.textContent = 'Unavailable';
+    }
     const note = document.getElementById('relay-note');
     if (note) note.textContent = e.deferred ? e.message : 'Delivery evidence unavailable.';
     const guidance = document.getElementById('relay-waiting-guidance');
@@ -3865,7 +3879,7 @@ async function mutateRelaySessionWorkRef(id,action,scope_ref,local_ref){
 if(DASHBOARD_ROI_ENABLED)_VIEWS.evaluation='view-how-it-helps';
 let _currentDashboardView = null, refreshTimer;
 const healthInterval=15000, relayInterval=30000;
-function switchView(name, preserveHash=false, deepHash=null) {
+function switchView(name, preserveHash=false, deepHash=null, checkHealth=false) {
   if (!_VIEWS[name]) name = 'operational';
   const entering = _currentDashboardView !== name;
   const changedView = _currentDashboardView !== null && entering;
@@ -3877,8 +3891,9 @@ function switchView(name, preserveHash=false, deepHash=null) {
     if (tab) { tab.classList.toggle('active', key === name); tab.setAttribute('aria-selected', key === name ? 'true' : 'false'); }
   }
   if (entering) clearTimeout(refreshTimer);
-  if (name === 'operational' && entering) {
-    if(healthPending)refreshHealth();
+  if (name === 'operational' && (entering || checkHealth)) {
+    if(checkHealth)refreshHealth('manual');
+    else if(healthPending)refreshHealth();
     else scheduleRefresh();
   }
   if (name === 'relay' && (deepHash || !_relay.until || window.location.hash.startsWith('#relay?'))) fetchRelay(true,null,deepHash);
@@ -3952,12 +3967,13 @@ function scheduleRefresh(event,immediate=false){
       refreshTimer=setTimeout(tick,Math.min(1000,Math.ceil(remaining)));
     }else if(!autoEnabled(view)||button.disabled||(relay&&relayPauseReason()))scheduleRefresh();
     else if(relay)fetchRelay(false);
-    else refreshHealth(true);
+    else refreshHealth('automatic');
   }
   tick();
 }
-async function refreshHealth(automatic=false){
+async function refreshHealth(mode='initial'){
   if(healthBusy || !operationsVisible())return;
+  const automatic=mode==='automatic';
   const button=document.getElementById('refresh-health');
   healthBusy=button.disabled=true;
   scheduleRefresh();
@@ -3981,7 +3997,7 @@ async function refreshHealth(automatic=false){
     if(!proceed())return;
     await fetchExtractionFailuresAndQueueHealth();
     if(!proceed())return;
-    await fetchRelaySummary();
+    await fetchRelaySummary(mode==='manual');
     healthPending=false;
   } finally {
     healthBusy=button.disabled=false;

@@ -385,7 +385,7 @@ const sourceFlowStart = html.indexOf('function sourceParams()');
 const sourceFlowEnd = html.indexOf('function relayLifecycle()', sourceFlowStart);
 assert.ok(sourceFlowStart >= 0 && sourceFlowEnd > sourceFlowStart);
 const sourceFlow = new Function('document', 'fetch', `
-${html.slice(html.indexOf('async function dashboardRead('), html.indexOf('async function fetchRelaySummary()'))}
+${html.slice(html.indexOf('async function dashboardRead('), html.indexOf('async function fetchRelaySummary('))}
 let _sourceOffset=0,_sourceSelected=null,_sourceSelectedScope=null,_sourceFacets={containers:[],actors:[]},_sourceGeneration=0,_sourceDetailGeneration=0;const _sourcePage=25;
 function scoped(id){return(document.getElementById(id)||{}).value||''}
 function escapeHtml(value){return String(value == null ? '' : value)}
@@ -461,7 +461,7 @@ assert.equal(viewElements['view-how-it-helps'].classList.contains('hidden'), fal
 assert.equal(viewElements['view-operational'].classList.contains('hidden'), true);
 assert.equal(evaluationLoads, 1);
 const relaySummaryStart = html.indexOf('function renderRelaySummary(data) {');
-const relaySummaryEnd = html.indexOf('async function fetchRelaySummary()', relaySummaryStart);
+const relaySummaryEnd = html.indexOf('async function fetchRelaySummary(', relaySummaryStart);
 assert.ok(relaySummaryStart >= 0 && relaySummaryEnd > relaySummaryStart);
 const relaySummaryElements = new Proxy({}, {
   get(target, id) {
