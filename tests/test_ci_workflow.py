@@ -79,7 +79,26 @@ def test_linux_full_suite_preserves_selection_and_reporting(version, event) -> N
     import yaml
 
     job = yaml.safe_load(WORKFLOW)["jobs"]["test"]
-    assert job["strategy"]["matrix"]["python-version"] == ["3.12", "3.13"]
+    assert job["strategy"]["fail-fast"] is False
+    matrix = job["strategy"]["matrix"]
+    assert matrix == (
+        """${{ fromJSON(github.event_name == 'pull_request' && needs.select.outputs.pilot == 'candidate' && """
+        """'{"python-version":["3.12","3.13"],"group":["c-g","h-o","rest"]}' || '{"python-version":["3.12","3.13"]}') }}"""
+    )
+    steps = {step.get("name"): step for step in job["steps"]}
+    assert steps["Run tests"]["if"] == "${{ !matrix.group }}"
+    assert "shell" not in steps["Run tests"]
+    assert steps["Run test group"]["if"] == "matrix.group"
+    assert steps["Run test group"]["run"] == (
+        "python -m pytest tests/ -x -q --durations=20 --junitxml=test-results/manifest.xml "
+        "-p scripts.ci_shards --ci-group=${{ matrix.group }}"
+    )
+    assert steps["Collect independent Linux inventory"]["run"] == (
+        "python -m pytest tests/ -x -q --collect-only --color=no > linux-${{ matrix.python-version }}-test-all.collection"
+    )
+    upload = steps["Upload test results"]
+    assert upload["if"] == "always()" and upload["with"]["if-no-files-found"] == "error"
+    assert upload["with"]["name"] == "pytest-linux-${{ matrix.python-version }}-${{ matrix.group || 'test' }}-${{ github.run_attempt }}"
     command, = [step["run"] for step in job["steps"] if step.get("name") == "Run tests"]
     flag = "${{ github.event_name != 'workflow_dispatch' && '-x' || '' }}"
     command = command.replace(flag, "" if event == "workflow_dispatch" else "-x")
@@ -107,7 +126,8 @@ def test_only_manual_full_lanes_continue_after_pytest_failures() -> None:
                                  ("windows-full", "nightly-slow-smoke", 2)):
         block = _job(job, next_job)
         commands = ["python -m pytest" + part.split("\n\n", 1)[0]
-                    for part in block.split("python -m pytest")[1:]]
+                    for part in block.split("python -m pytest")[1:]
+                    if "--collect-only" not in part.split("\n\n", 1)[0] and "--ci-group" not in part.split("\n\n", 1)[0]]
         assert len(commands) == count
         for command in commands:
             assert command.count(flag) == 1
@@ -217,7 +237,7 @@ def test_windows_stop_verifier_runs_serially_for_pr_and_full_windows_lanes() -> 
             assert len(selected) == 1
             assert "-n 0" in selected[0]
     for path in (node, launcher):
-        assert smoke.count(path) == 1
+        assert smoke.count(path) == 2  # run, then independent collection
         assert full.count(path) == 2
     assert f"--deselect={node}" in full
     assert f"--ignore={launcher}" in full
@@ -226,7 +246,8 @@ def test_windows_stop_verifier_runs_serially_for_pr_and_full_windows_lanes() -> 
 def test_all_test_commands_report_slowest_tests() -> None:
     commands = WORKFLOW.split("python -m pytest")[1:]
     assert len(commands) >= 5
-    assert all("--durations=20" in command.split("\n\n", 1)[0] for command in commands)
+    assert all("--durations=20" in command.split("\n\n", 1)[0] or "--collect-only" in command.split("\n\n", 1)[0]
+               for command in commands)
 
 
 def test_retained_hook_deadline_runs_once_in_each_windows_lane() -> None:
@@ -237,7 +258,7 @@ def test_retained_hook_deadline_runs_once_in_each_windows_lane() -> None:
         commands = re.findall(r"(?m)^\s+run: (python -m pytest .+)$", block)
         selected = [command for command in commands if node in command.split()]
         assert len(selected) == 1 and "-n 0" in selected[0]
-    assert smoke.count(node) == 1
+    assert smoke.count(node) == 2  # run, then independent collection
     assert full.count(node) == 2
     assert f"--deselect={node}" in full
 
@@ -835,13 +856,14 @@ def test_opencode_settlement_qualification_inventories_every_new_case_and_preser
                          for index, status in enumerate((404, 404, 404, 409, 409, 409, 404)))
     assert len(http_cases) == len(set(http_cases)) == 25 and set(http_cases) == expected_http
 
-def _gate(jobs: dict, event: str, *, vector_cost_only: bool = False) -> subprocess.CompletedProcess:
+def _gate(jobs: dict, event: str, *, vector_cost_only: bool = False, mode="control", **steps) -> subprocess.CompletedProcess:
     block = _job("result")
     assert "if: always()" in block
     assert "needs: [select, focused, test, windows-smoke, windows-full, nightly-slow-smoke]" in block
     code = textwrap.dedent(block.split("python - <<'PY'\n", 1)[1].rsplit("          PY", 1)[0])
     return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                          env={**os.environ, "RESULTS": json.dumps(jobs), "EVENT": event,
+                          env={**os.environ, "RESULTS": json.dumps(jobs), "EVENT": event, "PILOT": mode,
+                               "SOURCE": "skipped", "DOWNLOAD": "skipped", "SMOKE": "skipped", "VERIFIED": "skipped", **steps,
                                "VECTOR_COST_ONLY": "true" if vector_cost_only else "false"})
 
 
@@ -875,6 +897,317 @@ def test_aggregate_gate_accepts_only_complete_successful_required_lanes() -> Non
     assert _gate(jobs, "pull_request").returncode != 0
     assert _gate(_results("docs", "schedule"), "schedule").returncode != 0
     assert _gate(_results("docs", "workflow_dispatch"), "workflow_dispatch").returncode != 0
+
+
+def test_pilot_gate_requires_current_artifacts_and_successful_verification():
+    import yaml
+
+    jobs = yaml.safe_load(WORKFLOW)["jobs"]
+    mode = jobs["select"]["outputs"]["pilot"]
+    assert mode in ("${{ 'control' }}", "${{ 'candidate' }}")
+    if "EXPECTED_PILOT" in os.environ:
+        assert mode == "${{ '" + os.environ["EXPECTED_PILOT"] + "' }}"
+    source, download, smoke, verify, gate = jobs["result"]["steps"]
+    assert source["if"] == ("github.event_name == 'pull_request' && needs.select.outputs.lane == 'full' "
+                            "&& needs.select.outputs.pilot == 'candidate' && needs.test.result == 'success'")
+    assert download["if"] == "steps.source.outcome == 'success'"
+    assert download["with"] == {"pattern": "pytest-linux-*-${{ github.run_attempt }}", "path": "linux",
+                                "merge-multiple": False}
+    assert smoke["if"] == "steps.download.outcome == 'success'"
+    assert smoke["with"] == {"name": "pytest-windows-smoke-${{ github.run_attempt }}", "path": "windows"}
+    assert verify["if"] == "steps.smoke.outcome == 'success'"
+    assert verify["run"] == "python scripts/ci_shards.py verify linux windows"
+    assert gate["if"] == "always()" and gate["env"]["PILOT"] == "${{ needs.select.outputs.pilot }}"
+    full = _results("full", "pull_request")
+    success = {"SOURCE": "success", "DOWNLOAD": "success", "SMOKE": "success", "VERIFIED": "success"}
+    assert _gate(full, "pull_request", mode="candidate", **success).returncode == 0
+    assert _gate(full, "pull_request", mode="").returncode != 0
+    for key, step in zip(success, [source, download, smoke, verify]):
+        assert gate["env"][key] == "${{ steps." + step["id"] + ".outcome }}"
+        for outcome in ("failure", "skipped", "cancelled", ""):
+            assert _gate(full, "pull_request", mode="candidate", **{**success, key: outcome}).returncode != 0
+    for state in ("failure", "skipped", "cancelled"):
+        full["test"]["result"] = state
+        assert _gate(full, "pull_request", mode="candidate", **success).returncode != 0
+    for lane, event in (("docs", "pull_request"), ("governance", "pull_request"), ("full", "push"),
+                        ("full", "schedule"), ("full", "workflow_dispatch")):
+        assert _gate(_results(lane, event), event, mode="candidate").returncode == 0
+    for name, minutes in (("result", 1), ("select", 1), ("windows-smoke", 7)):
+        assert jobs[name]["timeout-minutes"] == "${{ github.event_name == 'pull_request' && " + str(minutes) + " || 360 }}"
+    assert jobs["test"]["timeout-minutes"] == "${{ github.event_name == 'pull_request' && (matrix.group && 6 || 18) || 360 }}"
+
+
+def test_pilot_windows_discovery_matches_both_actual_invocations(tmp_path):
+    import yaml
+
+    steps = {s.get("name"): s for s in yaml.safe_load(WORKFLOW)["jobs"]["windows-smoke"]["steps"]}
+    discovery = steps["Record independent Windows inventories"]
+    assert discovery["if"] == "github.event_name == 'pull_request'"
+    commands = discovery["run"].splitlines()
+    assert commands[1] == commands[3] == "if ($LASTEXITCODE) { exit $LASTEXITCODE }"
+    assert commands[4:] == ["python scripts/ci_shards.py record serial remaining"]
+    for i, step in enumerate(("Run process-sensitive tests serially", "Run Windows-sensitive tests")):
+        name = steps[step]["id"]
+        run = steps[step]["run"].strip()
+        suffix = " ${{ github.event_name == 'pull_request' && '--junitxml=test-results/" + name + ".xml' || '' }}"
+        assert run.endswith(suffix)
+        timed = run.removesuffix(suffix).replace("${{ github.event_name != 'workflow_dispatch' && '-x' || '' }}", "-x")
+        assert shlex.split(commands[2*i]) == shlex.split(timed.replace("--durations=20", "")) + [
+            "--collect-only", "--color=no", ">", name + ".collection"]
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if shell:
+            # Actions appends this native-exit check to its pwsh script. Empty fixture has no test targets.
+            rendered = timed + " --junitxml=test-results/" + name + ".xml"
+            script = rendered.replace("python -m", "& $env:TEST_PYTHON -m", 1) + "\nexit $LASTEXITCODE"
+            result = subprocess.run([shell, "-NoProfile", "-Command", script], cwd=tmp_path, capture_output=True,
+                                    env={**os.environ, "TEST_PYTHON": sys.executable}, timeout=30)
+            assert result.returncode == 4, result.stderr
+
+
+def test_pilot_worker_and_report_faults():
+    from scripts.ci_shards import Controller, check_summary, completed, plain_ids, select, xml_outcomes
+    from io import StringIO
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    key = "tests/test_core.py::test_x"
+    full = [(key, "tests/test_core.py")]
+    controller = Controller("c-g")
+    controller.started = list("abcd")
+    controller.collections = [(i, [key]) for i in controller.started]
+    controller.finishes = [(i, full) for i in controller.started]
+    phases = ["setup:passed", "call:passed", "teardown:passed", "finish"]
+    controller.events[key] = phases
+    assert controller.proof() == (full, [key], {key: "passed"})
+    for attr, change in (
+        ("started", lambda a: a.append("e")), ("errors", lambda a: a.append("d")),
+        ("finishes", lambda a: a.pop()), ("finishes", lambda a: a.append(a[0])),
+        ("finishes", lambda a: a.__setitem__(1, ("b", None))),
+        ("finishes", lambda a: a.__setitem__(1, ("b", full * 2))),
+        ("collections", lambda a: a.pop()), ("collections", lambda a: a.__setitem__(0, ("a", []))),
+        ("events", lambda a: a.clear()), ("events", lambda a: a.update(extra=phases)),
+    ):
+        invalid = deepcopy(controller)
+        change(getattr(invalid, attr))
+        with pytest.raises(ValueError):
+            invalid.proof()
+    for bad in [phases[:i] + phases[i+1:] for i in range(4)] + [
+        phases * 2, phases[::-1], phases + ["finish"], ["setup:failed", *phases[2:]],
+        ["setup:passed", "call:xpass", *phases[2:]], [*phases[:2], "teardown:failed", "finish"],
+    ]:
+        with pytest.raises(ValueError):
+            completed(bad)
+    for inventory, group in (([], "rest"), (full, "rest"), (full * 2, "c-g")):
+        with pytest.raises(ValueError):
+            select(inventory, group)
+    for output in (key, key + "\n2 tests collected in 1s", (key + "\n") * 2 + "2 tests collected in 1s"):
+        with pytest.raises(ValueError):
+            plain_ids(output)
+    outcomes = {"a": "passed", "b": "passed"}
+    check_summary("2 passed, 1 deselected, 4 warnings in 812.11s (0:13:32)", outcomes)
+    for bad in ("1 failed", "1 error", "1 errors", "2 passed", "1 xpassed", "1 skipped", "1 unknown"):
+        with pytest.raises(ValueError):
+            check_summary(f"2 passed, {bad} in 1s", outcomes)
+    with pytest.raises(ValueError, match="ambiguous JUnit"):
+        xml_outcomes(StringIO(""), ["tests/a/b.py::test_x", "tests/a.py::b::test_x"])
+    incomplete = deepcopy(controller)
+    incomplete.events.clear()
+    session = SimpleNamespace(exitstatus=0)
+    incomplete.pytest_sessionfinish(session, 0)
+    assert session.exitstatus != 0
+    for failure in ("crash", "collection"):
+        broken = deepcopy(controller)
+        if failure == "crash":
+            broken.finishes.pop()
+            broken.pytest_testnodedown(SimpleNamespace(gateway=SimpleNamespace(id="d")), "worker lost")
+        else:
+            broken.pytest_collectreport(SimpleNamespace(nodeid=key, failed=True))
+        with pytest.raises(ValueError, match="errors"):
+            broken.proof()
+
+
+def test_pilot_xdist_execution_and_independent_receipts(tmp_path, monkeypatch):
+    """Use the actual worker protocol and JUnit writer. No application or host fixtures."""
+    from scripts import ci_shards as ci
+    from xml.etree import ElementTree
+
+    repo = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    for key in list(os.environ):
+        if key.startswith(("PYTEST_", "COVERAGE_")):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(repo), os.environ.get("PYTHONPATH", "")]))
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    before = {"GITHUB_SHA": "a"*40, "GITHUB_RUN_ID": "101", "GITHUB_RUN_ATTEMPT": "1"}
+    after = dict(before, GITHUB_SHA="b"*40, GITHUB_RUN_ID="102")
+    for key, value in {**before, "CACHE_KEY": "deps", "CACHE_HIT": "true", "ImageVersion": "fixture",
+                       "ImageOS": "linux", "RUNNER_ARCH": "X64"}.items():
+        monkeypatch.setenv(key, value)
+    Path("pytest.ini").write_text("[pytest]\naddopts = -m 'not slow' -n 4 --import-mode=importlib\nmarkers = slow\n")
+    for path, code in {
+        "test_core.py": """\
+import pytest
+@pytest.mark.parametrize("x", [1,2], ids=["[a::b]", "東京"])
+def test_param(x): pass
+@pytest.mark.slow
+def test_slow(): assert False
+@pytest.mark.skip
+def test_skip(): pass
+def test_runtime_skip(): pytest.skip()
+""",
+        "test_history.py": "import pytest\n@pytest.mark.xfail\ndef test_xfail(): assert False\n",
+        "test_z.py": "def test_new(): pass\n",
+        "nested/test_core.py": "def test_nested(): pass\n",
+        "behavior_contracts/test_core.py": "def test_contract(): pass\n",
+    }.items():
+        file = Path("tests", path)
+        file.parent.mkdir(exist_ok=True, parents=True)
+        file.write_text(code, encoding="utf-8")
+
+    def run(*extra, failure=None):
+        proc = subprocess.run([sys.executable, "-m", "pytest", "tests/", "-x", "-q", *extra],
+                              capture_output=True, text=True, encoding="utf-8", timeout=90)
+        if failure:
+            assert proc.returncode != 0 and failure in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+            assert not (ci.RESULTS / "manifest.json").exists()
+            return
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return proc.stdout
+
+    log = run("--durations=20", "--junitxml=test-results/control.xml")
+    collection = run("--collect-only", "--color=no")
+    Path("control.collection").write_text(collection, encoding="utf-8")
+    ci.environment()
+    ci.plain("control")
+    baseline = ci.read_json(ci.RESULTS / "control.json")
+    assert len(baseline["selected"]) == 8
+    assert sorted(baseline["outcomes"].values()) == ["passed"] * 5 + ["skipped"] * 2 + ["xfail"]
+    assert not (ci.RESULTS / "manifest.json").exists()
+    control, candidate = tmp_path / "control", tmp_path / "candidate"
+    linux = candidate / "linux"
+
+    def write(folder, dest, source, data, version, identity):
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ci.RESULTS / (source + ".xml"), folder / (dest + ".xml"))
+        if source == "control":
+            (folder / (dest + ".summary")).write_text(log.strip().splitlines()[-1], encoding="utf-8")
+        (folder / (dest + ".json")).write_text(json.dumps(dict(data, run=identity, python=version+".1", group=dest if source == "control" else data["group"])))
+        env = dict(python=version+".1", image="fixture", os="linux", arch="X64", cache="true",
+                   key="deps", packages=[["pytest", "8"]])
+        (folder / "environment.json").write_text(json.dumps(env))
+
+    for version in ci.VERSIONS:
+        write(control / version, f"linux-{version}-test-all", "control", baseline, version, before)
+    for root, identity in [(control, before), (candidate, after)]:
+        for name in ("serial", "remaining"):
+            write(root / "windows", name, "control", baseline, "3.13", identity)
+    for key, value in after.items():
+        monkeypatch.setenv(key, value)
+    for group in ci.GROUPS:
+        run("--durations=20", "--junitxml=test-results/manifest.xml", "-p", "scripts.ci_shards", "--ci-group=" + group)
+        data = ci.read_json(ci.RESULTS / "manifest.json")
+        assert data["group"] == group and data["run"] == after
+        assert data["inventory"] == baseline["inventory"]
+        assert len(data["selected"]) == {"c-g": 4, "h-o": 1, "rest": 3}[group]
+        for version in ci.VERSIONS:
+            write(linux / f"pytest-linux-{version}-{group}-1", "manifest", "manifest", data, version, after)
+        (ci.RESULTS / "manifest.json").unlink()
+    for body, reason in [("raise ImportError('fixture collection error')", "fixture collection error"),
+                         ("def test_crash():\n    import os\n    os._exit(7)", "crashed")]:
+        Path("tests/test_crash.py").write_text(body, encoding="utf-8")
+        run("-p", "scripts.ci_shards", "--ci-group=c-g", "--max-worker-restart=0", failure=reason)
+    ci.check_control(control, before)
+    ci.compare(control, candidate, before, after)
+    # All six Linux artifacts are current. An older successful smoke job still fails the real gate.
+    verify = [sys.executable, str(repo / "scripts/ci_shards.py"), "verify", "linux", "windows"]
+    subprocess.run(verify, cwd=candidate, check=True)
+    stale = candidate / "windows/remaining.json"
+    receipt = ci.read_json(stale)
+    stale.write_text(json.dumps(dict(receipt, run=dict(after, GITHUB_RUN_ATTEMPT="0"))))
+    rejected = subprocess.run(verify, cwd=candidate, capture_output=True, text=True)
+    assert rejected.returncode != 0 and "stale" in rejected.stderr
+    stale.write_text(json.dumps(receipt))
+    cell = linux / "pytest-linux-3.12-rest-1"
+    manifest = cell / "manifest.json"
+    xml = cell / "manifest.xml"
+    invalid = (ValueError, KeyError, ElementTree.ParseError, FileNotFoundError)
+    for bad in (dict(after, GITHUB_RUN_ATTEMPT="2"), dict(after, GITHUB_SHA=before["GITHUB_SHA"]),
+                dict(after, GITHUB_RUN_ID=before["GITHUB_RUN_ID"])):
+        with pytest.raises(ValueError, match="first attempts"):
+            ci.compare(control, candidate, before, bad)
+    extra = linux / "unexpected"
+    extra.mkdir()
+    with pytest.raises(ValueError):
+        ci.verify(linux, after)
+    extra.rmdir()
+    for other in (tmp_path / "missing", linux / "pytest-linux-3.12-rest-2"):
+        cell.rename(other)
+        with pytest.raises(ValueError):
+            ci.verify(linux, after)
+        other.rename(cell)
+    for path, changes in (
+        (manifest, {"schema": 2, "run": before, "group": "c-g", "python": "3.13.1",
+                    "selected": [], "inventory": [], "outcomes": {}}),
+        (cell / "environment.json", {"cache": "false", "image": "different", "packages": []}),
+        (candidate / "windows/serial.json", {"run": before, "outcomes": {}}),
+        (candidate / "windows/remaining.json", {"selected": [], "inventory": []}),
+    ):
+        original = ci.read_json(path)
+        for field, bad in changes.items():
+            path.write_text(json.dumps({**original, field: bad}))
+            with pytest.raises(invalid):
+                ci.compare(control, candidate, before, after)
+        path.write_text(json.dumps(original))
+    for path in (manifest, xml):
+        raw = path.read_bytes()
+        for bad in (b"", raw[:20], None):
+            if bad is None:
+                path.unlink()
+            else:
+                path.write_bytes(bad)
+            with pytest.raises(invalid):
+                ci.verify(linux, after)
+        path.write_bytes(raw)
+
+    raw_xml = xml.read_bytes()
+    original = ci.read_json(manifest)
+    tree = ElementTree.parse(xml)
+    suite = tree.getroot()[0]
+    contract = suite.find("testcase[@name='test_contract']")
+    ElementTree.SubElement(contract, "skipped", type="pytest.skip")
+    suite.set("skipped", "1")
+    tree.write(xml)
+    with pytest.raises(ValueError, match="outcome mismatch"):
+        ci.verify(linux, after)
+    changed = ci.read_json(manifest)
+    protected = next(key for key in changed["selected"] if key.startswith(ci.PROTECTED))
+    changed["outcomes"][protected] = "skipped"
+    manifest.write_text(json.dumps(changed))
+    with pytest.raises(ValueError, match="protected"):
+        ci.verify(linux, after)
+    manifest.write_text(json.dumps(original))
+    xml.write_bytes(raw_xml)
+    with pytest.raises(ValueError, match="protected"):
+        ci.protected_passed([], {})
+
+    # A shared omission can agree across all cells. The plain control must still catch it.
+    omitted = "tests/test_z.py::test_new"
+    for folder in linux.glob("pytest-linux-3.12-*"):
+        receipt = folder / "manifest.json"
+        data = ci.read_json(receipt)
+        data["inventory"].remove([omitted, "tests/test_z.py"])
+        if omitted in data["selected"]:
+            data["selected"].remove(omitted)
+            del data["outcomes"][omitted]
+            tree = ElementTree.parse(xml)
+            suite = tree.getroot()[0]
+            suite.remove(suite.find("testcase[@name='test_new']"))
+            suite.set("tests", "2")
+            tree.write(xml)
+        receipt.write_text(json.dumps(data))
+    ci.verify(linux, after)
+    with pytest.raises(ValueError, match="differs from control"):
+        ci.compare(control, candidate, before, after)
 
 
 def test_vector_cost_benchmark_mode_is_opt_in_isolated_and_never_a_ci_pass() -> None:

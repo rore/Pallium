@@ -28,7 +28,9 @@ concurrency:
 jobs:
   select:
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 1 || 360 }}
     outputs:
+      pilot: ${{ 'control' }}
       lane: ${{ steps.plan.outputs.lane }}
       selector_error: ${{ steps.plan.outputs.selector_error }}
     steps:
@@ -97,14 +99,15 @@ jobs:
     needs: select
     if: needs.select.outputs.lane == 'full' && !inputs.vector_cost_only
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && (matrix.group && 6 || 18) || 360 }}
     strategy:
       fail-fast: false
-      matrix:
-        python-version: ["3.12", "3.13"]
+      matrix: ${{ fromJSON(github.event_name == 'pull_request' && needs.select.outputs.pilot == 'candidate' && '{"python-version":["3.12","3.13"],"group":["c-g","h-o","rest"]}' || '{"python-version":["3.12","3.13"]}') }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Python ${{ matrix.python-version }}
+        id: runtime
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -120,15 +123,30 @@ jobs:
           python -c "import platform, sqlite3, sqlalchemy; print('Runtime versions:', platform.python_version(), 'SQLite', sqlite3.sqlite_version, 'SQLAlchemy', sqlalchemy.__version__)"
 
       - name: Run tests
+        if: ${{ !matrix.group }}
         run: python -m pytest tests/ ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q --durations=20 --junitxml=test-results/linux-${{ matrix.python-version }}-test-all.xml
 
+      - name: Run test group
+        if: matrix.group
+        run: python -m pytest tests/ -x -q --durations=20 --junitxml=test-results/manifest.xml -p scripts.ci_shards --ci-group=${{ matrix.group }}
+
+      - name: Collect independent Linux inventory
+        if: github.event_name == 'pull_request' && needs.select.outputs.pilot == 'control'
+        run: python -m pytest tests/ -x -q --collect-only --color=no > linux-${{ matrix.python-version }}-test-all.collection
+
+      - name: Record Linux evidence
+        if: github.event_name == 'pull_request'
+        env:
+          CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
+          CACHE_KEY: ${{ hashFiles('pyproject.toml') }}
+        run: python scripts/ci_shards.py record ${{ matrix.group && 'group' || format('linux-{0}-test-all', matrix.python-version) }}
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pytest-linux-${{ matrix.python-version }}-test-${{ github.run_attempt }}
-          path: test-results/linux-${{ matrix.python-version }}-test-all.xml
+          name: pytest-linux-${{ matrix.python-version }}-${{ matrix.group || 'test' }}-${{ github.run_attempt }}
+          path: test-results/
           if-no-files-found: error
           retention-days: 7
 
@@ -140,10 +158,12 @@ jobs:
     needs: select
     if: needs.select.outputs.lane == 'full' && !inputs.vector_cost_only
     runs-on: windows-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 7 || 360 }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Python 3.13
+        id: runtime
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -168,7 +188,7 @@ jobs:
       - name: Run process-sensitive tests serially
         id: serial
         continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
-        run: python -m pytest tests/test_service_launcher_lifecycle.py tests/test_service.py::test_windows_stop_verifier_executes_new_and_legacy_launcher_parsers tests/test_codex_retained_wake.py::test_session_start_lock_budget_claims_emits_and_acks_once ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q -n 0 --durations=20
+        run: python -m pytest tests/test_service_launcher_lifecycle.py tests/test_service.py::test_windows_stop_verifier_executes_new_and_legacy_launcher_parsers tests/test_codex_retained_wake.py::test_session_start_lock_budget_claims_emits_and_acks_once ${{ github.event_name != 'workflow_dispatch' && '-x' || '' }} -q -n 0 --durations=20 ${{ github.event_name == 'pull_request' && '--junitxml=test-results/serial.xml' || '' }}
 
       - name: Run Windows-sensitive tests
         id: remaining
@@ -193,6 +213,30 @@ jobs:
           tests/test_launch_token.py
           tests/test_config.py
           tests/test_runtime_logging.py
+          ${{ github.event_name == 'pull_request' && '--junitxml=test-results/remaining.xml' || '' }}
+
+      - name: Record independent Windows inventories
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        env:
+          CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
+          CACHE_KEY: ${{ hashFiles('pyproject.toml') }}
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pytest tests/test_service_launcher_lifecycle.py tests/test_service.py::test_windows_stop_verifier_executes_new_and_legacy_launcher_parsers tests/test_codex_retained_wake.py::test_session_start_lock_budget_claims_emits_and_acks_once -x -q -n 0 --collect-only --color=no > serial.collection
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pytest -x -q tests/test_supervisor.py tests/test_supervisor_kill_tree.py tests/test_codex_integration.py tests/test_restart_service.py tests/test_hook_deadline_safety.py tests/test_asyncio_windows_accept.py tests/test_claude_code_hooks tests/test_snapshot.py tests/test_snapshot_concurrent.py tests/test_snapshot_failure.py tests/test_snapshot_roundtrip.py tests/test_storage_sqlite.py tests/test_sqlite_write_retry.py tests/test_relay_endpoint_repair_e2e.py tests/test_queue_concurrent_claim.py tests/test_launch_token.py tests/test_config.py tests/test_runtime_logging.py --collect-only --color=no > remaining.collection
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/ci_shards.py record serial remaining
+
+      - name: Upload Windows smoke evidence
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-windows-smoke-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Preserve manual selection failures
         if: always() && github.event_name == 'workflow_dispatch'
@@ -374,9 +418,41 @@ jobs:
     needs: [select, focused, test, windows-smoke, windows-full, nightly-slow-smoke]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 1 || 360 }}
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@v4
+        id: source
+        if: github.event_name == 'pull_request' && needs.select.outputs.lane == 'full' && needs.select.outputs.pilot == 'candidate' && needs.test.result == 'success'
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v4
+        id: download
+        if: steps.source.outcome == 'success'
+        with:
+          pattern: pytest-linux-*-${{ github.run_attempt }}
+          path: linux
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        id: smoke
+        if: steps.download.outcome == 'success'
+        with:
+          name: pytest-windows-smoke-${{ github.run_attempt }}
+          path: windows
+      - name: Verify six Linux groups and both Windows selections
+        id: verify
+        if: steps.smoke.outcome == 'success'
+        run: python scripts/ci_shards.py verify linux windows
       - name: Require every selected lane to succeed
+        if: always()
         env:
+          PILOT: ${{ needs.select.outputs.pilot }}
+          SOURCE: ${{ steps.source.outcome }}
+          DOWNLOAD: ${{ steps.download.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          VERIFIED: ${{ steps.verify.outcome }}
           RESULTS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
           VECTOR_COST_ONLY: ${{ inputs.vector_cost_only && 'true' || 'false' }}
@@ -392,6 +468,11 @@ jobs:
           lane = outputs.get("lane")
           assert lane in {"docs", "governance", "full"}, "missing or invalid lane"
           event = os.environ["EVENT"]
+          if event == "pull_request" and lane == "full":
+              mode = os.environ["PILOT"]
+              assert mode in {"control", "candidate"}, "unknown pilot mode"
+              for step in ("SOURCE", "DOWNLOAD", "SMOKE", "VERIFIED"):
+                  assert os.environ[step] == ("success" if mode == "candidate" else "skipped"), step
           assert event not in {"schedule", "workflow_dispatch"} or lane == "full", "scheduled/manual runs must be full"
           expected = {
               "focused": lane != "full",
