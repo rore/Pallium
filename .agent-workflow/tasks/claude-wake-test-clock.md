@@ -16,6 +16,12 @@ Test only. Every assertion, wait, lock limit and the hook's own one-second reque
 **Completion criteria:**
 With a 1.5 s delay before the service answers the first registration, the exact case `http-closed-idle-semantic` fails before the change and passes after it. All cases of this test pass without a delay.
 
+**Requirement baseline:**
+{"source": "work-record-initial", "outcome": "A pause of the test machine before the new registration is published no longer fails `test_create_app_preserves_new_intent_during_old_cleanup`.", "scope": "`tests/test_claude_wake_dispatch.py::test_create_app_preserves_new_intent_during_old_cleanup` and this Work Record.", "constraints": "Test only. Every assertion, wait, lock limit and the hook's own one-second request limit stay as they are. No product change.", "completion_criteria": "With a 1.5 s delay before the service answers the first registration, the exact case `http-closed-idle-semantic` fails before the change and passes after it. All cases of this test pass without a delay."}
+
+**Behavior changes:**
+[]
+
 **Relationships:**
 {"schema_version":1,"sources":[{"provider":"minimap","scope_ref":"roadmap:v1:git:github.com/rore/pallium#roadmap","local_ref":"item:v1:verify-relay-mailbox-continuity"}],"pull_requests":[]}
 
