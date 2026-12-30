@@ -241,17 +241,18 @@ async def test_dashboard_priority_tracks_queued_wakes_and_cancelled_workers(clie
                 assert pauses == [.015] * 3
         for borrower in borrowers:
             admission.release_on_behalf_of(borrower)
-        workers.extend(asyncio.create_task(wake(hold)) for _ in range(3))
+        running_wakes = [asyncio.create_task(wake(hold)) for _ in range(3)]
+        workers.extend(running_wakes)
         await asyncio.to_thread(entered.wait, 5)
         assert not queued_started.is_set()
-        for task in workers:
+        for task in running_wakes:
             task.cancel()
-        for task in workers:
-            with pytest.raises(asyncio.CancelledError):
-                await task
+        # Let cancellation reach the wake tasks. AnyIO may wait for workers
+        # before returning cancellation, so join the tasks after release.
+        await asyncio.sleep(0)
         assert not app.state._wait_for_operations(0)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
-            # The cancelled callers' workers are still running. The cap lets
+            # The workers are still running after cancellation was requested. The cap lets
             # fresh health data through even when wake work never goes idle.
             start = asyncio.get_running_loop().time()
             reading = asyncio.create_task(http.get(url, headers=_BACKGROUND))
@@ -263,6 +264,9 @@ async def test_dashboard_priority_tracks_queued_wakes_and_cancelled_workers(clie
             assert asyncio.get_running_loop().time() - start >= 1
             assert not queued_started.is_set()
             release.set()
+            for task in running_wakes:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
             assert await asyncio.to_thread(app.state._wait_for_operations, 3)
             # A held read-only operation does not extend the quiet interval.
             release.clear()
