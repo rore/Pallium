@@ -17,7 +17,7 @@ Start with the health summary. Select a warning to see the affected service, pro
 
 **Uptime at check** is the service's last reported running time. While the Operations countdown runs, **Est. uptime** advances locally each second. The next status reading corrects the estimate, including after a restart. A failed status request or missing uptime shows **—**.
 
-**Auto-refresh** is opt-in separately for Operations and Relay. Only the active view refreshes. Operations waits **15 seconds** between checks. Switching browser tabs, minimizing the window or moving focus to another application pauses automatic checks. Operations resumes the remaining time: leave after 10 seconds and the next check starts 5 seconds after you return. Relay starts a fresh 30-second wait. Switching dashboard views also starts a fresh wait. Missed checks are skipped. An in-flight request can finish.
+**Auto-refresh** is opt-in separately for Operations and Relay. Only the active view refreshes. Switching browser tabs, minimizing the window or moving focus to another application pauses automatic checks. When the dashboard is visible and focused again, it checks immediately, then waits 15 seconds in Operations or 30 seconds in Relay. Switching dashboard views starts a fresh wait. Missed checks are skipped. An in-flight request can finish without starting a second check. Relay also pauses while you inspect older activity or a selection.
 
 Relay warnings show how many deliveries are affected. The Codex wake count includes both failed and deferred attempts. A delivery can appear in several warnings. Check its trace before acting. A paused retry protects against duplicate work. Open the recipient task normally and avoid resending.
 
