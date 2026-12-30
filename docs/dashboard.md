@@ -17,7 +17,9 @@ Start with the health summary. Select a warning to see the affected service, pro
 
 **Uptime at check** is the service's last reported running time. While the Operations countdown runs, **Est. uptime** advances locally each second. The next status reading corrects the estimate, including after a restart. A failed status request or missing uptime shows **—**.
 
-**Auto-refresh** is opt-in separately for Operations and Relay. Only the active view refreshes. Switching browser tabs, minimizing the window or moving focus to another application pauses automatic checks. Returning starts a fresh 30-second wait. Missed checks are skipped. An in-flight request can finish.
+**Auto-refresh** is opt-in separately for Operations and Relay. Only the active view refreshes. Operations waits **15 seconds** between checks. Switching browser tabs, minimizing the window or moving focus to another application pauses automatic checks. Operations resumes the remaining time: leave after 10 seconds and the next check starts 5 seconds after you return. Relay starts a fresh 30-second wait. Switching dashboard views also starts a fresh wait. Missed checks are skipped. An in-flight request can finish.
+
+Relay warnings show how many deliveries are affected. The Codex wake count includes both failed and deferred attempts. A delivery can appear in several warnings. Check its trace before acting. A paused retry protects against duplicate work. Open the recipient task normally and avoid resending.
 
 When **Auto-refresh** is enabled, the countdown changes to **Refreshing…** during a check or **Paused** when automatic checks stop. **Last attempt** records when an incomplete check ended. Previously displayed values can still be stale. Relay refreshes the latest messages. An Operations health check updates **Maintenance and recent failure detail** and **Delivery diagnostics & Codex scheduling**, even when they are open. The Derived Memory panels keep their data until reopened or reloaded.
 

@@ -890,7 +890,7 @@
       <h1 id="ops-title" class="ops-title" role="status">Checking Pallium…</h1>
       <div class="health-controls">
         <span id="ops-updated" class="ops-updated">Checking health…</span>
-        <label title="Checks health only while this page is visible and focused"><input id="auto-health" type="checkbox" autocomplete="off" aria-label="Auto-refresh" aria-describedby="health-timer"> Auto-refresh · <span id="health-timer" role="timer">30s</span></label>
+        <label title="Checks health only while this page is visible and focused"><input id="auto-health" type="checkbox" autocomplete="off" aria-label="Auto-refresh" aria-describedby="health-timer"> Auto-refresh · <span id="health-timer" role="timer">15s</span></label>
         <button id="refresh-health" class="btn" type="button" onclick="refreshHealth()">Refresh health</button>
       </div>
     </div>
@@ -1881,10 +1881,15 @@ function renderOperationalSummary(interrupted=false) {
   const relayIssues = [];
   if (relayDeliveries.expired_last_24h > 0) issues.push({text:'Expired Relay deliveries in 24h: ' + fmtNum(relayDeliveries.expired_last_24h),target:'expired'});
   if (relay.codex_readiness?.state === 'review_required') relayIssues.push('Review changed hooks and restart Codex.');
-  else if (relay.awaiting_recipient_checkin?.status === 'actionable') relayIssues.push('Check the Codex wake failures.');
-  if (relay.possible_identity_collisions?.claimable_delivery_count) relayIssues.push('Pending deliveries share a session identity. Check the endpoints.');
+  const awaiting = relay.awaiting_recipient_checkin;
+  if (awaiting?.status === 'actionable') {
+    if (awaiting.failure_count > 0) relayIssues.push('Codex wakes failed or deferred: ' + fmtNum(awaiting.failure_count));
+    else if (relay.codex_readiness?.state !== 'review_required') relayIssues.push('Check the Codex wake status.');
+  }
+  const shared = relay.possible_identity_collisions?.claimable_delivery_count;
+  if (shared) relayIssues.push('Deliveries with a shared session identity: ' + fmtNum(shared) + '. Check the endpoints.');
   if (relay.relay_wake?.state === 'degraded') relayIssues.push('Codex scheduling is degraded.');
-  if (relay.relay_wake?.unresolved_uncertain_count > 0) relayIssues.push('Codex retry paused. Open the recipient task for a normal turn; do not resend.');
+  if (relay.relay_wake?.unresolved_uncertain_count > 0) relayIssues.push('Codex retries paused: ' + fmtNum(relay.relay_wake.unresolved_uncertain_count) + '. Open the recipient task for a normal turn; do not resend.');
   if (relay.status === 'attention' && !relayIssues.length && !relayDeliveries.expired_last_24h) relayIssues.push('Review Relay delivery diagnostics.');
   for (const text of relayIssues) issues.push({text,target:'relay-diagnostics'});
   const critical = ingestionFailed || searchFailed;
@@ -1977,7 +1982,7 @@ function renderRelaySummary(data) {
   const awaitingNote = awaiting.status === 'actionable' && causes.includes('hook_review_required')
     ? fmtNum(awaiting.count || 0) + ' Codex deliveries have wake evidence but no later exact-recipient check-in while hook review is required.'
     : awaiting.status === 'actionable'
-    ? fmtNum(awaiting.failure_count || 0) + ' of ' + fmtNum(awaiting.count || 0) + ' awaiting Codex deliveries have explicit failed wake evidence and no later exact-recipient check-in.'
+    ? fmtNum(awaiting.failure_count || 0) + ' of ' + fmtNum(awaiting.count || 0) + ' awaiting Codex deliveries have a failed or deferred wake and no later recipient check-in.'
     : awaiting.status === 'neutral'
     ? fmtNum(awaiting.count || 0) + ' Codex deliveries are awaiting exact-recipient check-in; this can be normal while a task is busy or unloaded and is not delivery failure evidence.'
     : awaiting.status === 'unknown'
@@ -2054,6 +2059,8 @@ async function fetchRelaySummary() {
     if (state) state.textContent = 'Unavailable · previous delivery counts may be stale';
     const note = document.getElementById('relay-note');
     if (note) note.textContent = e.deferred ? e.message : 'Delivery evidence unavailable.';
+    const guidance = document.getElementById('relay-waiting-guidance');
+    if (guidance) guidance.textContent = '';
     renderRelayWakeHealth(null);
     renderOperationalSummary();
     if (e.deferred) document.getElementById('ops-updated').textContent += ' · Check deferred';
@@ -3857,6 +3864,8 @@ async function mutateRelaySessionWorkRef(id,action,scope_ref,local_ref){
 }const _VIEWS = { operational: 'view-operational', relay: 'view-relay' };
 if(DASHBOARD_ROI_ENABLED)_VIEWS.evaluation='view-how-it-helps';
 let _currentDashboardView = null, refreshTimer;
+const healthInterval=15000, relayInterval=30000;
+let healthDue=null, healthRemaining=healthInterval;
 function switchView(name, preserveHash=false, deepHash=null) {
   if (!_VIEWS[name]) name = 'operational';
   const entering = _currentDashboardView !== name;
@@ -3868,7 +3877,11 @@ function switchView(name, preserveHash=false, deepHash=null) {
     if (view) view.classList.toggle('hidden', key !== name);
     if (tab) { tab.classList.toggle('active', key === name); tab.setAttribute('aria-selected', key === name ? 'true' : 'false'); }
   }
-  if (entering) clearTimeout(refreshTimer);
+  if (entering) {
+    clearTimeout(refreshTimer);
+    healthDue=null;
+    healthRemaining=healthInterval;
+  }
   if (name === 'operational' && entering) {
     if(healthPending)refreshHealth();
     else scheduleRefresh();
@@ -3910,6 +3923,10 @@ function relayPauseReason(){
 }
 function scheduleRefresh(event){
   clearTimeout(refreshTimer);
+  if(healthDue!==null){
+    healthRemaining=Math.max(0,healthDue-performance.now());
+    healthDue=null;
+  }
   const view=_currentDashboardView;
   if(view!=='relay'&&view!=='operational')return;
   const relay=view==='relay';
@@ -3925,8 +3942,8 @@ function scheduleRefresh(event){
     if(reason){timer.textContent='Paused';return}
   }
   if(!enabled){
-    if(!relay)renderUptime();
-    timer.textContent='30s';
+    if(!relay){healthRemaining=healthInterval;renderUptime()}
+    timer.textContent=(relay?relayInterval:healthInterval)/1000+'s';
     return;
   }
   if(event?.type==='blur'||!autoEnabled(view)){timer.textContent='Paused · focus this window';return}
@@ -3934,7 +3951,8 @@ function scheduleRefresh(event){
   if(healthBusy||_relay.autoBusy){timer.textContent='Waiting for other check';return}
 
   // Keep a single deadline so delayed display updates cannot extend the wait.
-  const due=performance.now()+30000;
+  const due=performance.now()+(relay?relayInterval:healthRemaining);
+  if(!relay)healthDue=due;
   function tick(){
     const remaining=due-performance.now();
     if(remaining>0){
@@ -3951,6 +3969,8 @@ async function refreshHealth(automatic=false){
   if(healthBusy || !operationsVisible())return;
   const button=document.getElementById('refresh-health');
   healthBusy=button.disabled=true;
+  healthDue=null;
+  healthRemaining=healthInterval;
   scheduleRefresh();
   healthPending=!automatic;
   const proceed=()=>{

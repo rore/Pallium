@@ -538,8 +538,8 @@ renderRelaySummaryContract({
   awaiting_recipient_checkin: { status: 'actionable', count: 4, failure_count: 1, causes: ['explicit_failure'] },
   possible_identity_collisions: { claimable_delivery_count: 0 },
 });
-assert.match(relaySummaryElements['relay-note'].textContent, /1 of 4 awaiting Codex deliveries have explicit failed wake evidence/i);
-assert.doesNotMatch(relaySummaryElements['relay-note'].textContent, /4 Codex deliveries have explicit failed wake evidence/i);
+assert.match(relaySummaryElements['relay-note'].textContent, /1 of 4 awaiting Codex deliveries have a failed or deferred wake/i);
+assert.doesNotMatch(relaySummaryElements['relay-note'].textContent, /^4 Codex deliveries have a failed or deferred wake/im);
 assert.match(relaySummaryElements['relay-waiting-guidance'].textContent, /wake evidence needs review/i);
 renderRelaySummaryContract({
   status: 'active', messages: {}, deliveries: { pending_now: 2 }, latency_seconds: {}, sessions: {},
