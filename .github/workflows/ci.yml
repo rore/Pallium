@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: ${{ github.event_name == 'pull_request' && 1 || 360 }}
     outputs:
-      pilot: ${{ 'control' }}
+      pilot: ${{ 'candidate' }}
       lane: ${{ steps.plan.outputs.lane }}
       selector_error: ${{ steps.plan.outputs.selector_error }}
     steps:
