@@ -1893,7 +1893,7 @@ function populateActorDropdown() {
 
 // ──────────────────────────────────────────────────
 // Overall operations: answer "is it working?" before exposing counters.
-function renderOperationalSummary(interrupted=false, relayDeferred=false) {
+function renderOperationalSummary(interrupted=false) {
   if (!interrupted && [_statusData, _queueData, _relayData].includes(undefined)) return;
   const status = _statusData || {}, relay = _relayData || {};
   const ingestion = status.ingestion || {};
@@ -2132,7 +2132,7 @@ async function retryDeferredRead(read, isCurrent, onWait) {
   }
 }
 
-let relaySummaryLoaded = false;
+let relaySummaryLoaded = false, relayDeferred = false;
 async function fetchRelaySummary(retryDeferred=false) {
   const url = '/dashboard/api/relay/summary';
   try {
@@ -2144,9 +2144,11 @@ async function fetchRelaySummary(retryDeferred=false) {
     _relayData = await r.json();
     renderRelaySummary(_relayData);
     relaySummaryLoaded = true;
+    relayDeferred = false;
     renderOperationalSummary();
   } catch (e) {
     _relayData = null;
+    relayDeferred = e.deferred === true;
     const state = document.getElementById('relay-capability-state');
     if (state) {
       const reason = e.deferred ? 'Stats check deferred' : 'Unavailable';
@@ -2167,7 +2169,7 @@ async function fetchRelaySummary(retryDeferred=false) {
     const guidance = document.getElementById('relay-waiting-guidance');
     if (guidance) guidance.textContent = '';
     renderRelayWakeHealth(null);
-    renderOperationalSummary(false, e.deferred);
+    renderOperationalSummary();
   }
 }
 

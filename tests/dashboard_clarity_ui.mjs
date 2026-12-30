@@ -643,12 +643,26 @@ try {
     assert.deepEqual(reads.splice(0),health);
     await checkWidth();
   }
+  const deferredStatus = new Promise(resolve=>{holdStatus=resolve});
+  await page.clock.runFor(15000);
+  const deferredHealthCheck = await deferredStatus;
+  holdStatus=null;
+  await page.evaluate(()=>Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true}));
+  await deferredHealthCheck.fulfill({json:service});
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.match(await text('#ops-updated'),/Check interrupted.*Relay stats check deferred/);
+  assert.match(await text('#ops-systems'),/Relay · stats check deferred/);
+  assert.deepEqual(reads.splice(0),['/status']);
   responses['/relay/summary']=summary;
   await page.setViewportSize({width:1440,height:920});
-  await page.clock.runFor(15000);
+  await page.evaluate(()=>{
+    delete document.hasFocus;
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+  });
   await page.getByText('Pallium is operating normally').waitFor();
   assert.match(await text('#ops-updated'),/^Checked /);
-  assert.deepEqual(reads.splice(0),health,'the next scheduled attempt recovers without a manual retry');
+  assert.deepEqual(reads.splice(0),health,'the next automatic attempt recovers without a manual retry');
   const delayed = new Promise(resolve=>{holdStatus=resolve});
   await page.clock.runFor(15000);
   await page.locator('#refresh-health:disabled').waitFor();

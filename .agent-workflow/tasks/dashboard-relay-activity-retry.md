@@ -33,3 +33,5 @@
 ## Evidence
 
 The isolated Chromium journey passed for a deferred first message page, a deferred directory, an exhausted shared retry, a hidden page, and the existing ordinary-error and automatic-refresh paths. Operations shows “Relay stats check deferred” and retains the previous counts with a stale label. The plain-language, wake-health, and deep-link harnesses passed.
+
+PR review caught an interrupted automatic check reverting the Relay label without a new Relay read. The dashboard now retains the most recent summary disposition until a new summary completes. The Chromium regression checks interruption after `/status`, no extra Relay read, and recovery when a new summary succeeds.
