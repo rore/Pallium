@@ -123,7 +123,7 @@ try {
     await page.reload();
     await page.getByText('Health check incomplete').waitFor();
     assert.doesNotMatch(await text('#health-badge'), /healthy/i);
-    if (path === '/relay/summary') assert.match(await text('#ops-updated'),/Relay stats check deferred/);
+    if (path === '/relay/summary') assert.match(await text('#ops-updated'),/Relay stats refresh postponed/);
     responses[path] = original;
   }
   const usable = summary.relay_wake;
@@ -352,8 +352,7 @@ try {
   reads.length=0;
   await page.click('#find-history');
   await page.waitForSelector('#source-container-options button');
-  await page.waitForFunction(()=>document.querySelectorAll('#source-actor option').length===3);
-  assert.deepEqual(reads.splice(0).sort(),['/actors','/containers']);
+  assert.deepEqual(reads.splice(0),['/containers'],'opening History does not load optional owners');
   assert.deepEqual(await page.locator('[data-workspace]').allTextContents(),[workspace]);
   await page.getByRole('button',{name:'Show all workspaces'}).click();
   assert.equal(await page.locator('[data-workspace]').count(),3);
@@ -374,8 +373,14 @@ try {
   await page.keyboard.press('Enter');
   assert.equal(await page.inputValue('#source-container'),workspace);
   assert.ok(await page.locator('#source-query:focus').count());
+  await page.clock.install();
+  const sourceResults=responses['/sources'];
+  responses['/sources']='deferred';
   await page.fill('#source-query','export');
   await page.click('#source-load');
+  await page.locator('#source-status').getByText(/retrying/).waitFor();
+  responses['/sources']=sourceResults;
+  await page.clock.runFor(1000);
   await page.waitForSelector('[data-source]');
   assert.equal(await text('[data-source] mark'),'export');
   assert.ok(await page.locator('[data-source]').evaluate(el=>el.scrollWidth<=el.clientWidth));
@@ -398,7 +403,7 @@ try {
   await page.click('#source-context');
   await page.click('#source-back');
   assert.ok(await page.locator('[data-source]:focus').count());
-  assert.deepEqual(reads.splice(0),['/sources','/sources/first','/source/first/context']);
+  assert.deepEqual(reads.splice(0),['/sources','/sources','/sources/first','/source/first/context']);
   await page.fill('#source-query','missing');
   assert.equal(await page.locator('[data-source],.history-turn').count(),0);
   assert.ok(await page.isDisabled('#source-next'));
@@ -410,6 +415,7 @@ try {
   assert.match(await text('#source-rows'),/Try fewer words/);
   await page.click('#source-browser .source-advanced summary');
   await page.selectOption('#source-actor','Morgan');
+  assert.deepEqual(reads.splice(0),['/sources','/actors']);
   await page.fill('#source-role','user');
   const filtered=page.waitForRequest(r=>r.url().includes('/sources?'));
   responses['/sources']='deferred';
@@ -417,8 +423,15 @@ try {
   const params=new URL((await filtered).url()).searchParams;
   assert.equal(params.get('actor_ref'),'Morgan');
   assert.equal(params.get('role'),'user');
-  await page.locator('#source-status').getByText(/deferred/).waitFor();
+  await page.locator('#source-status').getByText(/retrying/).waitFor();
+  await page.clock.runFor(1000);
+  await page.locator('#source-status').getByText(/Choose Search history to try again/).waitFor();
+  assert.deepEqual(reads.splice(0),['/sources','/sources']);
+  await page.click('#source-load');
+  await page.locator('#source-status').getByText(/retrying/).waitFor();
   await page.click('#source-clear');
+  await page.clock.runFor(1000);
+  assert.deepEqual(reads.splice(0),['/sources'],'a changed scope cancels the retry');
   assert.equal(await page.inputValue('#source-query'),'');
   assert.equal(await page.inputValue('#source-container'),workspace);
   assert.equal(await page.inputValue('#source-actor'),'');
@@ -535,7 +548,6 @@ try {
   responses['/relay/messages']=activity;
 
   // Virtual time advances browser timers only. Hold a real response across several cycles.
-  await page.clock.install();
   await page.setViewportSize({width:1440,height:920});
   responses['/status'].derived_memory.enabled=true;
   const service=responses['/status'];
@@ -560,7 +572,7 @@ try {
   assert.equal(await text('#relay-pending-sub'),'Unavailable');
   assert.deepEqual(reads.splice(0),health,'initial check does not retry');
 
-  const retrying=page.getByText('Relay stats deferred · retrying…',{exact:true});
+  const retrying=page.getByText('Relay stats refresh postponed · retrying…',{exact:true});
   await page.click('#refresh-health');
   await retrying.waitFor();
   assert.ok(await page.isDisabled('#refresh-health'));
@@ -572,6 +584,8 @@ try {
   assert.equal(await text('#relay-messages-24h'),'68');
   assert.equal(await text('#relay-latency'),'420 ms');
   assert.match(await text('#ops-updated'),/^Checked /);
+  const lastCompleteCheck=(await text('#ops-updated')).slice('Checked '.length);
+  const previousWake=await text('#relay-wake-health');
 
   responses['/relay/summary']='deferred';
   await page.click('#tab-relay');
@@ -584,8 +598,10 @@ try {
   await page.clock.runFor(30000);
   assert.deepEqual(reads.splice(0),[...health,'/relay/summary'],'persistent deferrals stop after one retry');
   assert.equal(await text('#relay-messages-24h'),'68');
-  assert.match(await text('#relay-capability-state'),/previous delivery counts may be stale/);
-  assert.match(await text('#ops-updated'),/Relay stats check deferred/);
+  assert.ok((await text('#relay-capability-state')).includes('Showing stats from '+lastCompleteCheck));
+  assert.equal(await text('#relay-wake-health'),previousWake);
+  assert.match(await text('#ops-updated'),/Relay stats refresh postponed/);
+  assert.ok((await text('#ops-updated')).includes('Last complete check '+lastCompleteCheck));
 
   await page.click('#refresh-health');
   await retrying.waitFor();
@@ -600,7 +616,27 @@ try {
   await page.locator('#refresh-health:enabled').waitFor();
   await page.clock.runFor(1000);
   assert.deepEqual(reads.splice(0),health,'ordinary errors do not retry');
+  assert.equal(await text('#relay-messages-24h'),'68','an ordinary error also keeps the last count');
+  const queueStats=responses['/debug/queue/health'];
+  const completed=await text('#qs-completed-24h');
+  responses['/status']=responses['/debug/queue/health']='deferred';
+  responses['/relay/summary']={...summary, latency_seconds:{...summary.latency_seconds,total_p50:0.5}};
+  await page.click('#refresh-health');
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),health);
+  assert.equal(await uptime(),'uptime at check: 20m 22s');
+  assert.equal(await text('#qs-completed-24h'),completed);
+  assert.equal(await text('#relay-latency'),'500 ms','a successful section updates during a partial check');
+  assert.equal(await page.locator('#storage-panel[data-stale],#history-processing-panel[data-stale]').count(),2);
+  assert.match(await text('#ops-updated'),/Service status, History processing refresh postponed/);
+  responses['/status']=service;
+  responses['/debug/queue/health']=queueStats;
   responses['/relay/summary']=summary;
+  await page.click('#refresh-health');
+  await page.locator('#refresh-health:enabled').waitFor();
+  assert.deepEqual(reads.splice(0),health);
+  assert.equal(await page.locator('#storage-panel[data-stale],#history-processing-panel[data-stale]').count(),0);
+  assert.match(await text('#ops-updated'),/^Checked /);
   await page.reload();
   await page.locator('#refresh-health:enabled').waitFor();
   assert.deepEqual(reads.splice(0),health);
@@ -620,7 +656,7 @@ try {
     responses['/status']=sample;
     await page.clock.runFor(15000);
     await page.locator('#refresh-health:enabled').waitFor();
-    assert.equal(await uptime(),'uptime: —');
+    assert.equal(await uptime(),sample?'uptime: —':'uptime at check: 0s');
     assert.deepEqual(reads.splice(0),health);
   }
   responses['/status']=service;
@@ -647,8 +683,8 @@ try {
     await page.clock.runFor(1000);
     await page.locator('#refresh-health:enabled').waitFor();
     const attempt=await text('#ops-updated');
-    assert.match(attempt,/Last attempt .*Relay stats check deferred.*stale/);
-    assert.match(await text('#ops-systems'),/Relay · stats check deferred/);
+    assert.match(attempt,/Last attempt .*Relay stats refresh postponed.*stale/);
+    assert.match(await text('#ops-systems'),/Relay · stats refresh postponed/);
     assert.notEqual(attempt,lastAttempt);
     lastAttempt=attempt;
     assert.equal(await text('#health-badge'),'Health unknown');
@@ -662,8 +698,8 @@ try {
   await page.evaluate(()=>Object.defineProperty(document,'hasFocus',{value:()=>false,configurable:true}));
   await deferredHealthCheck.fulfill({json:service});
   await page.locator('#refresh-health:enabled').waitFor();
-  assert.match(await text('#ops-updated'),/Check interrupted.*Relay stats check deferred/);
-  assert.match(await text('#ops-systems'),/Relay · stats check deferred/);
+  assert.match(await text('#ops-updated'),/Check interrupted.*Relay stats refresh postponed/);
+  assert.match(await text('#ops-systems'),/Relay · stats refresh postponed/);
   assert.deepEqual(reads.splice(0),['/status']);
   responses['/relay/summary']=summary;
   await page.setViewportSize({width:1440,height:920});
@@ -727,9 +763,10 @@ try {
   assert.deepEqual(reads,[],'hidden Operations stays quiet');
   await hide(false);
   await oneCycle();
-  assert.equal(await text('#relay-waiting-guidance'),'');
+  assert.match(await text('#relay-waiting-guidance'),/Waiting for receipt: 2/);
   assert.equal(await page.locator('#relay-advice').evaluate(el=>el.hidden),true);
-  assert.match(await text('#relay-note'),/deferred/);
+  assert.match(await text('#relay-note'),/1 of 7/);
+  assert.match(await text('#relay-capability-state'),/Stats refresh postponed · Showing stats from/);
   responses['/relay/summary']=summary;
   delete summary.awaiting_recipient_checkin;
   await page.clock.runFor(15000);
@@ -757,7 +794,7 @@ try {
   await page.locator('#refresh-health:enabled').waitFor();
   await page.clock.runFor(90000);
   assert.deepEqual(reads.splice(0),['/status'],'blur stops the rest of the automatic health check');
-  assert.equal(await uptime(),'uptime: —');
+  assert.equal(await uptime(),'uptime at check: 59m 59s','a failed check keeps the last sampled uptime');
   assert.match(await text('#ops-updated'),/Last attempt .*interrupted/);
   assert.equal(await text('#health-badge'),'Health unknown');
   assert.equal(await text('#ops-title'),'Health check incomplete');

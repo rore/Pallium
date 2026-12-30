@@ -188,7 +188,7 @@ const operationalElements = Object.fromEntries([
 ].map(id => [id, operationalElement()]));
 const operationalDocument = { getElementById: id => operationalElements[id] };
 const operationalSource = `
-let _statusData = null, _queueData = null, _relayData = null, relayDeferred = false;
+let _statusData, _queueData, _relayData, statusIssue, queueIssue, relayIssue, lastHealthCheck;
 function escapeHtml(str) { return str == null ? '' : String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function fmtNum(n) { return n == null ? '—' : n.toLocaleString(); }
 function formatUptime(s) { return Math.floor(s) + 's'; }

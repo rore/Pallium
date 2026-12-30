@@ -67,7 +67,7 @@ assert.equal(harness.state.selected,'existing');
 
 function integratedFetchHarness(hash){
   const retryStart=html.indexOf('async function retryDeferredRead(');
-  const retryEnd=html.indexOf('let relaySummaryLoaded',retryStart);
+  const retryEnd=html.indexOf('async function fetchRelaySummary(',retryStart);
   assert.ok(retryStart>=0&&retryEnd>retryStart);
   const status={textContent:''},elements={
     'relay-window-note':status,'relay-filter-bar':{hidden:true},'relay-workspace':{hidden:true},

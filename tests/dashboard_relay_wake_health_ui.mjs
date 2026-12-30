@@ -90,7 +90,7 @@ const responseBodies = {
   } },
 };
 const cycle = new Function('document', 'fetchImpl', 'urls', 'responseBodies', `
-  let _statusData = null, _relayData = null;
+  let _statusData, _relayData, statusIssue, relayIssue, lastRelayCheck;
   function fetch(url) { urls.push(url); return fetchImpl(url); }
   function renderStatus() {} function renderSinceRestart() {} function renderOperationalSummary() {}
   function renderRelaySummary(data) { renderRelayWakeHealth(data.relay_wake); }
@@ -115,21 +115,24 @@ assert.match(cycleTarget.textContent, /Codex scheduling: usable/);
 
 async function failedFetch(fetchImpl) {
   const target = { textContent: 'previous green', className: 'relay-note green', innerHTML: '' };
-  const doc = { getElementById: id => id === 'relay-wake-health' ? target : null };
+  const state = { textContent: '' };
+  const doc = { getElementById: id => ({'relay-wake-health': target, 'relay-capability-state': state})[id] ?? null };
   const run = new Function('document', 'fetchImpl', `
-    let _relayData = { relay_wake: { state: 'usable' } };
+    const previous = { relay_wake: { state: 'usable' } };
+    let _relayData = previous, lastRelayCheck = new Date(), relayIssue;
     function fetch(url) { return fetchImpl(url); }
     function fmtNum(value) { return value == null ? '—' : String(value); }
     function formatUptime(value) { return String(value) + 's'; }
     function renderOperationalSummary() {}
     function renderRelaySummary(data) { renderRelayWakeHealth(data.relay_wake); }
     ${html.slice(start, fetchEnd)}
-    return { fetchRelaySummary, relayData: () => _relayData };
+    return { fetchRelaySummary, keptPrevious: () => _relayData === previous };
   `)(doc, fetchImpl);
   await run.fetchRelaySummary();
-  assert.equal(run.relayData(), null);
-  assert.match(target.textContent, /Codex scheduling: unknown/);
-  assert.doesNotMatch(target.className, /green/);
+  assert.equal(run.keptPrevious(), true);
+  assert.equal(target.textContent, 'previous green');
+  assert.equal(target.className, 'relay-note yellow');
+  assert.match(state.textContent, /Showing stats from/);
 }
 
 await failedFetch(async () => ({ ok: false, status: 503 }));
