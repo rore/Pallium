@@ -58,3 +58,7 @@ This changes the setup only. The hook still refuses a registration when its lock
 ## Result review
 
 - Self-review: the fixture takes one optional lock path, and its other callers are unchanged. The setup makes one real lock attempt, so a held lock now fails at once instead of being retried for 0.1 s. No other process uses this lock during setup.
+
+Agent technical review: Architect, PASS on 2026-12-30, no code findings. The architect suggested this approach, so this is a technical review and not an independent sign-off.
+Reviewed revision: `6c9fa51ae430071688aea8545b0c739a53343147`.
+Verification adequacy: The review reused the reported runs, with and without the delay, and repeated none. The busy-retry, saved-move and consumer tests use the same setup and were not run locally. Hosted CI must cover them.
