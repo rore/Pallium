@@ -483,14 +483,18 @@ def test_background_cancellation_keeps_one_reader_and_relay_progress(client, mon
                     await queued
                 assert (await http.get("/dashboard/api/actors", headers=_BACKGROUND)).status_code == 503
                 first.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await first
+                # The reader keeps its slot until its worker exits, even if the
+                # cancellation itself does not return until then.
+                await asyncio.sleep(0)
                 assert (await http.get("/dashboard/api/actors", headers=_BACKGROUND)).status_code == 503
                 turn = await http.post("/relay/turn", json={
                     "runtime": "opencode", "session_ref": "peer", "container_ref": "workspace",
                 })
                 assert turn.status_code == 200
                 assert not app.state._wait_for_operations(0)
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
             finally:
                 release.set()
                 await asyncio.gather(first, return_exceptions=True)

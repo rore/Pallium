@@ -45,7 +45,7 @@ Retain remaining Operations time while paused. Keep the three sequential reads a
 Warning counts, focus transitions, recovery and read counts → intercepted Chromium, plain-language renderer and wake-health harness.
 Filtering, detail and context, empty and failed reads, keyboard use, Unicode and responsive layouts → intercepted Chromium in the separate design candidate.
 Regression checks → focused dashboard tests, selector, Redline and workflow. Full suite runs off the production machine in hosted CI.
-Dashboard priority with worker cancellation → run the existing regression on AnyIO 4.16 and 4.17. Check that workers still count and background reads obey the wait cap before releasing the workers and awaiting cancellation.
+Dashboard priority and reader cancellation → run the dashboard tests on AnyIO 4.16 and 4.17. Check that held workers still count, background requests obey their limits, and Relay progresses before releasing workers and awaiting cancellation.
 
 **Plan review:**
 Self-review against dashboard contracts, read budgets and existing browser tests. Only Operations resumes remaining focused time. Relay retains a fresh wait.
@@ -88,3 +88,5 @@ Independent architect review passed for the initial 30-second snapshot and Work 
 Independent architect review also passed the 15-second update above and Work Record `e7898346`. The reviewer checked the displayed interval, resets, pause and resume behavior, separate Relay timer settings and sequential requests against the existing Chromium evidence. Sustained load remains unmeasured. The implementing developer retains `fix/dashboard-journeys` for coordinated publication and hosted CI. Installation and the separate design prototype remain outside this review.
 
 Hosted CI twice failed the unchanged dashboard worker-cancellation regression. On the base revision, the focused test passed with AnyIO 4.16.0 and reproduced the hosted failure with 4.17.0. The newer version waits for the worker before returning native task cancellation; the test awaited cancellation before releasing the worker, so the worker's fixture timeout ended the operation. The test now checks accounting and priority while the workers are held, releases them, then awaits cancellation. All four priority tests passed on each version. Server and dashboard code are unchanged by this follow-up.
+
+The next hosted run reached the background-reader test, which had the same ordering problem. It now checks the reader limit and Relay progress before releasing the reader and awaiting cancellation. All 77 dashboard tests passed on each of AnyIO 4.16.0 and 4.17.0.
