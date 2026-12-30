@@ -32,5 +32,25 @@ The test gives the hook a clock that moves 1 ms per call, so that a slow machine
 **Verification:**
 The exact case with the delay, before and after. All cases of the test without a delay. The full suite runs in hosted CI.
 
-**State:** Ready to implement
+**State:** Ready for review
 <!-- agent-workflow:end -->
+
+## Evidence
+
+Hosted run [52787347526](https://github.com/rore/Pallium/actions/runs/52787347526), first attempt, Linux 3.13, failed `http-closed-idle-semantic` at `published.wait`. Its log shows a 2.7 s pause before the publication.
+
+Local runs on Windows with Python 3.13. The delay is 1.5 s before the service answers the first registration, added from outside the test.
+
+| Version | Delay | Cases | Result |
+|---|---|---|---|
+| Before | 1.5 s | the four `http` cases | 3 fail at `published.wait`, `http-idle-closed-semantic` passes |
+| After | 1.5 s | all eight | 8 pass |
+| After | none | all eight | 8 pass |
+
+- A close does not build a second time limit, so the closing case was never affected.
+- The one-second request limit still applies in the test. A pause of more than one second inside the request itself can still fail it.
+- Why the hosted machine paused is unknown.
+
+## Result review
+
+- Self-review: nine added test lines. No assertion, wait or limit changed, and the replaced clock is restored after each request.
