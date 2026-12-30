@@ -37,7 +37,7 @@ def _app(tmp_path: Path, name: str):
     return create_app(config), binding_for_relay_database(config.resolved_relay_sqlite_url)
 
 
-def _hook(monkeypatch: pytest.MonkeyPatch):
+def _hook(monkeypatch: pytest.MonkeyPatch, *, seed_mailbox: bool = True):
     path = Path("integrations/claude-code/hooks/common.py").resolve()
     spec = importlib.util.spec_from_file_location("claude_wake_isolation_hook", path)
     assert spec and spec.loader
@@ -45,7 +45,8 @@ def _hook(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     module.SESSIONS_DIR = Path.home() / "sessions"  # Never the developer's own profile.
-    _save_mailbox(module, "session")
+    if seed_mailbox:
+        _save_mailbox(module, "session")
     return module
 
 
@@ -252,7 +253,7 @@ def test_setup_pins_custom_port_without_duplicate_hooks(tmp_path: Path, monkeypa
         for hook in entry["hooks"] if "session_end.py" in hook["command"]
     ]
     assert len(commands) == 1
-    assert _hook(monkeypatch).PALLIUM_PORT == 20105
+    assert _hook(monkeypatch, seed_mailbox=False).PALLIUM_PORT == 20105
 
 
 def test_unowned_custom_legacy_state_cannot_be_claimed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
