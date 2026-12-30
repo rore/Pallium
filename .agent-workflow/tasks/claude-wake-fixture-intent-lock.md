@@ -62,3 +62,5 @@ This changes the setup only. The hook still refuses a registration when its lock
 Agent technical review: Architect, PASS on 2026-12-30, no code findings. The architect suggested this approach, so this is a technical review and not an independent sign-off.
 Reviewed revision: `6c9fa51ae430071688aea8545b0c739a53343147`.
 Verification adequacy: The review reused the reported runs, with and without the delay, and repeated none. The busy-retry, saved-move and consumer tests use the same setup and were not run locally. Hosted CI must cover them.
+
+Independent review: a second reviewer who had no part in the approach, PASS on 2026-12-30, no code findings, for the same code revision. They read the code and found nothing else that can hold this lock during setup. They repeated no test runs.
