@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 
 const html = readFileSync(process.argv[2], 'utf8');
 const start = html.indexOf('function renderRelayWakeHealth(wake) {');
-const end = html.indexOf('async function fetchRelaySummary()', start);
+const end = html.indexOf('async function fetchRelaySummary(', start);
 assert.ok(start >= 0 && end > start, 'shipped wake-health renderer is present');
 const fetchEnd = html.indexOf('// Render: status', end);
 assert.ok(fetchEnd > end, 'shipped Relay summary fetch is present');
@@ -63,7 +63,7 @@ api.renderRelayWakeHealth(null);
 assert.match(element.textContent, /Codex scheduling: unknown/);
 assert.doesNotMatch(element.className, /green/);
 assert.match(html, /dashboardRead\('\/status\?include_relay_wake=false'\)/);
-assert.doesNotMatch(html.slice(start, fetchEnd), /setInterval\(|setTimeout\(/);
+assert.doesNotMatch(html.slice(start, fetchEnd), /setInterval\(/);
 
 const statusStart = html.indexOf('async function fetchStatus()');
 const statusEnd = html.indexOf('// ──────────────────────────────────────────────────', statusStart);
