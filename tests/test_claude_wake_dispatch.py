@@ -2065,6 +2065,15 @@ def test_create_app_preserves_new_intent_during_old_cleanup(
                                     {"source_length": len(str(source)), "destination_length": len(str(destination))},
                                     source, destination))
         monkeypatch.setattr(common, "_write_wake_intent", publish)
+        original_post = common._post_claude_wake_registration
+
+        def post_on_native_clock(payload):
+            # HookDeadline reads the native clock, so the request limit must start on it too.
+            with monkeypatch.context() as request_clock:
+                request_clock.setattr(common, "time", real_time)
+                return original_post(payload)
+
+        monkeypatch.setattr(common, "_post_claude_wake_registration", post_on_native_clock)
 
         session = "overlap"
         profile = {"session_namespace": common.SESSION_NAMESPACE}
