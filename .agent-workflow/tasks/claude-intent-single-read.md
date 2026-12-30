@@ -50,7 +50,8 @@ The hook saves a registration file before it tells the service. Before it replac
 - A waiting wake confirmation when the next prompt registers and the file check fails → the real prompt hook, then the service pass, one further wake and one delivery. Must fail before the change.
 - Everything else → the existing Claude wake tests pass without edits.
 
-**Plan review:** —
+**Plan review:**
+Agent technical review: independent architect, PASS on 2026-12-30 for the plan in 6d8b77e4266bb660ebadbe2f805ee233391dea7c.
 
 **Approvals:**
 No High-risk approval required.
@@ -80,8 +81,9 @@ A caller guard does its own read in both versions.
 | Malformed or not an object | refused, file unchanged | refused, file unchanged |
 | Cannot be read | refused, file unchanged | refused, file unchanged |
 
-- With a failing file check, the unchanged code lost the newer window's registration, and left the confirmed wake unsettled. Both hook tests fail there. With the change both files survive, the service applies them, and the next message causes one wake and is delivered once.
+- With a failing file check, the unchanged code lost the newer window's registration, and left the confirmed wake unsettled. Both hook tests fail there. With the change both files survive, the service applies them, and the next message causes one wake and is recorded as delivered on its first attempt.
 - All 22 new tests pass. On the unchanged code 17 of them fail and the five plain-close cases pass.
 - Removing any of four safeguards makes the new tests fail: a refused read counted as missing, an empty object counted as missing, the check of a guarded close, and the plain close that does not look.
 - 214 existing cases pass without edits, in the saved-move, frame, durability, mailbox, scope-move, registration and dispatch modules. The full suite runs in hosted CI.
-- The file errors are simulated. Only the connection to the window is simulated in the hook tests. No native Claude run was made.
+- A refused write is not saved for later. A later hook can write again, but nothing guarantees that another hook runs. A valid waiting registration can still be applied by the service.
+- The file errors are simulated. Only the connection to the window is simulated in the hook tests. The tests start the hooks themselves, so they do not show that a real window picks up the wake. No native Claude run was made.
