@@ -188,7 +188,7 @@ const operationalElements = Object.fromEntries([
 ].map(id => [id, operationalElement()]));
 const operationalDocument = { getElementById: id => operationalElements[id] };
 const operationalSource = `
-let _statusData = null, _queueData = null, _relayData = null, relayDeferred = false;
+let _statusData, _queueData, _relayData, statusIssue, queueIssue, relayIssue, lastHealthCheck;
 function escapeHtml(str) { return str == null ? '' : String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function fmtNum(n) { return n == null ? '—' : n.toLocaleString(); }
 function formatUptime(s) { return Math.floor(s) + 's'; }
@@ -345,7 +345,7 @@ assert.doesNotMatch(html, /relay-edge(?:\.selected)? path:last-child/);
 assert.doesNotMatch(html, /<details id="operational-summary"/);
 assert.match(html, /Search Session History →/);
 assert.match(html, /Find the original prompts, responses, tool results, and notes/);
-assert.match(html, /Type to narrow the workspace list/);
+assert.match(html, /Choose a recent or active workspace, or type a name to find older ones/);
 assert.match(html, /Browse or search recorded history/);
 assert.match(html, /derivedPanel\.open = derived\.enabled === true/);
 assert.ok(html.indexOf("overview.id='overview-panel'") < html.indexOf("relay.id='relay-health-panel'"));

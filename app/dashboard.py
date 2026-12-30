@@ -689,17 +689,49 @@ def mount_dashboard(
 
     @app.get("/dashboard/api/containers")
     @diagnostic
-    def dashboard_containers(request: Request) -> JSONResponse:
+    def dashboard_containers(request: Request, history: bool = False) -> JSONResponse:
         storage = app.state.pallium_service._storage
         if not isinstance(storage, SQLiteStorageProvider):
             return JSONResponse(content={"error": "requires SQLite backend"}, status_code=501)
+        suggestions = []
         with reader(request, storage._session_factory) as session:
             values = set(session.scalars(select(MemoryObjectRecord.container_ref).where(MemoryObjectRecord.container_ref.isnot(None)).distinct()))
-            values.update(session.scalars(select(SourceItemRecord.container_ref).where(SourceItemRecord.container_ref.isnot(None)).distinct()))
+            sources = select(SourceItemRecord.container_ref).where(SourceItemRecord.container_ref.isnot(None))
+            if history:
+                now = datetime.now(timezone.utc)
+                activity_at = func.coalesce(SourceItemRecord.occurred_at, SourceItemRecord.created_at)
+                recent_prompt = and_(
+                    SourceItemRecord.container_ref != "",
+                    SourceItemRecord.forgotten_at.is_(None),
+                    func.coalesce(SourceItemRecord.visibility, "private") != "global",
+                    or_(
+                        SourceItemRecord.role == "user",
+                        and_(SourceItemRecord.role.is_(None), SourceItemRecord.artifact_kind == "user_prompt"),
+                    ),
+                    activity_at >= now - timedelta(days=14),
+                    activity_at <= now,
+                )
+                latest_prompt = func.max(activity_at).filter(recent_prompt)
+                active_days = func.count(func.distinct(func.date(activity_at))).filter(recent_prompt)
+                rows = session.execute(
+                    sources.add_columns(latest_prompt, active_days)
+                    .group_by(SourceItemRecord.container_ref)
+                    .order_by(latest_prompt.desc(), SourceItemRecord.container_ref)
+                ).all()
+                values.update(row[0] for row in rows)
+                active = [row for row in rows if row[2]]
+                # Stable sort keeps the most recent workspace first when active days tie.
+                repeat = sorted(active[4:], key=lambda row: row[2], reverse=True)[:4]
+                suggestions = [row[0] for row in active[:4] + repeat]
+            else:
+                values.update(session.scalars(sources.distinct()))
         factory = getattr(storage, "_relay_session_factory", storage._session_factory)
         with reader(request, factory) as session:
             values.update(session.scalars(select(RelaySessionRecord.container_ref).where(RelaySessionRecord.container_ref.isnot(None)).distinct()))
-        return JSONResponse(content={"containers": sorted(values)})
+        payload = {"containers": sorted(values)}
+        if history:
+            payload["history_suggestions"] = suggestions
+        return JSONResponse(content=payload)
     @app.get("/dashboard/api/actors")
     @diagnostic
     def dashboard_actors(request: Request) -> JSONResponse:

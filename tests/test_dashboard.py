@@ -12,7 +12,7 @@ from app.config import AppConfig
 from app.main import create_app
 from core.codex_wake import CodexWakeRegistry
 from core.models import MemoryObject, SourceItem
-from storage.sqlite_schema import HistoricalLookupReuseEventRecord, HistoricalLookupReuseLabelRecord, MemoryFlagRecord, RelayDeliveryRecord, RelayDeliveryTraceRecord, RelayMessageRecord, RelaySessionRecord
+from storage.sqlite_schema import HistoricalLookupReuseEventRecord, HistoricalLookupReuseLabelRecord, MemoryFlagRecord, RelayDeliveryRecord, RelayDeliveryTraceRecord, RelayMessageRecord, RelaySessionRecord, SourceItemRecord
 from storage.vector_index import VectorIndexConfig
 from tests.config_helpers import DEMO_SEMANTIC_PACKAGES
 
@@ -1881,14 +1881,64 @@ class TestDashboardContainersEndpoint:
             _seed_memory(app, container_ref="container-a")
             resp = client.get("/dashboard/api/containers")
         body = resp.json()
-        assert set(body["containers"]) == {"container-a", "container-b"}
+        assert body == {"containers": ["container-a", "container-b"]}
 
     def test_empty_when_no_containers(self, tmp_path: Path) -> None:
         app = create_app(_test_config(tmp_path))
         with TestClient(app) as client:
             resp = client.get("/dashboard/api/containers")
+            history = client.get("/dashboard/api/containers", params={"history": True})
         body = resp.json()
         assert body["containers"] == []
+        assert history.json() == {"containers": [], "history_suggestions": []}
+
+    def test_history_suggestions_mix_recency_and_active_days(self, client) -> None:
+        now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+        records = []
+
+        # Use past UTC days so the fixture works regardless of time of day.
+        def prompt(container, days, **changes):
+            occurred = now - timedelta(days=days)
+            source_id = f"{container}:{days}:{len(records)}"
+            fields = dict(
+                id=source_id, source_id=source_id, source_type="chat", content_type="text/plain",
+                content="example", container_ref=container, role="user",
+                occurred_at=occurred, created_at=occurred,
+            )
+            records.append(SourceItemRecord(**(fields | changes)))
+
+        for rank, container in enumerate(("newest", "newer", "new", "recent"), 1):
+            prompt(container, rank)
+        for day in (8, 9, 10):
+            prompt("東京-active", day)
+        for container in ("active-b", "active-a"):
+            for day in (7, 10):
+                prompt(container, day)
+        for _ in range(6):
+            prompt("one-busy-day", 6)
+        prompt("legacy", 5, occurred_at=None, role=None, artifact_kind="user_prompt")
+        prompt("archived", 40, created_at=now)
+        prompt("assistant-only", 1, role="assistant")
+        prompt("forgotten-only", 1, forgotten_at=now)
+        prompt("global-only", 1, visibility="global")
+        prompt("future", -1)
+        prompt(None, 1)
+        containers = {record.container_ref for record in records if record.container_ref} | {"memory-only"}
+        storage = client.app.state.pallium_service._storage
+        with storage._session_factory.begin() as session:
+            session.add_all(records)
+        _seed_memory(client.app, container_ref="memory-only")
+
+        url = "/dashboard/api/containers"
+        response = client.get(url, params={"history": True}, headers=_BACKGROUND)
+        assert response.status_code == 200
+        assert response.json() == {
+            "containers": sorted(containers),
+            "history_suggestions": [
+                "newest", "newer", "new", "recent", "東京-active", "active-a", "active-b", "legacy",
+            ],
+        }
+        assert client.get(url, params={"history": "invalid"}).status_code == 422
 
 
 class TestDashboardActivityEndpoint:

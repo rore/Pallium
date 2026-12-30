@@ -1386,6 +1386,7 @@ let _actors = [];
 let _searchTimeout = null;
 // Undefined until the first response; null means the latest read failed.
 let _statusData, _queueData, _relayData;
+let statusIssue, queueIssue, relayIssue, lastHealthCheck, lastRelayCheck;
 
 // ──────────────────────────────────────────────────
 // Helpers
@@ -1489,13 +1490,17 @@ async function fetchStatus() {
     if (!r.ok) throw new Error('status ' + r.status);
     const data = await r.json();
     _statusData = data;
+    statusIssue = null;
     uptimeSampledAt = performance.now();
     document.getElementById('error-banner').classList.remove('visible');
     renderStatus(data);
     renderSinceRestart(data);
   } catch (e) {
-    _statusData = null;
-    document.getElementById('error-banner').classList.add('visible');
+    statusIssue = e.deferred ? 'deferred' : 'unavailable';
+    const banner = document.getElementById('error-banner');
+    banner.textContent = (e.deferred ? 'Service status refresh postponed to keep Relay responsive.' : 'Service status unavailable.') +
+      (_statusData ? ' Showing the last available values.' : '');
+    banner.classList.add('visible');
   } finally {
     renderUptime();
   }
@@ -1509,6 +1514,7 @@ function renderUptime(estimate=false) {
     header.textContent = 'uptime: —';
     return;
   }
+  estimate = estimate && !statusIssue;
   const elapsed = estimate ? (performance.now() - uptimeSampledAt) / 1000 : 0;
   header.textContent = (estimate ? 'est. uptime: ' : 'uptime at check: ') + formatUptime(seconds + elapsed);
 }
@@ -1749,10 +1755,11 @@ async function fetchExtractionFailuresAndQueueHealth() {
     if (!r.ok) throw new Error('queue ' + r.status);
     const data = await r.json();
     _queueData = data;
+    queueIssue = null;
     renderQueue(data);
     renderExtractionFailures(data);
   } catch (e) {
-    _queueData = null;
+    queueIssue = e.deferred ? 'deferred' : 'unavailable';
   }
 }
 
@@ -1780,12 +1787,13 @@ async function fetchFeedbackStats() {
   } catch (e) { return false; }
 }
 
-async function fetchContainers() {
+async function fetchContainers(includeHistory=false) {
   try {
-    const r = await dashboardRead('/dashboard/api/containers');
+    const r = await dashboardRead('/dashboard/api/containers'+(includeHistory?'?history=true':''));
     if (!r.ok) throw Error('Workspace list unavailable.');
     const data = await r.json();
     _containers = data.containers || [];
+    if(includeHistory) workspaceSuggestions = data.history_suggestions || [];
     workspaceListAvailable=true;
     populateContainerDropdowns();
     refreshScopes();
@@ -1894,7 +1902,6 @@ function populateActorDropdown() {
 // ──────────────────────────────────────────────────
 // Overall operations: answer "is it working?" before exposing counters.
 function renderOperationalSummary(interrupted=false) {
-  if (!interrupted && [_statusData, _queueData, _relayData].includes(undefined)) return;
   const status = _statusData || {}, relay = _relayData || {};
   const ingestion = status.ingestion || {};
   const sc24 = (_queueData && _queueData.status_counts_24h) || {};
@@ -1902,10 +1909,20 @@ function renderOperationalSummary(interrupted=false) {
   const relayDeliveries = relay.deliveries || {};
   const issues = [];
   const schedulingUnknown = relay.status && !['usable','degraded'].includes(relay.relay_wake?.state);
-  const unavailable = [!ingestion.status && 'Service', !_queueData?.status_counts_24h && 'History processing', !relay.status && !relayDeferred && 'Relay', schedulingUnknown && 'Codex scheduling'].filter(Boolean);
-  const incomplete = interrupted || relayDeferred || unavailable.length > 0;
-  document.getElementById('history-processing-panel')?.toggleAttribute('data-stale',!_queueData);
-  document.getElementById('storage-panel')?.toggleAttribute('data-stale',!_statusData);
+  const deferred = [
+    statusIssue === 'deferred' && 'Service status',
+    queueIssue === 'deferred' && 'History processing',
+    relayIssue === 'deferred' && 'Relay stats',
+  ].filter(Boolean);
+  const unavailable = [
+    statusIssue !== 'deferred' && (statusIssue || !ingestion.status) && 'Service',
+    queueIssue !== 'deferred' && (queueIssue || !_queueData?.status_counts_24h) && 'History processing',
+    relayIssue !== 'deferred' && (relayIssue || !relay.status) && 'Relay',
+    !relayIssue && schedulingUnknown && 'Codex scheduling',
+  ].filter(Boolean);
+  const incomplete = interrupted || deferred.length > 0 || unavailable.length > 0;
+  document.getElementById('history-processing-panel')?.toggleAttribute('data-stale',!!(_queueData && queueIssue));
+  document.getElementById('storage-panel')?.toggleAttribute('data-stale',!!(_statusData && statusIssue));
   const searchFailed = status.vector_expected === true && (status.vector_index_ready !== true || status.embedding_provider_ok !== true);
   const ingestionFailed = !!ingestion.status && ingestion.status !== 'ok';
   if (ingestionFailed) {
@@ -1939,12 +1956,15 @@ function renderOperationalSummary(interrupted=false) {
   if (incomplete) {
     const reason = [
       interrupted && 'Check interrupted',
-      relayDeferred && 'Relay stats check deferred',
+      deferred.length && deferred.join(', ') + ' refresh postponed',
       unavailable.length && unavailable.join(', ') + ' unavailable',
     ].filter(Boolean).join(' · ');
-    updated.textContent = 'Last attempt ' + new Date().toLocaleTimeString() + ' · ' + reason + ' · previous values may be stale';
+    updated.textContent = 'Last attempt ' + new Date().toLocaleTimeString() + ' · ' + reason +
+      (lastHealthCheck ? ' · Last complete check ' + lastHealthCheck.toLocaleString() : '') +
+      (_statusData || _queueData || _relayData ? ' · previous values may be stale' : '');
   } else {
-    updated.textContent = 'Checked ' + new Date().toLocaleString();
+    lastHealthCheck = new Date();
+    updated.textContent = 'Checked ' + lastHealthCheck.toLocaleString();
   }
 
   const system = (name, state, css) => '<span class="ops-system ' + css + '"><strong>' + escapeHtml(name) + '</strong> · ' + escapeHtml(state) + '</span>';
@@ -1952,10 +1972,10 @@ function renderOperationalSummary(interrupted=false) {
   const relayState = relayAttention ? 'review needed' : schedulingUnknown ? 'scheduling unknown' : relay.status === 'idle' ? 'idle' : 'operating';
   const searchState = !status.vector_expected ? 'keyword only' : searchFailed ? 'unavailable' : 'semantic ready';
   document.getElementById('ops-systems').innerHTML = [
-    system('Service', _statusData ? 'responding' : 'unavailable', _statusData ? 'ok' : 'bad'),
+    system('Service', statusIssue === 'deferred' ? 'refresh postponed' : statusIssue || (_statusData ? 'responding' : 'unavailable'), statusIssue || !_statusData ? 'warn' : 'ok'),
     system('Ingestion', ingestion.status === 'ok' ? 'operating' : ingestionFailed ? 'degraded' : 'unknown', ingestion.status === 'ok' ? 'ok' : 'warn'),
     system('Search', _statusData ? searchState : 'unknown', !_statusData ? 'warn' : searchFailed ? 'bad' : 'ok'),
-    system('Relay', relay.status ? relayState : relayDeferred ? 'stats check deferred' : 'unavailable', !relay.status || relayAttention || schedulingUnknown ? 'warn' : 'ok')
+    system('Relay', relayIssue === 'deferred' ? 'stats refresh postponed' : relayIssue || (relay.status ? relayState : 'unavailable'), relayIssue || !relay.status || relayAttention || schedulingUnknown ? 'warn' : 'ok')
   ].join('');
   const issueLinks = document.getElementById('ops-issues');
   issueLinks.innerHTML = issues.map(issue => '<button type="button" class="ops-issue btn" data-ops-target="' + issue.target + '">' + escapeHtml(issue.text) + '</button>').join('');
@@ -2132,45 +2152,40 @@ async function retryDeferredRead(read, isCurrent, onWait) {
   }
 }
 
-let relaySummaryLoaded = false, relayDeferred = false;
 async function fetchRelaySummary(retryDeferred=false) {
   const url = '/dashboard/api/relay/summary';
   try {
     const r = await (retryDeferred
       ? retryDeferredRead(() => dashboardRead(url), operationsVisible,
-        () => { document.getElementById('ops-updated').textContent = 'Relay stats deferred · retrying…'; })
+        () => { document.getElementById('ops-updated').textContent = 'Relay stats refresh postponed · retrying…'; })
       : dashboardRead(url));
     if (!r.ok) throw new Error('Delivery evidence unavailable.');
     _relayData = await r.json();
     renderRelaySummary(_relayData);
-    relaySummaryLoaded = true;
-    relayDeferred = false;
-    renderOperationalSummary();
+    lastRelayCheck = new Date();
+    relayIssue = null;
   } catch (e) {
-    _relayData = null;
-    relayDeferred = e.deferred === true;
+    relayIssue = e.deferred ? 'deferred' : 'unavailable';
     const state = document.getElementById('relay-capability-state');
     if (state) {
-      const reason = e.deferred ? 'Stats check deferred' : 'Unavailable';
-      const counts = relaySummaryLoaded ? 'previous delivery counts may be stale' : 'No delivery counts available';
-      state.textContent = reason + ' · ' + counts;
+      const reason = e.deferred ? 'Stats refresh postponed' : 'Stats refresh unavailable';
+      state.textContent = reason + ' · ' + (lastRelayCheck
+        ? 'Showing stats from ' + lastRelayCheck.toLocaleString()
+        : 'No delivery counts available');
     }
-    if (!relaySummaryLoaded) {
+    const advice = document.getElementById('relay-advice');
+    if (advice) advice.hidden = true;
+    const wake = document.getElementById('relay-wake-health');
+    if (wake && _relayData) wake.className = 'relay-note yellow';
+    if (!_relayData) {
       const waiting = document.getElementById('relay-pending-sub');
       if (waiting) waiting.textContent = 'Unavailable';
+      const note = document.getElementById('relay-note');
+      if (note) note.textContent = e.deferred ? 'Refresh postponed to keep Relay responsive.' : 'Delivery evidence unavailable.';
+      renderRelayWakeHealth(null);
     }
-    const note = document.getElementById('relay-note');
-    if (note) note.textContent = e.deferred ? e.message : 'Delivery evidence unavailable.';
-    const advice = document.getElementById('relay-advice');
-    if (advice) {
-      advice.hidden = true;
-      document.getElementById('relay-links').replaceChildren();
-    }
-    const guidance = document.getElementById('relay-waiting-guidance');
-    if (guidance) guidance.textContent = '';
-    renderRelayWakeHealth(null);
-    renderOperationalSummary();
   }
+  renderOperationalSummary();
 }
 
 // Render: status (Overview row + Storage card)
@@ -3144,7 +3159,7 @@ function setupOperations(){
 
   const history=document.createElement('section');history.id='session-history-panel';history.className='capability-static';
   const historyHeading=document.createElement('div');historyHeading.className='section-title';historyHeading.innerHTML='Session History <span id="session-capability-state" class="scope-tag">Loading…</span>';
-  const historyIntro=document.createElement('p');historyIntro.className='source-intro';historyIntro.textContent='Find the original prompts, responses, tool results, and notes. Type to narrow the workspace list, then choose a workspace. Leave the search blank to browse recent records.';
+  const historyIntro=document.createElement('p');historyIntro.className='source-intro';historyIntro.textContent='Find the original prompts, responses, tool results, and notes. Choose a recent or active workspace, or type a name to find older ones. Leave Words or phrase blank to browse recent records.';
   history.append(historyHeading);
   const browser=document.createElement('details');browser.id='source-browser-panel';browser.className='capability';browser.open=false;browser.innerHTML='<summary>Browse or search recorded history</summary><div class="capability-body"></div>';
   history.append(browser);browser.lastElementChild.append(historyIntro);setupSourceBrowser(browser.lastElementChild);
@@ -3154,7 +3169,12 @@ function setupOperations(){
   const derivedBody=derived.lastElementChild;derivedBody.append(Object.assign(document.createElement('p'),{id:'derived-capability-state',className:'relay-note',textContent:'Checking Derived Memory state...'}));
   const activity=document.getElementById('query-activity'), memories=document.getElementById('memory-browser'), debug=document.getElementById('query-debug');
   derivedBody.append(memories,activity,debug);
-  browser.ontoggle=debug.ontoggle=event=>{if(event.target.open)loadScopes()};
+  browser.ontoggle=async()=>{
+    if(!browser.open)return;
+    await loadHistoryWorkspaces();
+    if(browser.open && browser.querySelector('.source-advanced').open)loadOwners();
+  };
+  debug.ontoggle=()=>{if(debug.open){fetchContainers();loadOwners()}};
   memories.ontoggle=()=>{if(memories.open){fetchContainers();reloadMemories()}};
   activity.ontoggle=async()=>{
     if(!activity.open||activity.hasAttribute('aria-busy'))return;
@@ -3180,28 +3200,36 @@ function setupOperations(){
   overview.after(relay,history,derived);
   refreshScopes();
 }
-let scopeReads;
-function loadScopes(){
-  if(!scopeReads)scopeReads=Promise.all([fetchContainers(),fetchActors()]).finally(()=>{scopeReads=null});
+let historyWorkspacesRead, ownersRead;
+function loadHistoryWorkspaces(){
+  return historyWorkspacesRead ??= fetchContainers(true).finally(()=>{historyWorkspacesRead=null});
 }
+function loadOwners(){return ownersRead ??= fetchActors().finally(()=>{ownersRead=null})}
 function scoped(id){return(document.getElementById(id)||{}).value||''}function esc(s){return escapeHtml(s)}
-let workspaceListAvailable;
+let workspaceListAvailable, workspaceSuggestions=[], showAllWorkspaces=false;
 function showWorkspaces(){
   const list=document.getElementById('source-container-options');
   const input=document.getElementById('source-container');
+  const more=document.getElementById('source-container-more');
   const value=input.value;
   const exact=_containers.includes(value);
   document.getElementById('source-load').disabled=!value.trim() || (!exact && workspaceListAvailable!==false);
+  more.hidden=true;
   if(workspaceListAvailable===false){
     list.textContent='Workspace list unavailable. Reopen to retry or enter the exact workspace ID.';
     return;
   }
   if(exact){list.replaceChildren();return}
   const filter=value.trim().toLowerCase();
-  const matches=_containers.filter(ref=>ref.toLowerCase().includes(filter));
+  const matches=filter?_containers.filter(ref=>ref.toLowerCase().includes(filter)):
+    showAllWorkspaces?_containers:workspaceSuggestions;
+  more.hidden=!!filter || _containers.length<=workspaceSuggestions.length;
+  more.setAttribute('aria-expanded',String(showAllWorkspaces));
+  more.textContent=showAllWorkspaces?'Show recent and active workspaces':'Show all workspaces';
   list.innerHTML=matches.map(ref=>'<button type="button" class="btn" data-workspace="'+esc(ref)+'">'+esc(ref)+'</button>').join('');
   if(!matches.length)list.textContent=workspaceListAvailable===undefined?'Loading workspaces…':
-    _containers.length?'No workspace matches. Try a shorter name.':'No workspaces available.';
+    !_containers.length?'No workspaces available.':filter?'No workspace matches. Try a shorter name.':
+    'No recent workspace activity. Search by name or show all workspaces.';
 }
 function refreshScopes(){
   showWorkspaces();
@@ -3223,6 +3251,7 @@ function setupSourceBrowser(parent){
       <button id="source-clear" class="btn" type="button">Clear filters</button>
     </div>
     <div id="source-container-options" class="source-status" role="group" aria-label="Matching workspaces"></div>
+    <button id="source-container-more" class="btn" type="button" aria-controls="source-container-options" aria-expanded="false" hidden>Show all workspaces</button>
     <details class="source-advanced"><summary>Filter by owner, role, thread, source or agent</summary>
       <div class="source-controls">
         <label>Owner<select id="source-actor"><option value="">All owners</option></select></label>
@@ -3248,6 +3277,15 @@ function setupSourceBrowser(parent){
   parent.append(x);
   setupSourceDivider(x.querySelector('.source-results-grid'));
   const form=x.querySelector('form'),workspace=form.querySelector('#source-container'),query=form.querySelector('#source-query');
+  const advanced=form.querySelector('.source-advanced');
+  advanced.ontoggle=async()=>{
+    if(historyWorkspacesRead)await historyWorkspacesRead;
+    if(advanced.open && x.closest('#source-browser-panel').open)loadOwners();
+  };
+  form.querySelector('#source-container-more').onclick=()=>{
+    showAllWorkspaces=!showAllWorkspaces;
+    showWorkspaces();
+  };
   workspace.onkeydown=event=>{
     if(event.key==='ArrowDown' && form.querySelector('[data-workspace]')){
       event.preventDefault();
@@ -3261,7 +3299,10 @@ function setupSourceBrowser(parent){
     fetchSources();
   };
   form.oninput=event=>{
-    if(event.target===workspace)showWorkspaces();
+    if(event.target===workspace){
+      showAllWorkspaces=false;
+      showWorkspaces();
+    }
     _sourceGeneration++;
     _sourceOffset=0;
     resetSourceResults(form.querySelector('#source-load').disabled?'Choose a workspace to begin.':'Press Enter or choose Search history.');
@@ -3305,7 +3346,10 @@ async function fetchSources(){
   const current=()=>request===_sourceGeneration&&p.toString()===sourceScopeSnapshot();
   const rows=document.getElementById('source-rows'),st=document.getElementById('source-status');
   try{
-    const r=await dashboardRead('/dashboard/api/sources?'+p);
+    const r=await retryDeferredRead(
+      () => dashboardRead('/dashboard/api/sources?'+p),
+      () => current() && operationsVisible() && document.getElementById('source-browser-panel').open,
+      () => { st.textContent='Search postponed to keep Relay responsive · retrying…'; });
     if(!r.ok)throw Error('Source list returned '+r.status);
     const d=await r.json();
     if(!current())return;
@@ -3332,7 +3376,9 @@ async function fetchSources(){
     st.textContent=(items.length?'Newest first':'No results')+(actor?' for '+actor+'.':' across all owners.')+
       (items.length&&scoped('source-query').trim()?' Matches can also come from metadata.':'');
   }catch(e){
-    if(current())st.textContent=e.message+' Choose Search history to retry.';
+    if(current())st.textContent=e.deferred
+      ? 'Search postponed to keep Relay responsive. Choose Search history to try again.'
+      : e.message+' Choose Search history to retry.';
   }
 }
 async function sourceDetail(id){
