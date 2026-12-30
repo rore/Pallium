@@ -3865,7 +3865,6 @@ async function mutateRelaySessionWorkRef(id,action,scope_ref,local_ref){
 if(DASHBOARD_ROI_ENABLED)_VIEWS.evaluation='view-how-it-helps';
 let _currentDashboardView = null, refreshTimer;
 const healthInterval=15000, relayInterval=30000;
-let healthDue=null, healthRemaining=healthInterval;
 function switchView(name, preserveHash=false, deepHash=null) {
   if (!_VIEWS[name]) name = 'operational';
   const entering = _currentDashboardView !== name;
@@ -3877,11 +3876,7 @@ function switchView(name, preserveHash=false, deepHash=null) {
     if (view) view.classList.toggle('hidden', key !== name);
     if (tab) { tab.classList.toggle('active', key === name); tab.setAttribute('aria-selected', key === name ? 'true' : 'false'); }
   }
-  if (entering) {
-    clearTimeout(refreshTimer);
-    healthDue=null;
-    healthRemaining=healthInterval;
-  }
+  if (entering) clearTimeout(refreshTimer);
   if (name === 'operational' && entering) {
     if(healthPending)refreshHealth();
     else scheduleRefresh();
@@ -3921,15 +3916,12 @@ function relayPauseReason(){
   if(document.getElementById('relay-messages').scrollTop>0)return 'Scroll to the newest message to resume.';
   return '';
 }
-function scheduleRefresh(event){
+function scheduleRefresh(event,immediate=false){
   clearTimeout(refreshTimer);
-  if(healthDue!==null){
-    healthRemaining=Math.max(0,healthDue-performance.now());
-    healthDue=null;
-  }
   const view=_currentDashboardView;
   if(view!=='relay'&&view!=='operational')return;
   const relay=view==='relay';
+  const interval=relay?relayInterval:healthInterval;
   const key=relay?'relay':'health';
   const timer=document.getElementById(key+'-timer');
   const button=document.getElementById(relay?'relay-refresh':'refresh-health');
@@ -3942,8 +3934,8 @@ function scheduleRefresh(event){
     if(reason){timer.textContent='Paused';return}
   }
   if(!enabled){
-    if(!relay){healthRemaining=healthInterval;renderUptime()}
-    timer.textContent=(relay?relayInterval:healthInterval)/1000+'s';
+    if(!relay)renderUptime();
+    timer.textContent=interval/1000+'s';
     return;
   }
   if(event?.type==='blur'||!autoEnabled(view)){timer.textContent='Paused · focus this window';return}
@@ -3951,8 +3943,7 @@ function scheduleRefresh(event){
   if(healthBusy||_relay.autoBusy){timer.textContent='Waiting for other check';return}
 
   // Keep a single deadline so delayed display updates cannot extend the wait.
-  const due=performance.now()+(relay?relayInterval:healthRemaining);
-  if(!relay)healthDue=due;
+  const due=performance.now()+(immediate?0:interval);
   function tick(){
     const remaining=due-performance.now();
     if(remaining>0){
@@ -3969,8 +3960,6 @@ async function refreshHealth(automatic=false){
   if(healthBusy || !operationsVisible())return;
   const button=document.getElementById('refresh-health');
   healthBusy=button.disabled=true;
-  healthDue=null;
-  healthRemaining=healthInterval;
   scheduleRefresh();
   healthPending=!automatic;
   const proceed=()=>{
@@ -4011,19 +4000,24 @@ async function refreshHealth(automatic=false){
   document.getElementById('auto-relay').onchange=scheduleRefresh;
   document.getElementById('relay-workspace').addEventListener('click',scheduleRefresh);
   document.getElementById('relay-messages').addEventListener('scroll',scheduleRefresh);
-  window.addEventListener('blur',scheduleRefresh);
-  window.addEventListener('focus',scheduleRefresh);
+  let foreground=!document.hidden && document.hasFocus();
   let pendingView=true;
   function navigate(){
     pendingView=document.hidden;
     if(!pendingView)_initViewFromHash();
   }
+  function updateFocus(event){
+    const active=event.type!=='blur' && !document.hidden && document.hasFocus();
+    const returning=active && !foreground;
+    foreground=active;
+    if(active && pendingView)navigate();
+    else if(returning && operationsVisible() && healthPending && !autoEnabled('operational'))refreshHealth();
+    else if(returning || !active)scheduleRefresh(event,returning);
+  }
+  window.addEventListener('blur',updateFocus);
+  window.addEventListener('focus',updateFocus);
   window.addEventListener('hashchange',navigate);
-  document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden && pendingView)navigate();
-    else if(operationsVisible() && healthPending)refreshHealth();
-    else scheduleRefresh();
-  });
+  document.addEventListener('visibilitychange',updateFocus);
   navigate();
 })();
 </script>
