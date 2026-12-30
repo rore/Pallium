@@ -86,6 +86,7 @@ def test_a_window_without_credentials_keeps_the_newer_windows_registration(live,
     h.sweep()
     h.sweep()
     assert len(h.frames) == 1 and h.turn(h.frames[-1]).count("mail-1") == 1 and h.turn().count("mail-1") == 0
+    assert h.deliveries() == [("delivered", 1, A)]
 
 
 def test_the_next_prompt_keeps_a_waiting_wake_confirmation(live, fail, monkeypatch) -> None:  # noqa: F811
@@ -104,3 +105,4 @@ def test_the_next_prompt_keeps_a_waiting_wake_confirmation(live, fail, monkeypat
     h.sweep()
     h.sweep()
     assert len(h.frames) == 2 and h.turn(h.frames[-1]).count("mail-2") == 1 and h.turn().count("mail-2") == 0
+    assert h.deliveries() == [("delivered", 1, A)] * 2
