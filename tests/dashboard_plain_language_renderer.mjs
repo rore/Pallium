@@ -343,8 +343,8 @@ assert.match(html, /class="edge-line"/);
 assert.doesNotMatch(html, /relay-edge(?:\.selected)? path:last-child/);
 
 assert.doesNotMatch(html, /<details id="operational-summary"/);
-assert.match(html, /Session History source items/);
-assert.match(html, /SourceItems are the original prompts, responses, tool results, and notes/);
+assert.match(html, /Search Session History →/);
+assert.match(html, /Find the original prompts, responses, tool results, and notes/);
 assert.match(html, /Type to narrow the workspace list/);
 assert.match(html, /Browse or search recorded history/);
 assert.match(html, /derivedPanel\.open = derived\.enabled === true/);
@@ -473,6 +473,7 @@ const renderRelaySummaryContract = new Function(
   'document',
   'function fmtNum(value) { return String(value ?? 0); }' +
   'function formatUptime(value) { return String(value) + "s"; }' +
+  html.slice(html.indexOf('function escapeHtml(str)'), html.indexOf('function timeAgo(iso)')) +
   html.slice(relaySummaryStart, relaySummaryEnd) +
   '; return renderRelaySummary;'
 )({ getElementById: id => relaySummaryElements[id] });
