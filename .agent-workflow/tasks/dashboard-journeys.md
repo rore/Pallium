@@ -46,6 +46,7 @@ Warning counts, focus transitions, recovery and read counts → intercepted Chro
 Filtering, detail and context, empty and failed reads, keyboard use, Unicode and responsive layouts → intercepted Chromium in the separate design candidate.
 Regression checks → focused dashboard tests, selector, Redline and workflow. Full suite runs off the production machine in hosted CI.
 Dashboard priority and reader cancellation → run the dashboard tests on AnyIO 4.16 and 4.17. Check that held workers still count, background requests obey their limits, and Relay progresses before releasing workers and awaiting cancellation.
+Relay capacity and cancellation regressions exposed by the same AnyIO update → run the capacity test file in isolation on both versions. Preserve the drain, permit, and custody assertions. Model a detached caller explicitly in the closed-loop fault test.
 
 **Plan review:**
 Self-review against dashboard contracts, read budgets and existing browser tests. Only Operations resumes remaining focused time. Relay retains a fresh wait.
@@ -90,3 +91,5 @@ Independent architect review also passed the 15-second update above and Work Rec
 Hosted CI twice failed the unchanged dashboard worker-cancellation regression. On the base revision, the focused test passed with AnyIO 4.16.0 and reproduced the hosted failure with 4.17.0. The newer version waits for the worker before returning native task cancellation; the test awaited cancellation before releasing the worker, so the worker's fixture timeout ended the operation. The test now checks accounting and priority while the workers are held, releases them, then awaits cancellation. All four priority tests passed on each version. Server and dashboard code are unchanged by this follow-up.
 
 The next hosted run reached the background-reader test, which had the same ordering problem. It now checks the reader limit and Relay progress before releasing the reader and awaiting cancellation. All 77 dashboard tests passed on each of AnyIO 4.16.0 and 4.17.0.
+
+The following hosted run exposed the same assumption in Relay capacity tests. Those tests now check capacity and custody before releasing held workers, then verify cancellation. The closed-loop fault explicitly detaches the caller and checks operation drain rather than pooled-thread exit. All 80 capacity tests passed on AnyIO 4.16.0; on 4.17.0, 77 passed in the file run and the three affected closed-loop cases passed after the final correction. No runtime or dependency changes.
