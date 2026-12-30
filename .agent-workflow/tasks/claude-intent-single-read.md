@@ -59,3 +59,29 @@ No High-risk approval required.
 
 **State:** Ready to implement
 <!-- agent-workflow:end -->
+
+## Evidence
+
+Looks at the waiting file per write, counted in the tests:
+
+| Write | Before | After |
+|---|---|---|
+| Registration, file waiting | 1 check + 1 read | 1 read |
+| Registration, no file | 1 check | 1 read |
+| Close tied to an admission | 1 check | 1 read |
+| Plain close | none | none |
+
+A caller guard does its own read in both versions.
+
+| Waiting file | Registration | Close tied to an admission |
+|---|---|---|
+| Missing | written | written |
+| Empty object | replaced, as before | refused, file unchanged |
+| Malformed or not an object | refused, file unchanged | refused, file unchanged |
+| Cannot be read | refused, file unchanged | refused, file unchanged |
+
+- With a failing file check, the unchanged code lost the newer window's registration, and left the confirmed wake unsettled. Both hook tests fail there. With the change both files survive, the service applies them, and the next message causes one wake and is delivered once.
+- All 22 new tests pass. On the unchanged code 17 of them fail and the five plain-close cases pass.
+- Removing any of four safeguards makes the new tests fail: a refused read counted as missing, an empty object counted as missing, the check of a guarded close, and the plain close that does not look.
+- 214 existing cases pass without edits, in the saved-move, frame, durability, mailbox, scope-move, registration and dispatch modules. The full suite runs in hosted CI.
+- The file errors are simulated. Only the connection to the window is simulated in the hook tests. No native Claude run was made.
