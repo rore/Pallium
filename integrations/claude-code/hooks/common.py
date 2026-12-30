@@ -1580,12 +1580,12 @@ def _write_wake_intent(payload: dict[str, object], *, guard: Callable[[Path], bo
         try:
             if guard is not None and not guard(target):
                 return False
-            if payload.get("closed") is True and "expected_admission_id" in payload and target.exists():
-                # Preserve every pending intent; reconciliation arbitrates the captured admission.
-                return False
-            if guard is None and payload.get("closed") is not True and target.exists():
-                existing = _read_wake_intent(target)
-                if existing is None:
+            closing = payload.get("closed") is True
+            if "expected_admission_id" in payload if closing else guard is None:
+                missing: dict[str, object] = {}
+                existing = _read_wake_intent(target, absent=missing)
+                if existing is None or (closing and existing is not missing):
+                    # Preserve every pending intent; reconciliation arbitrates the captured admission.
                     return False
                 if existing.get("idle") is False and existing.get("frame_id") is not None:
                     # Let the service settle this native admission before replacing it.
@@ -1620,10 +1620,16 @@ def _write_wake_intent(payload: dict[str, object], *, guard: Callable[[Path], bo
         return False
 
 
-def _read_wake_intent(path: Path) -> dict[str, object] | None:
+def _read_wake_intent(path: Path, *, absent: dict[str, object] | None = None) -> dict[str, object] | None:
+    """The saved intent, or None if it cannot be read. ``absent`` is the answer when there certainly is none.
+
+    Compare it by identity: a file can hold an empty object.
+    """
     try:
         with _open_atomic_state_file(path) as stream:
             intent = json.loads(stream.read(_CREDENTIAL_BODY_MAX_BYTES + 1))
+    except FileNotFoundError:
+        return absent
     except (OSError, ValueError):
         return None
     return intent if isinstance(intent, dict) else None
