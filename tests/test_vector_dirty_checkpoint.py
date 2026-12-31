@@ -444,13 +444,16 @@ def test_rebuild_resumes_only_from_committed_progress(env):
     assert len(list(generation_dir(path).iterdir())) == 2  # Only the published generation remains.
 
 
-def test_stalled_rebuild_cannot_publish_and_removes_its_files(env):
+def test_stalled_rebuild_cannot_publish_and_removes_its_files(env, monkeypatch):
+    import core.rebuild_coordinator as rebuild
+
     storage, path = env
     for i in range(4):
         add_row(storage, f"row {i}")
     provider = Provider()
     release = threading.Event()
-    provider.hook = lambda: release.wait(10) if provider.calls == 2 else None
+    clock = [100.0]
+    monkeypatch.setattr(rebuild, "time", type("Clock", (), {"monotonic": lambda: clock[0]}))
     holder = VectorIndexHolder(None, generation_dir=generation_dir(path))
     coordinator = RebuildCoordinator(
         storage=storage, embedding_provider=provider, index_holder=holder, index_path=path,
@@ -458,15 +461,18 @@ def test_stalled_rebuild_cannot_publish_and_removes_its_files(env):
         reason="test", batch_size=2, progress_interval=0, daily_write_budget=float("inf"), stall_seconds=0.05,
     )
     second = threading.Event()
-    provider.hook = lambda: (second.set(), release.wait(10)) if provider.calls == 2 else None
+    provider.hook = lambda: (second.set(), release.wait()) if provider.calls == 2 else None
     coordinator.start()
     try:
         assert second.wait(10), "rebuild never reached its second batch"
-        threading.Event().wait(0.1)
+        progress = storage.vector_state()["rebuild_gen"]
+        assert progress and all(p.exists() for p in generation_files(generation_dir(path), progress))
+        clock[0] += 0.1
         assert coordinator.check_stall() and storage.vector_state()["rebuild_op"] is None
     finally:
         release.set()
         coordinator._thread.join(10)
+    assert not coordinator._thread.is_alive()
     assert coordinator.status()["status"] == "failed" and holder.index is None
     assert not generation_dir(path).exists() or not any(generation_dir(path).iterdir())
 
