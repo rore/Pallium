@@ -3783,11 +3783,16 @@ for (const fault of ["timeout", "reset", "busy", "startup", "repeated", "pending
         await f.advance(1500);
       }
       if (fault === "repeated") await f.advance(2500);
+      if (fault === "unadmitted") {
+        assert.equal(f.attempts(), 2, "the first delivered snapshot is still unadmitted");
+        await f.advance(2500);
+      }
       const error = await outcome;
       if (success) assert.ifError(error);
       else assert.ok(error);
       const retries = ["no claim", "old tool", "tool removed", "changed input", "retired", "deadline",
-        "permanent", "malformed", "late retry"].includes(fault) || immediate ? 0 : fault === "repeated" ? 2 : 1;
+        "permanent", "malformed", "late retry"].includes(fault) || immediate ? 0 :
+        ["repeated", "unadmitted"].includes(fault) ? 2 : 1;
       assert.equal(f.attempts(), 1 + retries);
       const contexts = f.calls.filter(c => c.body.operation === "context");
       for (const request of contexts) assert.deepEqual(request.body, contexts[0].body);
@@ -3870,6 +3875,83 @@ for (const fault of ["none", "pending", "first mismatch", "wrong attempt", "clai
       assert.equal(f.native.prompt.length, 0);
       assert.ok(!f.calls.some(c => c.body.operation === "issue" || c.path === "/relay/turn"));
     } finally { await f.close(); }
+  });
+}
+
+for (const scenario of ["busy", "repeated no snapshot", "admission before request", "admission during request",
+  "wrong attempt", "changed tool", "deadline", "reread busy", "reread pending"]) {
+  test(`first exact post-tool snapshot after retry: ${scenario}`, async (t) => {
+    const user = projectedWake(), part = { type: "tool-result", id: "call", result: "original result" };
+    const tool = { role: "tool", content: [part] };
+    const pending = barrier();
+    const snapshotRequest = scenario === "repeated no snapshot" ? 4 : 2;
+    const succeeds = ["busy", "repeated no snapshot", "admission during request"].includes(scenario);
+    const f = await contextOutageFixture(t, {
+      admitted: false, claim: { ...delivery, state: "claimed" }, confirm: "ack-body-lost",
+      poll: () => outageResponse({ session: relaySession, wake: snapshot({ admitted: true }) }),
+      reply: async (attempt, _body, _init, restored) => {
+        if (attempt === 1) return new Response(
+          JSON.stringify({ detail: { code: "relay_busy", retryable: true } }),
+          { status: 503, headers: { "Retry-After": "4" } });
+        if (scenario === "repeated no snapshot" && attempt === 2) throw new Error("connection reset");
+        if (scenario === "repeated no snapshot" && attempt === 3)
+          return outageResponse({ error: "service not initialized" }, 503);
+        if (scenario === "reread busy" && attempt > snapshotRequest)
+          return outageResponse({ detail: { code: "relay_busy", retryable: true } }, 503);
+        const value = restored();
+        const admitted = attempt > snapshotRequest && scenario !== "reread pending";
+        value.wake = { ...value.wake, admitted };
+        value.deliveries[0].payload = attempt === snapshotRequest ? "PENDING" : "FRESH_界";
+        if (attempt === snapshotRequest) {
+          if (scenario === "admission during request") await pending.wait();
+          if (scenario === "wrong attempt") value.deliveries[0].attempts++;
+        }
+        return outageResponse(value);
+      },
+    });
+    const promote = async () => {
+      const polls = f.calls.filter(({ body }) => body.operation === "poll").length;
+      f.hint([endpointID]);
+      await outageUntil(() => f.calls.filter(({ body }) => body.operation === "poll").length === polls + 1);
+      await outageFlush();
+    };
+    const outcome = f.hooks.context({ sessionID, messages: [user, tool] }).then(() => null, (error) => error);
+    try {
+      await outageUntil(() => f.attempts() === 1);
+      if (scenario === "admission before request") await promote();
+      await f.advance(3999);
+      assert.equal(f.attempts(), 1, "Retry-After still governs the first retry");
+      await f.advance(1);
+      for (let attempt = 2; attempt < snapshotRequest; attempt++) {
+        assert.equal(f.attempts(), attempt);
+        await f.advance(2500);
+      }
+      assert.equal(f.attempts(), snapshotRequest);
+      if (scenario === "admission during request") await promote();
+      pending.release();
+      await outageFlush();
+      if (scenario === "changed tool") tool.content[0] = { ...part, id: "other" };
+      await f.advance(scenario === "deadline" ? 116000 : 2500);
+      const error = await outcome;
+      if (succeeds) {
+        assert.ifError(error);
+        assert.equal(user.content.length, 2);
+        assert.equal(user.content[1].text.split("FRESH_界").length, 2);
+        assert.doesNotMatch(user.content[1].text, /PENDING|claim-token/);
+        assert.equal(tool.content[0], part);
+      } else {
+        assert.match(error?.message, /Pallium internal wake/);
+        assert.equal(user.content.length, 1);
+      }
+      const rereads = succeeds || scenario.startsWith("reread") ? 1 : 0;
+      assert.equal(f.attempts(), snapshotRequest + rereads);
+      const contexts = f.calls.filter(({ body }) => body.operation === "context");
+      for (const { body } of contexts) assert.deepEqual(body, contexts[0].body);
+      assert.equal(f.acks(), 1);
+      assert.equal(f.enrollments(), 0);
+      assert.deepEqual(f.native.prompt, []);
+      assert.ok(!f.calls.some(({ path, body }) => path === "/relay/turn" || body.operation === "issue"));
+    } finally { pending.release(); await f.close(); await outcome; }
   });
 }
 

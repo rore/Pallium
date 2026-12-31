@@ -1629,10 +1629,10 @@ export default {
           // A direct 409 retains the existing single guarded enrollment. A retry never starts one.
           if (pendingRestore || toolRestore && !registrationMissing || pendingAtSend && seen.transportFailed) {
             const attempt = toolRestore ? attached.attempt : confirmed.attempt;
-            // Admission can finish independently after Relay took this snapshot. Never attach it.
+            // The first snapshot can follow retryable failures. Never attach a pending snapshot.
             if (toolRestore && entryClaim === attached && typeof callId === "string" && callId.trim() &&
-                result !== undefined && !confirmed && !pendingRestore && !recovery && !outage &&
-                known.admitted === false && attached.wake.admitted === false &&
+                result !== undefined && !confirmed && !recovery && !outage &&
+                unadmittedAtSend && known.admitted === false && attached.wake.admitted === false &&
                 restoredWakeContext(id, item, user, response, attempt, false)) {
               const currentTool = () => item.attachedWake === attached && matches(attached) && !item.confirmedWake &&
                 lastToolResult() === tool && tool.id === callId && tool.result === result;
