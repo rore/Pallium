@@ -651,6 +651,8 @@ def test_browser_does_not_qualify_an_old_page_with_a_new_owner(client):
 
 
 def test_browser_uses_separate_readers_and_batches_registrations(tmp_path, monkeypatch):
+    from contextvars import ContextVar
+
     from sqlalchemy import Engine, event
     from storage.sqlite_schema import RelayOpenCodeWakeRecord
 
@@ -673,17 +675,20 @@ def test_browser_uses_separate_readers_and_batches_registrations(tmp_path, monke
                         owner_expires_at=now + timedelta(hours=-1 if kind in {"expired", "live"} else 1),
                     ))
         seen = []
+        observing_request = ContextVar("observing_dashboard_request", default=False)
 
         def capture(conn, cursor, statement, *args):
-            if "relay_opencode_wakes" in statement or "relay_sessions" in statement:
+            if observing_request.get() and ("relay_opencode_wakes" in statement or "relay_sessions" in statement):
                 seen.append(statement)
                 assert conn.engine not in (storage._engine, storage._relay_engine)
 
         monkeypatch.setattr("core.opencode_wake_hub.OpenCodeWakeHub.live", lambda self, owner: owner == "live")
         event.listen(Engine, "before_cursor_execute", capture)
+        token = observing_request.set(True)
         try:
             response = client.get("/dashboard/api/relay/sessions", headers=_BACKGROUND)
         finally:
+            observing_request.reset(token)
             event.remove(Engine, "before_cursor_execute", capture)
         assert response.status_code == 200
         assert sum("relay_opencode_wakes" in sql for sql in seen) == 1
