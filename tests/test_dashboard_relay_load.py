@@ -103,6 +103,96 @@ def send_tags(index):
     return [f"{index}:{i}" for i in range(2 * ROUNDS)]
 
 
+@pytest.mark.asyncio
+async def test_operations_refresh_progress_under_relay_traffic(client, monkeypatch):
+    from app import dependencies
+
+    # Exercise HTTP admission, commits and observations without starting a
+    # native host. Pending Codex deliveries still go through real claims.
+    monkeypatch.setattr(dependencies, "schedule_codex_relay_wake", lambda *_args, **_kwargs: None)
+    storage = client.app.state.pallium_service._storage
+    seed(storage)
+    storage.enable_managed_relay_expiry(str(storage._relay_engine.url))
+    timings = defaultdict(list)
+    outcomes = []
+    calls_per_block = 12
+    latest_count = 20000
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
+                                 base_url="http://test", trust_env=False) as http:
+        async def post(path, **request):
+            response = await http.post(path, json={**SCOPE, **request})
+            assert response.status_code == 200, (path, response.status_code)
+            return response.json()
+
+        for runtime, ref in (("opencode", "sender"), ("opencode", "recipient"), ("codex", "recipient")):
+            await post("/relay/turn", runtime=runtime, session_ref=ref)
+
+        async def traffic(refreshing):
+            async def write(kind, path, **request):
+                started = time.perf_counter()
+                result = await post(path, **request)
+                timings[refreshing, kind].append((time.perf_counter() - started) * 1000)
+                return result
+
+            for n in range(calls_per_block):
+                runtime = "opencode" if n % 2 else "codex"
+                sent = await write("send", "/relay/messages", sender_runtime="opencode",
+                                   sender_session_ref="sender", recipient=f"{runtime}:recipient",
+                                   payload=f"Fixture 東京 {n}")
+                claimed, = (await write("claim", "/relay/turn", runtime=runtime,
+                                         session_ref="recipient"))["deliveries"]
+                assert claimed["delivery_id"] == sent["deliveries"][0]["delivery_id"]
+                assert claimed["attempts"] == 1
+                if n % 4 >= 2:
+                    reply = await write("reply", "/relay/replies", delivery_id=claimed["delivery_id"],
+                                        receipt=claimed["receipt"], payload="Received")
+                    assert reply["in_reply_to"] == sent["message_id"]
+                    returned, = (await write("claim", "/relay/turn", runtime="opencode",
+                                              session_ref="sender"))["deliveries"]
+                    assert returned["delivery_id"] == reply["deliveries"][0]["delivery_id"]
+                    assert returned["attempts"] == 1
+                    claimed = returned
+                ack = await write("ack", "/relay/deliveries/ack", delivery_id=claimed["delivery_id"],
+                                  claim_token=claimed["claim_token"])
+                assert ack["state"] == "delivered"
+                await asyncio.sleep(.05)
+
+        # Compare the same number of writes between refreshes and at refresh
+        # time. Schedule the next browser cycle after the previous completes.
+        for cycle in range(4):
+            if cycle:
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(traffic(False))
+                    await asyncio.sleep(15)
+            for path in OPERATIONS[:-1]:
+                assert await read_dashboard(http, path) == "ok"
+            async with asyncio.TaskGroup() as group:
+                group.create_task(traffic(True))
+                result = await http.get(SUMMARY, headers=BACKGROUND)
+                if result.status_code == 503:
+                    assert result.headers.get("Retry-After") == "1"
+                    assert result.json()["detail"] == "Dashboard read deferred"
+                else:
+                    assert result.status_code == 200
+                    total = result.json()["messages"]["total"]
+                    if cycle:
+                        assert total > latest_count
+                    latest_count = total
+                outcomes.append(result.status_code)
+        assert outcomes.count(200) >= 3 and not any(
+            left == right == 503 for left, right in zip(outcomes, outcomes[1:])
+        ), outcomes
+        final = await http.get(SUMMARY, headers=BACKGROUND)
+        assert final.status_code == 200
+        assert final.json()["messages"]["total"] == 20000 + 7 * (calls_per_block + calls_per_block // 2)
+    print("operations-refresh status", outcomes, flush=True)
+    for (refreshing, kind), values in sorted(timings.items()):
+        values.sort()
+        tails = [round(values[math.ceil(len(values) * p) - 1], 2) for p in (.5, .95, .99)]
+        print("operations-refresh", refreshing, kind, len(values), "p50/p95/p99 ms", tails, flush=True)
+
+
 async def block(http, browsers, active, rounds, index=None):
     samples = defaultdict(list)
     gets = []

@@ -427,9 +427,66 @@ def test_browser_reader_yields_to_relay_and_recovers(client):
     assert client.get(path, headers=_BACKGROUND).json()["total"] == 201
 
 
-def test_browser_budget_applies_across_queries_then_resets(client, monkeypatch):
+def test_admitted_relay_summary_reads_committed_data_during_a_write(client):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import Engine, event
+
+    storage = client.app.state.pallium_service._storage
+    path = "/dashboard/api/relay/summary"
+    reading, writing, release = threading.Event(), threading.Event(), threading.Event()
+    reader_connections = []
+
+    def overlap(conn, cursor, statement, *args):
+        if "FROM relay_messages" in statement and not reader_connections:
+            assert conn.engine is not storage._relay_engine
+            reader_connections.append(conn.connection.driver_connection)
+            reading.set()
+            assert writing.wait(5)
+        if (conn.engine is storage._relay_engine and conn.connection.driver_connection.in_transaction
+                and storage._relay_writer_lock.locked() and not writing.is_set()
+                and statement.lstrip().upper().startswith("INSERT INTO RELAY_SESSIONS")):
+            writing.set()
+            assert release.wait(10)
+
+    event.listen(Engine, "after_cursor_execute", overlap)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            summary = pool.submit(client.get, path, headers=_BACKGROUND)
+            assert reading.wait(5)
+            turn = pool.submit(client.post, "/relay/turn", json={
+                "runtime": "opencode", "session_ref": "summary-writer", "container_ref": "workspace",
+            })
+            try:
+                response = summary.result(timeout=5)
+                assert writing.is_set() and not turn.done()
+                assert response.status_code == 200
+                assert response.json()["sessions"]["opencode"]["recent"] == 0
+                deferred = client.get(path, headers=_BACKGROUND)
+                assert deferred.status_code == 503 and deferred.headers["retry-after"] == "1"
+            finally:
+                release.set()
+            assert turn.result(timeout=5).status_code == 200
+    finally:
+        event.remove(Engine, "after_cursor_execute", overlap)
+    assert client.get(path, headers=_BACKGROUND).json()["sessions"]["opencode"]["recent"] == 1
+
+
+@pytest.mark.parametrize("path", ["/dashboard/api/metrics/totals?category=query", "/dashboard/api/relay/summary"])
+def test_browser_budget_applies_across_queries_then_resets(client, monkeypatch, path):
     from app import dashboard
     from sqlalchemy import Engine, event
+
+    if path.endswith("/summary"):
+        # Make the second SELECT large enough to invoke SQLite's progress
+        # callback after the first SELECT exhausts the shared deadline.
+        storage = client.app.state.pallium_service._storage
+        with storage._relay_session_factory.begin() as session:
+            session.add_all(RelayDeliveryRecord(
+                id=f"historical-{n}", message_id=f"historical-{n}",
+                state="delivered", attempts=1, recipient_runtime="opencode",
+                recipient_session_ref="peer",
+            ) for n in range(512))
 
     now = 0
     monkeypatch.setattr(dashboard, "monotonic", lambda: now)
@@ -437,10 +494,10 @@ def test_browser_budget_applies_across_queries_then_resets(client, monkeypatch):
 
     def advance(conn, cursor, statement, *args):
         nonlocal now
-        reads.append(statement)
-        now = 3
+        if statement.lstrip().upper().startswith(("SELECT", "WITH")):
+            reads.append(statement)
+            now = 3
 
-    path = "/dashboard/api/metrics/totals?category=query"
     event.listen(Engine, "after_cursor_execute", advance)
     try:
         response = client.get(path, headers=_BACKGROUND)
@@ -566,18 +623,35 @@ def test_background_metrics_and_workspace_filters_skip_shared_pools(client):
         event.remove(Engine, "before_cursor_execute", capture)
 
 
-def test_summary_excludes_missing_messages_from_age_expiry_and_latency(client):
+def test_summary_excludes_missing_messages_from_age_expiry_and_latency(client, monkeypatch):
+    from app import dashboard
+
     storage = client.app.state.pallium_service._storage
     now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=24)
+
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(dashboard, "datetime", FixedTime)
     with storage._relay_session_factory.begin() as session:
-        for state in ("delivered", "pending", "claimed", "expired"):
+        for state in ("pending", "claimed", "expired"):
             session.add(RelayDeliveryRecord(
                 id=state, message_id=state, state=state, attempts=2, recipient_runtime="opencode",
-                recipient_session_ref="peer", claimed_at=now, delivered_at=now if state == "delivered" else None,
+                recipient_session_ref="peer", claimed_at=now,
+            ))
+        for label, delivered_at in (
+            ("exact", cutoff), ("old", cutoff - timedelta(microseconds=1)), ("unknown", None),
+        ):
+            session.add(RelayDeliveryRecord(
+                id=label, message_id=label, state="delivered", attempts=2, recipient_runtime="opencode",
+                recipient_session_ref="peer", delivered_at=delivered_at,
             ))
     summary = client.get("/dashboard/api/relay/summary", headers=_BACKGROUND).json()
     counts = summary["deliveries"]
-    assert counts["total"] == 4 and counts["delivered_total"] == counts["last_24h"] == 1
+    assert (counts["total"], counts["delivered_total"], counts["last_24h"]) == (6, 3, 1)
     assert counts["expired_total"] == counts["expired_last_24h"] == counts["pending_now"] == 0
     assert counts["oldest_pending_age_seconds"] is None
     assert counts["redeliveries_last_24h"] == summary["latency_seconds"]["sample_size"] == 0
