@@ -393,8 +393,14 @@ def test_a_wake_held_while_the_mailbox_moved_ends_at_the_new_place(live, fail) -
     h = live
     _woken(h, fail)
     _commit(h)
+    before = len(h.registration_attempts)
     assert h.turn(h.frames[-1]).count("mail-1") == 1
-    assert _home(h) == (C, h.home, 1) and _state(h.registry, C) == "busy"
+    statuses = [
+        attempt["status"] for attempt in h.registration_attempts[before:] if attempt["container_ref"] == C
+    ]
+    assert _home(h) == (C, h.home, 1) and _state(h.registry, C) == "busy", (
+        f"Destination wake registration POSTs (one entry per start; None = no HTTP response observed): {statuses}"
+    )
     h.end()
     _post(h, h.home, C, "mail-2")
     h.sweep()
