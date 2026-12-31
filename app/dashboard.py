@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from pathlib import Path
 from time import monotonic
 from typing import Awaitable, Callable, Literal
@@ -543,7 +543,7 @@ def mount_dashboard(
     def busy():
         return HTTPException(503, "Dashboard read deferred", headers={"Retry-After": "1"})
 
-    def diagnostic(handler):
+    def diagnostic(handler, *, yield_to_writer=True):
         runner = diagnostic_runner or run_in_threadpool
 
         @wraps(handler)
@@ -556,12 +556,13 @@ def mount_dashboard(
             cancelled = threading.Event()
 
             def interrupted():
-                return storage._relay_writer_lock.locked() or cancelled.is_set() or monotonic() >= deadline
+                return ((yield_to_writer and storage._relay_writer_lock.locked())
+                        or cancelled.is_set() or monotonic() >= deadline)
 
             def run():
                 # A cancelled HTTP task can leave its worker running. Keep the
                 # single-reader bound until that worker has closed its connection.
-                if interrupted() or not browser_worker.acquire(blocking=False):
+                if storage._relay_writer_lock.locked() or interrupted() or not browser_worker.acquire(blocking=False):
                     raise busy()
                 try:
                     return handler(request=request, **kwargs)
@@ -771,7 +772,9 @@ def mount_dashboard(
             item.pop("_at")
         return JSONResponse(content={"items": items[:limit]})
     @app.get("/dashboard/api/relay/summary")
-    @diagnostic
+    # Read committed WAL data once admitted. A new writer should not discard
+    # the whole refresh; the deadline still bounds the read transaction.
+    @partial(diagnostic, yield_to_writer=False)
     def dashboard_relay_summary(request: Request) -> JSONResponse:
         service = app.state.pallium_service
         storage = service._storage
@@ -791,6 +794,7 @@ def mount_dashboard(
         readiness = codex_readiness.read()
         relay_session_factory = getattr(storage, "_relay_session_factory", storage._session_factory)
         with reader(request, relay_session_factory) as session:
+            _begin_relay_snapshot(session)
             recent = RelayMessageRecord.created_at >= cutoff
             messages_total, messages_24h, replies_24h = session.execute(select(
                 func.count(), func.count().filter(recent),
@@ -798,9 +802,10 @@ def mount_dashboard(
             ).select_from(RelayMessageRecord)).one()
             state = RelayDeliveryRecord.state
             delivered = state == "delivered"
-            deliveries_total, delivered_total, delivered_24h = session.execute(select(
+            # The delivery-state aggregate can use a covering index. The
+            # latency read already fetches exactly the recent delivered rows.
+            deliveries_total, delivered_total = session.execute(select(
                 func.count(), func.count().filter(delivered),
-                func.count().filter(delivered, RelayDeliveryRecord.delivered_at >= cutoff),
             ).select_from(RelayDeliveryRecord)).one()
             # Start from deliveries so SQLite doesn't scan all message bodies
             # twice more. Exclude missing parents from both sets as before.
@@ -1051,7 +1056,7 @@ def mount_dashboard(
             "status": "attention" if expired_24h or collisions["claimable_delivery_count"] or awaiting_actionable or readiness["state"] == "review_required" else ("active" if deliveries_total else "idle"),
             "messages": {"last_24h": messages_24h, "total": messages_total, "replies_last_24h": replies_24h},
             "deliveries": {
-                "last_24h": delivered_24h,
+                "last_24h": len(latency_rows),
                 "delivered_total": delivered_total,
                 "total": deliveries_total,
                 "pending_now": pending_now,
